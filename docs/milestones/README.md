@@ -2,6 +2,8 @@
 
 This file is the roadmap: the five milestones with their gates, how `hx test mN` works, the order of the work and what can run in parallel. It elaborates section 14 of the [founding issue](../FOUNDING_ISSUE.md); the failure table and the doctor items come from sections 5 and 6 of the [evidence appendix](../EVIDENCE.md).
 
+Amended by D42 to D58 (any-goal judges). A sixth milestone, [M5](M5.md), is not in the founding issue. It elaborates decisions D42 to D58 and comes last. M0 to M4 keep their tests; one small task, M0-12, lands in M0 for it (D57).
+
 ## The five milestones
 
 | | Goal | What it unlocks | Gate to the next |
@@ -11,6 +13,7 @@ This file is the roadmap: the five milestones with their gates, how `hx test mN`
 | [M2. Three families](M2.md) | Codex and Antigravity join, blind to each other, inside their privacy classes | lifts within minutes of publication; takeover by another family; stacks that move with the base | M2-T01 to M2-T06, then the 48 hours of M2-T07 |
 | [M3. Release](M3.md) | a release happens only at a computed chance, with the owner's approval of one tree | releasing without probing, leaking or repeating | M3-T01 to M3-T04 |
 | [M4. Proof](M4.md) | the harness beats one restarting agent, or falls back to it | the default mode; a second problem | the experiments have reached their written end, and what did not pay is removed |
+| [M5. Any goal](M5.md) | the owner states a goal in plain language, legs build its judge, and a program refuses a judge that fails its own tests | goals of taste and goals in the world; a first real goal of taste | M5-T01 to M5-T22; the owner's answer to Q17 |
 
 Only M0 has a budget: three days. Later milestones are ordered, not dated; M0 will show the pace. Until M3 the owner releases by hand with the existing scripts.
 
@@ -45,6 +48,7 @@ M0-02 ledger ───┴─ M0 (instrument) ──┬── M1 (one night) ─�
 2. `hx doctor` runs beside M0 and blocks M1.
 3. Nothing runs unattended on a real plan before the limit tests of M1 pass.
 4. In M4, E1 comes before E2, because E2's control is the family that yields most in E1.
+5. M5 follows M2 for judges and goals of taste, and M3 for the tasks that act in a simulated world. It does not wait for M4: its tests run on toy packs.
 
 ## What can run in parallel
 
@@ -56,6 +60,7 @@ M0-02 ledger ───┴─ M0 (instrument) ──┬── M1 (one night) ─�
 | the Codex adapter (M2) | the Antigravity adapter; the watcher | separate tools; the watcher starts no leg |
 | the 48 hours of M2-T07 | M3-01 export filter, M3-02 more panel trees, M3-03, M3-06 | their dependencies are done; only M3-02 needs the card, in idle time |
 | the experiments (M4) | M4-02 the second pack; M3, if it is not finished | neither needs the experiments' share of the card |
+| M3 or M4 | lane A of M5 (charter, judges, taste) once M2's gate is passed; M5-04 and M5-13, the two toy packs, earlier still | they need no card: every test of M5 runs on toy packs with stub graders |
 
 PROPOSED: a task of a later milestone may start when its dependencies are done, as in this table. Gates are still passed in order.
 
@@ -63,11 +68,13 @@ PROPOSED: a task of a later milestone may start when its dependencies are done, 
 
 [issues.json](issues.json) holds one object per GitHub issue, in creation order: every task, every doctor group, every experiment and every question only the owner can answer. Its text is taken from the files in this folder and from [experiments.md](../experiments.md). If a task changes here, change its issue too. Links in it start at the root of the repository; whoever creates the issues may have to turn them into full addresses, since GitHub does not resolve them that way inside an issue. PROPOSED: doctor group M0-V8 carries the milestone M2, because it needs days of real legs.
 
+Amended by D42 to D58 (any-goal judges). [issues-m5.json](issues-m5.json) holds, in the same shape, the issues that the any-goal amendment adds: the hook M0-12 (milestone M0), the owner's questions Q13 to Q19, the tasks M5-01 to M5-18 and the experiments E7 and E8. The same objects are at the end of `issues.json`, which stays the complete list.
+
 | Label | Used for |
 |---|---|
-| `milestone:M0` to `milestone:M4` | the milestone |
+| `milestone:M0` to `milestone:M5` | the milestone |
 | `kind:task` | something to build |
 | `kind:test` | a task that is mainly a test, a fixture set or a recorded run |
 | `kind:verify` | an `hx doctor` group |
-| `kind:experiment` | E0 to E6 |
+| `kind:experiment` | E0 to E8 |
 | `kind:decision` | a question for the owner |

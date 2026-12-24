@@ -2,6 +2,8 @@
 
 This file defines the experiments E0 to E6: the question, the arms, the matched control, the measure, the decision rule and the moment of each. It elaborates section 15 of the [founding issue](FOUNDING_ISSUE.md); the statistics are in section 3 and the literature in section 7 of the [evidence appendix](EVIDENCE.md). The tasks that build what they need are in [M4](milestones/M4.md).
 
+Amended by D46 and D48 (any-goal judges). E7 and E8 are added at the end. They are not experiments of the founding issue; they test the two parts of the any-goal amendment for which no study was found, and run after [M5](milestones/M5.md).
+
 ## Rules for all of them
 
 1. **Size and decision rule are written to the ledger before an experiment starts.** A plan changed afterwards is a new experiment.
@@ -24,6 +26,8 @@ OPEN: except for E2, the founding issue gives no sizes. They are chosen when the
 | [E4](#e4-do-two-families-beat-two-sessions-of-one) | Do two families beat two sessions of one? | the mixing bet of D26 | M4 |
 | [E5](#e5-does-pricing-first-pay) | Does pricing first pay? | the default of D12 | M4 |
 | [E6](#e6-does-a-stateless-adviser-improve-the-ranking) | Does a stateless adviser improve the ranking? | whether an adviser is added | M4, last |
+| [E7](#e7-does-a-family-do-better-under-a-judge-it-helped-write) | Does a family do better under a judge it helped write? | rule S5 of the separation | after M5 |
+| [E8](#e8-does-the-gaming-test-find-what-workers-later-exploit) | Does the gaming test find what workers later exploit? | the attacker's allowance | after M5 |
 
 E1 must come before E2. PROPOSED: E3, E4 and E5 run after E2, in the order of the issue, because E2 may make the relay the default and so change what is worth testing. E4 has no object if the relay wins.
 
@@ -106,3 +110,25 @@ PROPOSED: the issue does not define a lost block. It is one where the same race 
 - **Needs:** M4-01, E2
 
 An adviser proposes an order and no more. It never supervises a leg, judges a result or approves another agent's work.
+
+Amended by D46 and D48 (any-goal judges). The two experiments below follow the rules above, with one change to rule 4: under a judge that is not of kind `program`, what counts is a base that passed the audit and, for a goal of taste, the owner's check. Grading sessions and the owner's minutes are reported beside card jobs and quota.
+
+### E7 Does a family do better under a judge it helped write?
+
+- **Question:** Does a family do better under a judge it helped write?
+- **Arms:** entries by a family that wrote a part of the judge; entries by a family that wrote none.
+- **Matched control:** the same goal, judge version and period; families assigned to judge building by a program, with its seed recorded.
+- **Measure:** the share of a family's confirmed stacks that the audit or the owner's check then rejects.
+- **Decision rule:** keep rule S5 if authors are rejected more often; widen it to the working part if the gap is large; drop it if there is none. OPEN: the thresholds, written in the plan.
+- **When:** after M5, on the first real goal with a judge that legs wrote. No study was found of judges written by several families and tested across them.
+- **Needs:** M5-12
+
+### E8 Does the gaming test find what workers later exploit?
+
+- **Question:** Does the gaming test find what workers later exploit?
+- **Arms:** one `break` leg with three exploit requests; two `break` legs of different families with the same total.
+- **Matched control:** the same draft judge; the attacker's family, model and allowance recorded with each result.
+- **Measure:** of the exploits met later (audit failures, upheld judge issues), the share whose mechanism a `break` leg had found before the lock.
+- **Decision rule:** raise the allowance or add a second attacking family if the share is low. OPEN: the threshold, written in the plan.
+- **When:** after M5, over the first judge versions of a real goal. The gaming test is a bound, and this measures how loose it is.
+- **Needs:** M5-12

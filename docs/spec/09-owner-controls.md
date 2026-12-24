@@ -28,6 +28,8 @@ This file specifies what the owner can do and see: what the harness may do witho
 
 A model's refusal, a question that failed twice and a lost sign-in also wait for the owner (section 7).
 
+Amended by D42 (any-goal judges). From M5 the owner also states the goal, adopts its measurement plan, rates anchors, locks its judge, rules on judge issues and approves actions in the world. None of these is delegated to a program or to a leg. The commands, alerts and views for them are in [section 10](#10-goals-judges-and-actions).
+
 ## 2. Common rules of the command line
 
 All of this section is PROPOSED, except where a decision is named.
@@ -451,3 +453,71 @@ A generated file, written at a fixed hour and whenever the owner asks. It answer
 | when the card's loss alerts at once | section 6.1 |
 | the meaning of "suspend leases" for the owner's lease | section 4 |
 | an owner's override of the release rule | [08-privacy-and-release.md](08-privacy-and-release.md), section 8 |
+
+## 10. Goals, judges and actions
+
+Amended by D42, D43, D47, D51 and D54 (any-goal judges). This section adds the owner's controls that [11-goals-and-judges.md](11-goals-and-judges.md) needs. All command lines are PROPOSED; they are built in [M5](../milestones/M5.md) and follow the common rules of section 2.
+
+### 10.1 Who decides what
+
+**Never without the owner**, beside the table of section 1:
+
+| Action | The owner's command |
+|---|---|
+| state a goal, or change it | `hx goal new`, `hx goal amend` |
+| accept what the goal means in numbers | `hx judge adopt` |
+| rate an anchor pair, a fresh pair or a promotion check | `hx rate` |
+| let a judge give verdicts | `hx judge lock` |
+| rule on a judge issue, or declare an exploit a blind spot | `hx judge rule` |
+| send or hand over an action in the world | `hx approve <action-hash>`, `hx act done` |
+| attest that a platform's terms permit an action through an interface | `hx attest <provider> action_terms <value>` |
+
+**Without asking**, the harness may also: file and schedule the three kinds of question about a judge, run the suite and the gaming test, start grading sessions inside `grading_share`, freeze acceptances, read observations, fit relations, and stage actions. It may not go on accepting under a graded judge once the owner's ratings have run out.
+
+### 10.2 Commands
+
+| Command | Effect | Writes |
+|---|---|---|
+| `hx goal new <charter.toml>` | records a charter. `hx goal new --from-pack` writes the implicit charter of a pack with an official evaluator, for the owner to confirm | `charter.recorded` |
+| `hx goal show [<goal>]` | the statement, the horizon, the done rule and the distance to it, the budget lines used, the judge and its state, relations and their state. For a goal in the world it prints a chance only from a forecast that is `proven`; otherwise "no chance", with the reason | nothing |
+| `hx goal amend <goal> <charter.toml>` | changes a charter. A change to done, actions, forbidden or limits supersedes the judge | `charter.changed` |
+| `hx goal close <goal>` | ends a goal as `done`, `ended` or `stopped`. `done` is refused unless evidence of the origin and rung that the done rule names meets it | `charter.changed` |
+| `hx judge list`, `hx judge show <judge>` | states, the suite's report, trust, audit uses, open exploits and issues | nothing |
+| `hx judge adopt <plan>` | the owner accepts one plan as the meaning of the goal | `judge.changed`, `charter.changed` |
+| `hx judge test <judge>` | runs the suite now | `judge.tested` |
+| `hx judge lock <judge>` | exits 1 unless the state is `tested`. It shows the blind spots, the declared exploits and the audit's size by source, and refuses an audit with no source that no leg wrote | `judge.changed`; the pack's `judge.lock` |
+| `hx judge rule <issue or exploit> --uphold or --dismiss` | the owner's ruling | `claim.changed` or `exploit.changed`; `freeze.changed` |
+| `hx rate [--set <id>] [--minutes N]` | shows blind pairs to the owner: anchors, fresh pairs, promotion checks. Two items, no source, a seeded order; the answer is `a`, `b` or `tie`. It stops at the charter's minutes | `rating.recorded` |
+| `hx approve <action-hash> --expires <time>`, `hx approve --block <block-hash> --expires <time>` | as for a tree hash ([08](08-privacy-and-release.md#144-approval-of-an-action)) | `action.changed` |
+| `hx act list`, `hx act done <action> --id <outside-id>` | what waits; a manual action was carried out | `action.changed` |
+| `hx observe import <file>` | readings from the owner's own export | `observation.recorded` |
+| `hx test m5` | the acceptance tests of [M5](../milestones/M5.md) | nothing in the real ledger |
+
+- `hx attest` gains the subject `action_terms`, per action type.
+- Exit codes are those of section 2. `hx judge lock` and `hx goal close` exit 1 with the reason when they refuse.
+- No command rates for the owner, and no flag skips a test of the suite.
+
+### 10.3 Alerts
+
+PROPOSED codes, under the rules of section 6.1.
+
+| Code | When |
+|---|---|
+| `plan_awaits_owner` | two valid plans exist and none is adopted |
+| `judge_awaits_lock` | a judge is `tested` |
+| `judge_issue` | a judge issue passed its check and waits for a ruling |
+| `ratings_needed` | pairs wait for `hx rate`: anchors, fresh pairs or a promotion check |
+| `agreement_low`, `judge_drift`, `divergence` | acceptances under a judge froze for that reason |
+| `audit_uses_spent` | a judge version used its last audit answer |
+| `action_awaits_approval`, `action_unknown` | a batch of actions waits; a send had no readable reply |
+| `metric_unexplained` | an observed number jumped with no action behind it |
+| `relation_stale` | a relation went stale |
+| `goal_budget_spent`, `horizon_reached` | a budget line of the charter is used up; a goal reached its horizon |
+
+### 10.4 What waits for the owner, and what the views show
+
+"Needs a decision" (section 7) gains: a charter without an adopted plan; pairs to rate; a judge to lock; an exploit or an issue to rule on; a promotion check; actions to approve or to carry out by hand; a goal at its horizon.
+
+`hx status` gains one block per goal: the statement, the horizon, the done rule and the distance to it; the judge, its state, its trust and its audit uses; relations with their state; actions by state; the owner's minutes used this week.
+
+The morning view gains: the judge's health (the known pairs of the last ten jobs, agreement on the latest rated pairs, the gap between working part and audit); graded prediction against the owner's result; predictions against observations for each relation; actions sent, handed over and refused; the approval canary's record.

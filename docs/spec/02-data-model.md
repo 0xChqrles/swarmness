@@ -232,6 +232,8 @@ Rules:
 - `offset` is local minus official, so a positive offset means that our card reads high.
 - A base has an id because the same commit can be a base twice, under different evaluators or after a protocol change.
 
+Amended by D57 (any-goal judges). From M0, `pack.loaded`, `series.opened` and `verdict.recorded` also carry `judge_lock`, the hash that names the judge, and `verdict.recorded` carries `origin`, which is `measured` for every verdict before M5 ([section 12.1](#121-what-m0-adds)).
+
 ### 5.6 Claims
 
 | Type | Required | Optional |
@@ -979,3 +981,187 @@ A series is open until its outcome is something other than `continue`. A verdict
 | D11, prices expire with the base | sections 5.6, 10.5 |
 | D3, the file drop | section 8 |
 | D31, an exit code is never proof of work | section 9.2 |
+
+## 12. Records of goals and judges
+
+Amended by D42 to D57 (any-goal judges). This section adds the records that [11-goals-and-judges.md](11-goals-and-judges.md) needs. All of it is PROPOSED. Section 12.1 is built in M0; the rest in [M5](../milestones/M5.md).
+
+### 12.1 What M0 adds
+
+| Event | Field | Value |
+|---|---|---|
+| `pack.loaded` | `judge_kind`, `judge_lock` | `program`; the lock hash of the judge ([04](04-measuring-service.md#174-versions)) |
+| `series.opened` | `judge_lock` | the same hash |
+| `verdict.recorded` | `judge_lock`, `origin` | the same hash; `measured` |
+
+The view gains `series.judge_lock`, `verdict.judge_lock` and `verdict.origin`. The export that M0-T08 compares includes them.
+
+### 12.2 Identifiers
+
+| Prefix | Record | Prefix | Record |
+|---|---|---|---|
+| `g1` | goal (its charter) | `z4` | exploit |
+| `m3` | measurement plan | `a17` | action |
+| `k2` | judge | `o52` | observation |
+| `n1` | anchor set | | |
+
+A judge issue is a claim (`c`). The shapes of the charter, the plan, the lock and the anchor set are in [11-goals-and-judges.md](11-goals-and-judges.md); each is stored as a blob.
+
+### 12.3 New events
+
+| Type | Required | Optional | By |
+|---|---|---|---|
+| `charter.recorded` | `id`, `charter` (blob), `state` | `class` | owner |
+| `charter.changed` | `id`, and at least one optional field | `state` (`active`, `done`, `ended`, `stopped`), `done_rule`, `charter` (blob), `reason` | owner |
+| `plan.recorded` | `id`, `goal`, `kind`, `plan` (blob), `leg`, `valid` | `costs` | runner |
+| `judge.changed` | `id`, `goal`, `state` | `plan`, `version`, `kind`, `lock` (blob), `lock_hash`, `report` (blob), `supersedes`, `reason` | owner for `proposed`, `locked`, `rejected`, `superseded`; runner for `building`, and for `rejected` after a question failed twice; bench for `tested` |
+| `judge.tested` | `judge`, `report` (blob), `failed` (test ids) | `not_run` (test ids), `attacker` (family, model, tool version, allowance) | bench |
+| `exploit.changed` | `id`, `judge`, `state` (`open`, `guarded`, `declared`) | `series`, `commit`, `mechanism`, `by` | bench; owner for `declared` |
+| `anchors.recorded` | `id`, `goal`, `hash`, `items`, `pairs` | `lineages` | bench |
+| `rating.recorded` | `set`, `pair`, `choice` (`a`, `b`, `tie`), `use` (`test`, `fit`, `retest`, `audit`, `fresh`, `promotion`) | `seconds` | owner |
+| `action.changed` | `id`, `state`, `type`, `mode`, `payload` (hash) | `goal`, `job`, `slot`, `approval`, `outside_id`, `prediction`, `guard_failed`, `canary` | release |
+| `observation.recorded` | `id`, `metric`, `value`, `source` (`interface`, `import`) | `action`, `horizon_s`, `at_source`, `unexplained` | watcher |
+
+```json
+{"type":"charter.recorded","by":"owner","data":{"id":"g1","charter":"1c1c","state":"draft","class":"private"}}
+{"type":"judge.changed","by":"owner","data":{"id":"k1","goal":"g1","state":"locked","kind":"pairwise","version":1,"lock":"2d2d","lock_hash":"3e3e"}}
+{"type":"judge.tested","by":"bench","data":{"judge":"k1","report":"4f4f","failed":["J-11"],"attacker":{"family":"claude","model":"<model id>","tool_version":"<version>","allowance":3}}}
+{"type":"rating.recorded","by":"owner","data":{"set":"n1","pair":"n1-p13","choice":"a","use":"test"}}
+{"type":"action.changed","by":"release","data":{"id":"a17","state":"approved","type":"post","mode":"manual","payload":"5a5a","goal":"g2","approval":{"payload":"5a5a","expires":"2027-02-02T08:00:00.000Z"}}}
+{"type":"observation.recorded","by":"watcher","data":{"id":"o52","metric":"follows_24h","value":41,"source":"interface","action":"a17","horizon_s":86400}}
+```
+
+No event holds an account's name; an action's `outside_id` is the id the other side gave the item.
+
+### 12.4 Changed events
+
+| Type | Gains |
+|---|---|
+| `verdict.recorded` | `rung` (`outcome`, `leading`, `local`); optional `tripwire`, `audit_author`, `author_overlap`, `single_family`. Its `plan` gains `reduce` and `se_floor`, and `tripwires` where the judge has any ([04](04-measuring-service.md#172-what-the-rule-gains)); an event without them is read as `arms`, 0 and none |
+| `trial.recorded` | optional `pair`, `half`, `grades` (blob), `slot`, `action`. For a trial of kind `pairwise` or `blocks`, `process_age_s`, `setup_s` and `path` are `null` |
+| `leg.started` | `purpose` (`work`, `grade`; absent: `work`) and optional `job`. `question` is absent for a grading session |
+| `question.created` | `kind` gains `measure-design`, `judge-build`, `break`; optional `goal`, `judge` |
+| `claim.added` | `kind` gains `issue`, with its own fields `judge`, `stage`, `direction` (`over`, `under`); `origin` gains `observed`, `graded`, `owner` |
+| `calibration.recorded` | optional `kind` (`offset`, `relation`; absent: `offset`), `from_metric`, `to_metric`, `slope`, `intercept`, `residual`, `points`, `state` (`unproven`, `proven`, `stale`) |
+| `prediction.recorded` | optional `action`, `metric` |
+| `freeze.changed` | `reason` gains `agreement`, `drift`, `divergence`, `issue`, `model_changed`; optional `judge` |
+| `base.changed` | optional `owner_confirmed`, `audit` (`pass`) |
+| `attest.recorded` | `subject` gains `action_terms` |
+| `series.opened` | `use` gains `exploit` |
+
+**Origins by writer.** On a claim or a reading, the ledger refuses `measured` and `graded` from any part but the bench, `observed` from any but the watcher, and `owner` from anything but the owner's command, as section 5.6 refuses `measured` today. Every verdict is written by the bench; the ledger derives its origin from the lock of its judge ([11](11-goals-and-judges.md#8-origins-d50)) and refuses a verdict that carries another, so a graded verdict cannot be stored as `measured`. Two records that say the same are two records: neither repetition nor agreement in a panel raises an origin (D8, D50).
+
+### 12.5 Tables
+
+```sql
+CREATE TABLE goal (
+  id         TEXT PRIMARY KEY,
+  state      TEXT NOT NULL CHECK (state IN ('draft','active','done','ended','stopped')),
+  charter    TEXT NOT NULL,           -- blob
+  done_rule  TEXT,                    -- JSON, set at adoption
+  class      TEXT NOT NULL,
+  horizon    TEXT,
+  created_at TEXT NOT NULL,
+  changed_at TEXT NOT NULL
+);
+CREATE TABLE plan (
+  id TEXT PRIMARY KEY, goal TEXT NOT NULL REFERENCES goal (id), kind TEXT NOT NULL,
+  plan_hash TEXT NOT NULL, leg TEXT, valid INTEGER NOT NULL, costs TEXT, at TEXT NOT NULL
+);
+CREATE TABLE judge (
+  id             TEXT PRIMARY KEY,
+  goal           TEXT NOT NULL REFERENCES goal (id),
+  version        INTEGER NOT NULL,
+  kind           TEXT NOT NULL CHECK (kind IN ('program','pairwise','blocks')),
+  state          TEXT NOT NULL CHECK (state IN ('proposed','building','tested','locked','superseded','rejected')),
+  plan           TEXT,
+  lock_hash      TEXT,                -- the judge_lock of its series and verdicts
+  report_hash    TEXT,
+  audit_uses     INTEGER NOT NULL DEFAULT 0,
+  audit_uses_max INTEGER,
+  supersedes     TEXT,
+  changed_at     TEXT NOT NULL,
+  UNIQUE (goal, version)
+);
+CREATE TABLE exploit (
+  id TEXT PRIMARY KEY, judge TEXT NOT NULL REFERENCES judge (id),
+  state TEXT NOT NULL CHECK (state IN ('open','guarded','declared')),
+  mechanism TEXT NOT NULL, commit_hash TEXT, guarded_by TEXT
+);
+CREATE TABLE anchor_set (
+  id TEXT PRIMARY KEY, goal TEXT NOT NULL REFERENCES goal (id), set_hash TEXT NOT NULL,
+  items TEXT NOT NULL, pairs TEXT NOT NULL, at TEXT NOT NULL
+);
+CREATE TABLE rating (
+  set_id TEXT NOT NULL, pair TEXT NOT NULL, seq INTEGER NOT NULL,
+  choice TEXT NOT NULL CHECK (choice IN ('a','b','tie')),
+  use TEXT NOT NULL, rated_at TEXT NOT NULL,
+  PRIMARY KEY (set_id, pair, seq)
+);
+CREATE TABLE action (
+  id         TEXT PRIMARY KEY,
+  goal       TEXT NOT NULL,
+  type       TEXT NOT NULL,
+  mode       TEXT NOT NULL CHECK (mode IN ('manual','interface')),
+  payload    TEXT NOT NULL,           -- hash
+  state      TEXT NOT NULL CHECK (state IN ('staged','approved','sent','handed','done','refused','unknown')),
+  job        TEXT, slot INTEGER, outside_id TEXT, approval TEXT,
+  canary     INTEGER NOT NULL DEFAULT 0,
+  changed_at TEXT NOT NULL,
+  UNIQUE (payload)
+);
+CREATE TABLE observation (
+  id TEXT PRIMARY KEY, metric TEXT NOT NULL, value REAL NOT NULL, source TEXT NOT NULL,
+  action TEXT, horizon_s INTEGER, unexplained INTEGER NOT NULL DEFAULT 0, read_at TEXT NOT NULL
+);
+```
+
+- The view also gains the columns of section 12.4: `verdict.rung`, `leg.purpose`, the relation columns of `calibration`, `base.owner_confirmed`. The `CHECK` lists of `question.kind`, `claim.kind` and `claim.origin` grow by the new values, and the check that binds `measured` to the bench is repeated for the three new origins.
+- `artifact.never_exact` is also set for the commit and artifact of an exploit entry, with the same effect as for a ceiling build.
+- A leg never opens any of these tables. `rating`, `anchor_set` and the audit's blobs are never returned by any verb of the file drop.
+
+### 12.6 The file drop
+
+| Verb | Change |
+|---|---|
+| `check` | for a `measure-design` leg it validates `plan.toml`. For a `judge-build` leg it runs the suite on the draft and returns the ids of the failed tests, with no content of the audit |
+| `measure` | `--kind exploit --mechanism TEXT`, for a `break` leg only: the build is measured under the draft judge and marked for ever. Under a `pairwise` or `blocks` judge the answer has the same fields as today |
+| `runs` | trials of a `pairwise` series return the pair's score, never a grader's text or family; nothing of the audit |
+| `facts` | never returns an exploit, a rating or an audit case |
+| `note` | accepts a claim of kind `issue`: `{"kind":"issue","judge":"k1","stage":"compare","direction":"over","statement":"...","evidence":["v31"]}` |
+| `done` | `answer: "blocked"` with `issue` in `result.json` is a normal end (section 12.7) |
+| `grade` (new) | for a grading session only: `./ask grade FILE.json`, with one object per pair of its sheet |
+
+```jsonc
+// outbox/8a08.json, from a grading session
+{"v":1,"id":"8a08","verb":"grade","sheet":"h7","grades":[{"pair":"s3","alone":{"left":3,"right":4},"left_first":"right","right_first":"right"}]}
+// inbox/8a08.json
+{"v":1,"id":"8a08","status":"done","final":true}
+```
+
+`alone` holds each item's grade against the criteria, given before the pair is compared. `left_first` and `right_first` are the choices (`left`, `right`, `tie`) in the two orders of showing; when they differ, the pair scores 0.5. A sheet names no arm, no author and no other vote. A second `grade` for the same sheet is refused.
+
+New reasons for section 8.8:
+
+| `status` | `reason` | Meaning |
+|---|---|---|
+| `refused` | `no_judge` | the goal has no locked judge, and this verb needs one. No job runs and no verdict is written |
+| | `lock_mismatch` | the judge's files on disk do not give its lock hash |
+| | `gate:<id>` | a gate of the judge refused the entry |
+| | `plan_invalid` | the plan lacks a part; `detail` names it |
+| | `not_break_leg`, `marked_exploit` | `--kind exploit` from another kind of leg; a commit once sent as an exploit |
+| | `sheet_done` | the sheet has already been graded |
+
+### 12.7 `result.json`
+
+Two optional fields: `plan`, the path of the plan a `measure-design` leg hands in; and `issue`, the id of a claim of kind `issue`. A leg that ends with `answer: "blocked"` and a valid `issue` has ended normally: the end is not a failure of the question ([05-work-lifecycle.md](05-work-lifecycle.md#10-questions-about-the-judge)).
+
+### 12.8 Life of the new records
+
+| Record | States |
+|---|---|
+| goal | `draft > active > done / ended / stopped`. `active` needs a done rule, which only `hx judge adopt` writes |
+| judge | `proposed > building > tested > locked > superseded`, or `rejected`. Only `locked` gives verdicts |
+| exploit | `open > guarded / declared`. A judge with an `open` exploit cannot be locked |
+| relation | `unproven > proven > stale`, and back to `unproven` when it is fitted again on fresh points |
+| action | `staged > approved > sent > done / refused / unknown`; in mode `manual`, `staged > approved > handed > done`. `unknown` ends by `observe find`, never by a second send |

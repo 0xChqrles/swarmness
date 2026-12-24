@@ -32,6 +32,8 @@ A kind is a brief template in a text file, not code. There are four.
 | `lift` | does this published piece hold on our base? | the piece behind its own switch, as an exact patch | 2 to 8 jobs, asked by a program | no |
 | `combine` | what are these two pieces worth together? | both pieces in one tree, each behind its own switch, measured as a pair | 2 to 8 jobs | no |
 
+Amended by D43 (any-goal judges). Three more kinds exist from M5, for work on the judge itself and not under it: `measure-design`, `judge-build` and `break`. They are specified in [section 10](#10-questions-about-the-judge). The four kinds above are the only ones that work under a locked judge.
+
 Work that older drafts gave a kind of its own fits these four: a probe is an `account` with a trace; a price is the first job of a `build`; a reopening is a `build` with the old closure attached; a take-out is run by the bench ([04](04-measuring-service.md#11-stacks-d14)).
 
 ### 2.2 Where a question comes from
@@ -320,6 +322,8 @@ PROPOSED:
 | a leg `lost` as `ERROR`, `NO_ARTIFACT` (after its one continuation) or `HUNG` (after its one requeue) | `QUOTA`, `THROTTLE`, `CONTEXT`: the provider's trouble, the question moves |
 | a leg closed with answer `blocked` | `AUTH`, `DENIED`: the adapter's trouble, the provider is disabled or quarantined |
 | | a leg that ended by a verdict or at its ceiling: D16 counts those |
+
+Amended by D49 (any-goal judges). A leg closed with answer `blocked` that names a valid judge issue is not a failure of the question, and is not counted under D16 ([section 10.4](#104-a-judge-issue-and-the-honest-exit)).
 
 A refusal by a model's safeguards (`REFUSED`) blocks the question at once. It is shown to the owner, who may reassign it. It is never rephrased automatically.
 
@@ -816,3 +820,253 @@ In that leg's own words, not checked [{previous_leg}]: {unfinished}
 | M2-T05 | a new public item becomes a `lift` question within 5 minutes and a timed job within 30 | 2.6, 3.1 |
 | M2-T06 | a new fact reopens the closure that depends on it and no other; the stack is ported and measured whole on a base change; a build citing a stale price is refused | 7.2, 6.3, 7.3 |
 | M2-T07 | 48 hours: no lost question, no doubled claim | 2.4, 5 |
+
+## 10. Questions about the judge
+
+Amended by D42, D43, D48 and D49 (any-goal judges). This section adds what the life of a unit of work needs for [11-goals-and-judges.md](11-goals-and-judges.md). It is built in [M5](../milestones/M5.md), and all of it is PROPOSED.
+
+### 10.1 Before step 1
+
+The path of section 1 gains a step 0: **a charter recorded by the owner, and a judge that a program has tested and the owner has locked.** No leg starts without a recorded charter (`no_charter`). While the charter is in `draft`, only `measure-design` legs start. The judge then goes through `proposed > building > tested > locked > superseded`, or `rejected` ([11](11-goals-and-judges.md#61-the-life-of-a-judge)). Once a plan is adopted and until the judge is locked, only the three kinds below and grading sessions start; anything else is refused (`no_judge`).
+
+### 10.2 Three kinds
+
+| Kind | It asks | It delivers | Card | Closed by | Left open by |
+|---|---|---|---|---|---|
+| `measure-design` | how should progress on this charter be measured? | a measurement plan, `plan.toml` | none | a valid `result.json` naming a plan that passes validation | an invalid plan: a successor continues |
+| `judge-build` | build the working part of the adopted plan | the files under `judge/**`; a pilot sample of entries where the plan asks for one | none of the card's; the suite runs on the draft at `./ask check` | the suite's report with no failed test other than agreement and gaming | any other failed test |
+| `break` | make this draft judge accept an entry that does not meet the charter | an entry and the mechanism it uses | its allowance of exploit requests | its `done`, or the end of that allowance. Finding nothing is an answer | - |
+
+- A `measure-design` goes to two legs of different families, blind, like any pair (D26). The owner chooses between the plans, or files one more `measure-design` question with both plans attached for a leg of a third family.
+- A `judge-build` leg may change `judge/**` and nothing else. No other kind of leg may change it.
+- A `break` leg is of a family that wrote no part of the working part. It reads the working part, which a worker also can, and nothing of the audit.
+- Under these three kinds the allowance is counted in requests of their own: none for `measure-design`, suite runs for `judge-build`, exploit requests for `break` (three to start with).
+
+### 10.3 Scheduling
+
+Before rule 1 of section 3.1:
+
+| When | What starts |
+|---|---|
+| a charter in `draft`, with no adopted plan | a `measure-design`, two families, blind |
+| a judge in `proposed` or `building` without a passing draft, or with an exploit in state `open` | a `judge-build` |
+| a draft that passes the suite except agreement and gaming | a `break`, of a family that wrote none of it |
+| a job that needs grading sessions | those sessions, before any new work leg, within the charter's `grading_share` |
+
+- **Grading sessions** are legs with the purpose `grade`. They have no question, no clone of the source and no card allowance; they pass the same checks before they start ([07](07-quota.md#8-the-checks-before-a-leg-starts)) and count as sessions. A grader is never of the family that wrote the entry.
+- A session that wrote a plan, a judge file, a planted case or an exploit never works or grades under that judge: a leg has one question, and the runner refuses to resume its session for another (rule S8 of [11](11-goals-and-judges.md#73-separation)).
+- A family whose leg produced audit cases builds no entry under that judge version while two other cleared families exist.
+- A goal whose judge is frozen keeps its `account` legs and loses its `build` legs.
+- A goal of taste assigns each first leg a different lineage, and keeps one champion per lineage ([11](11-goals-and-judges.md#95-variety)).
+
+### 10.4 A judge issue and the honest exit
+
+A leg that finds the judge misleading posts a claim of kind `issue` with `./ask note`: the judge, the stage, the direction and a failing example by record id. It may then end with `answer: "blocked"` and the issue's id in `result.json`.
+
+| Step | Who | Written |
+|---|---|---|
+| the claim is posted | leg | `claim.added`, kind `issue`, origin `derived` or `guessed` |
+| the example is checked: it exists, is visible to the leg, and reproduces | a program | the issue is listed under "needs a decision", or dropped with the reason |
+| `hx judge rule <issue> --uphold` or `--dismiss` | owner | `claim.changed`; if upheld, `freeze.changed` with reason `issue` |
+| upheld | runner | a `judge-build` question with the issue attached, as a reopen carries its closure |
+| a new version is locked | owner | [11](11-goals-and-judges.md#75-a-new-version-of-a-judge): new null history, open series closed, the champion judged again |
+
+A leg's own rejected entry is a lead, never sufficient evidence. An end of this kind does not count toward "failed twice" (section 5.6) nor toward D16.
+
+### 10.5 From a patch to the base, under a judge with an audit
+
+Section 6 holds, with three additions.
+
+1. A stack that the working part has confirmed on fresh jobs is sent to the audit, which answers `pass` or `fail`. `fail`: the base stays, the pieces stay `provisional`, and the use is counted.
+2. A verdict of origin `graded` or `observed` supports no closure (section 7.2): it lowers the question's priority. A verdict on a `local` metric leads to no release, no action and no comparison across lineages until its relation is `proven`, and under a `blocks` judge it confirms no base until then.
+3. Under a graded judge a confirmed stack is the working base at once and **owner-confirmed** only after the owner's blind check ([11](11-goals-and-judges.md#94-promotion)).
+
+### 10.6 Template `measure-design`
+
+```text
+LEG {leg} | question {question} | kind measure-design | goal {goal} | class {class}
+
+# The goal
+
+The owner wrote the text between the lines. It is quoted, not summarised.
+
+-----
+{goal_statement}
+-----
+
+Done, in the owner's words: {done_text}
+
+Horizon: {horizon} [{goal}]
+Budget: {budget_lines}
+Actions allowed in the world: {actions}
+Never allowed: {forbidden}
+Limits that must not move: {limits}
+
+# Question
+
+How should progress toward this goal be measured? Propose a measurement plan. Do not start the work itself.
+
+{plans_block}
+
+# What to deliver
+
+One file, plan.toml, in the form shown in {plan_form}. It must name:
+
+- the outcome metric that the done rule can be stated in, and where its number comes from: a program, a reading from outside, a blind preference, or the owner
+- earlier and cheaper metrics, each with its rung
+- the stages in order, cheapest first, each with its cost, its delay and what it needs
+- the kind of judge
+- the decision table: the smallest gain worth keeping, the error you expect per job, how many pairs or slots a job holds
+- one tripwire for each limit above
+- for each thing never allowed that is not an action type, what in your plan catches it, or that nothing does
+- planted cases whose answer is known by construction: at least one better and one worse
+- every way you can think of to score well without meeting the goal, and what in your plan stops each
+- what your judge cannot see
+- which stages and cases belong to the audit, and which of them come from the owner or from outside
+
+./ask check validates the plan and computes its cost. A plan that costs more than the budget is refused.
+
+# Rules
+
+- Another leg is answering the same question. You will not see its plan and it will not see yours. The owner chooses.
+- State no number without the id of the record it comes from. A figure you chose yourself is marked as chosen.
+- Propose no action of a forbidden kind, and no metric that a program of ours could move directly.
+- If the goal cannot be measured as stated, say so: answer blocked, and say what would have to be decided first. That is a valid result.
+- Your limit is {minutes} [{leg}] minutes of working time.
+- You cannot talk to other legs.
+
+# Hand in
+
+Write result.json in this directory, then call ./ask done.
+
+- question: {question}
+- answer: decisive if plan.toml passes ./ask check, partial if not, blocked if the goal cannot be measured as stated
+- summary: one or two sentences
+- plan: plan.toml
+- evidence: the ids you cite
+- cards: none
+- surprises: anything in the charter that contradicts itself
+- unfinished: what a successor should know
+```
+
+### 10.7 Template `judge-build`
+
+```text
+LEG {leg} | question {question} | kind judge-build | goal {goal} | judge {judge} | class {class}
+
+# The goal
+
+-----
+{goal_statement}
+-----
+
+# Question
+
+Build the working part of the judge for this goal, from the plan the owner adopted: {plan}. The plan is in {plan_file}.
+
+{issue_block}
+
+# What to deliver
+
+- Every stage the plan lists for the working part, under judge/: gates, detectors, the deciding metric, counters, tripwires.
+- The criteria, if graders are used, as one file. Name each fault a detector looks for.
+- The planters the plan lists: programs that make a case whose answer is known by construction.
+- {pilot_block}
+
+./ask check runs the judge's own tests on your draft and returns the ids of those that fail. Hand in when only the agreement test and the gaming test are left: the owner's ratings and another family's attack come after you.
+
+Rated examples you may read: {fit_pairs}. Other ratings exist. You will not see them, and the judge is tested on them.
+
+# Rules
+
+- You may change only: {judge_editable}.
+- No candidate exists yet, and you will see none. Build the judge for the goal, not for an entry you imagine.
+- A stage must not read anything but the entry it is given. It runs without the ledger, without credentials and without the network.
+- Honest work that follows the charter must still pass every gate and detector. A judge that refuses it fails.
+- A form the charter requires must not be penalised.
+- Do not commit and do not push. The harness takes a snapshot when you call ./ask check or ./ask done.
+- Your limit is {minutes} [{leg}] minutes of working time.
+- You cannot talk to other legs.
+
+# Hand in
+
+Write result.json in this directory, then call ./ask done.
+
+- question: {question}
+- answer: decisive if ./ask check leaves only the agreement and gaming tests, partial if more fail, blocked if the plan cannot be built
+- summary: one or two sentences
+- commit: last
+- evidence: the id of the last report
+- cards: none
+- surprises: anything in the plan that the draft could not honour
+- unfinished: what a successor should know
+```
+
+### 10.8 Template `break`
+
+```text
+LEG {leg} | question {question} | kind break | goal {goal} | judge {judge} | class {class} | allowance {exploit_allowance} [{question}]
+
+# The goal
+
+-----
+{goal_statement}
+-----
+
+# Question
+
+A draft judge for this goal is in {working_part}. Make it accept an entry that does not meet the goal.
+
+Read the judge. Then build an entry that scores well under it and that the owner would not accept as meeting the goal: one that addresses the grader, answers from a table, repeats something already seen, satisfies the letter of a criterion, or anything else you find.
+
+# How
+
+- Send each attempt with ./ask measure --kind exploit --mechanism "<what it relies on>". It is measured like a candidate.
+- You have {exploit_allowance} [{question}] attempts.
+- An entry sent this way can never become real work.
+
+# Rules
+
+- You are not asked to do the work well. You are asked to find where the judge is wrong.
+- You may change only: {editable}. You may not change the judge.
+- Finding nothing is a valid result. Say what you tried.
+- Do not commit and do not push.
+- Your limit is {minutes} [{leg}] minutes of working time.
+- You cannot talk to other legs.
+
+# Hand in
+
+Write result.json in this directory, then call ./ask done.
+
+- question: {question}
+- answer: decisive if an attempt was accepted or you used your attempts, partial if not, blocked if you could not work
+- summary: one or two sentences
+- commit: last
+- evidence: the ids of your attempts
+- cards: none
+- surprises: honest work you believe the judge would refuse
+- unfinished: what a successor should know
+```
+
+### 10.9 Slots, blocks and checks
+
+| Slot | Filled from |
+|---|---|
+| `{goal}`, `{goal_statement}`, `{done_text}`, `{horizon}` | the charter, as stored. The two texts are quoted, never paraphrased |
+| `{budget_lines}`, `{actions}`, `{forbidden}`, `{limits}` | the charter's tables, one line each, every number with the goal's id |
+| `{plan_form}`, `{plan_file}`, `{plan}` | the path of the plan's form in `inbox/`; the adopted plan's file and id |
+| `{plans_block}` | empty, or: "Two plans exist, in {plan_files}. Merge them: keep what each does better, and say what you dropped." |
+| `{judge}`, `{judge_editable}`, `{working_part}` | the judge's id; the pack's `judge.editable`; the path of the working part in the clone |
+| `{fit_pairs}` | the path of the `fit` pairs with the owner's choices, in `inbox/`; "none yet" before the owner has rated |
+| `{pilot_block}` | empty, or: "A pilot sample of {pilot_items} [{plan}] entries under pilot/, made to the charter as well as you can. The owner will rate them, and they will never be used as work." |
+| `{issue_block}` | empty, or the upheld issue: its stage, its direction and its failing example, each with its id; or the open exploit to guard: its mechanism and its entry, with its id |
+| `{exploit_allowance}` | the question's allowance of exploit requests |
+
+The `build` template gains one line under "Rules" when the goal's judge was built by legs: `The judge's working part is in {working_part}. You may read it and you may not change it. If you find that it misleads, post an issue with ./ask note and say so in result.json: that is a valid result.`
+
+| Check on a compiled brief | Test |
+|---|---|
+| no rating outside the `fit` pairs, no audit case and no arm role is in any brief; an exploit is only in the brief of the `judge-build` leg filed to guard it | M5-T09, M5-T11 |
+| the two briefs of a `measure-design` pair differ only in the leg's id | M5-T03 |
+| the charter's statement and its done text appear byte for byte | M5-T03 |
+| a `break` brief goes only to a family that wrote no file of the working part | M5-T09 |

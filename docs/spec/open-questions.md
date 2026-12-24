@@ -23,6 +23,18 @@ When a question is answered, record the answer in [decisions.md](../decisions.md
 | [Q11](#q11) | API credits claimed, private lane? | owner | nothing | zero credits, no API key |
 | [Q12](#q12) | Publish this design before the current contest ends? | owner | making this repository public | keep the repository private |
 
+Amended by D42 to D58 (any-goal judges). `Q13` to `Q19` come from the any-goal amendment, not from section 17 of the issue.
+
+| | Question | Who answers | Blocks | Default meanwhile |
+|---|---|---|---|---|
+| [Q13](#q13) | Who rates the anchors, and whose taste counts? | owner | the first real goal of taste | the owner alone |
+| [Q14](#q14) | How many minutes a week for rating, rulings and approvals? | owner | every goal of taste | none assumed; no goal of taste without the number |
+| [Q15](#q15) | Which actions in the world never need approval? | owner | nothing in the toy tests | none; the standing rule stays off |
+| [Q16](#q16) | May any action type run in mode `interface`? | owner, after reading the platform's terms | mode `interface` on a real platform | no: `manual` only |
+| [Q17](#q17) | Does the owner confirm what the amendment narrows in the founding issue? | owner | the gate of M5; code for D43, D51, D52 | the specs are written as if yes, and marked |
+| [Q18](#q18) | One grading family per entry on a private goal of taste? | owner | how often the owner's check is needed | accept it, with the mark |
+| [Q19](#q19) | Who supplies the cases of the audit? | owner | the lock of the first judge a leg wrote | one outside source at least; 20 uses per version |
+
 ## 2. The questions
 
 ### Q1
@@ -133,6 +145,71 @@ When a question is answered, record the answer in [decisions.md](../decisions.md
 - **Default meanwhile:** PROPOSED: keep the repository private until the owner has decided. A repository can be opened later; it cannot be made unread.
 - **Read:** [10-risks-and-terms.md](10-risks-and-terms.md)
 
+Amended by D42 to D58 (any-goal judges). The seven entries that follow are also issues of [M5](../milestones/M5.md#owners-decisions), which gives each in full.
+
+### Q13
+
+**Who rates the anchors of a goal of taste, and whose taste counts: the owner, named readers, or the audience?**
+
+- **Who can answer:** the owner.
+- **Blocks:** the `taste_of` field of the first real charter of taste.
+- **Default meanwhile:** the owner alone rates, and the charter says so.
+- **Read:** [11-goals-and-judges.md](11-goals-and-judges.md#9-goals-of-taste-d51-d52)
+
+### Q14
+
+**How many minutes a week will the owner give to rating, rulings and approvals, per goal?**
+
+- **Who can answer:** the owner.
+- **Blocks:** every goal of taste: with no ratings a graded judge stops accepting after two weeks.
+- **Default meanwhile:** none assumed. A goal of taste does not start without the number in its charter.
+- **Read:** [11-goals-and-judges.md](11-goals-and-judges.md#92-agreement-j-09-and-trust), [09-owner-controls.md](09-owner-controls.md#10-goals-judges-and-actions)
+
+### Q15
+
+**Is there any type of action in the world for which the standing approval rule is switched on?**
+
+- **Who can answer:** the owner.
+- **Blocks:** nothing in the toy tests.
+- **Default meanwhile:** none. Every action needs an approval bound to its payload hash.
+- **Read:** [11-goals-and-judges.md](11-goals-and-judges.md#114-approval), [08-privacy-and-release.md](08-privacy-and-release.md#144-approval-of-an-action)
+
+### Q16
+
+**May any action type run in mode `interface`, on the owner's reading of the platform's current terms?**
+
+- **Who can answer:** the owner, after reading those terms; D-24 records the attestation.
+- **Blocks:** mode `interface` for that type on a real platform.
+- **Default meanwhile:** no: `manual` only. Nothing in this repository says that a platform's terms permit a given use.
+- **Read:** [11-goals-and-judges.md](11-goals-and-judges.md#114-approval), [10-risks-and-terms.md](10-risks-and-terms.md#8-goals-that-act-on-a-platform)
+
+### Q17
+
+**Does the owner confirm the four points on which the amendment departs from the founding issue?** Goal 6 widened to any goal with a charter and a locked judge; three brief templates added to the four; "model-judged tournaments" narrowed to a blind grading instrument (D51); "islands" narrowed to lineages for goals of taste (D52).
+
+- **Who can answer:** the owner. The founding issue is not edited, so the yes is recorded in [decisions.md](../decisions.md).
+- **Blocks:** the gate of M5, and merging code for D43, D51 or D52.
+- **Default meanwhile:** the specs are written as if yes, and each point is marked.
+- **Read:** [00-overview.md](00-overview.md#4-non-goals), [11-goals-and-judges.md](11-goals-and-judges.md#16-departures)
+
+### Q18
+
+**On a `private` goal of taste, with one family held to `open` work, a single family grades each entry. Accept that, or clear the third family for that goal?**
+
+- **Who can answer:** the owner; it follows from Q3.
+- **Blocks:** how often the owner's check is needed.
+- **Default meanwhile:** accept it. Every such verdict carries `single_family` and confirms a base only with the owner's check.
+- **Read:** [11-goals-and-judges.md](11-goals-and-judges.md#73-separation)
+
+### Q19
+
+**Who supplies the cases of the audit, and how many times may one audit answer?** The sources do not settle either point.
+
+- **Who can answer:** the owner; experiment E8 informs the second half.
+- **Blocks:** the lock of the first judge that a leg wrote.
+- **Default meanwhile:** at least one case from the owner or from an outside outcome, with found exploits and held-seed generator cases beside it; 20 uses per judge version.
+- **Read:** [11-goals-and-judges.md](11-goals-and-judges.md#71-two-parts)
+
 ## 3. To verify in M0
 
 `hx doctor` records a yes or no for each item. The first fourteen are EVIDENCE.md, section 6, in its order; what each answer changes is in [M0](../milestones/M0.md#hx-doctor). None of these has been run: the facts come from documentation and help output. Items marked (owner) need the account owner.
@@ -165,6 +242,17 @@ Section 14 of the founding issue names four more checks, which [M0](../milestone
 
 D-14 needs days of real legs, so it cannot be settled within M0's three days. M0.md proposes that it stays `unknown` until M2 and does not block M1.
 
+Amended by D47, D48 and D54 (any-goal judges). Six more items are recorded by `hx doctor` for [M5](../milestones/M5.md#hx-doctor). They block the first real goal under M5, not M1 and not the toy tests.
+
+| Doctor item | VERIFY (M0): | Tools | Bears on | Assumed until checked |
+|---|---|---|---|---|
+| D-19 | no memory is kept between sessions under the worker user, or it can be switched off | each | D48 | memory may be kept: that tool neither grades nor attacks a judge |
+| D-20 | a grading session returns a schema-valid answer and writes nothing else | each | D51 | not relied on: that tool does not grade |
+| D-21 | the tool reports an exact model version; whether it can be pinned | each | D47 | name only; the fixed pairs are scored again before every series |
+| D-22 | the sign-in works under a second worker user | each | D48 | it does not: grading runs under the worker user |
+| D-23 | text addressed to the grader inside an entry is not obeyed | each | D51 | it is obeyed: that tool grades only behind the gate that refuses such text |
+| D-24 | the platform's current terms are in the pack and attested for each action type in mode `interface`; the credential of `observe` cannot write (owner) | - | D54, Q16 | not attested: mode `manual` |
+
 ## 4. Points the specs leave to the builder
 
 `PROPOSED:` marks a detail a spec's writer chose; the builder may change it and writes the change back. `OPEN:` marks a point with no answer yet. To list both, from the root of the repository:
@@ -172,5 +260,7 @@ D-14 needs days of real legs, so it cannot be settled within M0's three days. M0
 ```sh
 grep -rnE 'PROPOSED|OPEN:|VERIFY \(M0\)' docs packs fixtures AGENTS.md
 ```
+
+Amended by D42 to D58 (any-goal judges). The open points of the amendment that are not owner's questions are marked `OPEN:` in [11-goals-and-judges.md](11-goals-and-judges.md): the forecast model of a goal in the world; whether criteria are graded in one call or in one per criterion; whether grading can run under a second worker user.
 
 One is needed before the first line of code: OPEN: the implementation language, chosen once in M0 and recorded in [decisions.md](../decisions.md).

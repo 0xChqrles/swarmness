@@ -2,6 +2,8 @@
 
 This file lists the specification files in reading order and says which to read for which part. The specs elaborate the [founding issue](../FOUNDING_ISSUE.md), mainly sections 4 to 12, with the sources and interface details of [EVIDENCE.md](../EVIDENCE.md). They do not redesign it: where a spec and the founding issue disagree, the issue wins and the spec is corrected.
 
+Amended by D42 to D58 (any-goal judges). [11-goals-and-judges.md](11-goals-and-judges.md) elaborates decisions taken after the founding issue, which is a historical record and is not edited. Where those decisions extend or narrow the issue, [decisions.md](../decisions.md#any-goal-d42-to-d58) says so, and on those points the decisions win. Each spec the amendment touches carries a line "Amended by D<n> (any-goal judges)" where the change starts.
+
 ## Reading order
 
 | File | What it specifies | Founding issue |
@@ -17,6 +19,7 @@ This file lists the specification files in reading order and says which to read 
 | [08-privacy-and-release.md](08-privacy-and-release.md) | classes, clearance, export, the chance to pass, the release rule and its states | 11 (D35 to D41) |
 | [09-owner-controls.md](09-owner-controls.md) | the `hx` commands, lease, stop, alerts, heartbeat, morning view | 12 |
 | [10-risks-and-terms.md](10-risks-and-terms.md) | risks and responses; what the vendors' terms say and leave unsaid | 4.2 and 16 |
+| [11-goals-and-judges.md](11-goals-and-judges.md) | the goal charter, the measurement plan, the kinds of judge, a judge's own tests, the lock, origins, goals of taste, goals in the world, the actuator | none: decisions D42 to D58 |
 | [open-questions.md](open-questions.md) | what is undecided or to verify, what it blocks, the default meanwhile | 17; EVIDENCE.md 6 |
 
 Beside the specs: [decisions](../decisions.md), [glossary](../glossary.md), [experiments](../experiments.md) and [milestones](../milestones/README.md).
@@ -46,12 +49,20 @@ Read [00-overview.md](00-overview.md) and [01-architecture.md](01-architecture.m
 | the watcher and lifts | [05](05-work-lifecycle.md), [08](08-privacy-and-release.md) | [03](03-pack-interface.md) for `official` |
 | the export filter and the release controller | [08](08-privacy-and-release.md) | [09](09-owner-controls.md) for `hx approve` |
 | the experiments of M4 | [experiments](../experiments.md) | [04](04-measuring-service.md) |
+| a charter, `hx goal` | [11](11-goals-and-judges.md), [09](09-owner-controls.md) | [07](07-quota.md) for the checks before a leg starts |
+| a kind of judge, the suite, the audit | [11](11-goals-and-judges.md), [04](04-measuring-service.md) | [02](02-data-model.md#12-records-of-goals-and-judges) for the records |
+| the three templates about a judge | [05](05-work-lifecycle.md#10-questions-about-the-judge), [11](11-goals-and-judges.md) | [02](02-data-model.md) |
+| grading sessions, `hx rate` | [11](11-goals-and-judges.md), [05](05-work-lifecycle.md) | [08](08-privacy-and-release.md#14-the-actuator) for what a grader may see |
+| the actuator, `act` and `observe` | [11](11-goals-and-judges.md), [08](08-privacy-and-release.md#14-the-actuator) | [03](03-pack-interface.md#11-act-and-observe) |
+| the toy packs of M5 | [packs/toy](../../packs/toy/README.md), [M5](../milestones/M5.md) | [fixtures](../../fixtures/README.md) |
 
 ## Markers
 
 | Marker | Meaning | What to do |
 |---|---|---|
 | `D1` to `D41` | a decision of the founding issue | follow it; only the owner changes it |
+| `D42` to `D58` | a decision of the any-goal amendment, in [decisions.md](../decisions.md#any-goal-d42-to-d58) | follow it; only the owner changes it |
+| `J-01` to `J-12` | a test of a judge's own suite; not an acceptance test of a milestone | see [11](11-goals-and-judges.md#62-the-suite) |
 | `PROPOSED:` | a detail chosen by the spec's writer | change it if you have a reason, and write the change back |
 | `OPEN:` | undecided | use the default in [open-questions.md](open-questions.md) if there is one, or open a decision issue |
 | `VERIFY (M0):` | a fact about a tool or a plan that nobody has checked | `hx doctor` records the answer; then update the spec |
