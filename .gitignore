@@ -1,0 +1,108 @@
+# What must never enter this public repository, by group. It protects against
+# the results and secrets of the harness (founding issue, sections 6 and 11);
+# it does not replace reading `git diff --staged`.
+# Order matters: a later pattern wins, so the fixtures exception comes after the
+# data groups and the secrets group stays last.
+# Do not name a source folder blobs, inbox, outbox or secrets: it would vanish.
+
+# --- Run-time state of the harness -----------------------------------------
+# A deployment lives outside this checkout (docs/spec/01-architecture.md,
+# section 7). These patterns catch one that was put here by mistake.
+# PROPOSED: /.hx/ is the place for a throwaway local deployment.
+/.hx/
+/source.git/
+
+# --- Ledger: events and blobs are private, SQLite is a rebuildable view -----
+events.jsonl
+events-*.jsonl
+events.jsonl.*
+blobs/
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-*
+*.sqlite3-*
+*.db-*
+
+# --- Per-leg clones, snapshots and leg records ------------------------------
+/clones/
+/legs/
+/snapshots/
+
+# --- File drop --------------------------------------------------------------
+inbox/
+outbox/
+
+# --- Raw and normalised vendor streams (they can hold private work) ---------
+/streams/
+*.stream.jsonl
+*.stream.jsonl.gz
+
+# --- Control and lock files -------------------------------------------------
+/STOP
+*.lockfile
+*.pid
+
+# --- Private packs ----------------------------------------------------------
+# Real packs live in private repositories, even when cloned here for work.
+# A new public pack needs its own exception line below.
+/packs/*
+!/packs/toy/
+
+# --- Build output and dependencies ------------------------------------------
+# The language is not chosen yet: remove the lines that do not apply.
+# Note: `build` is also the name of a pack's executable, so only a folder at
+# the root is ignored.
+/build/
+/dist/
+/out/
+/target/
+node_modules/
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+*.o
+*.so
+*.dylib
+coverage/
+.coverage
+
+# --- Logs and temporary files -----------------------------------------------
+*.log
+*.tmp
+/tmp/
+/work/
+
+# --- Exception: test fixtures -----------------------------------------------
+# Redacted or synthetic samples of the files above are committed on purpose.
+!/fixtures/**
+
+# --- Editors and operating systems ------------------------------------------
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# --- Secrets and sign-in files (keep last: no exception applies) ------------
+secrets/
+.env
+.env.*
+!.env.example
+auth.json
+.credentials.json
+credentials.json
+*.pem
+*.key
+*.p12
+id_rsa*
+id_ed25519*
+.netrc
+.npmrc
+# Home folders of the vendor tools: sign-ins, settings and session history.
+.claude/
+.codex/
+.gemini/

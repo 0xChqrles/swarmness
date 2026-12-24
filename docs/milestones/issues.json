@@ -1,0 +1,659 @@
+[
+  {
+    "title": "M0-01: Export the fixtures, with a loader",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nFirst, whatever else is decided: export the stored trials, the null runs and the public submission list to `fixtures/` in the **private** pack repository, with a loader. Rescue the timing script, the release loop and the public-list watcher at the same time. Much of that record sits in a temporary folder that can be cleared. Each trial keeps its raw score, its binary hash if one is known, the job it came from and its arm.\n\n## Specs to read\n\n- [fixtures/README.md](fixtures/README.md)\n- [docs/spec/02-data-model.md](docs/spec/02-data-model.md)\n- [docs/spec/08-privacy-and-release.md](docs/spec/08-privacy-and-release.md)\n\n## Tests to pass\n\nNone alone; needed by M0-T10, M0-T11 and M3-T02\n\n## Depends on\n\nNone\n\n## Done when\n\n- [ ] The loader reads every exported file, prints counts of trials, jobs, byte-identical pairs and public items, and fails on a malformed row. Everything is committed and pushed to the private repository. Nothing of it is in this one.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#m0-01-export-the-fixtures-with-a-loader).\n"
+  },
+  {
+    "title": "M0-02: Ledger, view, rebuild and the test runner",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nChoose the language and record it in the decisions file. Then: the append-only `events.jsonl`, the blob store named by SHA-256, the SQLite view with the seven tables of M0 and the helper tables the data model adds, and the rebuild. Append first, then update the view. The harness stamps every time. Also `hx test m0`, which lists each test id with its result.\n\n## Specs to read\n\n- [docs/spec/02-data-model.md](docs/spec/02-data-model.md)\n- [docs/spec/01-architecture.md](docs/spec/01-architecture.md)\n- [the test rules](docs/milestones/README.md#how-the-tests-run)\n\n## Tests to pass\n\nM0-T08\n\n## Depends on\n\nNone\n\n## Done when\n\n- [ ] A generated ledger survives deletion of SQLite with identical exports; a torn last line in `events.jsonl` is detected and reported, not guessed at; `hx test m0` exits 1 while tests are missing. The commands to build and test are written into `AGENTS.md`.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#m0-02-ledger-view-rebuild-and-the-test-runner).\n"
+  },
+  {
+    "title": "M0-03: The toy pack",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:task"
+    ],
+    "body": "## What to build\n\n`pack.toml` and the four executables `build`, `check`, `run`, `official`: a CPU program with synthetic, seeded noise and planted gains. Knobs in the source: gain, extra set-up time, one wrong output at a chosen position, a fallback path, a build failure. `official` is a mock with a bar, a step and a list.\n\n## Specs to read\n\n- [packs/toy/README.md](packs/toy/README.md)\n- [docs/spec/03-pack-interface.md](docs/spec/03-pack-interface.md)\n\n## Tests to pass\n\nNone alone; needed by M0-T02, M0-T03, M0-T05, M0-T06, M0-T07 and M0-T09\n\n## Depends on\n\nM0-02\n\n## Done when\n\n- [ ] The four executables run without a GPU and without the network, a fixed seed gives a fixed score, and each knob has a small test.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#m0-03-the-toy-pack).\n"
+  },
+  {
+    "title": "M0-04: Port the timing script to the one job shape",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nWrap the existing timing script; do not rewrite it. It already runs fresh processes, palindromic blocks and a temperature gate. Add: base, byte-identical copy and one candidate, an uncounted lead-in run, equal process age at the start of timing, the path taken, void reasons, and one stored `trial` per run with its telemetry. The mean is recorded, never the best run.\n\n## Specs to read\n\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n- [docs/spec/03-pack-interface.md](docs/spec/03-pack-interface.md)\n\n## Tests to pass\n\nM0-T02 on the toy, once M0-06 gives verdicts\n\n## Depends on\n\nM0-01; the toy half of the test also needs M0-03\n\n## Done when\n\n- [ ] One command on the evaluator host runs one job from three pinned binaries and returns its trials; a silent fallback, a failed gate or unequal process age gives `void` with the reason.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#m0-04-port-the-timing-script-to-the-one-job-shape).\n"
+  },
+  {
+    "title": "M0-05: Clean builds, exactness and pinned binaries",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nFrom a commit: refuse paths outside `editable`, build in a clean tree with release flags, hash the whole output, store the service's own copy, run `check`, and keep the permanent non-exact mark of a `ceiling` build. Honour the pack's `needs` for each step.\n\n## Specs to read\n\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n- [docs/spec/03-pack-interface.md](docs/spec/03-pack-interface.md)\n\n## Tests to pass\n\nM0-T05; M0-T06 once M0-07 gives a queue\n\n## Depends on\n\nM0-02, M0-03\n\n## Done when\n\n- [ ] M0-T05 passes; deleting the source clone or the built file leaves the stored copy and its hash unchanged; a refused job carries its reason (build, exactness or path).\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#m0-05-clean-builds-exactness-and-pinned-binaries).\n"
+  },
+  {
+    "title": "M0-06: The judge and its planning table",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:task"
+    ],
+    "body": "## What to build\n\n`judge(trials, plan) -> verdict`, a pure function: base and copy pooled as control, the job as the unit, the error bar from the copy's history, looks after 2, 4 and 8 jobs, the outcomes `accepted`, `worse`, `stopped`, `level`, `unresolved` and `rider`, and the freeze on ten bad copies. Also its simulation, which prints accepted share and mean jobs per true gain for a given spread. PROPOSED: with a spread of exactly zero (a deterministic pack), `accepted` needs a mean strictly above zero; without this the rule \"at least 2.0 standard errors\" accepts a gain of nothing.\n\n## Specs to read\n\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n- [docs/EVIDENCE.md](docs/EVIDENCE.md) section 3\n\n## Tests to pass\n\nM0-T03\n\n## Depends on\n\nM0-02, M0-03, M0-04\n\n## Done when\n\n- [ ] M0-T03 passes. With candidate-minus-control drawn directly at 0.25 and 0.36, the simulation comes close to the planning table of the founding issue (section 8); with the control pooled from base and copy, as the judge does it, false accepts come out lower, and that is the version M0-T03 compares with. The same input gives the same verdict in any order of calls; a job with a recorded fault is ignored and named.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#m0-06-the-judge-and-its-planning-table).\n"
+  },
+  {
+    "title": "M0-07: Queue, lock and recovery by job id",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nOne table and one lock file; the job states `queued > building > checking > ready > running > done`, `refused` and `void`; the priorities and the ageing of one level per hour; the wait on a foreign process; the lookup by job id on the evaluator host after a restart. Where a batch scheduler guards the card, it is the lock: submit one job at a time and cancel only our own.\n\n## Specs to read\n\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n- [docs/spec/01-architecture.md](docs/spec/01-architecture.md)\n\n## Tests to pass\n\nM0-T07, M0-T09\n\n## Depends on\n\nM0-05, M0-04\n\n## Done when\n\n- [ ] Both tests pass; only `running` holds the lock, shown by a build that proceeds while a job runs.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#m0-07-queue-lock-and-recovery-by-job-id).\n"
+  },
+  {
+    "title": "M0-08: hx measure on the real card",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nThe first real pack's `pack.toml` and four executables, in the private repository, and `hx measure` for the kinds `candidate`, `ceiling` and `trace`, usable from any terminal, with the current look and the verdict printed. Then queue the ten null jobs, the start-up trap and the slowed build.\n\n## Specs to read\n\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n- [docs/spec/03-pack-interface.md](docs/spec/03-pack-interface.md)\n- [docs/spec/09-owner-controls.md](docs/spec/09-owner-controls.md)\n\n## Tests to pass\n\nM0-T01, M0-T02, M0-T04\n\n## Depends on\n\nM0-01, M0-06, M0-07\n\n## Done when\n\n- [ ] The three tests pass on the real card, the measured spreads replace the planning values in the plan, and verdicts print `spread provisional` below 20 null jobs. This is also the first part of E0.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#m0-08-hx-measure-on-the-real-card).\n"
+  },
+  {
+    "title": "M0-09: First calibration panel and hx chance",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nThe `calibration` table; the offset per lineage and evaluator with its uncertainty; `hx chance <tree>` with the formula of section 11 of the founding issue, the bar and step read live, and the bad-draw term. An uncalibrated lineage is refused. Record the conditions of the official runs used.\n\n## Specs to read\n\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n- [docs/spec/08-privacy-and-release.md](docs/spec/08-privacy-and-release.md)\n- [docs/EVIDENCE.md](docs/EVIDENCE.md) section 3\n\n## Tests to pass\n\nM0-T11\n\n## Depends on\n\nM0-08\n\n## Done when\n\n- [ ] The test passes; given a spread of 0.55 and one bad run in ten, the function returns about 80 % at a margin of +0.7 with an exact offset and at +0.9 with an offset uncertain by 0.5.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#m0-09-first-calibration-panel-and-hx-chance).\n"
+  },
+  {
+    "title": "M0-10: Backtest on the stored trials",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:test"
+    ],
+    "body": "## What to build\n\nFind every pair of byte-identical arms in the fixtures by hash and replay them through the judge, as M0-T10 says. Print how many pairs exist and how many could not be used.\n\n## Specs to read\n\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n- [fixtures/README.md](fixtures/README.md)\n\n## Tests to pass\n\nM0-T10\n\n## Depends on\n\nM0-01, M0-06\n\n## Done when\n\n- [ ] The test gives a result, pass or fail, with its counts. May open M1.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#m0-10-backtest-on-the-stored-trials).\n"
+  },
+  {
+    "title": "M0-11: The hx doctor program",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nA separate program that writes one `doctor.recorded` event per item and tool: the item list D-01 to D-18, the program checks, prompts for the owner's items, `hx attest`, the tool versions, and the exit code. It passes every flag explicitly and spawns the binaries directly.\n\n## Specs to read\n\n- [docs/spec/06-adapters.md](docs/spec/06-adapters.md)\n- [docs/spec/07-quota.md](docs/spec/07-quota.md)\n- [docs/spec/open-questions.md](docs/spec/open-questions.md)\n\n## Tests to pass\n\nNone alone; needed by D-01 to D-18\n\n## Depends on\n\nM0-02\n\n## Done when\n\n- [ ] `hx doctor` runs with every tool missing and reports each item as `unknown` with a reason, without a crash and without a model call. Then the groups V1 to V7 fill it in.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#m0-11-the-hx-doctor-program).\n"
+  },
+  {
+    "title": "M0-V1: Owner attestations of the plans, the switches and paid overflow",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:verify"
+    ],
+    "body": "## What to check\n\nThe owner looks at each account's settings page and records D-01 and D-02 with `hx attest`, with the date. The program only stores the answers and shows when they are missing. \"Verified\" for Claude means that no \"Current session\" bar appears in the usage settings.\n\n## Specs to read\n\n- [docs/spec/06-adapters.md](docs/spec/06-adapters.md)\n- [docs/spec/09-owner-controls.md](docs/spec/09-owner-controls.md)\n- [docs/EVIDENCE.md](docs/EVIDENCE.md) section 4\n\n## `hx doctor` items to record\n\nD-01, D-02\n\n## Depends on\n\nM0-11\n\n## Done when\n\n- [ ] `hx doctor` shows a dated answer for each vendor. No account name or address is stored in this repository or pasted into an issue.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#m0-v1-owner-attestations-of-the-plans-the-switches-and-paid-overflow).\n"
+  },
+  {
+    "title": "M0-V2: Worker zone: sign-in, file drop and permissions, per tool",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:verify"
+    ],
+    "body": "## What to check\n\nUnder a separate OS user, check each tool's sign-in, again after a day; write a file into a clone and read it back; try a local socket and `git commit` through `codex exec` and `agy`; find the settings that let a build and a test run without a prompt.\n\n## Specs to read\n\n- [docs/spec/01-architecture.md](docs/spec/01-architecture.md)\n- [docs/spec/06-adapters.md](docs/spec/06-adapters.md)\n- [docs/EVIDENCE.md](docs/EVIDENCE.md) sections 4 and 6\n\n## `hx doctor` items to record\n\nD-03, D-04, D-05\n\n## Depends on\n\nM0-11\n\n## Done when\n\n- [ ] A yes or no is recorded per tool, and the choice between OS user and virtual machine (open question 5) is written into the architecture spec.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#m0-v2-worker-zone-sign-in-file-drop-and-permissions-per-tool).\n"
+  },
+  {
+    "title": "M0-V3: Claude: how the limits can be read headless",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:verify"
+    ],
+    "body": "## What to check\n\nRecord the `claude -p` stream of a small call; look for `rate_limit_event`; try the status-line limits and `claude -p \"/usage\"`; if a limit is met, keep the stream of the failing run for the fixtures after redaction.\n\n## Specs to read\n\n- [docs/spec/06-adapters.md](docs/spec/06-adapters.md)\n- [docs/spec/07-quota.md](docs/spec/07-quota.md)\n- [docs/EVIDENCE.md](docs/EVIDENCE.md) section 4.1\n\n## `hx doctor` items to record\n\nD-06, D-07\n\n## Depends on\n\nM0-11\n\n## Done when\n\n- [ ] The source of each Claude quota number is written into the adapter spec, or `unknown` with the reason.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#m0-v3-claude-how-the-limits-can-be-read-headless).\n"
+  },
+  {
+    "title": "M0-V4: Codex: limit fields, exit codes and the app-server",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:verify"
+    ],
+    "body": "## What to check\n\nRecord one `codex exec --json` stream and look for rate-limit fields; read `account/rateLimits/read`; open two app-server threads with different working directories and sandboxes; note exit codes if a limit is met, for `agy` too.\n\n## Specs to read\n\n- [docs/spec/06-adapters.md](docs/spec/06-adapters.md)\n- [docs/spec/07-quota.md](docs/spec/07-quota.md)\n- [docs/EVIDENCE.md](docs/EVIDENCE.md) section 4.2\n\n## `hx doctor` items to record\n\nD-08, D-09\n\n## Depends on\n\nM0-11\n\n## Done when\n\n- [ ] Both answers are recorded and `VERIFY (M0)` lines in the adapter spec are replaced.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#m0-v4-codex-limit-fields-exit-codes-and-the-app-server).\n"
+  },
+  {
+    "title": "M0-V5: Antigravity: usage shape and two processes",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:verify"
+    ],
+    "body": "## What to check\n\nStore the output of `agy usage --json` on the paid plan, redacted, as a fixture; run two processes at once with different prompts, with and without `--no-server`, and compare the conversations.\n\n## Specs to read\n\n- [docs/spec/06-adapters.md](docs/spec/06-adapters.md)\n- [docs/spec/07-quota.md](docs/spec/07-quota.md)\n- [docs/EVIDENCE.md](docs/EVIDENCE.md) section 4.3\n\n## `hx doctor` items to record\n\nD-10, D-11\n\n## Depends on\n\nM0-11\n\n## Done when\n\n- [ ] The shape is written into the adapter spec and the two-process answer is recorded. The 20-trial test is M2-T04.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#m0-v5-antigravity-usage-shape-and-two-processes).\n"
+  },
+  {
+    "title": "M0-V6: Subagent caps and web search, per tool",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:verify"
+    ],
+    "body": "## What to check\n\nFind and try the setting that caps subagents in `codex` and in `agy` (Claude's is documented), and the way web search is switched off in each tool. Show that each setting works, not only that it exists.\n\n## Specs to read\n\n- [docs/spec/06-adapters.md](docs/spec/06-adapters.md)\n- [docs/spec/08-privacy-and-release.md](docs/spec/08-privacy-and-release.md)\n\n## `hx doctor` items to record\n\nD-12, D-13\n\n## Depends on\n\nM0-11\n\n## Done when\n\n- [ ] Both settings are named in the adapter spec per tool, or recorded as not found.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#m0-v6-subagent-caps-and-web-search-per-tool).\n"
+  },
+  {
+    "title": "M0-V7: The common checks, per tool",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:verify"
+    ],
+    "body": "## What to check\n\nFor each tool: a schema-valid result; a used fraction in [0, 1] and a future reset time for every window; a tool call that must be denied and is reported as denied; no API-key variable in the environment a leg would get.\n\n## Specs to read\n\n- [docs/spec/06-adapters.md](docs/spec/06-adapters.md)\n- [docs/spec/07-quota.md](docs/spec/07-quota.md)\n- [docs/EVIDENCE.md](docs/EVIDENCE.md) sections 4 and 5\n\n## `hx doctor` items to record\n\nD-15, D-16, D-17, D-18\n\n## Depends on\n\nM0-11\n\n## Done when\n\n- [ ] `hx doctor` runs these checks by itself, since it repeats them at every supervisor start.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#m0-v7-the-common-checks-per-tool).\n"
+  },
+  {
+    "title": "Q1: Is round-the-clock use of these plans acceptable to the owner?",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:decision"
+    ],
+    "body": "## The question\n\nIs round-the-clock use of these plans acceptable, given what the terms leave unsaid? Two of the three vendors document the mechanism and leave the volume undefined. Nothing in this repository claims that the terms permit it.\n\n## What it blocks\n\nThe real night of M1 (M1-T05) and every unattended run after it.\n\n## The default meanwhile\n\nNothing runs unattended on a real plan. Legs start only under a live lease, which the owner must renew.\n\n## Specs to read\n\n- [docs/spec/10-risks-and-terms.md](docs/spec/10-risks-and-terms.md)\n- [docs/FOUNDING_ISSUE.md](docs/FOUNDING_ISSUE.md) section 4.2\n\n## Answer\n\nTo be filled in by the owner when closing: the choice, the reason, the date. Keep account names, addresses and other personal details out of this issue. Then update [docs/spec/open-questions.md](docs/spec/open-questions.md) and [docs/decisions.md](docs/decisions.md).\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#q1-is-round-the-clock-use-of-these-plans-acceptable-to-the-owner).\n"
+  },
+  {
+    "title": "Q2: Are the plan tiers as assumed, and are the switches off?",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:decision"
+    ],
+    "body": "## The question\n\nAre the plan tiers as assumed, is the Claude account verified, are the three training switches and paid overflow off?\n\n## What it blocks\n\nD-01 and D-02, and so M1.\n\n## The default meanwhile\n\nA vendor without an attestation gets no `private` work; without the overflow attestation no leg starts.\n\n## Specs to read\n\n- [docs/spec/06-adapters.md](docs/spec/06-adapters.md)\n- [docs/EVIDENCE.md](docs/EVIDENCE.md) sections 4 and 6\n\n## Answer\n\nTo be filled in by the owner when closing: the choice, the reason, the date. Keep account names, addresses and other personal details out of this issue. Then update [docs/spec/open-questions.md](docs/spec/open-questions.md) and [docs/decisions.md](docs/decisions.md).\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#q2-are-the-plan-tiers-as-assumed-and-are-the-switches-off).\n"
+  },
+  {
+    "title": "Q3: Is it acceptable that Google's family works on public trees only?",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:decision"
+    ],
+    "body": "## The question\n\nUntil the owner clears Google, two families share private ideas and the third works on public trees. Is that acceptable, given the wish that all three share ideas?\n\n## What it blocks\n\nThe clearance table of M2; which questions Gemini can take in E1 and E4.\n\n## The default meanwhile\n\nGoogle is cleared for `open` only (D36). It hands back an exact patch and receives no price.\n\n## Specs to read\n\n- [docs/spec/08-privacy-and-release.md](docs/spec/08-privacy-and-release.md)\n- [docs/FOUNDING_ISSUE.md](docs/FOUNDING_ISSUE.md) sections 9 and 11\n\n## Answer\n\nTo be filled in by the owner when closing: the choice, the reason, the date. Keep account names, addresses and other personal details out of this issue. Then update [docs/spec/open-questions.md](docs/spec/open-questions.md) and [docs/decisions.md](docs/decisions.md).\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#q3-is-it-acceptable-that-googles-family-works-on-public-trees-only).\n"
+  },
+  {
+    "title": "Q4: Where does the supervisor run?",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:decision"
+    ],
+    "body": "## The question\n\nAn always-on machine or the owner's laptop? The host must stay awake.\n\n## What it blocks\n\nM1-01 (which OS service manager), M1-02 (where the worker user is created), and M1-T05.\n\n## The default meanwhile\n\nThe founding issue gives none. PROPOSED: develop on the machine where the three tools are already signed in, and keep the service definition in one file so that it can move.\n\n## Specs to read\n\n- [docs/spec/01-architecture.md](docs/spec/01-architecture.md)\n\n## Answer\n\nTo be filled in by the owner when closing: the choice, the reason, the date. Keep account names, addresses and other personal details out of this issue. Then update [docs/spec/open-questions.md](docs/spec/open-questions.md) and [docs/decisions.md](docs/decisions.md).\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#q4-where-does-the-supervisor-run).\n"
+  },
+  {
+    "title": "Q9: May a rented card of the same model be used?",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:decision"
+    ],
+    "body": "## The question\n\nMay a rented card of the same model be used, and with what spending limit?\n\n## What it blocks\n\nThe pre-approved card of D25. If yes, it must be calibrated by the panel before it is needed.\n\n## The default meanwhile\n\nNo. When the main card is taken, the service alerts, freezes releases that need a new measurement, and moves legs to stored trials.\n\n## Specs to read\n\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n\n## Answer\n\nTo be filled in by the owner when closing: the choice, the reason, the date. Keep account names, addresses and other personal details out of this issue. Then update [docs/spec/open-questions.md](docs/spec/open-questions.md) and [docs/decisions.md](docs/decisions.md).\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#q9-may-a-rented-card-of-the-same-model-be-used).\n"
+  },
+  {
+    "title": "Q11: Are the included API credits claimed, and is a private lane worth it?",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:decision"
+    ],
+    "body": "## The question\n\nAre the included API credits claimed, and is a private lane on them worth the extra surface?\n\n## What it blocks\n\nNothing. A private lane on API credits is on the \"not built until shown to pay\" list.\n\n## The default meanwhile\n\nThe design assumes zero credits and no API key anywhere (D30).\n\n## Specs to read\n\n- [docs/spec/07-quota.md](docs/spec/07-quota.md)\n- [docs/EVIDENCE.md](docs/EVIDENCE.md) section 4.4\n\n## Answer\n\nTo be filled in by the owner when closing: the choice, the reason, the date. Keep account names, addresses and other personal details out of this issue. Then update [docs/spec/open-questions.md](docs/spec/open-questions.md) and [docs/decisions.md](docs/decisions.md).\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#q11-are-the-included-api-credits-claimed-and-is-a-private-lane-worth-it).\n"
+  },
+  {
+    "title": "Q12: May this design be public before the current contest ends?",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:decision"
+    ],
+    "body": "## The question\n\nMay this design be public before the current contest ends? It shows rivals how we work: method and rounded figures, no finding about the benchmark. Someone who followed that benchmark could still recognise it. PROPOSED number: the founding issue raises this in its risk table (section 16) and in EVIDENCE.md, section 12, not in its list of open questions.\n\n## What it blocks\n\nMaking this repository, and with it this issue tracker, public. Nothing in M0 to M4 needs it to be.\n\n## The default meanwhile\n\nPROPOSED: keep the repository private until the owner has decided. It can be opened later; it cannot be made unread.\n\n## Specs to read\n\n- [docs/spec/10-risks-and-terms.md](docs/spec/10-risks-and-terms.md)\n- [docs/FOUNDING_ISSUE.md](docs/FOUNDING_ISSUE.md) section 16\n\n## Answer\n\nTo be filled in by the owner when closing: the choice, the reason, the date. Keep account names, addresses and other personal details out of this issue. Then update [docs/spec/open-questions.md](docs/spec/open-questions.md) and [docs/decisions.md](docs/decisions.md).\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#q12-may-this-design-be-public-before-the-current-contest-ends).\n"
+  },
+  {
+    "title": "E0: How noisy and how biased is the instrument?",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:experiment"
+    ],
+    "body": "## Question\n\nHow noisy and how biased is the instrument? Does a hidden error per job exist, and where does it come from (open question 7)?\n\n## Arms\n\nThe base and its byte-identical copy; the base and a copy with two extra seconds of set-up.\n\n## Matched control\n\nThe base itself, interleaved in the same job.\n\n## Measure\n\nThe spread per round and per job of copy-minus-base; its mean with a standard error; what the start-up delay does to the score.\n\n## Decision rule\n\nThe measured values replace the planning values (0.43 per round, 0.25 per job) and with them every constant of section 8. Below 20 null jobs every verdict prints `spread provisional`. A per-job spread clearly above what the rounds inside a job explain means that a hidden error exists.\n\n## When it runs\n\nM0, as M0-T01 and M0-T02, then for ever through the copy in every job. A new protocol version starts a new null history.\n\n## Specs to read\n\n- [docs/experiments.md](docs/experiments.md), \"Rules for all of them\"\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n- [docs/FOUNDING_ISSUE.md](docs/FOUNDING_ISSUE.md), section 15\n\n## Tests\n\nM0-T01, M0-T02\n\n## Depends on\n\nM0-08\n\n## Done when\n\n- [ ] The plan (size and decision rule) is in the ledger, stamped before the first job of the experiment.\n- [ ] The experiment reached its written end, and the result is recorded for every arm with card jobs and quota used.\n- [ ] The decision is applied, or handed to the owner if it contradicts a numbered decision.\n\n---\n\nDefined in [docs/experiments.md](docs/experiments.md#e0-how-noisy-and-how-biased-is-the-instrument).\n"
+  },
+  {
+    "title": "M1-01: Supervisor, lease and stop",
+    "milestone": "M1",
+    "labels": [
+      "milestone:M1",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nThe one long-running process, started and restarted by the OS service manager; the lease; the `STOP` file; `hx pause`, `hx drain`, `hx stop`, and `hx resume` to end a pause or a drain (PROPOSED); the reconcile step at start: jobs by id, legs, quota probe before dispatch. No model call in it.\n\n## Specs to read\n\n- [docs/spec/01-architecture.md](docs/spec/01-architecture.md)\n- [docs/spec/09-owner-controls.md](docs/spec/09-owner-controls.md)\n\n## Tests to pass\n\nM1-T02b, M1-T03b, M1-T01m\n\n## Depends on\n\nM0-07; the owner's answer or the default to Q4\n\n## Done when\n\n- [ ] The three tests pass with stub legs once M1-04 exists; a restart in the middle of any state change leaves the ledger consistent.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M1.md](docs/milestones/M1.md#m1-01-supervisor-lease-and-stop).\n"
+  },
+  {
+    "title": "M1-02: The worker zone and its clones",
+    "milestone": "M1",
+    "labels": [
+      "milestone:M1",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nThe separate OS user, or the virtual machine if D-03 said no; one local clone per leg without remotes; one process group per leg; an environment built from an allow-list; no evaluator, submission or push credential in reach.\n\n## Specs to read\n\n- [docs/spec/01-architecture.md](docs/spec/01-architecture.md)\n- [docs/spec/08-privacy-and-release.md](docs/spec/08-privacy-and-release.md)\n\n## Tests to pass\n\nM1-T01r, M1-T01s\n\n## Depends on\n\nM0-V2\n\n## Done when\n\n- [ ] From the worker user, writing to the ledger, changing the protocol and reaching the card all fail, and two legs on one file do not meet.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M1.md](docs/milestones/M1.md#m1-02-the-worker-zone-and-its-clones).\n"
+  },
+  {
+    "title": "M1-03: The file drop and the harness's commits",
+    "milestone": "M1",
+    "labels": [
+      "milestone:M1",
+      "kind:task"
+    ],
+    "body": "## What to build\n\n`./ask` with `check`, `measure`, `runs`, `facts`, `note` and `done`; requests written under a temporary name and renamed; the answer at once, then replaced; a repeated id returns the same answer. On `measure` and `done`: snapshot, path check, commit by the harness, hash returned. The allowance: three jobs of the leg's own asking before a verdict, one queued at a time.\n\n## Specs to read\n\n- [docs/spec/01-architecture.md](docs/spec/01-architecture.md)\n- [docs/spec/05-work-lifecycle.md](docs/spec/05-work-lifecycle.md)\n- [docs/EVIDENCE.md](docs/EVIDENCE.md) section 11.2\n\n## Tests to pass\n\nNone alone; needed by M1-T01, M1-T02a and M1-T05\n\n## Depends on\n\nM0-08, M1-01, M1-02\n\n## Done when\n\n- [ ] Each verb has a test; `kill -9` between snapshot and commit and a second identical request give one commit and one job; a path outside `editable` is refused with a reason the leg can read.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M1.md](docs/milestones/M1.md#m1-03-the-file-drop-and-the-harnesss-commits).\n"
+  },
+  {
+    "title": "M1-04: A stub tool that replays vendor streams",
+    "milestone": "M1",
+    "labels": [
+      "milestone:M1",
+      "kind:test"
+    ],
+    "body": "## What to build\n\nA program that behaves like a vendor tool: it replays a recorded, redacted stream, exits with a given code, sleeps, ignores a stop, or writes a file into its clone. Also the test clock, the mock foreign process, the small test volume and the network cut. Documented limit texts are used where no recorded stream exists, and marked so.\n\n## Specs to read\n\n- [fixtures/README.md](fixtures/README.md)\n- [docs/spec/06-adapters.md](docs/spec/06-adapters.md)\n- [docs/EVIDENCE.md](docs/EVIDENCE.md) sections 4 and 5\n\n## Tests to pass\n\nNone alone; needed by M1-T01, M1-T02 and M1-T03\n\n## Depends on\n\nM0-03, M0-11\n\n## Done when\n\n- [ ] Every row of M1-T01 has its injection, and the rows fail for the right reason before the runner exists.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M1.md](docs/milestones/M1.md#m1-04-a-stub-tool-that-replays-vendor-streams).\n"
+  },
+  {
+    "title": "M1-05: The Claude adapter",
+    "milestone": "M1",
+    "labels": [
+      "milestone:M1",
+      "kind:task"
+    ],
+    "body": "## What to build\n\n`preflight`, `probe_quota`, `start`, `events`, `resume`, `stop`, `classify` for `claude`, with `claude -p --output-format stream-json --verbose`, the retry watchdog with a short maximum wait, explicit permission flags, the subagent cap and never `--bare`. The raw stream is kept for audit. An exit code or a \"success\" field is never proof of work.\n\n## Specs to read\n\n- [docs/spec/06-adapters.md](docs/spec/06-adapters.md)\n- [docs/spec/07-quota.md](docs/spec/07-quota.md)\n- [docs/EVIDENCE.md](docs/EVIDENCE.md) section 4.1\n\n## Tests to pass\n\nM1-T01h, M1-T01i, M1-T01j, M1-T01k, M1-T01l, M1-T03a\n\n## Depends on\n\nM1-02, M1-04, M0-V3, M0-V6, M0-V7\n\n## Done when\n\n- [ ] The tests pass; a result with `subtype: \"success\"` and `is_error: true` is not counted as work.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M1.md](docs/milestones/M1.md#m1-05-the-claude-adapter).\n"
+  },
+  {
+    "title": "M1-06: Legs: states, parking, ends and retries",
+    "milestone": "M1",
+    "labels": [
+      "milestone:M1",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nThe leg states `starting > running > waiting > running > closed`, or `lost`; the next question from one ordered table; the ends: a decisive verdict or 90 minutes of agent time; parking by `done` with `state: waiting`; resuming the session if its context is small, else a fresh leg from the recompiled brief, the last diff and the verdicts; validation of `result.json` and its commit; the failure counter per question.\n\n## Specs to read\n\n- [docs/spec/05-work-lifecycle.md](docs/spec/05-work-lifecycle.md)\n- [docs/spec/02-data-model.md](docs/spec/02-data-model.md)\n\n## Tests to pass\n\nM1-T01e, M1-T01f, M1-T01g, M1-T01o, M1-T02a\n\n## Depends on\n\nM1-03, M1-05\n\n## Done when\n\n- [ ] The tests pass; a leg killed at a random moment is continued by a fresh leg from files alone.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M1.md](docs/milestones/M1.md#m1-06-legs-states-parking-ends-and-retries).\n"
+  },
+  {
+    "title": "M1-07: Failure classes and waits",
+    "milestone": "M1",
+    "labels": [
+      "milestone:M1",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nWhat the harness does for each class: close the provider until the reset plus jitter; probe and double the wait when no reset is known; back off and halve sessions on a throttle; a smaller fresh leg on a large context; sleep to the earliest reset when every provider waits, while the evaluator runs queued confirmations.\n\n## Specs to read\n\n- [docs/spec/07-quota.md](docs/spec/07-quota.md)\n- [docs/EVIDENCE.md](docs/EVIDENCE.md) section 5\n\n## Tests to pass\n\nM1-T01a, M1-T01b, M1-T01c, M1-T01d\n\n## Depends on\n\nM1-05, M1-06\n\n## Done when\n\n- [ ] The four tests pass, and no path resends a request at once after a 429.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M1.md](docs/milestones/M1.md#m1-07-failure-classes-and-waits).\n"
+  },
+  {
+    "title": "M1-08: Quota samples and pacing",
+    "milestone": "M1",
+    "labels": [
+      "milestone:M1",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nA `quota_sample` before and after every leg; the rule `used(t) <= (1 - q) * (t - s) / (r - s) + b` for every window, with `q` = 0.2 and `b` = 0.05; the extra cap in quota points for the first ten legs of a kind; the weekly cost of a point. Samples from the period when Claude usage counts half are marked and not used for planning.\n\n## Specs to read\n\n- [docs/spec/07-quota.md](docs/spec/07-quota.md)\n\n## Tests to pass\n\nM1-T03c\n\n## Depends on\n\nM1-05\n\n## Done when\n\n- [ ] The test passes; a leg over its cap is ended with a snapshot where the adapter can read quota during a session, and is otherwise reported at its end and holds back further legs of that kind; use of the plan from outside the harness shows up as such.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M1.md](docs/milestones/M1.md#m1-08-quota-samples-and-pacing).\n"
+  },
+  {
+    "title": "M1-09: Host faults",
+    "milestone": "M1",
+    "labels": [
+      "milestone:M1",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nThe clock-jump detector, the network probe, the reconciliation after either, the resubmission of a lost job from its pinned binary, the disk watermark with its clean-up order, and the freeze on instrument drift in the running service.\n\n## Specs to read\n\n- [docs/spec/01-architecture.md](docs/spec/01-architecture.md)\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n- [docs/EVIDENCE.md](docs/EVIDENCE.md) section 5\n\n## Tests to pass\n\nM1-T01n, M1-T01p, M1-T01q, M1-T01t\n\n## Depends on\n\nM1-01, M1-04, M1-06\n\n## Done when\n\n- [ ] The four tests pass; the clean-up deletes only closed clones and old raw streams, and writes a `blob.dropped` event for every blob it removes.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M1.md](docs/milestones/M1.md#m1-09-host-faults).\n"
+  },
+  {
+    "title": "M1-10: Alerts and the outside heartbeat",
+    "milestone": "M1",
+    "labels": [
+      "milestone:M1",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nOne push channel that carries every alert of the table once, not in a loop; a heartbeat at a fixed hour; a check that runs outside the supervisor and reports a missed one.\n\n## Specs to read\n\n- [docs/spec/09-owner-controls.md](docs/spec/09-owner-controls.md)\n- [docs/EVIDENCE.md](docs/EVIDENCE.md) section 5\n\n## Tests to pass\n\nM1-T01u\n\n## Depends on\n\nM1-01\n\n## Done when\n\n- [ ] The test passes with the supervisor dead; no message holds a price, a finding or a path. OPEN: which push channel; the owner names it.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M1.md](docs/milestones/M1.md#m1-10-alerts-and-the-outside-heartbeat).\n"
+  },
+  {
+    "title": "M1-11: The brief compiler with account and build",
+    "milestone": "M1",
+    "labels": [
+      "milestone:M1",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nA program that renders a question and a numeric target, no method, the closed and claimed forms, at most one page of measured facts, and an id for every number. The two templates are text files. The `account` template asks for the table *must / does / excess / owner* from stored trials.\n\n## Specs to read\n\n- [docs/spec/05-work-lifecycle.md](docs/spec/05-work-lifecycle.md)\n- [docs/spec/02-data-model.md](docs/spec/02-data-model.md)\n\n## Tests to pass\n\nM1-T04a\n\n## Depends on\n\nM0-02\n\n## Done when\n\n- [ ] The test passes; a number without a record makes the compilation fail; the sentence \"This pool was measured at X\" appears only when a `measured` price exists.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M1.md](docs/milestones/M1.md#m1-11-the-brief-compiler-with-account-and-build).\n"
+  },
+  {
+    "title": "M1-12: import of old notes",
+    "milestone": "M1",
+    "labels": [
+      "milestone:M1",
+      "kind:task"
+    ],
+    "body": "## What to build\n\n`import`, which turns old notes into price and closure records with their source line and the origin `read`, never `measured`. A record without a source line is dropped. A closure without its form, reason, base or scope is imported as a `note`, not as a closure (PROPOSED).\n\n## Specs to read\n\n- [docs/spec/02-data-model.md](docs/spec/02-data-model.md)\n- [docs/spec/05-work-lifecycle.md](docs/spec/05-work-lifecycle.md)\n\n## Tests to pass\n\nM1-T04b\n\n## Depends on\n\nM0-02, M0-01\n\n## Done when\n\n- [ ] The test passes; the first real import prints how many records were kept, dropped and downgraded. The result stays in the private repository.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M1.md](docs/milestones/M1.md#m1-12-import-of-old-notes).\n"
+  },
+  {
+    "title": "M1-13: The owner's view and question commands",
+    "milestone": "M1",
+    "labels": [
+      "milestone:M1",
+      "kind:task"
+    ],
+    "body": "## What to build\n\n`hx status` from the ledger alone, `hx pin`, `hx drop`, `hx ask`, `hx reopen`, and the generated morning view: verdicts, closures with reasons, open pools, confirmed gain per card-hour, card hours worked and lost, quota used, null-arm health.\n\n## Specs to read\n\n- [docs/spec/09-owner-controls.md](docs/spec/09-owner-controls.md)\n\n## Tests to pass\n\nNone; the issue sets no test for them\n\n## Depends on\n\nM1-06\n\n## Done when\n\n- [ ] `hx status` works with the supervisor dead and says so; each command writes one event; a morning view is generated from a toy night.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M1.md](docs/milestones/M1.md#m1-13-the-owners-view-and-question-commands).\n"
+  },
+  {
+    "title": "M1-14: Rehearsal, then the real night",
+    "milestone": "M1",
+    "labels": [
+      "milestone:M1",
+      "kind:test"
+    ],
+    "body": "## What to build\n\nA full night on the toy pack with stub legs and random faults; then the real one with the owner's lease, on a queue that holds at least one priced question. The next morning, read the morning view with the owner and file what was lost or unclear.\n\n## Specs to read\n\n- [M1-T05](docs/milestones/M1.md#m1-t05-one-real-night)\n- [docs/spec/10-risks-and-terms.md](docs/spec/10-risks-and-terms.md)\n\n## Tests to pass\n\nM1-T05\n\n## Depends on\n\nM1-07, M1-08, M1-09, M1-10, M1-11, M1-12, M1-13; the owner's answer to Q1\n\n## Done when\n\n- [ ] M1-T01 to M1-T04 pass on the commit that ran the night, and M1-T05 passes on its ledger.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M1.md](docs/milestones/M1.md#m1-14-rehearsal-then-the-real-night).\n"
+  },
+  {
+    "title": "M2-01: Classification fixtures for three tools",
+    "milestone": "M2",
+    "labels": [
+      "milestone:M2",
+      "kind:test"
+    ],
+    "body": "## What to build\n\nOne fixture per limit text, throttle text, denial and false success of the three tools, each with its expected class and its origin (recorded, or typed from documentation). Recorded streams are redacted first.\n\n## Specs to read\n\n- [fixtures/README.md](fixtures/README.md)\n- [docs/spec/06-adapters.md](docs/spec/06-adapters.md)\n- [docs/EVIDENCE.md](docs/EVIDENCE.md) sections 4 and 5\n\n## Tests to pass\n\nM2-T01 for Claude\n\n## Depends on\n\nM1-05, M0-V3, M0-V4, M0-V5\n\n## Done when\n\n- [ ] The Claude adapter passes its part, and every text in EVIDENCE.md, section 4, has a fixture.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M2.md](docs/milestones/M2.md#m2-01-classification-fixtures-for-three-tools).\n"
+  },
+  {
+    "title": "M2-02: The Codex adapter",
+    "milestone": "M2",
+    "labels": [
+      "milestone:M2",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nThe seven operations for `codex`: `codex exec --json --sandbox workspace-write` for legs, `codex exec resume` inside a leg, `account/rateLimits/read` on `codex app-server` between legs for quota. One sign-in file, used serially. Subagents capped as D-12 found.\n\n## Specs to read\n\n- [docs/spec/06-adapters.md](docs/spec/06-adapters.md)\n- [docs/spec/07-quota.md](docs/spec/07-quota.md)\n- [docs/EVIDENCE.md](docs/EVIDENCE.md) section 4.2\n\n## Tests to pass\n\nM2-T01 for Codex\n\n## Depends on\n\nM2-01, M0-V4, M0-V6\n\n## Done when\n\n- [ ] A toy question is closed by a real Codex leg; the plan limit and the throttle text lead to different waits; a throttled request is not sent again at once.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M2.md](docs/milestones/M2.md#m2-02-the-codex-adapter).\n"
+  },
+  {
+    "title": "M2-03: The Antigravity adapter",
+    "milestone": "M2",
+    "labels": [
+      "milestone:M2",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nThe seven operations for `agy`: `agy -p --output-format stream-json`, quota from `agy usage --json`, stderr read for the soft denial, short contexts with a ceiling on input tokens, the Gemini pool only, one session.\n\n## Specs to read\n\n- [docs/spec/06-adapters.md](docs/spec/06-adapters.md)\n- [docs/spec/07-quota.md](docs/spec/07-quota.md)\n- [docs/EVIDENCE.md](docs/EVIDENCE.md) section 4.3\n\n## Tests to pass\n\nM2-T01 for `agy`\n\n## Depends on\n\nM2-01, M0-V5, M0-V6\n\n## Done when\n\n- [ ] An `open` toy question is closed by a real leg; a bare 429 with quota left is not taken for a plan limit; a jump in quota used per leg raises an alert.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M2.md](docs/milestones/M2.md#m2-03-the-antigravity-adapter).\n"
+  },
+  {
+    "title": "M2-04: The two-process test for Antigravity",
+    "milestone": "M2",
+    "labels": [
+      "milestone:M2",
+      "kind:test"
+    ],
+    "body": "## What to build\n\nThe 20-trial test with markers, and the ceiling it sets: two sessions if it passes, one if not.\n\n## Specs to read\n\n- [docs/spec/06-adapters.md](docs/spec/06-adapters.md)\n- [docs/EVIDENCE.md](docs/EVIDENCE.md) section 4.3\n\n## Tests to pass\n\nM2-T04\n\n## Depends on\n\nM2-03\n\n## Done when\n\n- [ ] The result is recorded with the tool version; a new version clears it and the ceiling returns to one.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M2.md](docs/milestones/M2.md#m2-04-the-two-process-test-for-antigravity).\n"
+  },
+  {
+    "title": "M2-05: Classes, clearance and the dispatch gate",
+    "milestone": "M2",
+    "labels": [
+      "milestone:M2",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nThe classes `open`, `private` and `sealed` on every question, claim and candidate; the strictest-source rule; clearance per vendor with the date of the attestation; one gate that every brief and every `inbox` answer passes; `hx class`, for the owner only; web search off for `private` legs. Every measurement of ours is `private`, public trees included.\n\n## Specs to read\n\n- [docs/spec/08-privacy-and-release.md](docs/spec/08-privacy-and-release.md)\n- [docs/spec/02-data-model.md](docs/spec/02-data-model.md)\n\n## Tests to pass\n\nM2-T03a\n\n## Depends on\n\nM1-06, M1-11, M0-V1, M0-V6\n\n## Done when\n\n- [ ] The test passes; a missing attestation closes the vendor for `private`; `./ask runs` and `./ask facts` are filtered by the same gate.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M2.md](docs/milestones/M2.md#m2-05-classes-clearance-and-the-dispatch-gate).\n"
+  },
+  {
+    "title": "M2-06: Takeover across families",
+    "milestone": "M2",
+    "labels": [
+      "milestone:M2",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nThe successor's package: recompiled brief, diff of the last snapshot against the base, verdicts, for any family the class allows; the move of a question whose provider is closed by a plan limit.\n\n## Specs to read\n\n- [docs/spec/05-work-lifecycle.md](docs/spec/05-work-lifecycle.md)\n- [docs/spec/07-quota.md](docs/spec/07-quota.md)\n\n## Tests to pass\n\nM2-T02\n\n## Depends on\n\nM2-02, M2-03, M2-05\n\n## Done when\n\n- [ ] The test passes for every allowed pair, and no transcript is ever an input.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M2.md](docs/milestones/M2.md#m2-06-takeover-across-families).\n"
+  },
+  {
+    "title": "M2-07: Blind pairs, cards and the board",
+    "milestone": "M2",
+    "labels": [
+      "milestone:M2",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nTwo builders of different families on one question with the same brief; cards (mechanism, origin, the count behind it, the cheapest test) embargoed until the judge has ruled; a board that shows who works on what and no finding.\n\n## Specs to read\n\n- [docs/spec/05-work-lifecycle.md](docs/spec/05-work-lifecycle.md)\n- [docs/spec/08-privacy-and-release.md](docs/spec/08-privacy-and-release.md)\n\n## Tests to pass\n\nM2-T03b\n\n## Depends on\n\nM2-05\n\n## Done when\n\n- [ ] The test passes; the two briefs of a pair have the same hash apart from the leg's id.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M2.md](docs/milestones/M2.md#m2-07-blind-pairs-cards-and-the-board).\n"
+  },
+  {
+    "title": "M2-08: The watcher",
+    "milestone": "M2",
+    "labels": [
+      "milestone:M2",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nPort the public-list watcher: mirror the list and the trees, write `public_item` with the official scores and the conditions of each run, file a `lift` question for a new piece with a stated mechanism, keep the copy and bar statistics. Rivals' text is stored as data and never as an instruction.\n\n## Specs to read\n\n- [docs/spec/05-work-lifecycle.md](docs/spec/05-work-lifecycle.md)\n- [docs/spec/03-pack-interface.md](docs/spec/03-pack-interface.md)\n- [docs/spec/02-data-model.md](docs/spec/02-data-model.md)\n\n## Tests to pass\n\nM2-T05, the first 5 minutes\n\n## Depends on\n\nM0-01, M1-01\n\n## Done when\n\n- [ ] The first half of the test passes; the watcher respects the call limit of the pack's `official` and survives an unreachable server.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M2.md](docs/milestones/M2.md#m2-08-the-watcher).\n"
+  },
+  {
+    "title": "M2-09: The lift template and the port to our stack",
+    "milestone": "M2",
+    "labels": [
+      "milestone:M2",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nThe `lift` brief: a published piece onto the best **public** tree, behind its own switch, by a family that needs no private record. It hands back an exact patch; a program ports the patch onto our stack and measures it there. Lifts stand third in the queue, before ceiling arms.\n\n## Specs to read\n\n- [docs/spec/05-work-lifecycle.md](docs/spec/05-work-lifecycle.md)\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n- [docs/spec/08-privacy-and-release.md](docs/spec/08-privacy-and-release.md)\n\n## Tests to pass\n\nM2-T05\n\n## Depends on\n\nM2-03, M2-05, M2-08\n\n## Done when\n\n- [ ] The whole test passes; the lifting leg's brief and inbox hold no private record; a patch that does not port cleanly becomes a `build` question instead of being dropped.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M2.md](docs/milestones/M2.md#m2-09-the-lift-template-and-the-port-to-our-stack).\n"
+  },
+  {
+    "title": "M2-10: Stacks and the combine template",
+    "milestone": "M2",
+    "labels": [
+      "milestone:M2",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nThe provisional stack of separate switchable patches; its race against the last confirmed base on fresh jobs; the take-out runs when it reads under half the sum of its parts; the `combine` brief for two kept pieces or two cards on one pool, given to a third family where the class allows.\n\n## Specs to read\n\n- [docs/spec/05-work-lifecycle.md](docs/spec/05-work-lifecycle.md)\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n\n## Tests to pass\n\nNone alone; needed by M2-T06b. Reruns M0-T05 for stacks\n\n## Depends on\n\nM2-07, M2-09\n\n## Done when\n\n- [ ] On the toy pack, four planted gains of 0.3 are confirmed as one stack, and a planted pair that cancels is found by take-outs; a `ceiling` build is refused as a stack member.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M2.md](docs/milestones/M2.md#m2-10-stacks-and-the-combine-template).\n"
+  },
+  {
+    "title": "M2-11: Reopening closures",
+    "milestone": "M2",
+    "labels": [
+      "milestone:M2",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nThe link from a closure to the facts its reason depends on; when a new fact touches one, a `build` question with that closure attached, starting with one probe. No other closure moves.\n\n## Specs to read\n\n- [docs/spec/05-work-lifecycle.md](docs/spec/05-work-lifecycle.md)\n- [docs/spec/02-data-model.md](docs/spec/02-data-model.md)\n\n## Tests to pass\n\nM2-T06a\n\n## Depends on\n\nM1-06, M1-12\n\n## Done when\n\n- [ ] The test passes; a closure without form, base, reason and scope cannot be written.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M2.md](docs/milestones/M2.md#m2-11-reopening-closures).\n"
+  },
+  {
+    "title": "M2-12: Base changes and stale prices",
+    "milestone": "M2",
+    "labels": [
+      "milestone:M2",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nOn a better public base: port the stack patch by patch, check it, measure it whole, single pieces only if it disappoints; mark every price stale; run the pack's standing counters; start one `account` leg on the stored trials before any build leg; refuse a build that cites a stale price.\n\n## Specs to read\n\n- [docs/spec/05-work-lifecycle.md](docs/spec/05-work-lifecycle.md)\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n\n## Tests to pass\n\nM2-T06b, M2-T06c\n\n## Depends on\n\nM2-08, M2-10\n\n## Done when\n\n- [ ] Both tests pass; a base of another lineage triggers the calibration panel first.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M2.md](docs/milestones/M2.md#m2-12-base-changes-and-stale-prices).\n"
+  },
+  {
+    "title": "M2-13: The scheduling and fleet rules",
+    "milestone": "M2",
+    "labels": [
+      "milestone:M2",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nThe six rules in order; the ranking by measured ceiling, capture ratio and expected card minutes; two builders per priced question and every free leg from a ceiling of 3 units; the change after three legs without a gain (D16); the lane on the largest pool, judged after four legs (D17); the independent probe of a fact that three open questions rest on (D19); one leg per family with at most two allowed to request the card; adding and removing legs by queue, pace and median wait.\n\n## Specs to read\n\n- [docs/spec/05-work-lifecycle.md](docs/spec/05-work-lifecycle.md)\n- [docs/spec/07-quota.md](docs/spec/07-quota.md)\n\n## Tests to pass\n\nNone alone; needed by M2-T07\n\n## Depends on\n\nM2-06, M2-07, M2-09, M2-10, M2-11, M2-12\n\n## Done when\n\n- [ ] Each rule has a test on a small ledger that shows which question comes next and why; the choice is written to the ledger with the rule's number.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M2.md](docs/milestones/M2.md#m2-13-the-scheduling-and-fleet-rules).\n"
+  },
+  {
+    "title": "M2-14: Forty-eight hours with faults",
+    "milestone": "M2",
+    "labels": [
+      "milestone:M2",
+      "kind:test"
+    ],
+    "body": "## What to build\n\nThe fault script (three kills, two suspends, one network cut, one evaluator outage), a run with stub tools and a fast clock, then the real run.\n\n## Specs to read\n\n- [M2-T07](docs/milestones/M2.md#m2-t07-forty-eight-hours)\n- [docs/spec/09-owner-controls.md](docs/spec/09-owner-controls.md)\n\n## Tests to pass\n\nM2-T07\n\n## Depends on\n\nM2-04, M2-13\n\n## Done when\n\n- [ ] The test passes on the ledger of the real run; hours of card work lost are listed with their cause.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M2.md](docs/milestones/M2.md#m2-14-forty-eight-hours-with-faults).\n"
+  },
+  {
+    "title": "M0-V8: The real concurrency ceiling, per provider",
+    "milestone": "M2",
+    "labels": [
+      "milestone:M2",
+      "kind:verify"
+    ],
+    "body": "## What to check\n\nAn experiment on running legs: raise the sessions of one provider by one a day while the throttle rate stays near zero; stop at the ceilings of section 9 of the founding issue. Subagents count as sessions.\n\n## Specs to read\n\n- [docs/spec/07-quota.md](docs/spec/07-quota.md)\n- [docs/EVIDENCE.md](docs/EVIDENCE.md) sections 4 and 6\n\n## `hx doctor` items to record\n\nD-14\n\n## Depends on\n\nM2-13\n\n## Done when\n\n- [ ] A ceiling per provider is recorded with its throttle rate. Does not block M1.\n- [ ] Any spec detail that changed is written back into the spec.\n\n## Notes\n\nPROPOSED: its issue carries the milestone M2, since it needs real legs, so that M0 can be closed.\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#m0-v8-the-real-concurrency-ceiling-per-provider).\n"
+  },
+  {
+    "title": "M3-01: The export filter and the public notes",
+    "milestone": "M3",
+    "labels": [
+      "milestone:M3",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nThe export from the pack's allow-list into a fresh tree; the scan for private identifiers, prices, claims and paths; the notes from a template with no price, dead end or method; the credit of every lifted piece; the record of who read which changed lines against the contest's rules; the complete diff for the owner. It fails closed.\n\n## Specs to read\n\n- [docs/spec/08-privacy-and-release.md](docs/spec/08-privacy-and-release.md)\n- [docs/spec/03-pack-interface.md](docs/spec/03-pack-interface.md)\n\n## Tests to pass\n\nM3-T03. Reruns M0-T05 for the release input\n\n## Depends on\n\nM0-05, M1-06. M2-05 for the classes of derived records\n\n## Done when\n\n- [ ] The test passes; a `ceiling` build and a non-exact commit are refused as input; a changed line without a recorded reader blocks the release.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M3.md](docs/milestones/M3.md#m3-01-the-export-filter-and-the-public-notes).\n"
+  },
+  {
+    "title": "M3-02: A panel of five trees and the leave-one-out test",
+    "milestone": "M3",
+    "labels": [
+      "milestone:M3",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nAt least one more public tree with several known official scores, timed in idle card time; the leave-one-out prediction with its interval; the running table of local prediction against official result.\n\n## Specs to read\n\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n- [docs/EVIDENCE.md](docs/EVIDENCE.md) section 3\n\n## Tests to pass\n\nM3-T01\n\n## Depends on\n\nM0-09\n\n## Done when\n\n- [ ] The test gives a result. If it fails, releases that depend on a comparison between lineages stay frozen, and the margin widens.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M3.md](docs/milestones/M3.md#m3-02-a-panel-of-five-trees-and-the-leave-one-out-test).\n"
+  },
+  {
+    "title": "M3-03: The three numbers of the release rule",
+    "milestone": "M3",
+    "labels": [
+      "milestone:M3",
+      "kind:task"
+    ],
+    "body": "## What to build\n\n`P_now` from the parent's official mean plus our measured difference, the bad-draw share, the offset's uncertainty and one or two exclusive runs as the watcher measures; `h` from the public list; `P_later` from the queued work, each private piece discounted by what it lost on past base changes; like compared with like by the recorded conditions of official runs. The recommendation: at least 80 %, or at least 50 % and above `P_later x (1 - h)^hours`; never below 50 %.\n\n## Specs to read\n\n- [docs/spec/08-privacy-and-release.md](docs/spec/08-privacy-and-release.md)\n- [docs/EVIDENCE.md](docs/EVIDENCE.md) section 3\n\n## Tests to pass\n\nM3-T02a, M3-T02b\n\n## Depends on\n\nM3-02, M2-08, M2-12\n\n## Done when\n\n- [ ] The output shows every input with its record id; a `rider` earns no credit; the margin table of EVIDENCE.md, section 3, is reproduced.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M3.md](docs/milestones/M3.md#m3-03-the-three-numbers-of-the-release-rule).\n"
+  },
+  {
+    "title": "M3-04: Approval of one tree",
+    "milestone": "M3",
+    "labels": [
+      "milestone:M3",
+      "kind:task"
+    ],
+    "body": "## What to build\n\n`hx approve` for one tree hash, with an expiry and an optional condition (\"if the chance is at least 85 % before 08:00\"); the standing rule, present and off; a withdrawal. An approval is an event. It covers the exclusive runs of its tree, one or two, and no later repeat.\n\n## Specs to read\n\n- [docs/spec/08-privacy-and-release.md](docs/spec/08-privacy-and-release.md)\n- [docs/spec/09-owner-controls.md](docs/spec/09-owner-controls.md)\n\n## Tests to pass\n\nM3-T02c\n\n## Depends on\n\nM0-02\n\n## Done when\n\n- [ ] An approval for one hash, an expired one and one whose condition is false all send nothing, each with its reason; a leg cannot write an approval.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M3.md](docs/milestones/M3.md#m3-04-approval-of-one-tree).\n"
+  },
+  {
+    "title": "M3-05: The mock official server",
+    "milestone": "M3",
+    "labels": [
+      "milestone:M3",
+      "kind:test"
+    ],
+    "body": "## What to build\n\nA local server behind the toy pack's `official`: public list, bar, step, one run in flight, a call limit, and switches to drop a reply, refuse, delay or change the bar and the step.\n\n## Specs to read\n\n- [docs/spec/03-pack-interface.md](docs/spec/03-pack-interface.md)\n- [packs/toy/README.md](packs/toy/README.md)\n\n## Tests to pass\n\nNone alone; needed by M3-T02 and M3-T04\n\n## Depends on\n\nM0-03\n\n## Done when\n\n- [ ] Each switch has a small test, and the server counts every call it received.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M3.md](docs/milestones/M3.md#m3-05-the-mock-official-server).\n"
+  },
+  {
+    "title": "M3-06: The release states and the submission",
+    "milestone": "M3",
+    "labels": [
+      "milestone:M3",
+      "kind:task"
+    ],
+    "body": "## What to build\n\n`staged > approved > sent > accepted / refused / unknown`; staging in advance; the queue read from the public list, never by submitting; the limits on runs in flight and on calls; the search for the tree hash before any retry. Only this program holds the credentials. Port the existing release loop, which blocks on a verdict instead of probing.\n\n## Specs to read\n\n- [docs/spec/08-privacy-and-release.md](docs/spec/08-privacy-and-release.md)\n- [docs/spec/03-pack-interface.md](docs/spec/03-pack-interface.md)\n\n## Tests to pass\n\nM3-T04, M3-T02d, M3-T02e\n\n## Depends on\n\nM3-01, M3-04, M3-05\n\n## Done when\n\n- [ ] The tests pass; `kill -9` in each state and a restart never lead to a second submission; the worker user cannot read the credentials.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M3.md](docs/milestones/M3.md#m3-06-the-release-states-and-the-submission).\n"
+  },
+  {
+    "title": "M3-07: Replay of the public history",
+    "milestone": "M3",
+    "labels": [
+      "milestone:M3",
+      "kind:test"
+    ],
+    "body": "## What to build\n\nA player that feeds the recorded history to the controller in order, with only what was known at each moment, against the mock server.\n\n## Specs to read\n\n- [fixtures/README.md](fixtures/README.md)\n- [docs/spec/08-privacy-and-release.md](docs/spec/08-privacy-and-release.md)\n\n## Tests to pass\n\nM3-T02\n\n## Depends on\n\nM0-01, M3-03, M3-06\n\n## Done when\n\n- [ ] All five parts pass, and the replay prints every recommendation with its three numbers. The fixture and its output stay in the private repository.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M3.md](docs/milestones/M3.md#m3-07-replay-of-the-public-history).\n"
+  },
+  {
+    "title": "M3-08: Ready before, and after a release",
+    "milestone": "M3",
+    "labels": [
+      "milestone:M3",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nThe checks of D41 before sending: a staged second run, a prepared port of the remaining private pieces, the owner or an armed approval available for two hours. Afterwards: what was shown becomes `open`; prediction, result and copies are logged; a released tree is redrawn at once while no copy has been scored. When the bar moves: the distance, the confirmed stack and the open pools by size, with a plain statement if the pools sum to less than the distance.\n\n## Specs to read\n\n- [docs/spec/08-privacy-and-release.md](docs/spec/08-privacy-and-release.md)\n- [docs/spec/05-work-lifecycle.md](docs/spec/05-work-lifecycle.md)\n\n## Tests to pass\n\nNone; the issue sets no test for it\n\n## Depends on\n\nM3-03, M3-06\n\n## Done when\n\n- [ ] On the mock server, a release with one of the three preparations missing is refused with the reason, and a raised bar prints the distance and switches the largest-pool lane.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M3.md](docs/milestones/M3.md#m3-08-ready-before-and-after-a-release).\n"
+  },
+  {
+    "title": "M4-01: The experiment runner",
+    "milestone": "M4",
+    "labels": [
+      "milestone:M4",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nA plan record (question, arms, size, decision rule; `experiment.changed` in the data model) that must exist before the first leg; random assignment with a printed seed; arms in the same period with equal shares of the queue; reports by confirmed gain per card job and per percent of weekly quota.\n\n## Specs to read\n\n- [docs/experiments.md](docs/experiments.md)\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n- [docs/spec/02-data-model.md](docs/spec/02-data-model.md)\n\n## Tests to pass\n\nM4-T01, the stamps and the assignment\n\n## Depends on\n\nM2-13\n\n## Done when\n\n- [ ] A toy experiment with two equal arms ends with no difference claimed; a plan changed after its first job is refused.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M4.md](docs/milestones/M4.md#m4-01-the-experiment-runner).\n"
+  },
+  {
+    "title": "M4-02: The second pack",
+    "milestone": "M4",
+    "labels": [
+      "milestone:M4",
+      "kind:task"
+    ],
+    "body": "## What to build\n\n`pack.toml` and the four executables for a deterministic simulated-machine task. No line of the core changes. If one has to, that is a finding: write it down and decide whether the pack interface was wrong.\n\n## Specs to read\n\n- [docs/spec/03-pack-interface.md](docs/spec/03-pack-interface.md)\n- [packs/toy/README.md](packs/toy/README.md)\n\n## Tests to pass\n\nM4-T02\n\n## Depends on\n\nM2-06\n\n## Done when\n\n- [ ] The test passes. Check the licence of the task before copying any of it into a public repository.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M4.md](docs/milestones/M4.md#m4-02-the-second-pack).\n"
+  },
+  {
+    "title": "E1: Which family yields most here?",
+    "milestone": "M4",
+    "labels": [
+      "milestone:M4",
+      "kind:experiment"
+    ],
+    "body": "## Question\n\nWhich family yields most here?\n\n## Arms\n\nEach family that the question's class allows, on the same priced questions.\n\n## Matched control\n\nThe same questions, the same base, the same brief and the same card allowance for each family, each blind to the others.\n\n## Measure\n\nConfirmed gain per percent of weekly quota, and per card job, by family and kind of work.\n\n## Decision rule\n\nThe result sets the routing of D27, and the family that yields most becomes the control of E2. OPEN: how to rank when the two measures disagree. PROPOSED: per card job for E2's control, since the card binds before quota; both for routing.\n\n## When it runs\n\nFirst experiment of M4, once M2 passes.\n\n## Notes\n\nOPEN: every price we measure is `private` (D35), and Google is cleared for `open` only until the owner decides otherwise ([Q3](docs/milestones/M0.md#q3-is-it-acceptable-that-googles-family-works-on-public-trees-only)), so Gemini cannot receive a priced question with its price. PROPOSED: compare Claude and GPT on private questions. Compare all three only on questions about public trees, with the price left out of every family's brief, and report that part separately.\n\n## Specs to read\n\n- [docs/experiments.md](docs/experiments.md), \"Rules for all of them\"\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n- [docs/FOUNDING_ISSUE.md](docs/FOUNDING_ISSUE.md), section 15\n\n## Tests\n\nM4-T01\n\n## Depends on\n\nM4-01\n\n## Done when\n\n- [ ] The plan (size and decision rule) is in the ledger, stamped before the first job of the experiment.\n- [ ] The experiment reached its written end, and the result is recorded for every arm with card jobs and quota used.\n- [ ] The decision is applied, or handed to the owner if it contradicts a numbered decision.\n\n---\n\nDefined in [docs/experiments.md](docs/experiments.md#e1-which-family-yields-most-here).\n"
+  },
+  {
+    "title": "M4-03: Two sides on one card",
+    "milestone": "M4",
+    "labels": [
+      "milestone:M4",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nWhat E2 needs: two sides with separate ledgers from the same champion, alternate card slots, a null run in the slot of a side with nothing to measure, unused slots and quota reported for both, and the final race of the two trees for up to 8 jobs.\n\n## Specs to read\n\n- [docs/experiments.md](docs/experiments.md)\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n\n## Tests to pass\n\nNone alone; needed by E2 and M4-T01\n\n## Depends on\n\nM4-01\n\n## Done when\n\n- [ ] On the toy pack with stub legs, the slots alternate strictly, neither side can read the other's records, and a block between equal sides ends as a tie.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M4.md](docs/milestones/M4.md#m4-03-two-sides-on-one-card).\n"
+  },
+  {
+    "title": "E2: Does the swarm beat one restarting agent?",
+    "milestone": "M4",
+    "labels": [
+      "milestone:M4",
+      "kind:experiment"
+    ],
+    "body": "## Question\n\nDoes the swarm beat one restarting agent?\n\n## Arms\n\nThe full harness, against one relay: one agent restarted in fresh sessions, on the same bench.\n\n## Matched control\n\nThe relay runs on the family that yielded most in E1. Three blocks of 24 hours. Both sides start from the same champion with separate ledgers and own alternate card slots. A side with nothing to measure gives its slot to a null run, and unused slots are reported. Quota used is reported for both.\n\n## Measure\n\nAt the end of a block the two trees are raced for up to 8 jobs under the normal verdict rule. A win is an `accepted` verdict; anything else is a tie.\n\n## Decision rule\n\nThe swarm must win at least two blocks and lose none. Otherwise the relay becomes the default, because it costs less quota.\n\n## When it runs\n\nAfter E1.\n\n## Notes\n\nThree blocks can show a large advantage, not a small one. If each block were a coin toss, this mark would be passed at most 12.5 % of the time [C]. The relay is the harness of M1, moved to the family E1 names; the night of M1 itself ran on Claude and is only a first look at this arm.\n\nPROPOSED: the issue does not define a lost block. It is one where the same race gives the relay's tree a mean at least 2.0 standard errors above the swarm's, the mirror image of a win. No second race is run.\n\n## Specs to read\n\n- [docs/experiments.md](docs/experiments.md), \"Rules for all of them\"\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n- [docs/FOUNDING_ISSUE.md](docs/FOUNDING_ISSUE.md), section 15\n\n## Tests\n\nM4-T01\n\n## Depends on\n\nE1, M4-03\n\n## Done when\n\n- [ ] The plan (size and decision rule) is in the ledger, stamped before the first job of the experiment.\n- [ ] The experiment reached its written end, and the result is recorded for every arm with card jobs and quota used.\n- [ ] The decision is applied, or handed to the owner if it contradicts a numbered decision.\n\n---\n\nDefined in [docs/experiments.md](docs/experiments.md#e2-does-the-swarm-beat-one-restarting-agent).\n"
+  },
+  {
+    "title": "E3: A page of measured facts, or clean code only?",
+    "milestone": "M4",
+    "labels": [
+      "milestone:M4",
+      "kind:experiment"
+    ],
+    "body": "## Question\n\nDoes a fresh leg do better with one page of measured facts, or with clean code only?\n\n## Arms\n\nThe normal brief with its fact page; the same brief without it.\n\n## Matched control\n\nThe same questions, with legs assigned to the arms at random.\n\n## Measure\n\nConfirmed gain per card job.\n\n## Decision rule\n\nKeep the page if confirmed gain per card job is no worse with it.\n\n## When it runs\n\nM4. No study compared the two on real hardware.\n\n## Specs to read\n\n- [docs/experiments.md](docs/experiments.md), \"Rules for all of them\"\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n- [docs/FOUNDING_ISSUE.md](docs/FOUNDING_ISSUE.md), section 15\n\n## Tests\n\nM4-T01\n\n## Depends on\n\nM4-01\n\n## Done when\n\n- [ ] The plan (size and decision rule) is in the ledger, stamped before the first job of the experiment.\n- [ ] The experiment reached its written end, and the result is recorded for every arm with card jobs and quota used.\n- [ ] The decision is applied, or handed to the owner if it contradicts a numbered decision.\n\n---\n\nDefined in [docs/experiments.md](docs/experiments.md#e3-a-page-of-measured-facts-or-clean-code-only).\n"
+  },
+  {
+    "title": "E4: Do two families beat two sessions of one?",
+    "milestone": "M4",
+    "labels": [
+      "milestone:M4",
+      "kind:experiment"
+    ],
+    "body": "## Question\n\nDo two families beat two sessions of one family?\n\n## Arms\n\nPairs of builders from two families; pairs of builders from one family.\n\n## Matched control\n\nThe same questions, with pairs assigned at random. Both members of a pair are blind to each other.\n\n## Measure\n\nConfirmed gain, and the number of distinct mechanisms.\n\n## Decision rule\n\nIt decides the mixing bet of D26. OPEN: the issue names the two measures and no threshold; the plan must state one, and what follows when gain and variety disagree. PROPOSED: gain decides, variety is reported.\n\n## When it runs\n\nM4, if the swarm is still the default after E2.\n\n## Specs to read\n\n- [docs/experiments.md](docs/experiments.md), \"Rules for all of them\"\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n- [docs/FOUNDING_ISSUE.md](docs/FOUNDING_ISSUE.md), section 15\n\n## Tests\n\nM4-T01\n\n## Depends on\n\nM4-01, E1\n\n## Done when\n\n- [ ] The plan (size and decision rule) is in the ledger, stamped before the first job of the experiment.\n- [ ] The experiment reached its written end, and the result is recorded for every arm with card jobs and quota used.\n- [ ] The decision is applied, or handed to the owner if it contradicts a numbered decision.\n\n---\n\nDefined in [docs/experiments.md](docs/experiments.md#e4-do-two-families-beat-two-sessions-of-one).\n"
+  },
+  {
+    "title": "E5: Does pricing first pay?",
+    "milestone": "M4",
+    "labels": [
+      "milestone:M4",
+      "kind:experiment"
+    ],
+    "body": "## Question\n\nDoes pricing first pay?\n\n## Arms\n\nAccounts and prices first, then builders; builders sent straight to the champion.\n\n## Matched control\n\nThe same base, period, families and share of the queue. The jobs spent on ceilings count against the first arm.\n\n## Measure\n\nConfirmed gain per card job.\n\n## Decision rule\n\nIt sets the default of D12. PROPOSED: a tie drops the default of pricing first, since the simpler way then costs less.\n\n## When it runs\n\nM4.\n\n## Specs to read\n\n- [docs/experiments.md](docs/experiments.md), \"Rules for all of them\"\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n- [docs/FOUNDING_ISSUE.md](docs/FOUNDING_ISSUE.md), section 15\n\n## Tests\n\nM4-T01\n\n## Depends on\n\nM4-01\n\n## Done when\n\n- [ ] The plan (size and decision rule) is in the ledger, stamped before the first job of the experiment.\n- [ ] The experiment reached its written end, and the result is recorded for every arm with card jobs and quota used.\n- [ ] The decision is applied, or handed to the owner if it contradicts a numbered decision.\n\n---\n\nDefined in [docs/experiments.md](docs/experiments.md#e5-does-pricing-first-pay).\n"
+  },
+  {
+    "title": "E6: Does a stateless adviser improve the ranking?",
+    "milestone": "M4",
+    "labels": [
+      "milestone:M4",
+      "kind:experiment"
+    ],
+    "body": "## Question\n\nDoes a stateless adviser improve the ranking of questions?\n\n## Arms\n\nThe scheduling rules only; the rules plus one fresh call per scheduling round.\n\n## Matched control\n\nThe same ledger rules, period and share of the queue.\n\n## Measure\n\nConfirmed gain per card job; the adviser's share of the tokens.\n\n## Decision rule\n\nAdd the adviser only if it is better. It helped in all four comparisons of one study, at under 1 % of the tokens. OPEN: the threshold, written in the plan.\n\n## When it runs\n\nM4, last. It is the only experiment that adds a component, which must not be built before its plan is written.\n\n## Notes\n\nAn adviser proposes an order and no more. It never supervises a leg, judges a result or approves another agent's work.\n\n## Specs to read\n\n- [docs/experiments.md](docs/experiments.md), \"Rules for all of them\"\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n- [docs/FOUNDING_ISSUE.md](docs/FOUNDING_ISSUE.md), section 15\n\n## Tests\n\nM4-T01\n\n## Depends on\n\nM4-01, E2\n\n## Done when\n\n- [ ] The plan (size and decision rule) is in the ledger, stamped before the first job of the experiment.\n- [ ] The experiment reached its written end, and the result is recorded for every arm with card jobs and quota used.\n- [ ] The decision is applied, or handed to the owner if it contradicts a numbered decision.\n\n---\n\nDefined in [docs/experiments.md](docs/experiments.md#e6-does-a-stateless-adviser-improve-the-ranking).\n"
+  },
+  {
+    "title": "M4-04: Keep, cut, and set the default",
+    "milestone": "M4",
+    "labels": [
+      "milestone:M4",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nApply each decision: set the default mode, remove or switch off what did not earn its place, write the results into the decisions file and the specs.\n\n## Specs to read\n\n- [docs/experiments.md](docs/experiments.md)\n- [docs/decisions.md](docs/decisions.md)\n\n## Tests to pass\n\nM4-T01\n\n## Depends on\n\nE1, E2, E3, E4, E5, E6\n\n## Done when\n\n- [ ] The test passes; the owner has confirmed each change that contradicts a numbered decision.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M4.md](docs/milestones/M4.md#m4-04-keep-cut-and-set-the-default).\n"
+  }
+]
