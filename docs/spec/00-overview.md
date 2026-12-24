@@ -6,6 +6,8 @@ This file specifies what swarmness is for, what it must achieve, what it leaves 
 
 swarmness runs a small swarm of coding agents from three model families on a hard problem that has a correctness check and a numeric score. It has one scarce and noisy machine to measure on, three flat-rate subscriptions, and rivals who copy whatever is published.
 
+Amended by D42 (any-goal judges). From [M5](../milestones/M5.md) the harness takes any goal that the owner states in plain language, once that goal has a charter and a judge that a program has tested and the owner has locked. The problem described above is the first kind of goal; for the others the swarm itself proposes and builds the judge. What that adds, and what it cannot give, is in [11-goals-and-judges.md](11-goals-and-judges.md).
+
 | Principle | Consequence in the specs |
 |---|---|
 | The core is a measuring service, not an orchestrator | plain programs own the machine, the statistics, the memory, the privacy wall and the release: [01](01-architecture.md), [04](04-measuring-service.md) |
@@ -63,6 +65,8 @@ Copying is selective: of 258 published mechanisms, 85 were taken up by another t
 - **This harness does not find a large idea.** The official promotion step was about 6.5 units, some twenty small gains, and gains do not add in full. This is why questions are ranked by measured size and one lane always works on the largest pool (D17).
 - **Some evidence goes against our choices**: criticism before compute, an orchestrator, and greedy acceptance each did well in one study, and restarting without branching did worse than one long run on 4 of 11 tasks. The issue states them in section 2.3. E6 tests a stateless adviser.
 
+Amended by D51 and D53 (any-goal judges). Two more things are not known: whether a judge graded by models still agrees with the owner after days of optimisation against it, and whether any early number predicts an outcome in the world for a new account. No study of either was found. The harness measures both on itself, and stops accepting when the first fails.
+
 ### 2.5 Order of constraints
 
 The constraints bind in this order. Agent count is not on the list. When two specs pull in different directions, the earlier constraint wins.
@@ -89,6 +93,8 @@ The harness's own score is **confirmed gain per card-hour**. PROPOSED: the ids G
 | G6 | Any problem with a correctness check and a numeric score plugs in as a pack | [03](03-pack-interface.md) | [M4](../milestones/M4.md), the second pack |
 | G7 | Proof that the swarm beats one restarting agent; if it does not, we run the one agent | [experiments](../experiments.md) | [M4](../milestones/M4.md), E2 |
 
+Amended by D42 and D46 (any-goal judges). G6 is widened: any goal with a charter and a locked judge plugs in as a pack, and a correctness check with a numeric score is its first kind. PROPOSED G8: a judge that legs built is right about as often as its own tests say, and the harness says so when it stops agreeing with its anchors. It is specified in [11](11-goals-and-judges.md) and shown by [M5](../milestones/M5.md): M5-T04 to M5-T12.
+
 ## 4. Non-goals
 
 | Not built | Note |
@@ -102,6 +108,16 @@ The harness's own score is **confirmed gain per card-hour**. PROPOSED: the ids G
 | Problem-specific logic in the core | it belongs in a pack (D6) |
 
 A pull request that adds one of these needs a change to the founding issue first.
+
+Amended by D43, D51 and D52 (any-goal judges). The founding issue is a historical record and is not edited, so three rows above are narrowed by decisions instead, and wait for the owner's explicit yes ([Q17](open-questions.md#q17)).
+
+| Row | What stays | What changes |
+|---|---|---|
+| judge agents | no agent issues a verdict, supervises, reviews or merges | legs may propose and build a judge, which a program tests and the owner locks |
+| model-judged tournaments | no tournament, no vote, no critique that travels | a model may grade as a blind instrument, under a locked judge calibrated on the owner's ratings |
+| islands | no migration, no resets, no coded tree search | for a goal of taste, a few lineages each keep a champion |
+
+Two non-goals are added: promising an outcome in the world; and moving a metric by any means but the work itself, such as bought or automated engagement, other accounts or scraping.
 
 ## 5. Constraints as design inputs
 
@@ -152,6 +168,10 @@ This reduces the uncertainty and does not remove it. **No file in this repositor
 
 - Anything in a published artifact, notes and dead ends included, can be in rivals' trees within one official queue length.
 - So knowledge has a class (D35, D36), the official evaluator is never a screen for private work (D38), and a release gets one or two exclusive runs (D39).
+
+### 5.5 The owner's attention
+
+Amended by D42 (any-goal judges). For a goal of taste or a goal in the world the owner is an evaluator with a budget: a charter, one adoption, about 50 rated pairs before a lock, fresh pairs at every promotion and each week, rulings, and a batch of approvals a day. The charter states the minutes per week. A goal of taste makes progress no faster than those ratings arrive, and with none it stops accepting. Where the judge is the owner or the world, this constraint takes the place of card minutes in the order of section 2.5.
 
 ## 6. Where to read next
 

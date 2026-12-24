@@ -1,18 +1,20 @@
 # swarmness
 
-swarmness is a harness that lets a handful of coding agents from three model families (Claude, GPT, Gemini) search for exact improvements to a hard, measurable problem.
+swarmness is a harness that lets a handful of coding agents from three model families (Claude, GPT, Gemini) work toward a goal that its owner states in plain language, once that goal has a charter and a judge that a program has tested and the owner has locked.
 
 - It runs on three flat-rate subscriptions, with no API spend.
 - Its core is a **measuring service**, not an orchestrator: plain programs own the scarce evaluator, the statistics, the memory, the privacy wall and the release.
 - Agents propose, build and ask for measurements. No agent can edit a verdict.
 - An agent is a short, disposable session (a *leg*) of a vendor's official, unmodified command-line tool. All state lives in files, so another family can continue from the files alone.
-- A problem plugs in as a *pack*: a `pack.toml` and four executables. The core knows no problem.
+- A goal plugs in as a *pack*: a `pack.toml`, four executables, and two optional ones for a goal that acts in the world. The core knows no problem.
 - The command is called `hx`. That is a placeholder name.
 - The harness must prove that it beats one restarting agent on the same machine hours, or fall back to that agent.
 
 ## Status
 
 **Specification complete, no code yet.** Every command described here is a design, not something you can run. The implementation language is the builder's choice.
+
+Amended by D42 to D58 (any-goal judges). The first kind of goal is the founding one: exact improvements to a hard problem with a numeric score. Other goals are specified in [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) and built last, in [M5](docs/milestones/M5.md); for them the agents also propose and build the judge, and never decide with it. The harness promises no outcome in the world and never fakes a metric.
 
 ## How to start
 
@@ -40,12 +42,13 @@ Coding agents working in this repository start from [AGENTS.md](AGENTS.md).
 | [docs/spec/08-privacy-and-release.md](docs/spec/08-privacy-and-release.md) | classes, export, chance to pass, release rule |
 | [docs/spec/09-owner-controls.md](docs/spec/09-owner-controls.md) | the `hx` commands, alerts, morning view |
 | [docs/spec/10-risks-and-terms.md](docs/spec/10-risks-and-terms.md) | risks, and what the vendors' terms say |
+| [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) | any goal: the charter, judges that legs build, origins, taste, the world, the actuator |
 | [docs/spec/open-questions.md](docs/spec/open-questions.md) | what is undecided, and what must be verified in M0 |
-| [docs/decisions.md](docs/decisions.md) | decisions D1 to D41 in one table |
+| [docs/decisions.md](docs/decisions.md) | decisions D1 to D41 of the founding issue, and D42 to D58 taken since, which win on the points where they amend it |
 | [docs/glossary.md](docs/glossary.md) | terms |
-| [docs/experiments.md](docs/experiments.md) | experiments E0 to E6, which the harness runs on itself |
-| [docs/milestones/](docs/milestones/README.md) | M0 to M4, with numbered acceptance tests and `issues.json` |
-| [packs/toy/](packs/toy/README.md) | the toy pack: synthetic noise and planted gains, no GPU needed |
+| [docs/experiments.md](docs/experiments.md) | experiments E0 to E8, which the harness runs on itself |
+| [docs/milestones/](docs/milestones/README.md) | M0 to M5, with numbered acceptance tests and `issues.json` |
+| [packs/toy/](packs/toy/README.md) | the toy pack: synthetic noise and planted gains, no GPU needed; and the two toy packs of M5 |
 | [fixtures/](fixtures/README.md) | recorded data the tests replay |
 
 ## The constraints in five lines

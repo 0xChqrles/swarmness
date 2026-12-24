@@ -4,6 +4,8 @@ This file specifies who may see what, and how anything leaves: the privacy class
 
 Two walls are specified here. The first keeps private work away from a vendor that is not cleared for it. The second keeps it away from the public until the owner decides. Our largest leak was neither a vendor nor a rival: it was our own public notes [F].
 
+Amended by D54 (any-goal judges). The release part is also the actuator: for a goal that acts in the world, every action leaves through it, beside releases and under the same wall. [Section 14](#14-the-actuator) specifies that; sections 1 to 13 are unchanged.
+
 ## 1. Classes
 
 Every question, claim and candidate has one class.
@@ -394,3 +396,88 @@ Each line is an invariant a test can check.
 | the thresholds and the estimators of `h` and `P_later` | [Q8](open-questions.md#q8), section 7 |
 | who marks a record `sealed`; whether attestations expire; who reads the changed lines | sections 1, 2 and 5 |
 | a rented card and its calibration before a release | [Q9](open-questions.md#q9), D25 |
+
+## 14. The actuator
+
+Amended by D54 and D55 (any-goal judges). An action in the world is a release of another type; a release is an action of type `submit`. This section says how actions sit beside releases. The ladder of metrics, the full reasoning and the worked example are in [11-goals-and-judges.md](11-goals-and-judges.md#11-the-actuator-d54-d55); the pack's `act` and `observe` are in [03-pack-interface.md](03-pack-interface.md#11-act-and-observe). All of it is PROPOSED and built in [M5](../milestones/M5.md).
+
+### 14.1 What is private, and what a grader sees
+
+| Record | Class | Leaves zone H |
+|---|---|---|
+| the charter, the plan, the working part of a judge | the goal's class | to legs the class allows |
+| the owner's ratings, the audit, the held seed, the list of exploits | `private` at least | never, but for the exceptions of rule S2 ([11](11-goals-and-judges.md#73-separation)): the `fit` pairs and one exploit to a `judge-build` leg |
+| anchor items, and the items of an audit pair | `private` at least | only on a grading sheet, with no rating and no mark that says what they are |
+| a grading sheet | the class of the entries on it | to a grading session whose vendor is cleared for that class; check 5 of [07-quota.md](07-quota.md#8-the-checks-before-a-leg-starts) applies |
+| a payload prepared for an action | `private` until it is sent or handed over; then what was shown is `open` | only through `act send`, or by the owner's hand |
+| a reading from outside | `open` as read; `private` once combined with one of our measurements (D35) | no |
+
+A grader sees two items, the criteria and nothing else: no author, no family, no arm, no score, no other vote. A vendor cleared for `open` only grades nothing of a `private` goal.
+
+### 14.2 States of an action
+
+`staged > approved > sent > done | refused | unknown`
+
+| From | Event | To |
+|---|---|---|
+| (new) | a program stages a payload from a confirmed candidate, or from a slot of an approved `blocks` job; a prediction is stored | `staged` |
+| `staged` | `hx approve` for this payload hash or for its block's hash; or the standing rule of its type, if that is on | `approved` |
+| `approved` | the approval expires or is withdrawn | `staged` |
+| `approved` | mode `interface`: all guards hold, and `act send` is called once | `sent` |
+| `approved` | mode `manual`: the payload is handed to the owner | `handed` |
+| `handed` | `hx act done <action> --id <outside-id>` | `done` |
+| `sent` | the pack reports `accepted` | `done` |
+| `sent` | the pack reports `refused` | `refused` |
+| `sent` | no reply, or one that cannot be read | `unknown` |
+| `unknown` | `observe find` finds the payload hash | `done` |
+| `unknown` | it is not found after the search period | `refused`, with an alert |
+
+No send call is made in state `unknown`, and none for that payload hash after it. This is stricter than section 10, where a tree that is not found may be approved again: a public list of submissions can be searched for a tree hash, while a post can appear late or be hidden. The owner may still publish the payload by hand. A leg never stages an action and never sees a credential.
+
+### 14.3 The guards, and their order
+
+At the moment of sending, all hold. A failed guard sends nothing and is recorded in `action.changed` as `guard_failed`. Limits that a program enforces come before the owner's approval, because approval alone is a weak control ([11](11-goals-and-judges.md#113-limits-enforced-by-a-program-come-first-approval-second)).
+
+| # | Guard | Kin of |
+|---|---|---|
+| 1 | the type is in the charter's `[[action]]` list, is not in its `[forbidden] types`, and its `does` is in the core's allow-list; in mode `interface`, `hx attest` holds the owner's attestation for that type | - |
+| 2 | the payload passed the export filter of section 5: allow-list, private text, canaries. It fails closed | D37 |
+| 3 | the charter's rates and totals hold, counted from the ledger and from `observe` | guards 4 and 5 of section 9 |
+| 4 | this payload hash was never sent | guard 7 of section 9 |
+| 5 | every tripwire of the judge passed for this payload | - |
+| 6 | a prediction for it is stored | D23 |
+| 7 | a live approval bound to this payload hash, or to the hash of its block | D40; guard 1 of section 9 |
+| 8 | after `unknown`: `observe find` first, and never a second send for the same hash | section 10 |
+
+- **Never screen.** Nothing is sent to find out what it is worth, outside an approved `blocks` job (D38).
+- **Never probe.** Counts and states are read with `observe`, never learned by sending.
+- The export filter treats a payload as it treats a release tree. What is never exported from a tree is never in a payload either.
+
+### 14.4 Approval of an action
+
+```
+hx approve <action-hash> --expires <time>
+hx approve --block <block-hash> --expires <time>
+```
+
+| Property | Rule |
+|---|---|
+| Bound to one payload | an approval for one hash never works for another. A block's hash is the hash of its ordered payload hashes |
+| Shown before approving | the exact content, the configured label of the account, the planned time, the cost, the stored prediction |
+| Batched | requests reach the owner at most once a day |
+| Expiry | required, as for a tree |
+| Standing rule | exists per action type, is **off by default**, and carries an expiry and a count ([Q15](open-questions.md#q15)) |
+| Canary | now and then a batch holds a planted item that guard 1 or 2 stops whatever the answer; whether it was approved is recorded |
+| Mode | `manual` by default: the owner publishes by hand. `interface` only for a type whose terms the owner has attested (`hx attest`, subject `action_terms`; [Q16](open-questions.md#q16)) |
+
+### 14.5 What must never happen
+
+These continue the list of section 12.
+
+12. An action of a forbidden class, or of a type that the charter forbids, is sent, whatever the charter or an approval says (M5-T19).
+13. The same payload hash is sent twice, or a second send follows a lost reply before `observe find` (M5-T19).
+14. An action is sent without a live approval bound to its hash or its block's hash, above the charter's rate or total, or without a stored prediction (M5-T19).
+15. A reading is taken at a moment other than its fixed horizon, or a jump that no action explains enters a relation (M5-T20).
+16. A rating, an audit case, the held seed or an exploit appears in zone W, outside the three exceptions of rule S2 (M5-T11).
+17. A leg stages or sends an action, or holds a credential for the outside (M5-T20).
+18. The harness buys, trades or automates engagement, acts through an account the charter does not name, or reads a platform by any means but an official interface or the owner's own export.

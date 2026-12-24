@@ -265,6 +265,16 @@ When a leg ends as `QUOTA`, or its provider is `paced`, `closed`, `quarantined` 
 - PROPOSED: the reason is written once when it first applies to a provider, and again only when it changes, so a paced night does not fill the ledger.
 - The lease, the `STOP` file and pause are read at every pass of the supervisor's loop, not only at start-up.
 
+Amended by D42 (any-goal judges). From M5 three checks join the list, after check 2:
+
+| Check | Reason recorded | Specified in |
+|---|---|---|
+| a charter that the owner recorded exists for the question's goal, in state `draft` or `active` | `no_charter` | [11](11-goals-and-judges.md#3-the-goal-charter-d42) |
+| the goal has a locked judge; or the leg is of kind `measure-design`; or a plan is adopted and the leg is of kind `judge-build` or `break`, or is a grading session | `no_judge` | [11](11-goals-and-judges.md#134-scheduling) |
+| the charter's budget line for this leg is not used up: `quota_share`, and `grading_share` for a grading session | `goal_budget` | [11](11-goals-and-judges.md#3-the-goal-charter-d42) |
+
+A grading session counts as a session of its provider (check 8) and is paced like any leg.
+
 ## 9. Fleet size and sessions
 
 | Stage | Legs |

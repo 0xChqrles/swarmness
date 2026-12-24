@@ -166,3 +166,26 @@ Risks the founding issue names outside its table:
 | whether Google's telemetry setting, once off, means no training | not resolved by any source; [Q3](open-questions.md#q3) |
 | the real plan tiers and switches | D-01, D-02 |
 | the real concurrency each plan tolerates | D-14 |
+
+## 8. Goals that act on a platform
+
+Amended by D54 and D55 (any-goal judges). A goal in the world adds a fourth set of terms to those of the three vendors: the terms of the platform it acts on. This file quotes none of them, and section 1 does not cover them. **Nothing in this repository says that a platform's terms permit a given use.** The residual risk is the owner's, as in section 3.
+
+| Rule | Enforced by |
+|---|---|
+| The platform's current terms are text in the pack (`RULES.md`), read by the owner | the pack's author; `hx attest`, subject `action_terms` |
+| Without that attestation an action type runs in mode `manual` only: the owner publishes by hand | release, guard 1 of [08](08-privacy-and-release.md#143-the-guards-and-their-order); D-24 |
+| The harness reads a platform only through an official interface, or through the owner's own export | watcher; the pack's `observe` |
+| Bought or automated engagement, other accounts, impersonation and writing the metric are never carried out, whatever a charter says | the core's forbidden classes ([11](11-goals-and-judges.md#115-what-is-never-done)) |
+| Generated content is labelled where the platform requires it | the pack's `act prepare`; the owner's reading of each payload |
+
+Risks that the any-goal amendment adds to section 5:
+
+| Risk | Response | Owned by | How we notice |
+|---|---|---|---|
+| A judge that legs built is wrong in a way nobody planted | outside anchors, the audit, the owner's promotion check; new versions are planned for | bench; the owner | the gap between working part and audit; a lost promotion check; a judge issue |
+| A graded judge drifts when its model changes | grader versions in the lock; known pairs in every job; the fixed pairs scored again | bench, adapters | the freezes `model_changed` and `drift` |
+| The owner tires: ratings stop, approvals become a reflex | the owner's minutes as a budget; batched approvals; the approval canary; no acceptance without ratings | release, bench | the alert `ratings_needed`; the canary's record |
+| Optimising for an audience produces harm or deception | tripwires fixed before the work; forbidden classes; mode `manual` | bench, release | a tripped wire; the owner's reading of each payload |
+| The platform acts against the owner's account | official interfaces only, attested terms, the charter's rate limits, no automated engagement | release; the owner | a refused action; a notice from the platform |
+| An outcome in the world is not reached | none: the harness promises no outcome, and a goal may end as `ended` | the owner | `hx goal show` |

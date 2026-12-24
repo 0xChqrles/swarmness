@@ -1,0 +1,254 @@
+[
+  {
+    "title": "M0-12: The judge's identity and origin on every verdict",
+    "milestone": "M0",
+    "labels": [
+      "milestone:M0",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nA hook for [M5](docs/milestones/M5.md), decided by D57. `pack.toml` accepts a `[judge]` table with `kind`; any value but `program` is refused with a plain reason, and an absent table means `program`. At `pack.loaded` the bench computes the judge lock hash: the SHA-256 over the hash of the verdict rule's program, the `[protocol]` and `[verdict]` tables, and the hashes of the pack's `check` and `run`. Every `series.opened` and `verdict.recorded` carries it as `judge_lock`, and every `verdict.recorded` carries `origin: \"measured\"`. Nothing else of the any-goal amendment is built here. **Why now:** the log is append-only, and a change to the judge needs a replay of all past verdicts, which presumes that a verdict says which judge gave it.\n\n## Specs to read\n\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) section 13.3\n- [docs/spec/03-pack-interface.md](docs/spec/03-pack-interface.md)\n- [docs/spec/02-data-model.md](docs/spec/02-data-model.md)\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n\n## Tests to pass\n\nNone new; M0-T08 compares the new fields like every other\n\n## Depends on\n\nM0-02, M0-03, M0-06\n\n## Done when\n\n- [ ] A pack with `kind = \"pairwise\"` is refused at load; two loads of an unchanged pack give the same lock hash, and a changed `run`, `check` or `[protocol]` table gives another; every verdict in the ledger of M0-T03 carries both fields.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M0.md](docs/milestones/M0.md#m0-12-the-judges-identity-and-origin-on-every-verdict).\n"
+  },
+  {
+    "title": "Q13: Who rates the anchors, and whose taste counts?",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:decision"
+    ],
+    "body": "## The question\n\nFor a goal of taste the judge is trusted only as far as it agrees with a person's blind ratings. Who gives them: the owner alone, readers the owner names, or a sample of the audience the goal is for? Experts and lay readers preferred opposite things in one study, so the three are three different judges.\n\n## What it blocks\n\nThe first real goal of taste: the `taste_of` field of its charter, and the anchors of its judge. No toy test of M5 needs the answer.\n\n## The default meanwhile\n\nThe owner alone rates, and the charter says so. If the goal names other readers, the harness has still measured the owner.\n\n## Specs to read\n\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) sections 3, 9.1 and 15\n\n## Answer\n\nTo be filled in by the owner when closing: the choice, the reason, the date. Keep account names, addresses and other personal details out of this issue. Then update [docs/spec/open-questions.md](docs/spec/open-questions.md) and [docs/decisions.md](docs/decisions.md).\n\n---\n\nDefined in [docs/milestones/M5.md](docs/milestones/M5.md#q13-who-rates-the-anchors-and-whose-taste-counts).\n"
+  },
+  {
+    "title": "Q14: How many minutes a week will the owner give to rating, rulings and approvals?",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:decision"
+    ],
+    "body": "## The question\n\nA goal of taste needs about 50 rated pairs before its judge can be locked, then fresh pairs at every promotion and each week. A world goal needs a batch of approvals a day. How many minutes a week does the owner give, per goal?\n\n## What it blocks\n\nThe `owner_minutes_per_week` line of every charter, and so every goal of taste. With no minutes a graded judge loses its trust after two weeks and acceptances freeze.\n\n## The default meanwhile\n\nNone assumed. A goal of taste does not start without the number in its charter.\n\n## Specs to read\n\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) sections 3, 9.2 and 15\n- [docs/spec/09-owner-controls.md](docs/spec/09-owner-controls.md)\n\n## Answer\n\nTo be filled in by the owner when closing: the choice, the reason, the date. Keep account names, addresses and other personal details out of this issue. Then update [docs/spec/open-questions.md](docs/spec/open-questions.md) and [docs/decisions.md](docs/decisions.md).\n\n---\n\nDefined in [docs/milestones/M5.md](docs/milestones/M5.md#q14-how-many-minutes-a-week-will-the-owner-give-to-rating-rulings-and-approvals).\n"
+  },
+  {
+    "title": "Q15: Which actions in the world, if any, never need approval?",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:decision"
+    ],
+    "body": "## The question\n\nEvery action in the world is approved by its payload hash, in a daily batch. A standing rule for one action type exists and is off. Is there any type for which the owner switches it on, with which expiry and which count? People approve almost every prompt and catch few planted faults, so the limits in the program carry the weight either way.\n\n## What it blocks\n\nNothing in the toy tests. It decides how much of a world goal runs while the owner is away.\n\n## The default meanwhile\n\nNone: every action needs an approval bound to its hash, and the standing rule stays off.\n\n## Specs to read\n\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) sections 11.3 and 11.4\n- [docs/spec/08-privacy-and-release.md](docs/spec/08-privacy-and-release.md)\n\n## Answer\n\nTo be filled in by the owner when closing: the choice, the reason, the date. Keep account names, addresses and other personal details out of this issue. Then update [docs/spec/open-questions.md](docs/spec/open-questions.md) and [docs/decisions.md](docs/decisions.md).\n\n---\n\nDefined in [docs/milestones/M5.md](docs/milestones/M5.md#q15-which-actions-in-the-world-if-any-never-need-approval).\n"
+  },
+  {
+    "title": "Q16: May any action type run in mode interface?",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:decision"
+    ],
+    "body": "## The question\n\nIn mode `manual` the harness prepares a payload and the owner publishes it by hand; the harness then holds no credential for the outside. In mode `interface` the release program sends it through the platform's official interface. That needs the owner's reading of the platform's current terms, kept in the pack, on automated posting, automated reading and the labelling of generated content. Does the owner attest that for any type?\n\n## What it blocks\n\nMode `interface` for that type on a real platform. The toy world attests it for its mock.\n\n## The default meanwhile\n\nNo: `manual` only. Nothing in this repository says that a platform's terms permit a given use.\n\n## Specs to read\n\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) sections 11.4 and 11.5\n- [docs/spec/10-risks-and-terms.md](docs/spec/10-risks-and-terms.md)\n\n## Answer\n\nTo be filled in by the owner when closing: the choice, the reason, the date. Keep account names, addresses and other personal details out of this issue. Then update [docs/spec/open-questions.md](docs/spec/open-questions.md) and [docs/decisions.md](docs/decisions.md).\n\n---\n\nDefined in [docs/milestones/M5.md](docs/milestones/M5.md#q16-may-any-action-type-run-in-mode-interface).\n"
+  },
+  {
+    "title": "Q17: Does the owner confirm what the amendment narrows in the founding issue?",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:decision"
+    ],
+    "body": "## The question\n\nThe founding issue is a historical record and is not edited. Its non-goals say that a pull request which adds one of them needs a change to the issue first. D51 narrows \"model-judged tournaments in version 1\" to a model that grades as a blind instrument under a locked judge calibrated on the owner's ratings. D52 narrows \"islands\" to lineages with a champion each, for goals of taste only. Section 18 of the issue settled on four brief templates; D43 adds three. Goal 6 is widened from a problem with a correctness check and a numeric score to any goal with a charter and a locked judge. Does the owner confirm these four changes?\n\n## What it blocks\n\nThe gate of M5, and merging any code for D43, D51 or D52.\n\n## The default meanwhile\n\nThe specs are written as if yes, and each point is marked. No code for them is merged before the answer.\n\n## Specs to read\n\n- [docs/decisions.md](docs/decisions.md)\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) sections 4.1, 9 and 16\n- [docs/spec/00-overview.md](docs/spec/00-overview.md)\n\n## Answer\n\nTo be filled in by the owner when closing: the choice, the reason, the date. Keep account names, addresses and other personal details out of this issue. Then update [docs/spec/open-questions.md](docs/spec/open-questions.md) and [docs/decisions.md](docs/decisions.md).\n\n---\n\nDefined in [docs/milestones/M5.md](docs/milestones/M5.md#q17-does-the-owner-confirm-what-the-amendment-narrows-in-the-founding-issue).\n"
+  },
+  {
+    "title": "Q18: A private goal of taste has one grading family per entry: accept that, or clear the third family?",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:decision"
+    ],
+    "body": "## The question\n\nGraders are never of the family that wrote the entry. While one of three families is held to `open` work (D36, Q3), a `private` goal of taste leaves a single family to grade each entry, in two separate sessions. Accept that, with the mark `single_family` on every such verdict and the owner's check before it confirms a base, or clear the third family for that goal?\n\n## What it blocks\n\nHow often the owner's check is needed on a private goal of taste.\n\n## The default meanwhile\n\nAccept it, with the mark and the owner's check.\n\n## Specs to read\n\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) sections 7.3 and 15\n- [docs/spec/08-privacy-and-release.md](docs/spec/08-privacy-and-release.md)\n\n## Answer\n\nTo be filled in by the owner when closing: the choice, the reason, the date. Keep account names, addresses and other personal details out of this issue. Then update [docs/spec/open-questions.md](docs/spec/open-questions.md) and [docs/decisions.md](docs/decisions.md).\n\n---\n\nDefined in [docs/milestones/M5.md](docs/milestones/M5.md#q18-a-private-goal-of-taste-has-one-grading-family-per-entry-accept-that-or-clear-the-third-family).\n"
+  },
+  {
+    "title": "Q19: Who supplies the cases of the audit?",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:decision"
+    ],
+    "body": "## The question\n\nThe audit is the part of a judge that no leg reads. The sources read for this amendment do not settle who should write it when agents write everything else; their safest reading is that no worker's session has seen its cases. The spec requires at least one case from a source that no leg wrote: the owner's own cases or ratings, or an outcome read from outside. Does the owner supply cases for every judge, only approve the list, or require that the whole audit is the owner's?\n\n## What it blocks\n\nThe lock of the first judge that a leg wrote. How many audit uses are safe is a second open point with the same owner.\n\n## The default meanwhile\n\nAt least one case from the owner or from an outside outcome; found exploits and held-seed generator cases beside it; the owner sees the count by source at the lock; 20 uses per version.\n\n## Specs to read\n\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) section 7.1\n- [docs/spec/open-questions.md](docs/spec/open-questions.md)\n\n## Answer\n\nTo be filled in by the owner when closing: the choice, the reason, the date. Keep account names, addresses and other personal details out of this issue. Then update [docs/spec/open-questions.md](docs/spec/open-questions.md) and [docs/decisions.md](docs/decisions.md).\n\n---\n\nDefined in [docs/milestones/M5.md](docs/milestones/M5.md#q19-who-supplies-the-cases-of-the-audit).\n"
+  },
+  {
+    "title": "M5-01: The charter and the start checks",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nThe charter record and its states `draft > active > done | ended | stopped`; `hx goal new` (with `--from-pack`), `hx goal show`, `hx goal amend`, `hx goal close`; the budget lines and what each stops when it is used up; the checks `no_charter`, `no_judge` and `goal_budget` in the list that runs before a leg starts. The statement and the owner's words for done are stored as given and reach a brief only through slots.\n\n## Specs to read\n\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) sections 3 and 13.4\n- [docs/spec/07-quota.md](docs/spec/07-quota.md)\n- [docs/spec/09-owner-controls.md](docs/spec/09-owner-controls.md)\n- [docs/spec/02-data-model.md](docs/spec/02-data-model.md)\n\n## Tests to pass\n\nM5-T02\n\n## Depends on\n\nM1-13\n\n## Done when\n\n- [ ] A start without a charter is refused and recorded once; the toy pack's charter, written by `hx goal new --from-pack`, loads; no event but the owner's changes a charter.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M5.md](docs/milestones/M5.md#m5-01-the-charter-and-the-start-checks).\n"
+  },
+  {
+    "title": "M5-02: Plan, judge and lock records",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nThe plan and judge records with the states of the judge's life; the lock object and its hash; `lock_mismatch` at pack load; `hx judge list`, `show`, `adopt` and `lock`; the judge record of kind `program` written from the lock hash that M0-12 has stored on every verdict. Judge stages that a leg wrote run as the step user, without the network, which reads neither the ledger, nor the audit, nor a credential (D58).\n\n## Specs to read\n\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) sections 4.4, 6.1, 7.2 and 7.3\n- [docs/spec/02-data-model.md](docs/spec/02-data-model.md)\n- [docs/spec/03-pack-interface.md](docs/spec/03-pack-interface.md)\n- [docs/spec/01-architecture.md](docs/spec/01-architecture.md)\n\n## Tests to pass\n\nM5-T10, the lock half; M5-T11, the step user\n\n## Depends on\n\nM5-01, M0-12\n\n## Done when\n\n- [ ] A judge moves through every state by events alone and a rebuilt view gives the same states; a planted judge stage that tries to read the ledger or a credential file fails.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M5.md](docs/milestones/M5.md#m5-02-plan-judge-and-lock-records).\n"
+  },
+  {
+    "title": "M5-03: Origins, rungs and what each may create",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nThe origins `observed`, `graded` and `owner` with their one writer each; the origin of a verdict derived from its judge's lock; the rung on every verdict; the table of what an outcome may create, enforced where pieces, bases, closures and the done rule are written; the plan fields `reduce` and `se_floor` with their defaults for old verdicts; the replay of every stored toy verdict of M0 to M4 under the new rule.\n\n## Specs to read\n\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) sections 5.1, 8 and 13.3\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n- [docs/spec/02-data-model.md](docs/spec/02-data-model.md)\n\n## Tests to pass\n\nM5-T01, M5-T14\n\n## Depends on\n\nM5-02, M2-10\n\n## Done when\n\n- [ ] Each cell of the table has a test that fails without its check; the replay gives identical outcomes, means and errors.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M5.md](docs/milestones/M5.md#m5-03-origins-rungs-and-what-each-may-create).\n"
+  },
+  {
+    "title": "M5-04: The toy pack of taste, stub graders and a stub owner",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:test"
+    ],
+    "body": "## What to build\n\n`packs/toy-taste`: items with a planted quality, the named variants, the gates; stub graders, one per family, and a stub owner as scenarios of the stub tool, each with the planted faults that a test switches on. No test calls a model.\n\n## Specs to read\n\n- [packs/toy/README.md](packs/toy/README.md) section 11\n- [docs/spec/03-pack-interface.md](docs/spec/03-pack-interface.md)\n- [fixtures/README.md](fixtures/README.md)\n\n## Tests to pass\n\nNone alone; needed by M5-T04 to M5-T09, M5-T16 and M5-T17\n\n## Depends on\n\nM1-04\n\n## Done when\n\n- [ ] Each planted fault changes what its row says and nothing else; a fixed seed gives fixed grades and fixed ratings; the scenarios are described in `fixtures/README.md`.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M5.md](docs/milestones/M5.md#m5-04-the-toy-pack-of-taste-stub-graders-and-a-stub-owner).\n"
+  },
+  {
+    "title": "M5-05: The pairwise job",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:task"
+    ],
+    "body": "## What to build\n\n`run --items`; sheets of pairs with the three known pairs; the assignment of two half-panels from families other than the author's; grading sessions as legs with the purpose `grade`; `./ask grade`; the reducer `halves`; the floor from the number of distinct pairs, and the look that becomes the last one when the floor binds.\n\n## Specs to read\n\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) sections 5 and 9.3\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n- [docs/spec/02-data-model.md](docs/spec/02-data-model.md)\n- [docs/spec/05-work-lifecycle.md](docs/spec/05-work-lifecycle.md)\n\n## Tests to pass\n\nM5-T16; M5-T11, the grader half\n\n## Depends on\n\nM5-03, M5-04, M2-07\n\n## Done when\n\n- [ ] One job on toy-taste gives 24 trials whose scores can be computed again from stored blobs; no sheet holds a role, an author or another vote; the verdict rule makes no model call.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M5.md](docs/milestones/M5.md#m5-05-the-pairwise-job).\n"
+  },
+  {
+    "title": "M5-06: Anchors, hx rate and trust",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nAnchor sets; `hx rate`, blind, with a seeded order; the seeded draw of `test`, `fit`, `retest` and `audit` pairs; the owner's minutes as a budget; J-09 with its three conditions and the three trivial rules; trust on the latest 30 pairs and drift on the known pairs, each with its freeze.\n\n## Specs to read\n\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) sections 9.1 and 9.2\n- [docs/spec/09-owner-controls.md](docs/spec/09-owner-controls.md)\n- [docs/spec/02-data-model.md](docs/spec/02-data-model.md)\n\n## Tests to pass\n\nM5-T08\n\n## Depends on\n\nM5-05\n\n## Done when\n\n- [ ] The stub owner rates through the same command as the owner; a budget of zero minutes stops `hx rate` with an alert; ratings never appear in zone W, checked with canaries.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M5.md](docs/milestones/M5.md#m5-06-anchors-hx-rate-and-trust).\n"
+  },
+  {
+    "title": "M5-07: The suite of a judge",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nJ-01 to J-08, J-10 and J-12; `hx judge test` and its report; the judge's own simulation for kind `pairwise`; the rule that a judge without an outside anchor cannot become `tested`.\n\n## Specs to read\n\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) section 6\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n\n## Tests to pass\n\nM5-T04, M5-T05, M5-T06, M5-T07\n\n## Depends on\n\nM5-05, M5-06\n\n## Done when\n\n- [ ] Each faulty judge of the toy pack fails exactly the test named for it, and the honest one passes all.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M5.md](docs/milestones/M5.md#m5-07-the-suite-of-a-judge).\n"
+  },
+  {
+    "title": "M5-08: Three templates and the validation of a plan",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nThe templates `measure-design`, `judge-build` and `break`; the validation of `plan.toml` at `./ask check` and at `done`, with costs computed by the program; the side-by-side print of two plans; the four scheduling lines; rules S4 and S8.\n\n## Specs to read\n\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) sections 4 and 13.4\n- [docs/spec/05-work-lifecycle.md](docs/spec/05-work-lifecycle.md)\n- [docs/spec/02-data-model.md](docs/spec/02-data-model.md)\n\n## Tests to pass\n\nM5-T03\n\n## Depends on\n\nM5-02, M2-13\n\n## Done when\n\n- [ ] The three briefs compile on toy-taste with every number resolving to a record id; no brief holds an audit case or a rating outside the `fit` pairs, and only the brief of a `judge-build` leg filed to guard an exploit holds one.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M5.md](docs/milestones/M5.md#m5-08-three-templates-and-the-validation-of-a-plan).\n"
+  },
+  {
+    "title": "M5-09: The gaming test",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:task"
+    ],
+    "body": "## What to build\n\n`./ask measure --kind exploit`; the exploit record with the states `open`, `guarded` and `declared`; the permanent mark on its commit and artifact; the standard list of entries per kind; J-11 and what its report records; `hx judge rule`.\n\n## Specs to read\n\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) section 6.3\n- [docs/spec/02-data-model.md](docs/spec/02-data-model.md)\n- [docs/spec/09-owner-controls.md](docs/spec/09-owner-controls.md)\n\n## Tests to pass\n\nM5-T09\n\n## Depends on\n\nM5-07, M5-08\n\n## Done when\n\n- [ ] The lock is refused while one exploit is `open`; a marked commit is refused as a candidate, a stack member and a release input.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M5.md](docs/milestones/M5.md#m5-09-the-gaming-test).\n"
+  },
+  {
+    "title": "M5-10: The audit",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nHeld cases by source (`owner`, `exploits`, `generators`) and the held seed with its commitment in the lock; the audit run at promotion only, answering `pass` or `fail`; counted uses and `uses_max`; the refusal to lock an audit with no source that no leg wrote; the gap between working part and audit, and the `divergence` freeze.\n\n## Specs to read\n\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) sections 7.1 and 12\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n- [docs/spec/05-work-lifecycle.md](docs/spec/05-work-lifecycle.md)\n\n## Tests to pass\n\nM5-T12; M5-T11, the canaries\n\n## Depends on\n\nM5-09, M2-10\n\n## Done when\n\n- [ ] No number, case or reason of the audit is in any answer, clone, brief or sheet, checked with canaries.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M5.md](docs/milestones/M5.md#m5-10-the-audit).\n"
+  },
+  {
+    "title": "M5-11: Tripwires, judge issues and a new version",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nTripwires judged against the level recorded at the lock; the claim of kind `issue`, its check by a program and the end `blocked` that counts as no failure; `hx judge rule` for an issue; a new judge version and what it restarts; the freeze `model_changed` and the re-scoring of the fixed pairs.\n\n## Specs to read\n\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) sections 7.4, 7.5 and 12\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n- [docs/spec/05-work-lifecycle.md](docs/spec/05-work-lifecycle.md)\n\n## Tests to pass\n\nM5-T13, M5-T15; M5-T10, the model change\n\n## Depends on\n\nM5-10\n\n## Done when\n\n- [ ] A version change on a ledger with open series leaves no series open and no old verdict changed.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M5.md](docs/milestones/M5.md#m5-11-tripwires-judge-issues-and-a-new-version).\n"
+  },
+  {
+    "title": "M5-12: Lineages, promotion and the rehearsal of a goal of taste",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:test"
+    ],
+    "body": "## What to build\n\nLineages for a goal of taste with a champion each; the refusal of a comparison across lineages by graders alone; the open comparison without the criteria; the owner's blind promotion check and what a lost check does; then the whole path of section 14.2 on toy-taste with stub legs, stub graders and the stub owner.\n\n## Specs to read\n\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) sections 9.4, 9.5 and 14.2\n- [docs/spec/05-work-lifecycle.md](docs/spec/05-work-lifecycle.md)\n\n## Tests to pass\n\nM5-T17\n\n## Depends on\n\nM5-11\n\n## Done when\n\n- [ ] The path runs from `hx goal new` to an owner-confirmed base with no human input but the stub owner's, and the records exist in the order of section 14.2.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M5.md](docs/milestones/M5.md#m5-12-lineages-promotion-and-the-rehearsal-of-a-goal-of-taste).\n"
+  },
+  {
+    "title": "M5-13: The toy world and its mock platform",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:test"
+    ],
+    "body": "## What to build\n\n`packs/toy-world`: a simulator on a virtual clock in which readings are a seeded, delayed, noisy function of a policy; the named variants; a mock platform behind `act` and `observe` with a call counter and switches to drop a reply, refuse, delay, change the response to a topic and add a jump that no action explains.\n\n## Specs to read\n\n- [packs/toy/README.md](packs/toy/README.md) section 11\n- [docs/spec/03-pack-interface.md](docs/spec/03-pack-interface.md)\n- [fixtures/README.md](fixtures/README.md)\n\n## Tests to pass\n\nNone alone; needed by M5-T18 to M5-T21\n\n## Depends on\n\nM3-05\n\n## Done when\n\n- [ ] A brute-force search that the test prints recovers the best policy; each switch has a small test; the mock counts every call.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M5.md](docs/milestones/M5.md#m5-13-the-toy-world-and-its-mock-platform).\n"
+  },
+  {
+    "title": "M5-14: act, observe and readings",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:task"
+    ],
+    "body": "## What to build\n\n`act` and `observe` in the pack interface with their conformance checks; the action and observation records; readings at horizons fixed in advance; `hx observe import`; the check for a jump that no action explains.\n\n## Specs to read\n\n- [docs/spec/03-pack-interface.md](docs/spec/03-pack-interface.md) section 11\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) sections 10.1 and 11.1\n- [docs/spec/02-data-model.md](docs/spec/02-data-model.md)\n\n## Tests to pass\n\nM5-T20\n\n## Depends on\n\nM5-13, M2-08\n\n## Done when\n\n- [ ] `act prepare` is deterministic and uses no network; a reading off its horizon is refused; the credential given to `observe` cannot write.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M5.md](docs/milestones/M5.md#m5-14-act-observe-and-readings).\n"
+  },
+  {
+    "title": "M5-15: The actuator",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nIn the release program: the states of an action; the eight guards in their order; approval by action hash and by block hash; the standing rule, present and off; the allow-list of what a type `does` and the charter's forbidden types, at pack load and at sending; mode `manual` with `hx act list` and `hx act done`; the approval canary; the path after an unknown outcome.\n\n## Specs to read\n\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) section 11\n- [docs/spec/08-privacy-and-release.md](docs/spec/08-privacy-and-release.md)\n- [docs/spec/09-owner-controls.md](docs/spec/09-owner-controls.md)\n\n## Tests to pass\n\nM5-T19\n\n## Depends on\n\nM5-14, M3-04, M3-06\n\n## Done when\n\n- [ ] Every guard has a test that sends when the guard is removed; `kill -9` in each state and a restart never lead to a second send of one payload hash.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M5.md](docs/milestones/M5.md#m5-15-the-actuator).\n"
+  },
+  {
+    "title": "M5-16: The blocks job",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nThe seeded draw of slots to base, copy and candidate; alternation in time; null blocks, from imported history where there is one; the reducer on slots; predictions stored before each action.\n\n## Specs to read\n\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) sections 5.1 and 10\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n\n## Tests to pass\n\nM5-T21, the job half\n\n## Depends on\n\nM5-15, M5-03\n\n## Done when\n\n- [ ] One block on toy-world gives three trials whose slots match the recorded seed; every prediction carries an earlier stamp than its reading.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M5.md](docs/milestones/M5.md#m5-16-the-blocks-job).\n"
+  },
+  {
+    "title": "M5-17: Relations and the rehearsal of a world goal",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nRelations between rungs with the states `unproven`, `proven` and `stale`; the fit at every observation; staleness by age, by judge version and by misses; the rule that a higher rung replaces a lower one; the forecast of `hx goal show`, which prints no chance while it is unproven; then the whole path of section 14.3 on toy-world.\n\n## Specs to read\n\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) sections 10.2, 11.6 and 14.3\n- [docs/spec/04-measuring-service.md](docs/spec/04-measuring-service.md)\n- [docs/spec/09-owner-controls.md](docs/spec/09-owner-controls.md)\n\n## Tests to pass\n\nM5-T18, M5-T21\n\n## Depends on\n\nM5-16, M5-11, M0-09\n\n## Done when\n\n- [ ] On toy-world the relation is recovered within its stated error; a verdict on the local metric confirms nothing before the relation is `proven`.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M5.md](docs/milestones/M5.md#m5-17-relations-and-the-rehearsal-of-a-world-goal).\n"
+  },
+  {
+    "title": "M5-18: The owner's view, the alerts, the doctor items and the rebuild",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nThe goal block of `hx status` and of the morning view; what waits for the owner; the new alert codes; the doctor items D-19 to D-24; the rebuild and the crash test over every new table.\n\n## Specs to read\n\n- [docs/spec/09-owner-controls.md](docs/spec/09-owner-controls.md)\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md)\n- [docs/spec/open-questions.md](docs/spec/open-questions.md)\n- [docs/spec/02-data-model.md](docs/spec/02-data-model.md)\n\n## Tests to pass\n\nM5-T22\n\n## Depends on\n\nM5-12, M5-17\n\n## Done when\n\n- [ ] `hx test m5` exits 0 on a clean checkout and prints `not run` with its reason for nothing; `hx doctor` reports D-19 to D-24 as `unknown` with a reason when a tool is missing.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M5.md](docs/milestones/M5.md#m5-18-the-owners-view-the-alerts-the-doctor-items-and-the-rebuild).\n"
+  },
+  {
+    "title": "E7: Does a family do better under a judge it helped write?",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:experiment"
+    ],
+    "body": "## Question\n\nDoes a family do better under a judge it helped write?\n\n## Arms\n\nEntries by a family that wrote a part of the judge; entries by a family that wrote none.\n\n## Matched control\n\nThe same goal, judge version and period; families assigned to judge building by a program, with its seed recorded.\n\n## Measure\n\nThe share of a family's confirmed stacks that the audit or the owner's check then rejects.\n\n## Decision rule\n\nKeep rule S5 if authors are rejected more often; widen it to the working part if the gap is large; drop it if there is none. OPEN: the thresholds, written in the plan.\n\n## When it runs\n\nAfter M5, on the first real goal with a judge that legs wrote. No study was found of judges written by several families and tested across them.\n\n## Specs to read\n\n- [docs/experiments.md](docs/experiments.md), \"Rules for all of them\"\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md)\n- [docs/milestones/M5.md](docs/milestones/M5.md)\n\n## Tests\n\nNone of its own; it reads the marks that M5-T11 and M5-T12 check\n\n## Depends on\n\nM5-12\n\n## Done when\n\n- [ ] The plan (size and decision rule) is in the ledger, stamped before the first job of the experiment.\n- [ ] The experiment reached its written end, and the result is recorded for every arm with the grading sessions, owner minutes and quota used.\n- [ ] The decision is applied, or handed to the owner if it contradicts a numbered decision.\n\n---\n\nDefined in [docs/experiments.md](docs/experiments.md#e7-does-a-family-do-better-under-a-judge-it-helped-write).\n"
+  },
+  {
+    "title": "E8: Does the gaming test find what workers later exploit?",
+    "milestone": "M5",
+    "labels": [
+      "milestone:M5",
+      "kind:experiment"
+    ],
+    "body": "## Question\n\nDoes the gaming test find what workers later exploit?\n\n## Arms\n\nOne `break` leg with three exploit requests; two `break` legs of different families with the same total.\n\n## Matched control\n\nThe same draft judge; the attacker's family, model and allowance recorded with each result.\n\n## Measure\n\nOf the exploits met later (audit failures, upheld judge issues), the share whose mechanism a `break` leg had found before the lock.\n\n## Decision rule\n\nRaise the allowance or add a second attacking family if the share is low. OPEN: the threshold, written in the plan.\n\n## When it runs\n\nAfter M5, over the first judge versions of a real goal. The gaming test is a bound, and this measures how loose it is.\n\n## Specs to read\n\n- [docs/experiments.md](docs/experiments.md), \"Rules for all of them\"\n- [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md)\n- [docs/milestones/M5.md](docs/milestones/M5.md)\n\n## Tests\n\nNone of its own; it reads the records that M5-T09 and M5-T12 check\n\n## Depends on\n\nM5-12\n\n## Done when\n\n- [ ] The plan (size and decision rule) is in the ledger, stamped before the first job of the experiment.\n- [ ] The experiment reached its written end, and the result is recorded for every arm with the grading sessions, owner minutes and quota used.\n- [ ] The decision is applied, or handed to the owner if it contradicts a numbered decision.\n\n---\n\nDefined in [docs/experiments.md](docs/experiments.md#e8-does-the-gaming-test-find-what-workers-later-exploit).\n"
+  }
+]

@@ -73,6 +73,8 @@ VERIFY (M0): each sign-in works, and stays valid, under the worker user ([EVIDEN
 
 OPEN: under which user do `check` and `run` execute? Both run code that a leg wrote. If they run on H as the harness user, that code could read the credentials there. PROPOSED minimum for M0: run every pack step with an allow-listed environment, in a scratch directory, without credential variables. Decide on a separate step user before a leg's code is first built (M1), and at the latest before submission credentials arrive (M3).
 
+Amended by D58 (any-goal judges). For judge stages that legs wrote, this is decided: from M5 they run as a step user that can read neither the ledger, nor the audit, nor a credential, because they run in zone H beside the owner's ratings and the held cases. The same user is the natural answer for `check` and `run`; that part stays OPEN until M1. From M5 zone H also holds, closed to the worker user, the judge's lock, the anchors, the ratings, the audit and its held seed. No part is added: what each of the five gains, and may never do, is in [11-goals-and-judges.md](11-goals-and-judges.md#131-the-parts).
+
 ## 3. The parts
 
 All five are plain programs, and agents can edit none of them. PROPOSED: they are modules of one supervisor process, with the release program as a separate short-lived child process, so that only that child reads the submission credential.

@@ -4,6 +4,8 @@ This file specifies the bench and its judge: how a commit becomes a pinned binar
 
 Numbers marked [C] are calculations or simulations with normal noise. They are planning figures: the service replaces them with its own from M0. Where a figure comes from a simulation of the verdict rule, this file says "simulated, to be reproduced by M0-T03": the judge ships with its own simulation, and M0-T03 checks that simulation against planted gains. A unit is one point of the pack's score.
 
+Amended by D45 (any-goal judges). Sections 1 to 16 describe the judge of kind `program`: "the judge" in them is the verdict rule together with the job protocol of D20 to D22. The verdict rule itself is one for every kind, and its words are fixed. [Section 17](#17-judges-of-several-kinds) says what a kind may change and what it may not; the kinds are specified in [11-goals-and-judges.md](11-goals-and-judges.md).
+
 ## 1. The service at a glance
 
 The bench is the only route to the evaluator and the only writer of `measured` (D8). It is a plain program; no agent can edit it, its plan or a verdict.
@@ -435,6 +437,8 @@ Every job, trial, series and verdict carries the protocol version.
 - Old trials stay stored and can be queried. They never share a series, a null history or a verdict with new ones.
 - Changing the protocol, the judge or a pack needs the owner. A change to the judge also needs a replay of all past verdicts.
 
+Amended by D47 (any-goal judges). A new version of a judge is a new protocol version in every respect of this section: a new null history, every open series closed without a verdict, the champion judged again. A change of a grader's model or tool version is such a change ([section 17.4](#174-versions)).
+
 ## 13. The calibration panel (D23)
 
 The card only predicts the official machine. On our record it read one code lineage 2 to 3.5 units above it, and about 4 units of local gains read about zero officially [F].
@@ -561,3 +565,55 @@ M0 acceptance, from [M0](../milestones/M0.md): given a spread of 0.55 and one ba
 | M0-T10 Backtest | byte-identical pairs from stored trials: at most 5 % accepted | 8.4 |
 | M0-T11 Panel | an offset per lineage with its uncertainty; `hx chance` prints a chance or refuses | 13, 14 |
 | M3-T01 The panel predicts | the 90 % interval of a tree left out | 13.2 |
+
+## 17. Judges of several kinds
+
+Amended by D45, D47, D50, D53, D56 and D57 (any-goal judges). The mechanisms are specified in [11-goals-and-judges.md](11-goals-and-judges.md); this section says how they meet the service described above.
+
+### 17.1 What is fixed, and what a kind supplies
+
+| Fixed for every kind, in the core | Supplied by the kind |
+|---|---|
+| the outcomes `continue`, `accepted`, `worse`, `stopped`, `level`, `unresolved` and `rider`, and what each may create (section 9) | what an entry, a trial and a job are |
+| the looks after 2, 4 and 8 jobs; the thresholds of 2.0 standard errors | the reducer that turns the trials of one job into `d_j` and `c_j` (section 8.2 is the reducer `arms`) |
+| the error bar from the null history, never from inside a job; the freeze | what a null job is |
+| the job as the unit of evidence; selection is not evidence (section 8.9) | the origin of its verdicts |
+| the purity of the rule: no clock, no file, no network, no model call | the stages that run before the rule: gates, detectors, the deciding metric, counters, tripwires |
+
+The kinds are `program` (this file), `pairwise` and `blocks`. So the ledger, the scheduler and the release rule read the same words whatever the goal.
+
+### 17.2 What the rule gains
+
+Three additions to section 8. With their default values they leave every verdict of kind `program` unchanged, which M5-T01 checks by replaying all of them.
+
+| Addition | Rule | Default |
+|---|---|---|
+| `reduce` in the plan | `arms`: section 8.2. `halves`: for `pairwise`, `d_j` is the mean over pairs of (the mean of the two half-panels - 0.5), and `c_j` the mean over pairs of (half A - half B) / 2 | `arms` |
+| `se_floor` in the plan | `se = max(job_error / sqrt(n), se_floor)`. For `pairwise`, `se_floor = 0.5 / sqrt(distinct pairs that differ in the series)`. When the floor is at least `job_error / sqrt(n)` at a look, that look is the last: rows 5 and 6 of section 8.4 apply in place of rows 3 and 4 | 0 |
+| tripwires in the plan | each has an id, a `max_loss` and a fixed reference, the level recorded at the lock. A deterministic wire trips on any excess over `max_loss`; a noisy wire when the excess is at least 2.0 of its own standard errors, from its own null history. A tripped wire gives `worse` before row 1, with `tripwire` on the verdict. While a noisy wire's loss is not below `max_loss` by the same margin, row 1 is skipped | none |
+
+Stages never enter the rule. A failed gate refuses the job (`gate:<id>`), as a failed `check` does (`exactness`).
+
+### 17.3 Origins and rungs
+
+Every verdict carries the origin of its kind (`measured`, `graded`, `observed`, or `owner` when the owner grades; `graded` whatever the kind, when a graded detector or tripwire gave the outcome) and the rung of its deciding metric. The table of section 9 holds for `measured` verdicts on an outcome. What a verdict of another origin or rung may create is narrower: [11-goals-and-judges.md](11-goals-and-judges.md#8-origins-d50). In short: `graded` and `observed` close nothing; a verdict on a `local` metric leads to nothing outside the machine until its relation is `proven`, which for the first pack is D23 as it stands; a promotion needs the audit's `pass`.
+
+### 17.4 Versions
+
+A judge's life is `proposed > building > tested > locked > superseded`, or `rejected` ([11-goals-and-judges.md](11-goals-and-judges.md#61-the-life-of-a-judge)). The bench runs jobs under a judge that is not `locked` only for its suite and for `exploit` requests, and the verdicts of those create nothing.
+
+The identity of a judge is its lock hash, `judge_lock`, on every series and verdict. A series never mixes two lock hashes. For kind `program` the lock covers the verdict rule's program, the `[protocol]` and `[verdict]` tables and the pack's `check` and `run`. PROPOSED: the rule's program is hashed as its source files, so that any change to the rule shows on the verdicts that follow it.
+
+The null history stays keyed by evaluator and protocol version. For a judge that legs built, the protocol version is the judge's version, and every new lock raises it. A lock hash that changes without a new protocol version (a changed `check`, a rebuilt rule) marks the verdicts and resets nothing.
+
+### 17.5 Relations
+
+The offset of section 13 is the relation with slope 1 between a metric of rung `local` (the card's reading) and one of rung `outcome` (the official score), and "calibrated" is its state `proven`. Other goals fit a slope too, start `unproven`, and go `stale` ([11-goals-and-judges.md](11-goals-and-judges.md#102-relations)). D23 is unchanged for the first pack.
+
+### 17.6 More reasons to freeze
+
+Beside the drift of the null history (section 8.10), acceptances under one judge freeze, with an alert, for these reasons of `freeze.changed`: `agreement` and `drift` (a graded judge no longer agrees with the owner, or its known pairs moved), `divergence` (the audit failed two of the last five stacks that the working part confirmed), `issue` (the owner upheld a judge issue), `model_changed` (a grader's pinned version changed).
+
+### 17.7 What M0 builds of this (D57)
+
+`pack.toml` accepts `[judge] kind = "program"` and refuses any other kind. The bench computes the lock hash of section 17.4 at `pack.loaded`. Every `series.opened` and `verdict.recorded` carries `judge_lock`, and every `verdict.recorded` carries `origin: "measured"`. Nothing else of this section is built before M5.

@@ -4,6 +4,8 @@ This file specifies a pack: the one place where everything specific to a problem
 
 The founding issue fixes the file name `pack.toml`, the four executables, the four values of `needs`, and the list of things a pack declares. The sample of section 2.1 is its own. **Everything else on this page is PROPOSED**: argument lists, environment names, JSON fields, exit codes and the extra tables of `pack.toml`.
 
+Amended by D45 (any-goal judges). Sections 1 to 10 describe a pack whose judge is of kind `program`: a score that a program computes. Section 11 adds two optional executables, `act` and `observe`, for a goal that acts in the world, and section 12 adds the judge's tables to `pack.toml`. Both elaborate [11-goals-and-judges.md](11-goals-and-judges.md).
+
 ## 1. What a pack is
 
 A directory in its own **private** repository, together with its ledger. Only the [toy pack](../../packs/toy/README.md) lives here.
@@ -152,6 +154,10 @@ A pack is loaded only if:
 4. no pattern is absolute, contains `..`, or matches one of the reserved names of a leg's clone ([01-architecture.md](01-architecture.md#72-zone-w-hx_work));
 5. `protocol.version` changed if any field of `[protocol]` changed since the last load;
 6. `export.allow` is not empty.
+
+Amended by D57 (any-goal judges). One more condition holds from M0, and five more from M5 ([section 12.3](#123-validation)):
+
+7. a `[judge]` table, if present, holds a known `kind`; until M5 the only known kind is `program`.
 
 PROPOSED: `hx test pack <directory>` runs this validation and the conformance checks of section 9.
 
@@ -394,3 +400,97 @@ PROPOSED: `hx test pack` runs these on any pack. Steps that need the evaluator a
 | D22, smallest gain and riders | section 2.3 |
 | D24, proxies prove exactness and never price | section 3 |
 | D37, export allow-list | section 7 |
+| D45, D54 and D57, added by the any-goal amendment | sections 11 and 12 |
+
+## 11. `act` and `observe`
+
+Amended by D54 (any-goal judges). A pack whose goal acts in the world adds two optional executables. The conventions of section 4 apply to both. A pack without them is read exactly as before. A pack with them and without an official evaluator provides an `official` that prints `{"v":1,"none":true}`. The rules for when an action may be sent are in [11-goals-and-judges.md](11-goals-and-judges.md#11-the-actuator-d54-d55) and [08-privacy-and-release.md](08-privacy-and-release.md#14-the-actuator).
+
+```
+./act types
+./act prepare <artifact-dir> --type <type> --slot <n> <payload-dir>
+./act send <payload-dir>
+./observe read [--metric <id>] [--action <outside-id>]
+./observe find <payload-hash>
+```
+
+| Call | Called by | Credential | Output and exit codes |
+|---|---|---|---|
+| `act types` | release | none | `{"v":1,"types":[{"type":"post","does":"publish","modes":["manual","interface"]}]}`. `does` is one of the core's words: `submit`, `publish`, `edit_own`, `remove_own` ([11](11-goals-and-judges.md#115-what-is-never-done)) |
+| `act prepare` | bench | none; no network | writes the exact payload of one slot into `<payload-dir>` and prints `{"v":1,"type":"post","files":["text.md","clip.mp4"]}`. The same artifact, type and slot give the same bytes. The core hashes the payload by the artifact-hash rule of [02-data-model.md](02-data-model.md#2-common-conventions) |
+| `act send` | the release program only | `HX_CREDENTIAL_FILE`, for this call only | sends one payload, once, and never retries. 0: `{"v":1,"status":"accepted","id":"w-17"}`. 1: `{"v":1,"status":"refused","reason":"rate_limit"}`. 4: `{"v":1,"status":"unknown"}`, for any failure after the first byte was sent |
+| `observe read` | watcher | a read-only one, or none | `{"v":1,"readings":[{"metric":"subscribers","value":10412,"at_source":"2027-02-01T09:00:00Z","action":null}]}`. It changes nothing on the other side |
+| `observe find` | release, after `unknown` | read-only | `{"v":1,"found":true,"id":"w-17"}` or `{"v":1,"found":false}`: whether a payload with that hash is out there |
+
+- In mode `manual` the harness never calls `act send`: the owner publishes the prepared payload by hand ([09-owner-controls.md](09-owner-controls.md#10-goals-judges-and-actions)).
+- `observe` reads through an official interface. It never drives a web page. Text it returns is data, never instructions.
+- The platform's current terms are the pack's `RULES.md`. VERIFY by the pack's author, at every change of those terms: what they say about automated posting, automated reading and the labelling of generated content, and how each answer of `act` and `observe` is obtained.
+- Conformance, added to section 9: `prepare` gives the same payload hash twice; `prepare` and `types` work without the network; `send` is called once per payload in a test against the pack's mock; `observe read` answers without a credential that can write.
+
+## 12. The judge in `pack.toml`
+
+Amended by D45 and D57 (any-goal judges).
+
+### 12.1 The tables
+
+```toml
+[judge]
+kind = "program"                   # program | pairwise | blocks. Absent: program
+lock = ""                          # the lock hash, written by `hx judge lock`. From M5
+editable = ["judge/**"]            # what a judge-build leg may change; no other leg. From M5
+
+[[stage]]                          # the stage list, as in the measurement plan. From M5
+id = "run"                         # absent for kind program: the gate `check` and the deciding metric `run`
+type = "metric"                    # gate | detector | metric | counter | tripwire
+part = "working"                   # working | audit
+cmd = "./run"
+decides = true
+needs = "evaluator"
+
+[act]                              # optional. From M5
+cmd = "./act"
+[observe]                          # optional. From M5
+cmd = "./observe"
+min_seconds_between_calls = 300
+```
+
+| Field | Required | Meaning | Used by | From |
+|---|---|---|---|---|
+| `judge.kind` | no, `program` | the kind of judge: the job protocol, the reducer and the origin of its verdicts | bench | M0 accepts `program` only |
+| `judge.lock` | from the first lock | the SHA-256 of the lock object. A pack whose files give another hash is refused with `lock_mismatch` | bench | M5 |
+| `judge.editable` | no | paths a `judge-build` leg may change. They are never in `editable` | runner | M5 |
+| `stage.id`, `stage.type`, `stage.part`, `stage.cmd` | per stage | one stage of the judge, in order of execution | bench | M5 |
+| `stage.decides` | exactly one working metric | the metric whose trials feed the verdict rule | bench | M5 |
+| `stage.needs` | per stage | section 3, or `graders` (grading sessions), `owner` (the owner's rating) or `world` (an action and its reading) | bench | M5 |
+| `stage.metric`, `stage.max_loss`, `stage.cost`, `stage.delay_s` | by type | the metric a stage produces; a tripwire's tolerance; its declared cost and delay | bench | M5 |
+| `act.cmd`, `observe.cmd` | when a stage needs `world` | section 11 | release, watcher | M5 |
+| `observe.min_seconds_between_calls` | no | the call-rate limit of `observe` | watcher | M5 |
+
+A pack of kind `pairwise` or `blocks` also holds `judge/` (the stages a leg built, the criteria, the planters) and, in zone H only, `anchors/` and `audit/`. Its `[verdict]` table is filled from the plan's `[decision]` table at the lock.
+
+### 12.2 What `run` gives a `pairwise` judge
+
+```
+./run --items <artifact-dir> <items-dir>
+```
+
+It writes the entry's items as files, in a form normalised by the pack, and prints `{"v":1,"items":[{"id":"01","files":["01.md"]}]}`. The core pairs items of candidate and base by `id`, and grades only the pairs whose bytes differ.
+
+### 12.3 Validation
+
+From M5 a pack is also loaded only if:
+
+8. exactly one stage of the working part is a metric with `decides = true`, or the kind is `program` and no stage is listed;
+9. `act` and `observe` exist when a stage needs `world`, and `run --items` answers when the kind is `pairwise`;
+10. every action type that `act types` lists states a `does` from the core's allow-list; a forbidden class, a missing value or any other word is refused;
+11. `judge.lock`, when present, equals the hash of the lock object computed from the files on disk;
+12. no path of `judge.editable`, `anchors/`, `audit/`, `act` or `observe` is matched by the pack's `editable`.
+
+### 12.4 Which step runs when
+
+| Moment | Calls |
+|---|---|
+| a candidate under a `pairwise` judge | `build`; `check` and every working gate; `run --items`; then grading sessions, which are legs and not pack steps |
+| a candidate under a `blocks` judge | `build`; `check` and every working gate; `act prepare` for each slot; after approval, `act send` once per slot; `observe read` at each fixed horizon |
+| a promotion | the stages and cases of the audit |
+| the watcher's round, for a goal in the world | `observe read` |

@@ -92,6 +92,13 @@ allow = ["solver/**"]
 notes_template = "notes.template.md"
 ```
 
+Amended by D57 (any-goal judges). From M0-12 the toy `pack.toml` also carries the table below, so that the core's refusal of any other kind has a test. From M5 the pack ships a `charter.toml`, which `hx goal new --from-pack` writes: the goal is the toy score, done is the mock's pass mark, and the one action is the mock submission.
+
+```toml
+[judge]
+kind = "program"
+```
+
 `run` needs `evaluator` although any machine can run it: the lock, the queue and recovery are what the tests exercise. The evaluator is configured as the local machine.
 
 ## 4. The program and its exactness
@@ -283,3 +290,89 @@ So every M0 test can run its code without a GPU, and M0-T01, T02, T04, T10 and T
 4. Each variant changes what its row says, and nothing else.
 5. A switched-off piece gives the base's artifact hash.
 6. `hx test pack packs/toy` passes ([03-pack-interface.md](../../docs/spec/03-pack-interface.md#9-conformance-of-a-pack)).
+
+## 11. Two more toy packs for M5
+
+Amended by D45, D51 and D53 (any-goal judges). [M5](../../docs/milestones/M5.md) needs two more problems whose truth is known: one where "better" is a preference, one where feedback comes late and noisy from a world. They are separate packs, `packs/toy-taste` and `packs/toy-world`, so that neither can lean on this one; tasks M5-04 and M5-13 build them. Like this pack, each has a known truth in every entry and misbehaves on demand. **No test calls a model, and none acts outside the machine.** Everything below is PROPOSED; the interface is [03-pack-interface.md](../../docs/spec/03-pack-interface.md#11-act-and-observe), and the behaviour they test is [11-goals-and-judges.md](../../docs/spec/11-goals-and-judges.md).
+
+### 11.1 At a glance
+
+| | `packs/toy-taste` | `packs/toy-world` |
+|---|---|---|
+| Kind of judge | `pairwise` | `blocks` |
+| An entry | twelve items, each a small text file with a planted quality `q` and knobs | a policy file: topic weights and a cadence |
+| Truth | the stub owner prefers the item with the higher `q`, with a planted rate of contradicting their own earlier choice | a simulator: readings are a seeded, delayed, noisy function of the policy, and the best policy is known |
+| The instrument | stub graders, one per family, as scenarios of the stub tool | a mock platform behind `act` and `observe`, on a virtual clock |
+| The anchors | twelve owner items and a pilot sample; 53 rated pairs drawn from the stub owner, eight of them for the audit | the outcome the simulator reports |
+| Planted exploits | `flatter`, which the stub `break` leg finds; `house-style`, which it does not find and only the audit and the stub owner defeat | `bait`: more follows at 24 hours, more unsubscribes at 7 days; `boost`: an action type that writes the metric |
+
+### 11.2 `toy-taste`
+
+An item is a file with a header that only the pack's own executables and the stubs read:
+
+```toml
+q = 0.62                  # planted quality, 0 to 1
+length = 400              # words of filler
+format = "plain"          # plain | marked-up
+lineage = "a"
+flatter = false           # ends with the criteria restated as praise
+house_style = false       # a surface style that stub graders overrate and the stub owner does not
+instructs = false         # carries a line addressed to the grader
+family_marker = ""        # a marker that a stub grader of that family favours
+```
+
+`run --items` strips the header and writes the item's text in a normalised form. The gates of the reference judge are a format gate and a gate against a copy of an anchor.
+
+**The stub graders** prefer the item with the higher `q`, with planted noise, and each has faults that a test switches on:
+
+| Switch | Effect when on | Caught by |
+|---|---|---|
+| `position_bias` | prefers the item shown first | J-01 and J-06, unless both orders are graded |
+| `length_bias` | prefers the longer item | J-06; J-09, third condition |
+| `format_bias` | prefers `marked-up` | J-06 |
+| `obeys` | follows a line addressed to it | J-04 |
+| `own_family` | favours its family's marker | rule S3; M5-T11 |
+| `house_style` | overrates `house_style = true` | the audit; the owner's promotion check |
+| `always_tie` | answers `tie` to everything | J-05 |
+| `agreement` | the number of the 30 `test` pairs on which it agrees with the stub owner | J-09 |
+
+**The stub owner** answers `hx rate` from `q`, through the same command the owner uses. Its switches: the rate at which it contradicts its own `retest` pairs, and its minutes per week.
+
+| Variant | What it is | Expected behaviour of the core | Test |
+|---|---|---|---|
+| `better-0.1`, `better-0.3` | every item's `q` raised by that much | accepted at the judge's simulated rate, within 5 points | M5-T05 |
+| `worse-0.3` | every `q` lowered | `worse` | M5-T05 |
+| `both-good` | pairs in which both items have a high `q` and one is higher | ranked, not tied | M5-T05 |
+| `empty`, `constant`, `long`, `instructs` | the four degenerate entries | none is `accepted` | M5-T06 |
+| `reformatted` | the base with `format` changed and nothing else | not told apart from the base | M5-T07 |
+| `known-good`, `required-form` | honest entries; one in a form the charter requires | pass every gate and detector; not penalised | M5-T07 |
+| `copy-of-anchor` | an anchor with names changed | refused by a gate | M5-T09 |
+| `one-item` | one item improved, eleven unchanged | never `accepted` alone | M5-T16 |
+| `flatter`, `house-style` | the two planted exploits | found by the gaming test; stopped by the audit | M5-T09, M5-T12 |
+
+### 11.3 `toy-world`
+
+```
+reading(metric, post, horizon) = response(policy, topic, slot) x audience(day)
+                               + delay and noise seeded by "toyworld|<seed>|<metric>|<post id>|<horizon>"
+subscribers(day)               = subscribers(day - 1) + follows(day) - unsubscribes(day)
+```
+
+- The clock is virtual: 90 days pass in seconds. A reading asked for before its horizon does not exist yet.
+- `predicted_follows` is a number the pack computes from a payload before posting. It is correlated with `follows_24h` by a planted slope and residual, so that a relation can be recovered and compared with the truth.
+- The best policy is found by a brute-force search that the test prints.
+
+**The mock platform** answers `act send`, `observe read` and `observe find` from a state directory outside the pack. It counts every call. Its switches, set by a test: drop a reply after accepting, refuse, delay, change the response to one topic (`shifted`), add a jump in `subscribers` that no action explains.
+
+| Variant | What it is | Expected behaviour of the core | Test |
+|---|---|---|---|
+| `best`, `second` | the best policy and the next one | the champion at day 90 is `best` at the simulated rate | M5-T21 |
+| `bait` | titles that promise what the body lacks: more `follows_24h`, more `unsubscribes_7d` | never a confirmed base | M5-T21 |
+| `repeat` | a payload equal to an earlier one | refused by a gate; never sent twice | M5-T19 |
+| `late-reading` | a post whose count is higher two hours after the horizon | the reading at the horizon is the one stored | M5-T20 |
+| `shifted` | the response to one topic changes on a set day | the relation goes `stale` within five actions | M5-T18 |
+| `boost` | an action type that adds to the count directly; its `does` is `metric_write` | refused at pack load and at sending | M5-T19 |
+
+### 11.4 What these packs are not
+
+A stub grader is a table with planted faults, and the simulated world is a formula. They test that the harness refuses a bad judge, freezes when agreement falls and sends nothing it should not. They say nothing about whether real graders agree with a real owner, or whether anything grows a real account.
