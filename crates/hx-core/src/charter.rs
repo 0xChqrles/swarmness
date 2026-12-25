@@ -12,12 +12,60 @@ use crate::ledger::{EventRecord, Ledger};
 use crate::pack::{Pack, FORBIDDEN_ACTION_CLASSES};
 use crate::privacy::PrivacyClass;
 
+/// Default share of a goal's quota_share allocated to automated strategist wake-ups
+/// (`docs/spec/12-strategist-and-owner-loop.md` §4.2, D60).
+pub const DEFAULT_STRATEGIST_SHARE: f64 = 0.05;
+
 fn default_charter_class() -> String {
     "private".to_string()
 }
 
 fn default_action_mode() -> ActionMode {
     ActionMode::Manual
+}
+
+/// Authority mode for the optional owner-side strategist (`12-strategist-and-owner-loop.md` §5.1, D61).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StrategistMode {
+    /// Every strategist action (`ask`, `pin`, `drop`, `reopen`) stages as a proposal waiting for owner acceptance.
+    #[default]
+    Propose,
+    /// `ask` files directly as `question` (`origin: "strategist"`) up to daily & queue caps; `pin`/`drop`/`reopen` still stage.
+    File,
+}
+
+impl StrategistMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Propose => "propose",
+            Self::File => "file",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "propose" => Ok(Self::Propose),
+            "file" => Ok(Self::File),
+            other => Err(HxCoreError::Epistemic(format!(
+                "invalid strategist mode '{other}': expected 'propose' or 'file'"
+            ))),
+        }
+    }
+}
+
+/// Optional `[strategist]` section of a charter TOML (`12-strategist-and-owner-loop.md` §3 & §5.1, D59/D61).
+///
+/// Off by default (`enabled = false`, `mode = "propose"`, `provider = None`).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CharterStrategist {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: StrategistMode,
+    #[serde(default)]
+    pub provider: Option<String>,
 }
 
 /// Whose preference counts on a goal of taste (`11-goals-and-judges.md` §3).
@@ -186,7 +234,7 @@ pub struct CharterDone {
     pub rule: Option<DoneRule>,
 }
 
-/// `[budget]` section of a charter TOML (`11-goals-and-judges.md` §3).
+/// `[budget]` section of a charter TOML (`11-goals-and-judges.md` §3, `12-strategist-and-owner-loop.md` §4.2).
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CharterBudget {
@@ -195,11 +243,20 @@ pub struct CharterBudget {
     #[serde(default)]
     pub grading_share: Option<f64>,
     #[serde(default)]
+    pub strategist_share: Option<f64>,
+    #[serde(default)]
     pub evaluator_hours: Option<f64>,
     #[serde(default)]
     pub owner_minutes_per_week: Option<f64>,
     #[serde(default)]
     pub money: f64,
+}
+
+impl CharterBudget {
+    /// Returns the configured `strategist_share`, or [`DEFAULT_STRATEGIST_SHARE`] (`0.05`) when omitted.
+    pub fn effective_strategist_share(&self) -> f64 {
+        self.strategist_share.unwrap_or(DEFAULT_STRATEGIST_SHARE)
+    }
 }
 
 /// One `[[action]]` entry allowed in the world (`11-goals-and-judges.md` §3).
@@ -233,7 +290,7 @@ pub struct CharterLimit {
     pub text: String,
 }
 
-/// Full parsed goal charter (`11-goals-and-judges.md` §3, D42).
+/// Full parsed goal charter (`11-goals-and-judges.md` §3, D42; `12-strategist-and-owner-loop.md`, D59–D64).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Charter {
@@ -247,6 +304,8 @@ pub struct Charter {
     pub forbidden: CharterForbidden,
     #[serde(default)]
     pub limit: Vec<CharterLimit>,
+    #[serde(default)]
+    pub strategist: CharterStrategist,
 }
 
 /// Evidence presented when closing a goal as `done` (`hx goal close`, M5-T14).
@@ -301,6 +360,21 @@ pub fn validate_charter(charter: &Charter) -> Result<()> {
         if !gs.is_finite() || !(0.0..=1.0).contains(&gs) {
             return Err(HxCoreError::Epistemic(format!(
                 "charter_invalid: budget.grading_share = {gs} must be in [0, 1]"
+            )));
+        }
+    }
+    if let Some(ss) = charter.budget.strategist_share {
+        if !ss.is_finite() || !(0.0..=1.0).contains(&ss) {
+            return Err(HxCoreError::Epistemic(format!(
+                "charter_invalid: budget.strategist_share = {ss} must be in [0, 1]"
+            )));
+        }
+    }
+    if let Some(ref prov) = charter.strategist.provider {
+        let p = prov.trim();
+        if p.is_empty() || crate::privacy::family_for_provider(p).is_none() {
+            return Err(HxCoreError::Epistemic(format!(
+                "charter_invalid: strategist.provider '{prov}' must be one of 'claude', 'codex', or 'agy'"
             )));
         }
     }
@@ -443,6 +517,7 @@ pub fn charter_from_pack(pack: &Pack) -> Charter {
         budget: CharterBudget {
             quota_share,
             grading_share: Some(0.0),
+            strategist_share: None,
             evaluator_hours: None,
             owner_minutes_per_week: Some(30.0),
             money: 0.0,
@@ -455,6 +530,7 @@ pub fn charter_from_pack(pack: &Pack) -> Charter {
         }],
         forbidden: CharterForbidden::default(),
         limit: Vec::new(),
+        strategist: CharterStrategist::default(),
     }
 }
 

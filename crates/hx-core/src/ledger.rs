@@ -18,7 +18,7 @@ use crate::canonical::{is_valid_sha256_hex, sha256_hex, to_canonical_json};
 use crate::error::{HxCoreError, Result};
 
 /// Current SQLite view schema version stored in `meta.schema`.
-pub const SCHEMA_VERSION: &str = "2";
+pub const SCHEMA_VERSION: &str = "3";
 
 /// Supported event envelope version.
 pub const EVENT_FORMAT_VERSION: u32 = 1;
@@ -99,6 +99,11 @@ pub const KNOWN_EVENT_TYPES: &[&str] = &[
     "rating.recorded",
     "action.changed",
     "observation.recorded",
+    // §13.2 M6 Strategic partner and owner loop (D59–D64)
+    "strategist.woke",
+    "strategist.noted",
+    "proposal.changed",
+    "debrief.recorded",
 ];
 
 /// Full 17-table SQLite schema (`docs/spec/02-data-model.md` §7 + §12.1 M0 D57 fields).
@@ -123,6 +128,7 @@ CREATE TABLE question (
   card_allowance INTEGER NOT NULL,
   state          TEXT NOT NULL,
   origin         TEXT NOT NULL,
+  unsteered      INTEGER NOT NULL DEFAULT 0,
   base           TEXT,
   goal           TEXT,
   judge          TEXT,
@@ -531,6 +537,46 @@ CREATE TABLE observation (
   unexplained INTEGER NOT NULL DEFAULT 0,
   read_at     TEXT NOT NULL
 );
+
+-- M6 tables (docs/spec/02-data-model.md §13.3)
+CREATE TABLE proposal (
+  id         TEXT PRIMARY KEY,
+  goal       TEXT NOT NULL REFERENCES goal (id),
+  run        TEXT,
+  action     TEXT NOT NULL CHECK (action IN ('ask','pin','drop','reopen')),
+  state      TEXT NOT NULL CHECK (state IN ('staged','accepted','rejected','expired','refused')),
+  payload    TEXT NOT NULL,
+  question   TEXT,
+  reason     TEXT,
+  created_at TEXT NOT NULL,
+  changed_at TEXT NOT NULL
+);
+CREATE INDEX proposal_goal_state ON proposal (goal, state);
+
+CREATE TABLE strategist_run (
+  id            TEXT PRIMARY KEY,
+  goal          TEXT NOT NULL REFERENCES goal (id),
+  trigger       TEXT NOT NULL CHECK (trigger IN ('talk','digest','event')),
+  provider      TEXT NOT NULL,
+  model         TEXT NOT NULL,
+  notebook_hash TEXT,
+  digest_hash   TEXT,
+  tokens        TEXT,
+  started_at    TEXT NOT NULL,
+  ended_at      TEXT
+);
+CREATE INDEX strategist_run_goal ON strategist_run (goal, started_at);
+
+CREATE TABLE debrief (
+  id              TEXT PRIMARY KEY,
+  leg             TEXT NOT NULL REFERENCES leg (id),
+  mode            TEXT NOT NULL CHECK (mode IN ('resume','fallback')),
+  provider        TEXT NOT NULL,
+  transcript_hash TEXT NOT NULL,
+  started_at      TEXT NOT NULL,
+  ended_at        TEXT
+);
+CREATE INDEX debrief_leg ON debrief (leg, started_at);
 "#;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1251,8 +1297,8 @@ impl Ledger {
         to_canonical_json(&Value::Array(list))
     }
 
-    /// Exports all 25 SQLite tables (17 M0–M4 + 8 M5), each sorted by its primary key,
-    /// as canonical JSON for full byte-for-byte rebuild verification (M0-T08, M5-T22).
+    /// Exports all 28 SQLite tables (17 M0–M4 + 8 M5 + 3 M6), each sorted by its primary key,
+    /// as canonical JSON for full byte-for-byte rebuild verification (M0-T08, M5-T22, M6-T10).
     pub fn export_all_tables_canonical(&self) -> Result<String> {
         let tables: &[(&str, &str)] = &[
             ("action", "id"),
@@ -1261,6 +1307,7 @@ impl Ledger {
             ("base", "id"),
             ("calibration", "id"),
             ("claim", "id"),
+            ("debrief", "id"),
             ("exploit", "id"),
             ("goal", "id"),
             ("job", "id"),
@@ -1270,6 +1317,7 @@ impl Ledger {
             ("observation", "id"),
             ("piece", "id"),
             ("plan", "id"),
+            ("proposal", "id"),
             ("public_item", "id"),
             ("question", "id"),
             ("quota_sample", "seq"),
@@ -1278,6 +1326,7 @@ impl Ledger {
             ("request", "leg, id"),
             ("series", "id"),
             ("state", "key"),
+            ("strategist_run", "id"),
             ("trial", "id"),
             ("verdict", "id"),
         ];
@@ -2265,6 +2314,174 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
                     "sealed question requires non-empty 'sealed_to'".to_string(),
                 ));
             }
+            let origin = req_str(data, "origin", event_type)?;
+            if origin.trim().is_empty() {
+                return Err(HxCoreError::Epistemic(
+                    "question.created requires non-empty 'origin'".to_string(),
+                ));
+            }
+            let unsteered = data
+                .get("unsteered")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if origin == "strategist" && unsteered {
+                return Err(HxCoreError::Epistemic(
+                    "unsteered_lane: strategist cannot create a question on the unsteered lane (D62)"
+                        .to_string(),
+                ));
+            }
+        }
+        "strategist.woke" => {
+            if by != "runner" {
+                return Err(HxCoreError::Epistemic(format!(
+                    "only 'runner' may write strategist.woke, got by='{by}' (D59)"
+                )));
+            }
+            let _id = req_str(data, "id", event_type)?;
+            let goal = req_str(data, "goal", event_type)?;
+            let trigger = req_str(data, "trigger", event_type)?;
+            if !matches!(trigger, "talk" | "digest" | "event") {
+                return Err(HxCoreError::Epistemic(format!(
+                    "invalid strategist trigger '{trigger}': expected 'talk', 'digest', or 'event'"
+                )));
+            }
+            let _provider = req_str(data, "provider", event_type)?;
+            let _model = req_str(data, "model", event_type)?;
+            let _tool_version = req_str(data, "tool_version", event_type)?;
+            let goal_exists: i64 = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM goal WHERE id = ?1)",
+                [goal],
+                |r| r.get(0),
+            )?;
+            if goal_exists == 0 {
+                return Err(HxCoreError::Epistemic(format!(
+                    "no_charter: strategist.woke references unknown goal '{goal}' (D59)"
+                )));
+            }
+        }
+        "strategist.noted" => {
+            if by != "runner" {
+                return Err(HxCoreError::Epistemic(format!(
+                    "only 'runner' may write strategist.noted, got by='{by}' (D60)"
+                )));
+            }
+            let _id = req_str(data, "id", event_type)?;
+            let _goal = req_str(data, "goal", event_type)?;
+            let run = req_str(data, "run", event_type)?;
+            let _notebook = req_str(data, "notebook", event_type)?;
+            let _valid = req_bool(data, "valid", event_type)?;
+            let run_exists: i64 = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM strategist_run WHERE id = ?1)",
+                [run],
+                |r| r.get(0),
+            )?;
+            if run_exists == 0 {
+                return Err(HxCoreError::Epistemic(format!(
+                    "strategist.noted references unknown strategist_run '{run}'"
+                )));
+            }
+        }
+        "proposal.changed" => {
+            let id = req_str(data, "id", event_type)?;
+            let goal = req_str(data, "goal", event_type)?;
+            let action = req_str(data, "action", event_type)?;
+            if !matches!(action, "ask" | "pin" | "drop" | "reopen") {
+                return Err(HxCoreError::Epistemic(format!(
+                    "invalid proposal action '{action}': expected 'ask', 'pin', 'drop', or 'reopen'"
+                )));
+            }
+            let state = req_str(data, "state", event_type)?;
+            match state {
+                "accepted" | "rejected" => {
+                    if by != "owner" {
+                        return Err(HxCoreError::Epistemic(format!(
+                            "only 'owner' may set proposal '{id}' state to '{state}', got by='{by}' (D61)"
+                        )));
+                    }
+                }
+                "staged" | "expired" | "refused" => {
+                    if by != "runner" {
+                        return Err(HxCoreError::Epistemic(format!(
+                            "only 'runner' may set proposal '{id}' state to '{state}', got by='{by}' (D61)"
+                        )));
+                    }
+                }
+                other => {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "invalid proposal state '{other}'"
+                    )));
+                }
+            }
+            let payload = data
+                .get("payload")
+                .ok_or_else(|| HxCoreError::InvalidEvent {
+                    event_type: event_type.to_string(),
+                    message: "proposal.changed requires field 'payload'".to_string(),
+                })?;
+            if matches!(state, "staged" | "accepted") {
+                if let Some(obj) = payload.as_object() {
+                    let has_method = obj
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                    let has_instructions = obj
+                        .get("instructions")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if has_method || has_instructions {
+                        return Err(HxCoreError::Epistemic(
+                            "method_prose_forbidden: strategist proposal payload must not include 'method' or 'instructions' (D61)"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+            let goal_exists: i64 = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM goal WHERE id = ?1)",
+                [goal],
+                |r| r.get(0),
+            )?;
+            if goal_exists == 0 {
+                return Err(HxCoreError::Epistemic(format!(
+                    "no_charter: proposal.changed references unknown goal '{goal}'"
+                )));
+            }
+        }
+        "debrief.recorded" => {
+            if by != "runner" {
+                return Err(HxCoreError::Epistemic(format!(
+                    "only 'runner' may write debrief.recorded, got by='{by}' (D63)"
+                )));
+            }
+            let _id = req_str(data, "id", event_type)?;
+            let leg_id = req_str(data, "leg", event_type)?;
+            let mode = req_str(data, "mode", event_type)?;
+            if !matches!(mode, "resume" | "fallback") {
+                return Err(HxCoreError::Epistemic(format!(
+                    "invalid debrief mode '{mode}': expected 'resume' or 'fallback'"
+                )));
+            }
+            let _provider = req_str(data, "provider", event_type)?;
+            let _transcript = req_str(data, "transcript", event_type)?;
+            let leg_state: Option<String> = conn
+                .query_row("SELECT state FROM leg WHERE id = ?1", [leg_id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            match leg_state.as_deref() {
+                None => {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "debrief.recorded references unknown leg '{leg_id}'"
+                    )));
+                }
+                Some("running" | "starting") => {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "leg_running: cannot debrief leg '{leg_id}' while in state '{}' (D63)",
+                        leg_state.as_deref().unwrap_or("")
+                    )));
+                }
+                Some(_) => {}
+            }
         }
         "piece.changed" => {
             if let Some(class) = opt_nonempty_str(data, "class") {
@@ -2323,6 +2540,14 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
             if origin == "owner" && by != "owner" {
                 return Err(HxCoreError::Epistemic(format!(
                     "only 'owner' may write origin='owner' claims, got by='{by}' (D50)"
+                )));
+            }
+            // D64 / Spec 12 §8.2: strategist notes can only ever have origin `derived` or `guessed`.
+            let from_strategist = opt_str(data, "source") == Some("strategist")
+                || opt_str(data, "leg").is_some_and(|s| s.starts_with("sr"));
+            if from_strategist && !matches!(origin, "derived" | "guessed") {
+                return Err(HxCoreError::Epistemic(format!(
+                    "origin: strategist cannot write claim with origin '{origin}' (only 'derived' or 'guessed' allowed, D64)"
                 )));
             }
             if origin == "measured" && class == "open" {
@@ -2562,6 +2787,7 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
             let statement = req_str(d, "statement", t)?;
             let class = req_str(d, "class", t)?;
             let origin = req_str(d, "origin", t)?;
+            let unsteered = d.get("unsteered").and_then(Value::as_bool).unwrap_or(false);
             let card_allowance = req_i64(d, "card_allowance", t)?;
             let state = opt_str(d, "state").unwrap_or("open");
             let sources = json_field_or(d, "sources", "[]")?;
@@ -2569,8 +2795,8 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
             conn.execute(
                 "INSERT INTO question \
                  (id, kind, statement, pool, price, target, class, sealed_to, card_allowance, \
-                  state, origin, base, goal, judge, sources, created_at, changed_at) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                  state, origin, unsteered, base, goal, judge, sources, created_at, changed_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
                 params![
                     id,
                     kind,
@@ -2583,6 +2809,7 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
                     card_allowance,
                     state,
                     origin,
+                    i64::from(unsteered),
                     opt_str(d, "base"),
                     opt_str(d, "goal"),
                     opt_str(d, "judge"),
@@ -3547,6 +3774,136 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
                 ],
             )?;
         }
+        // M6 events (docs/spec/02-data-model.md §13.2 & §13.3)
+        "strategist.woke" => {
+            let id = req_str(d, "id", t)?;
+            let goal = req_str(d, "goal", t)?;
+            let trigger = req_str(d, "trigger", t)?;
+            let provider = req_str(d, "provider", t)?;
+            let model = req_str(d, "model", t)?;
+            let tokens = opt_json_str(d, "tokens")?;
+            let started_at = opt_str(d, "started_at").unwrap_or(ts);
+            let ended_at = opt_str(d, "ended_at").or_else(|| {
+                if d.get("end_class").is_some() {
+                    Some(ts)
+                } else {
+                    None
+                }
+            });
+            conn.execute(
+                "INSERT INTO strategist_run \
+                 (id, goal, trigger, provider, model, tokens, started_at, ended_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8) \
+                 ON CONFLICT(id) DO UPDATE SET \
+                   tokens = COALESCE(excluded.tokens, strategist_run.tokens), \
+                   ended_at = COALESCE(excluded.ended_at, strategist_run.ended_at)",
+                params![id, goal, trigger, provider, model, tokens, started_at, ended_at],
+            )?;
+            // Track strategist quota consumption if quota_before and quota_after are numeric.
+            if let (Some(qb), Some(qa)) = (opt_f64(d, "quota_before"), opt_f64(d, "quota_after")) {
+                let delta = (qa - qb).max(0.0);
+                let state_key = format!("strategist_budget:{goal}");
+                let prev: f64 = conn
+                    .query_row(
+                        "SELECT value FROM state WHERE key = ?1",
+                        [&state_key],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    .and_then(|v| v.get("used").and_then(Value::as_f64))
+                    .unwrap_or(0.0);
+                upsert_state(conn, &state_key, &json!({"used": prev + delta}), ts)?;
+            }
+        }
+        "strategist.noted" => {
+            let id = req_str(d, "id", t)?;
+            let goal = req_str(d, "goal", t)?;
+            let run = req_str(d, "run", t)?;
+            let notebook = req_str(d, "notebook", t)?;
+            let valid = req_bool(d, "valid", t)?;
+            let digest = opt_str(d, "digest");
+            let compacted = d.get("compacted").and_then(Value::as_bool).unwrap_or(false);
+            if valid {
+                conn.execute(
+                    "UPDATE strategist_run SET \
+                     notebook_hash = ?2, \
+                     digest_hash = COALESCE(?3, digest_hash), \
+                     ended_at = COALESCE(ended_at, ?4) \
+                     WHERE id = ?1",
+                    params![run, notebook, digest, ts],
+                )?;
+                upsert_state(
+                    conn,
+                    &format!("strategist_note:{goal}"),
+                    &json!({
+                        "id": id,
+                        "goal": goal,
+                        "run": run,
+                        "notebook": notebook,
+                        "digest": digest,
+                        "compacted": compacted,
+                    }),
+                    ts,
+                )?;
+            }
+        }
+        "proposal.changed" => {
+            let id = req_str(d, "id", t)?;
+            let goal = req_str(d, "goal", t)?;
+            let action = req_str(d, "action", t)?;
+            let state = req_str(d, "state", t)?;
+            let payload_val = d.get("payload").unwrap_or(&Value::Null);
+            let payload_json = to_canonical_json(payload_val)?;
+            conn.execute(
+                "INSERT INTO proposal \
+                 (id, goal, run, action, state, payload, question, reason, created_at, changed_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) \
+                 ON CONFLICT(id) DO UPDATE SET \
+                   run = COALESCE(excluded.run, proposal.run), \
+                   state = excluded.state, \
+                   payload = CASE WHEN excluded.payload <> '{}' AND excluded.payload <> 'null' \
+                             THEN excluded.payload ELSE proposal.payload END, \
+                   question = COALESCE(excluded.question, proposal.question), \
+                   reason = COALESCE(excluded.reason, proposal.reason), \
+                   changed_at = excluded.changed_at",
+                params![
+                    id,
+                    goal,
+                    opt_str(d, "run"),
+                    action,
+                    state,
+                    payload_json,
+                    opt_str(d, "question"),
+                    opt_str(d, "reason"),
+                    ts,
+                    ts,
+                ],
+            )?;
+        }
+        "debrief.recorded" => {
+            let id = req_str(d, "id", t)?;
+            let leg = req_str(d, "leg", t)?;
+            let mode = req_str(d, "mode", t)?;
+            let provider = req_str(d, "provider", t)?;
+            let transcript_hash = req_str(d, "transcript", t)?;
+            let started_at = opt_str(d, "started_at").unwrap_or(ts);
+            let ended_at = opt_str(d, "ended_at").or(Some(ts));
+            conn.execute(
+                "INSERT INTO debrief \
+                 (id, leg, mode, provider, transcript_hash, started_at, ended_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    id,
+                    leg,
+                    mode,
+                    provider,
+                    transcript_hash,
+                    started_at,
+                    ended_at
+                ],
+            )?;
+        }
         // Audit-only / state-tracked events without dedicated M0 tables:
         "clock.jumped"
         | "alert.sent"
@@ -3622,6 +3979,8 @@ fn collect_event_blob_hashes(ev: &EventRecord, out: &mut BTreeSet<String>) {
         "plan.recorded" => &["plan"],
         "judge.changed" => &["lock", "report"],
         "judge.tested" => &["report"],
+        "strategist.noted" => &["notebook", "digest"],
+        "debrief.recorded" => &["transcript"],
         _ => &[],
     };
     for &field in blob_fields {
@@ -3714,7 +4073,7 @@ fn json_field_or(d: &Value, field: &str, default_json: &str) -> Result<String> {
     }
 }
 
-/// Returns the list of all 25 SQLite table names (17 M0–M4 + 8 M5) in alphabetical order.
+/// Returns the list of all 28 SQLite table names (17 M0–M4 + 8 M5 + 3 M6) in alphabetical order.
 pub fn all_table_names() -> BTreeMap<&'static str, &'static str> {
     BTreeMap::from([
         ("action", "M5"),
@@ -3723,6 +4082,7 @@ pub fn all_table_names() -> BTreeMap<&'static str, &'static str> {
         ("base", "M0 helper"),
         ("calibration", "M0"),
         ("claim", "M0"),
+        ("debrief", "M6"),
         ("exploit", "M5"),
         ("goal", "M5"),
         ("job", "M0"),
@@ -3732,6 +4092,7 @@ pub fn all_table_names() -> BTreeMap<&'static str, &'static str> {
         ("observation", "M5"),
         ("piece", "M2"),
         ("plan", "M5"),
+        ("proposal", "M6"),
         ("public_item", "M2"),
         ("question", "M0"),
         ("quota_sample", "M0"),
@@ -3740,6 +4101,7 @@ pub fn all_table_names() -> BTreeMap<&'static str, &'static str> {
         ("request", "M1 helper"),
         ("series", "M0 helper"),
         ("state", "M0 helper"),
+        ("strategist_run", "M6"),
         ("trial", "M0"),
         ("verdict", "M0 helper"),
     ])
