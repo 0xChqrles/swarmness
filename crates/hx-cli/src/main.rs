@@ -17,6 +17,7 @@ mod m6_tests;
 use chrono::{DateTime, Duration, Utc};
 use clap::{Parser, Subcommand};
 use hx_adapters::clock::SystemClock;
+use hx_adapters::quota::default_window_duration;
 use hx_bench::audit::{AuditCaseSource, AuditEntryCase, AuditOwnerPair, AuditVault};
 use hx_bench::bench::{BenchService, MeasureRequest, MeasureSeriesResult};
 use hx_bench::common::{BenchError, BuildUse};
@@ -42,6 +43,9 @@ use hx_bench::pairwise::{
     load_toy_taste_anchors, normalize_item_text, AnchorItem, AnchorPair, AnchorSet,
     BlindOwnerPrompt, NormalizedItem, OwnerRatingBudget,
 };
+use hx_bench::service_unit::{
+    try_render_launchd_plist, try_render_systemd_service, ServiceUnitConfig,
+};
 use hx_bench::strategist_runner::{
     StrategistRunner, StrategistRunnerConfig, StrategistSessionContext, StrategistSessionResponse,
     StrategistSessionRunner,
@@ -49,12 +53,19 @@ use hx_bench::strategist_runner::{
 use hx_bench::supervisor::{send_owner_command, OwnerCommand, SupervisorLock};
 use hx_core::{
     accept_proposal, adopt_measurement_plan, amend_charter, build_hard_ledger_header,
-    build_team_feed, charter_from_pack, close_charter, effective_strategist_mode, import_notes,
-    is_strategist_enabled, list_proposals, load_charter, record_charter, reject_proposal,
-    run_pack_conformance, set_strategist_enabled, set_strategist_mode, sha256_hex,
-    validate_measurement_plan, Charter, CharterState, CheckStatus, DoneEvidence, JudgeKind,
-    JudgeState, Ledger, LockedAnchors, LockedExploit, Pack, PrivacyClass, StagePart, StageType,
-    StrategistMode, ValidatedPlan,
+    build_team_feed, charter_from_pack, close_charter, compute_slot_clearance,
+    default_provider_slots, effective_strategist_mode, import_notes, is_strategist_enabled,
+    list_effective_provider_slots, list_proposals, list_routing_rules, load_charter,
+    load_fleet_config, record_charter, reject_proposal, remove_provider_slot, remove_routing_rule,
+    run_pack_conformance, select_slot_for_task, set_fleet_config, set_slot_enabled,
+    set_slot_share_pct, set_strategist_enabled, set_strategist_mode, sha256_hex,
+    slot_overflow_attested_off, upsert_provider_slot, upsert_routing_rule, validate_identifier,
+    validate_measurement_plan, Charter, CharterState, CheckStatus, DoneEvidence,
+    FleetResourceConfig, HxCoreError, JudgeKind, JudgeState, Ledger, LockedAnchors, LockedExploit,
+    Pack, PrivacyClass, ProposalRecord, ProviderSlot, RouteDecisionMode, RouteFallback,
+    RouteTaskRequest, RoutingRule, SlotRuntimeState, StagePart, StageType, StrategistMode,
+    ValidatedPlan, DEFAULT_SLOT_MAX_CONCURRENT, DEFAULT_SLOT_SHARE_PCT,
+    VALID_ROUTING_QUESTION_KINDS,
 };
 use hx_judge::{PairChoice, SplitMix64};
 use hx_release::actuator::{
@@ -124,6 +135,35 @@ fn acquire_write_lock(home: &Path) -> Result<SupervisorLock, CliError> {
 
 fn open_ledger_read_only(home: &Path) -> Result<Ledger, CliError> {
     Ledger::open_read_only(home).map_err(|e| CliError::Failed(e.to_string()))
+}
+
+fn try_open_ledger_read_only(home: &Path) -> Result<Option<Ledger>, CliError> {
+    if home.is_file() {
+        return Err(CliError::Failed(format!(
+            "home path '{}' is a file, not a directory",
+            home.display()
+        )));
+    }
+    let view_path = home.join("ledger/view.sqlite");
+    let events_path = home.join("ledger/events.jsonl");
+    if !view_path.exists() && !events_path.exists() {
+        return Ok(None);
+    }
+    open_ledger_read_only(home).map(Some)
+}
+
+fn map_routing_err(err: HxCoreError) -> CliError {
+    match err {
+        HxCoreError::Epistemic(msg) => CliError::BadArgs(msg),
+        other => CliError::Failed(other.to_string()),
+    }
+}
+
+fn map_service_err(err: BenchError) -> CliError {
+    match err {
+        BenchError::InvalidJob(msg) => CliError::BadArgs(msg),
+        other => CliError::Failed(other.to_string()),
+    }
 }
 
 #[derive(Debug, Parser)]
@@ -461,6 +501,34 @@ enum SubCommand {
         action: StrategistCommand,
     },
 
+    /// Manage multi-account subscription slots and per-slot `%` quota share budgets (D65).
+    Slot {
+        #[command(subcommand)]
+        action: SlotCommand,
+    },
+
+    /// Manage task-type routing overrides and explain usage-driven slot selection (D66).
+    Route {
+        #[command(subcommand)]
+        action: RouteCommand,
+    },
+
+    /// Inspect or configure the fleet-wide parallelism dial and auto-balance toggle (D66).
+    Fleet {
+        /// Hard ceiling on total concurrent legs across all slots (`>= 1`).
+        #[arg(long = "max-legs")]
+        max_legs: Option<u32>,
+        /// Enable or disable usage-driven automatic load balancing (`true` or `false`).
+        #[arg(long = "auto-balance")]
+        auto_balance: Option<bool>,
+    },
+
+    /// Render portable systemd and launchd service units for unattended supervision (D68).
+    Service {
+        #[command(subcommand)]
+        action: ServiceCommand,
+    },
+
     /// Launch the interactive Precision Mission Control Terminal UI (alias: `hx ui`).
     #[command(visible_alias = "ui")]
     Tui {
@@ -476,6 +544,142 @@ enum SubCommand {
     Test {
         #[command(subcommand)]
         target: TestCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SlotCommand {
+    /// List configured or effective default provider slots.
+    List,
+    /// Add or update a named provider subscription slot.
+    Add {
+        /// Unique slot identifier (e.g. `claude:1`, `codex:main`).
+        slot_id: String,
+        /// Official vendor CLI: `claude`, `codex`, or `agy`.
+        #[arg(long)]
+        vendor: String,
+        /// Optional pinned model label passed to the vendor CLI.
+        #[arg(long)]
+        model: Option<String>,
+        /// Percentage of the slot's quota window the swarm may use (`0..=100`, default `85.0`).
+        #[arg(long, default_value_t = DEFAULT_SLOT_SHARE_PCT, allow_negative_numbers = true)]
+        share: f64,
+        /// Maximum simultaneous legs on this slot (`>= 1`, default `1`).
+        #[arg(long = "max-concurrent", default_value_t = DEFAULT_SLOT_MAX_CONCURRENT)]
+        max_concurrent: u32,
+        /// Optional isolated local CLI profile directory for this slot.
+        #[arg(long = "profile-dir")]
+        profile_dir: Option<String>,
+        /// Add the slot in disabled state (`enabled = false`).
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Update the `%` quota budget (`0..=100`) allocated to a slot.
+    Share {
+        /// Target slot identifier.
+        slot_id: String,
+        /// Quota share percentage (`0..=100`).
+        #[arg(allow_negative_numbers = true)]
+        pct: f64,
+    },
+    /// Enable dispatch to a slot.
+    Enable {
+        /// Target slot identifier.
+        slot_id: String,
+    },
+    /// Disable dispatch to a slot.
+    Disable {
+        /// Target slot identifier.
+        slot_id: String,
+    },
+    /// Remove a configured slot from the ledger.
+    Remove {
+        /// Target slot identifier.
+        slot_id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RouteCommand {
+    /// List all active routing rules.
+    List,
+    /// Create or update an explicit task-type routing override.
+    Set {
+        /// Question kind (`*`, `account`, `build`, `lift`, `combine`, `measure-design`, `judge-build`, `break`).
+        #[arg(long)]
+        kind: String,
+        /// Preferred slot identifier (e.g. `claude:1`).
+        #[arg(long)]
+        slot: Option<String>,
+        /// Preferred model family (`claude`, `gpt`, or `gemini`).
+        #[arg(long)]
+        family: Option<String>,
+        /// Preferred pinned model label.
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional goal ID scope.
+        #[arg(long)]
+        goal: Option<String>,
+        /// Optional task/workstream tag filter.
+        #[arg(long)]
+        tag: Option<String>,
+        /// Fallback behavior when no preferred slot is eligible (`auto` or `wait`).
+        #[arg(long, default_value = "auto")]
+        fallback: String,
+        /// Optional human rationale note.
+        #[arg(long)]
+        note: Option<String>,
+        /// Optional explicit rule ID (auto-generated `rrN` when omitted).
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Remove a routing rule by ID.
+    Clear {
+        /// Routing rule identifier (e.g. `rr1`).
+        rule_id: String,
+    },
+    /// Dry-run deterministic slot selection and print candidate headroom breakdown (read-only).
+    Explain {
+        /// Question kind (`account`, `build`, `lift`, `combine`, `measure-design`, `judge-build`, `break`).
+        #[arg(long)]
+        kind: String,
+        /// Optional goal ID scope.
+        #[arg(long)]
+        goal: Option<String>,
+        /// Optional task/workstream tag.
+        #[arg(long)]
+        tag: Option<String>,
+        /// Task privacy class (`open` or `private`, default `private`).
+        #[arg(long, default_value = "private")]
+        class: String,
+        /// Simulate an unsteered exploratory lane (bypasses explicit routing rules per D62).
+        #[arg(long)]
+        unsteered: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ServiceCommand {
+    /// Print a hardened systemd service unit or macOS launchd plist to stdout (read-only).
+    Print {
+        /// Render a hardened Linux `systemd` service unit.
+        #[arg(long)]
+        systemd: bool,
+        /// Render a macOS `launchd` LaunchAgent XML plist.
+        #[arg(long)]
+        launchd: bool,
+        /// Path to the `hx` binary (defaults to current executable or `/usr/local/bin/hx`).
+        #[arg(long = "hx-bin")]
+        hx_bin: Option<PathBuf>,
+        /// Path to the problem pack directory (defaults to `--pack`, `$HX_PACK`, or `<home>/pack`).
+        #[arg(long = "pack-dir")]
+        pack_dir: Option<PathBuf>,
+        /// Optional OS user name for system-wide service units (omitted emits a user unit).
+        #[arg(long)]
+        user: Option<String>,
+        /// Restart delay in seconds after unexpected exit (`>= 1`, default `15`).
+        #[arg(long = "restart-sec", default_value_t = 15)]
+        restart_sec: u32,
     },
 }
 
@@ -1901,6 +2105,19 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
 
         SubCommand::Strategist { ref action } => {
             handle_strategist_command(&home, action, json_mode)
+        }
+
+        SubCommand::Slot { ref action } => handle_slot_command(&home, action, json_mode),
+
+        SubCommand::Route { ref action } => handle_route_command(&home, action, json_mode),
+
+        SubCommand::Fleet {
+            max_legs,
+            auto_balance,
+        } => handle_fleet_command(&home, max_legs, auto_balance, json_mode),
+
+        SubCommand::Service { ref action } => {
+            handle_service_command(&cli, &home, action, json_mode)
         }
 
         SubCommand::Tui { demo, refresh_ms } => {
@@ -6100,17 +6317,54 @@ fn handle_talk_command(
         if !waiting_proposals.is_empty() {
             println!("\nstaged proposals awaiting confirmation:");
             for p in &waiting_proposals {
-                let desc = p
-                    .payload
-                    .get("statement")
-                    .and_then(Value::as_str)
-                    .or(p.question.as_deref())
-                    .unwrap_or("");
+                let desc = format_proposal_summary(p);
                 println!("  {} action={} {}", p.id, p.action, desc);
             }
         }
     }
     Ok(0)
+}
+
+fn format_proposal_summary(p: &ProposalRecord) -> String {
+    if p.action == "route" {
+        let mut parts = Vec::new();
+        if let Some(kind) = p.payload.get("question_kind").and_then(Value::as_str) {
+            parts.push(format!("kind={kind}"));
+        }
+        if let Some(tag) = p.payload.get("tag").and_then(Value::as_str) {
+            parts.push(format!("tag={tag}"));
+        }
+        if let Some(slot) = p.payload.get("preferred_slot").and_then(Value::as_str) {
+            parts.push(format!("slot={slot}"));
+        }
+        if let Some(family) = p.payload.get("preferred_family").and_then(Value::as_str) {
+            parts.push(format!("family={family}"));
+        }
+        if let Some(model) = p.payload.get("preferred_model").and_then(Value::as_str) {
+            parts.push(format!("model={model}"));
+        }
+        if let Some(fb) = p.payload.get("fallback").and_then(Value::as_str) {
+            parts.push(format!("fallback={fb}"));
+        }
+        let rule_id = p
+            .question
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| p.payload.get("rule_id").and_then(Value::as_str));
+        if let Some(rid) = rule_id {
+            parts.push(format!("rule_id={rid}"));
+        }
+        if let Some(note) = p.payload.get("note").and_then(Value::as_str) {
+            parts.push(format!("note={note}"));
+        }
+        return parts.join(" ");
+    }
+    p.payload
+        .get("statement")
+        .and_then(Value::as_str)
+        .or(p.question.as_deref())
+        .unwrap_or("")
+        .to_string()
 }
 
 fn handle_proposal_command(
@@ -6134,12 +6388,7 @@ fn handle_proposal_command(
                 println!("proposals: none");
             } else {
                 for p in &proposals {
-                    let summary = p
-                        .payload
-                        .get("statement")
-                        .and_then(Value::as_str)
-                        .or(p.question.as_deref())
-                        .unwrap_or("");
+                    let summary = format_proposal_summary(p);
                     println!(
                         "{} goal={} action={} state={} {}",
                         p.id, p.goal, p.action, p.state, summary
@@ -6158,6 +6407,14 @@ fn handle_proposal_command(
                     "{}",
                     serde_json::to_string_pretty(&accepted)
                         .map_err(|e| CliError::Failed(e.to_string()))?
+                );
+            } else if let Some(ref rid) = accepted.rule_id {
+                println!(
+                    "accepted proposal {} (action={}, rule_id={}, seq={})",
+                    accepted.proposal_id,
+                    accepted.action.as_str(),
+                    rid,
+                    accepted.event_seq
                 );
             } else {
                 println!(
@@ -6419,6 +6676,743 @@ fn handle_strategist_command(
                 println!(
                     "strategist session reset for goal {goal} (provider={eff_provider}, notebook={nb_hash})"
                 );
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn handle_slot_command(
+    home: &Path,
+    action: &SlotCommand,
+    json_mode: bool,
+) -> Result<i32, CliError> {
+    match action {
+        SlotCommand::List => {
+            let slots = match try_open_ledger_read_only(home)? {
+                Some(ledger) => list_effective_provider_slots(&ledger)
+                    .map_err(|e| CliError::Failed(e.to_string()))?,
+                None => default_provider_slots(),
+            };
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&slots)
+                        .map_err(|e| CliError::Failed(e.to_string()))?
+                );
+            } else if slots.is_empty() {
+                println!("slots: none");
+            } else {
+                for s in &slots {
+                    println!(
+                        "{} vendor={} family={} model={} share={:.1}% enabled={} max_concurrent={} profile_dir={}",
+                        s.slot_id,
+                        s.vendor,
+                        s.family,
+                        s.model.as_deref().unwrap_or("-"),
+                        s.share_pct,
+                        s.enabled,
+                        s.max_concurrent,
+                        s.profile_dir.as_deref().unwrap_or("-"),
+                    );
+                }
+            }
+            Ok(0)
+        }
+        SlotCommand::Add {
+            slot_id,
+            vendor,
+            model,
+            share,
+            max_concurrent,
+            profile_dir,
+            disabled,
+        } => {
+            let mut slot = ProviderSlot::new(slot_id, vendor).map_err(map_routing_err)?;
+            slot.model = model.clone();
+            slot.profile_dir = profile_dir.clone();
+            slot.share_pct = *share;
+            slot.enabled = !disabled;
+            slot.max_concurrent = *max_concurrent;
+            slot.validate().map_err(map_routing_err)?;
+
+            let _lock = acquire_write_lock(home)?;
+            let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+            let ev = upsert_provider_slot(&mut ledger, &slot, "owner").map_err(map_routing_err)?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "slot": slot,
+                        "event_seq": ev.seq,
+                    }))
+                    .map_err(|e| CliError::Failed(e.to_string()))?
+                );
+            } else {
+                println!(
+                    "slot saved: {} vendor={} family={} model={} share={:.1}% enabled={} max_concurrent={} profile_dir={} (seq={})",
+                    slot.slot_id,
+                    slot.vendor,
+                    slot.family,
+                    slot.model.as_deref().unwrap_or("-"),
+                    slot.share_pct,
+                    slot.enabled,
+                    slot.max_concurrent,
+                    slot.profile_dir.as_deref().unwrap_or("-"),
+                    ev.seq,
+                );
+            }
+            Ok(0)
+        }
+        SlotCommand::Share { slot_id, pct } => {
+            validate_identifier(slot_id, "slot_id").map_err(map_routing_err)?;
+            if !pct.is_finite() || !(0.0..=100.0).contains(pct) {
+                return Err(CliError::BadArgs(format!(
+                    "invalid share_pct '{pct}': must be finite and within 0.0..=100.0 (D65)"
+                )));
+            }
+            let _lock = acquire_write_lock(home)?;
+            let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+            let ev =
+                set_slot_share_pct(&mut ledger, slot_id, *pct, "owner").map_err(map_routing_err)?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "slot_id": slot_id,
+                        "share_pct": pct,
+                        "event_seq": ev.seq,
+                    }))
+                    .map_err(|e| CliError::Failed(e.to_string()))?
+                );
+            } else {
+                println!(
+                    "slot {} share_pct updated to {:.1}% (seq={})",
+                    slot_id, pct, ev.seq
+                );
+            }
+            Ok(0)
+        }
+        SlotCommand::Enable { slot_id } => {
+            validate_identifier(slot_id, "slot_id").map_err(map_routing_err)?;
+            let _lock = acquire_write_lock(home)?;
+            let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+            let ev =
+                set_slot_enabled(&mut ledger, slot_id, true, "owner").map_err(map_routing_err)?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "slot_id": slot_id,
+                        "enabled": true,
+                        "event_seq": ev.seq,
+                    }))
+                    .map_err(|e| CliError::Failed(e.to_string()))?
+                );
+            } else {
+                println!("slot {} enabled (seq={})", slot_id, ev.seq);
+            }
+            Ok(0)
+        }
+        SlotCommand::Disable { slot_id } => {
+            validate_identifier(slot_id, "slot_id").map_err(map_routing_err)?;
+            let _lock = acquire_write_lock(home)?;
+            let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+            let ev =
+                set_slot_enabled(&mut ledger, slot_id, false, "owner").map_err(map_routing_err)?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "slot_id": slot_id,
+                        "enabled": false,
+                        "event_seq": ev.seq,
+                    }))
+                    .map_err(|e| CliError::Failed(e.to_string()))?
+                );
+            } else {
+                println!("slot {} disabled (seq={})", slot_id, ev.seq);
+            }
+            Ok(0)
+        }
+        SlotCommand::Remove { slot_id } => {
+            validate_identifier(slot_id, "slot_id").map_err(map_routing_err)?;
+            let _lock = acquire_write_lock(home)?;
+            let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+            let ev =
+                remove_provider_slot(&mut ledger, slot_id, "owner").map_err(map_routing_err)?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "slot_id": slot_id,
+                        "removed": true,
+                        "event_seq": ev.seq,
+                    }))
+                    .map_err(|e| CliError::Failed(e.to_string()))?
+                );
+            } else {
+                println!("slot {} removed (seq={})", slot_id, ev.seq);
+            }
+            Ok(0)
+        }
+    }
+}
+
+struct LatestQuotaRow {
+    win: String,
+    used: f64,
+    resets_at: Option<String>,
+}
+
+fn load_slot_runtime_states(
+    ledger: &Ledger,
+    slots: &[ProviderSlot],
+    now: DateTime<Utc>,
+) -> Result<Vec<SlotRuntimeState>, CliError> {
+    // 1. Load latest quota_sample per (provider, win) ordered by seq ASC.
+    let mut latest_quota: BTreeMap<(String, String), LatestQuotaRow> = BTreeMap::new();
+    {
+        let mut stmt = ledger
+            .connection()
+            .prepare("SELECT provider, win, used, resets_at FROM quota_sample ORDER BY seq ASC")
+            .map_err(|e| CliError::Failed(e.to_string()))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| CliError::Failed(e.to_string()))?;
+        while let Some(r) = rows.next().map_err(|e| CliError::Failed(e.to_string()))? {
+            let provider: String = r.get(0).map_err(|e| CliError::Failed(e.to_string()))?;
+            let win: String = r.get(1).map_err(|e| CliError::Failed(e.to_string()))?;
+            let used: f64 = r.get(2).map_err(|e| CliError::Failed(e.to_string()))?;
+            let resets_at: Option<String> =
+                r.get(3).map_err(|e| CliError::Failed(e.to_string()))?;
+            latest_quota.insert(
+                (provider, win.clone()),
+                LatestQuotaRow {
+                    win,
+                    used,
+                    resets_at,
+                },
+            );
+        }
+    }
+
+    // 2. Count active legs per provider/slot.
+    let mut active_legs_by_provider: BTreeMap<String, u32> = BTreeMap::new();
+    {
+        let mut stmt = ledger
+            .connection()
+            .prepare(
+                "SELECT provider, COUNT(1) FROM leg \
+                 WHERE state IN ('starting', 'running') GROUP BY provider",
+            )
+            .map_err(|e| CliError::Failed(e.to_string()))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| CliError::Failed(e.to_string()))?;
+        while let Some(r) = rows.next().map_err(|e| CliError::Failed(e.to_string()))? {
+            let provider: String = r.get(0).map_err(|e| CliError::Failed(e.to_string()))?;
+            let count: i64 = r.get(1).map_err(|e| CliError::Failed(e.to_string()))?;
+            active_legs_by_provider.insert(provider, u32::try_from(count.max(0)).unwrap_or(0));
+        }
+    }
+
+    // 3. Helper to pick most constrained latest quota sample for a provider key.
+    let pick_quota = |key: &str| -> Option<&LatestQuotaRow> {
+        let mut matches: Vec<&LatestQuotaRow> = latest_quota
+            .iter()
+            .filter(|((prov, _), _)| prov == key)
+            .map(|(_, row)| row)
+            .collect();
+        if matches.is_empty() {
+            return None;
+        }
+        matches.sort_by(|a, b| {
+            if (a.used - b.used).abs() > 1e-12 {
+                b.used.total_cmp(&a.used)
+            } else {
+                let a_rem = a
+                    .resets_at
+                    .as_deref()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| (dt.with_timezone(&Utc) - now).num_seconds().max(0))
+                    .unwrap_or(i64::MAX);
+                let b_rem = b
+                    .resets_at
+                    .as_deref()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| (dt.with_timezone(&Utc) - now).num_seconds().max(0))
+                    .unwrap_or(i64::MAX);
+                a_rem.cmp(&b_rem).then_with(|| a.win.cmp(&b.win))
+            }
+        });
+        matches.first().copied()
+    };
+
+    let mut out = Vec::with_capacity(slots.len());
+    for slot in slots {
+        let attested_overflow_off = slot_overflow_attested_off(ledger, slot)
+            .map_err(|e| CliError::Failed(e.to_string()))?;
+        let clearance = compute_slot_clearance(ledger, slot)
+            .map_err(|e| CliError::Failed(e.to_string()))?
+            .clearance;
+
+        let matched_quota = pick_quota(&slot.slot_id).or_else(|| {
+            if slot.is_default_slot() {
+                pick_quota(&slot.vendor)
+            } else {
+                None
+            }
+        });
+        let (used_fraction, seconds_until_reset, window_duration_secs) = match matched_quota {
+            Some(q) => {
+                let secs_left = q
+                    .resets_at
+                    .as_deref()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| (dt.with_timezone(&Utc) - now).num_seconds().max(0));
+                let win_dur = Some(default_window_duration(&q.win).num_seconds());
+                (q.used, secs_left, win_dur)
+            }
+            None => (0.0, None, None),
+        };
+
+        let mut active_legs = active_legs_by_provider
+            .get(&slot.slot_id)
+            .copied()
+            .unwrap_or(0);
+        if slot.is_default_slot() {
+            active_legs = active_legs.saturating_add(
+                active_legs_by_provider
+                    .get(&slot.vendor)
+                    .copied()
+                    .unwrap_or(0),
+            );
+        }
+
+        let is_state_throttled = |key: &str| -> Result<bool, CliError> {
+            let Some(val) = ledger
+                .get_state(&format!("provider:{key}"))
+                .map_err(|e| CliError::Failed(e.to_string()))?
+            else {
+                return Ok(false);
+            };
+            let st = val.get("state").and_then(Value::as_str).unwrap_or("open");
+            Ok(matches!(
+                st,
+                "paced" | "closed" | "quarantined" | "disabled"
+            ))
+        };
+        let is_paused = |key: &str| -> Result<bool, CliError> {
+            let Some(val) = ledger
+                .get_state(&format!("pause:{key}"))
+                .map_err(|e| CliError::Failed(e.to_string()))?
+            else {
+                return Ok(false);
+            };
+            Ok(val.get("active").and_then(Value::as_bool).unwrap_or(false))
+        };
+
+        let mut throttled_or_closed = is_state_throttled(&slot.slot_id)?
+            || is_paused(&slot.slot_id)?
+            || is_paused(&slot.vendor)?;
+        if !throttled_or_closed && slot.is_default_slot() {
+            throttled_or_closed = is_state_throttled(&slot.vendor)?;
+        }
+
+        out.push(SlotRuntimeState {
+            slot: slot.clone(),
+            attested_overflow_off,
+            clearance,
+            used_fraction,
+            seconds_until_reset,
+            window_duration_secs,
+            active_legs,
+            throttled_or_closed,
+            yield_weight: None,
+        });
+    }
+    Ok(out)
+}
+
+fn route_decision_mode_label(mode: RouteDecisionMode) -> &'static str {
+    match mode {
+        RouteDecisionMode::ExplicitRule => "ExplicitRule",
+        RouteDecisionMode::UsageAutoBalance => "UsageAutoBalance",
+        RouteDecisionMode::WaitingForPreferred => "WaitingForPreferred",
+        RouteDecisionMode::NoEligibleSlot => "NoEligibleSlot",
+    }
+}
+
+fn handle_route_command(
+    home: &Path,
+    action: &RouteCommand,
+    json_mode: bool,
+) -> Result<i32, CliError> {
+    match action {
+        RouteCommand::List => {
+            let rules = match try_open_ledger_read_only(home)? {
+                Some(ledger) => {
+                    list_routing_rules(&ledger).map_err(|e| CliError::Failed(e.to_string()))?
+                }
+                None => Vec::new(),
+            };
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rules)
+                        .map_err(|e| CliError::Failed(e.to_string()))?
+                );
+            } else if rules.is_empty() {
+                println!("routing rules: none");
+            } else {
+                for r in &rules {
+                    let note_part = r
+                        .note
+                        .as_deref()
+                        .map(|n| format!(" note={n}"))
+                        .unwrap_or_default();
+                    println!(
+                        "{} kind={} goal={} tag={} slot={} family={} model={} fallback={} enabled={}{}",
+                        r.rule_id,
+                        r.question_kind,
+                        r.goal.as_deref().unwrap_or("*"),
+                        r.tag.as_deref().unwrap_or("*"),
+                        r.preferred_slot.as_deref().unwrap_or("-"),
+                        r.preferred_family.as_deref().unwrap_or("-"),
+                        r.preferred_model.as_deref().unwrap_or("-"),
+                        r.fallback.as_str(),
+                        r.enabled,
+                        note_part,
+                    );
+                }
+            }
+            Ok(0)
+        }
+        RouteCommand::Set {
+            kind,
+            slot,
+            family,
+            model,
+            goal,
+            tag,
+            fallback,
+            note,
+            id,
+        } => {
+            let fb = RouteFallback::parse(fallback).map_err(map_routing_err)?;
+            let preview_rule = RoutingRule {
+                rule_id: id.clone().unwrap_or_else(|| "rr0".to_string()),
+                goal: goal.clone(),
+                question_kind: kind.clone(),
+                tag: tag.clone(),
+                preferred_slot: slot.clone(),
+                preferred_family: family.clone(),
+                preferred_model: model.clone(),
+                fallback: fb,
+                enabled: true,
+                note: note.clone(),
+            };
+            preview_rule.validate().map_err(map_routing_err)?;
+
+            let _lock = acquire_write_lock(home)?;
+            let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+            let rule_id = match id {
+                Some(explicit) => explicit.clone(),
+                None => ledger
+                    .next_id("rr")
+                    .map_err(|e| CliError::Failed(e.to_string()))?,
+            };
+            let mut rule = preview_rule;
+            rule.rule_id = rule_id;
+            let ev = upsert_routing_rule(&mut ledger, &rule, "owner").map_err(map_routing_err)?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "rule": rule,
+                        "event_seq": ev.seq,
+                    }))
+                    .map_err(|e| CliError::Failed(e.to_string()))?
+                );
+            } else {
+                println!(
+                    "routing rule saved: {} kind={} goal={} tag={} slot={} family={} model={} fallback={} (seq={})",
+                    rule.rule_id,
+                    rule.question_kind,
+                    rule.goal.as_deref().unwrap_or("*"),
+                    rule.tag.as_deref().unwrap_or("*"),
+                    rule.preferred_slot.as_deref().unwrap_or("-"),
+                    rule.preferred_family.as_deref().unwrap_or("-"),
+                    rule.preferred_model.as_deref().unwrap_or("-"),
+                    rule.fallback.as_str(),
+                    ev.seq,
+                );
+            }
+            Ok(0)
+        }
+        RouteCommand::Clear { rule_id } => {
+            validate_identifier(rule_id, "rule_id").map_err(map_routing_err)?;
+            let _lock = acquire_write_lock(home)?;
+            let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+            let ev = remove_routing_rule(&mut ledger, rule_id, "owner").map_err(map_routing_err)?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "rule_id": rule_id,
+                        "removed": true,
+                        "event_seq": ev.seq,
+                    }))
+                    .map_err(|e| CliError::Failed(e.to_string()))?
+                );
+            } else {
+                println!("routing rule {} removed (seq={})", rule_id, ev.seq);
+            }
+            Ok(0)
+        }
+        RouteCommand::Explain {
+            kind,
+            goal,
+            tag,
+            class,
+            unsteered,
+        } => {
+            if kind == "*" || !VALID_ROUTING_QUESTION_KINDS.contains(&kind.as_str()) {
+                return Err(CliError::BadArgs(format!(
+                    "invalid --kind '{kind}': expected one of account, build, lift, combine, measure-design, judge-build, break"
+                )));
+            }
+            let required_class = match class.trim().to_ascii_lowercase().as_str() {
+                "open" => PrivacyClass::Open,
+                "private" => PrivacyClass::Private,
+                other => {
+                    return Err(CliError::BadArgs(format!(
+                        "invalid --class '{other}': expected 'open' or 'private'"
+                    )));
+                }
+            };
+            let now = Utc::now();
+            let (runtime_slots, rules) = match try_open_ledger_read_only(home)? {
+                Some(ledger) => {
+                    let slots = list_effective_provider_slots(&ledger)
+                        .map_err(|e| CliError::Failed(e.to_string()))?;
+                    let states = load_slot_runtime_states(&ledger, &slots, now)?;
+                    let rules =
+                        list_routing_rules(&ledger).map_err(|e| CliError::Failed(e.to_string()))?;
+                    (states, rules)
+                }
+                None => {
+                    let defaults = default_provider_slots();
+                    let states = defaults
+                        .into_iter()
+                        .map(|slot| SlotRuntimeState {
+                            slot,
+                            attested_overflow_off: false,
+                            clearance: PrivacyClass::Open,
+                            used_fraction: 0.0,
+                            seconds_until_reset: None,
+                            window_duration_secs: None,
+                            active_legs: 0,
+                            throttled_or_closed: false,
+                            yield_weight: None,
+                        })
+                        .collect();
+                    (states, Vec::new())
+                }
+            };
+
+            let req = RouteTaskRequest {
+                goal: goal.clone(),
+                question_kind: kind.clone(),
+                tag: tag.clone(),
+                required_class,
+                sealed_to: None,
+                unsteered: *unsteered,
+                excluded_families: Vec::new(),
+            };
+            let decision = select_slot_for_task(&req, &runtime_slots, &rules);
+
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&decision)
+                        .map_err(|e| CliError::Failed(e.to_string()))?
+                );
+            } else {
+                println!("decision: {}", route_decision_mode_label(decision.mode));
+                println!(
+                    "selected_slot: {} (family={}, model={})",
+                    decision.selected_slot.as_deref().unwrap_or("none"),
+                    decision.selected_family.as_deref().unwrap_or("-"),
+                    decision.selected_model.as_deref().unwrap_or("-"),
+                );
+                println!(
+                    "matched_rule: {}",
+                    decision.matched_rule_id.as_deref().unwrap_or("none")
+                );
+                println!("reason: {}", decision.reason);
+                println!("candidates:");
+                for c in &decision.candidates {
+                    if c.eligible {
+                        println!(
+                            "  {} vendor={} family={} model={} eligible=true headroom={:.1}% urgency=+{:.1}% yield={:.2}x score={:.4} matches_rule={}",
+                            c.slot_id,
+                            c.vendor,
+                            c.family,
+                            c.model.as_deref().unwrap_or("-"),
+                            c.remaining_share_ratio * 100.0,
+                            c.reset_urgency_boost * 100.0,
+                            c.yield_multiplier,
+                            c.total_score,
+                            c.matches_rule,
+                        );
+                    } else {
+                        println!(
+                            "  {} vendor={} family={} model={} eligible=false rejected={} matches_rule={}",
+                            c.slot_id,
+                            c.vendor,
+                            c.family,
+                            c.model.as_deref().unwrap_or("-"),
+                            c.rejection_reason.as_deref().unwrap_or("ineligible"),
+                            c.matches_rule,
+                        );
+                    }
+                }
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn handle_fleet_command(
+    home: &Path,
+    max_legs: Option<u32>,
+    auto_balance: Option<bool>,
+    json_mode: bool,
+) -> Result<i32, CliError> {
+    if max_legs.is_none() && auto_balance.is_none() {
+        let cfg = match try_open_ledger_read_only(home)? {
+            Some(ledger) => {
+                load_fleet_config(&ledger).map_err(|e| CliError::Failed(e.to_string()))?
+            }
+            None => FleetResourceConfig::default(),
+        };
+        if json_mode {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&cfg).map_err(|e| CliError::Failed(e.to_string()))?
+            );
+        } else {
+            println!("max_total_legs: {}", cfg.max_total_legs);
+            println!("auto_balance: {}", cfg.auto_balance);
+        }
+        return Ok(0);
+    }
+
+    if let Some(0) = max_legs {
+        return Err(CliError::BadArgs(
+            "invalid --max-legs '0': must be >= 1 (D66)".to_string(),
+        ));
+    }
+
+    let _lock = acquire_write_lock(home)?;
+    let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+    let mut cfg = load_fleet_config(&ledger).map_err(|e| CliError::Failed(e.to_string()))?;
+    if let Some(m) = max_legs {
+        cfg.max_total_legs = m;
+    }
+    if let Some(ab) = auto_balance {
+        cfg.auto_balance = ab;
+    }
+    cfg.validate().map_err(map_routing_err)?;
+    let ev = set_fleet_config(&mut ledger, &cfg, "owner").map_err(map_routing_err)?;
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "max_total_legs": cfg.max_total_legs,
+                "auto_balance": cfg.auto_balance,
+                "event_seq": ev.seq,
+            }))
+            .map_err(|e| CliError::Failed(e.to_string()))?
+        );
+    } else {
+        println!(
+            "fleet config updated: max_total_legs={} auto_balance={} (seq={})",
+            cfg.max_total_legs, cfg.auto_balance, ev.seq
+        );
+    }
+    Ok(0)
+}
+
+fn handle_service_command(
+    cli: &Cli,
+    home: &Path,
+    action: &ServiceCommand,
+    json_mode: bool,
+) -> Result<i32, CliError> {
+    match action {
+        ServiceCommand::Print {
+            systemd,
+            launchd,
+            hx_bin,
+            pack_dir,
+            user,
+            restart_sec,
+        } => {
+            if *systemd == *launchd {
+                return Err(CliError::BadArgs(
+                    "specify exactly one of --systemd or --launchd".to_string(),
+                ));
+            }
+            if *restart_sec == 0 {
+                return Err(CliError::BadArgs(
+                    "invalid --restart-sec '0': must be >= 1".to_string(),
+                ));
+            }
+            let resolved_bin = hx_bin.clone().unwrap_or_else(|| {
+                std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/local/bin/hx"))
+            });
+            let resolved_pack = pack_dir
+                .clone()
+                .or_else(|| cli.pack.clone())
+                .or_else(|| std::env::var_os("HX_PACK").map(PathBuf::from))
+                .unwrap_or_else(|| home.join("pack"));
+            let cfg = ServiceUnitConfig {
+                hx_bin: resolved_bin,
+                hx_home: home.to_path_buf(),
+                pack_dir: resolved_pack,
+                user: user.clone(),
+                restart_sec: *restart_sec,
+            };
+            let (target, rendered) = if *systemd {
+                (
+                    "systemd",
+                    try_render_systemd_service(&cfg).map_err(map_service_err)?,
+                )
+            } else {
+                (
+                    "launchd",
+                    try_render_launchd_plist(&cfg).map_err(map_service_err)?,
+                )
+            };
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "target": target,
+                        "hx_bin": cfg.hx_bin,
+                        "hx_home": cfg.hx_home,
+                        "pack_dir": cfg.pack_dir,
+                        "user": cfg.user,
+                        "restart_sec": cfg.restart_sec,
+                        "content": rendered,
+                    }))
+                    .map_err(|e| CliError::Failed(e.to_string()))?
+                );
+            } else {
+                print!("{rendered}");
             }
             Ok(0)
         }
@@ -6908,6 +7902,178 @@ mod tests {
             SubCommand::Tui {
                 demo: true,
                 refresh_ms: 2000
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "slot", "list"]).unwrap().command,
+            SubCommand::Slot {
+                action: SlotCommand::List
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "hx",
+                "slot",
+                "add",
+                "claude:1",
+                "--vendor",
+                "claude",
+                "--model",
+                "claude-opus-4-6",
+                "--share",
+                "75",
+                "--max-concurrent",
+                "2",
+                "--profile-dir",
+                "/tmp/p1",
+                "--disabled"
+            ])
+            .unwrap()
+            .command,
+            SubCommand::Slot {
+                action: SlotCommand::Add { disabled: true, .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "slot", "share", "claude:1", "40"])
+                .unwrap()
+                .command,
+            SubCommand::Slot {
+                action: SlotCommand::Share { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "slot", "enable", "claude:1"])
+                .unwrap()
+                .command,
+            SubCommand::Slot {
+                action: SlotCommand::Enable { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "slot", "disable", "claude:1"])
+                .unwrap()
+                .command,
+            SubCommand::Slot {
+                action: SlotCommand::Disable { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "slot", "remove", "claude:1"])
+                .unwrap()
+                .command,
+            SubCommand::Slot {
+                action: SlotCommand::Remove { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "route", "list"])
+                .unwrap()
+                .command,
+            SubCommand::Route {
+                action: RouteCommand::List
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "hx",
+                "route",
+                "set",
+                "--kind",
+                "build",
+                "--slot",
+                "claude:1",
+                "--fallback",
+                "wait",
+                "--id",
+                "r1"
+            ])
+            .unwrap()
+            .command,
+            SubCommand::Route {
+                action: RouteCommand::Set { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "route", "clear", "r1"])
+                .unwrap()
+                .command,
+            SubCommand::Route {
+                action: RouteCommand::Clear { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "hx",
+                "route",
+                "explain",
+                "--kind",
+                "build",
+                "--class",
+                "private",
+                "--unsteered"
+            ])
+            .unwrap()
+            .command,
+            SubCommand::Route {
+                action: RouteCommand::Explain {
+                    unsteered: true,
+                    ..
+                }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "fleet"]).unwrap().command,
+            SubCommand::Fleet {
+                max_legs: None,
+                auto_balance: None
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "fleet", "--max-legs", "5", "--auto-balance", "false"])
+                .unwrap()
+                .command,
+            SubCommand::Fleet {
+                max_legs: Some(5),
+                auto_balance: Some(false)
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "hx",
+                "service",
+                "print",
+                "--systemd",
+                "--hx-bin",
+                "/usr/local/bin/hx",
+                "--pack-dir",
+                "/opt/pack",
+                "--user",
+                "hx",
+                "--restart-sec",
+                "10"
+            ])
+            .unwrap()
+            .command,
+            SubCommand::Service {
+                action: ServiceCommand::Print {
+                    systemd: true,
+                    launchd: false,
+                    restart_sec: 10,
+                    ..
+                }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "service", "print", "--launchd"])
+                .unwrap()
+                .command,
+            SubCommand::Service {
+                action: ServiceCommand::Print {
+                    systemd: false,
+                    launchd: true,
+                    ..
+                }
             }
         ));
     }
