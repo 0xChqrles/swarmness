@@ -1949,7 +1949,33 @@ fn run_m6_t07(opts: &M6RunOptions) -> std::result::Result<String, String> {
         return Err(format!("expected leg_running refusal, got '{run_err}'"));
     }
 
-    // 2. Debrief resumable leg -> Resume mode with measure/done disabled.
+    // 2a. Missing D-25 must fail closed to Fallback even when runner supports resume (M6.md).
+    let res_no_d25 = run_leg_debrief(&home, &mut ledger, "l_resume", &debrief_runner, &turns)
+        .map_err(|e| e.to_string())?;
+    if res_no_d25.mode != DebriefMode::Fallback
+        || res_no_d25.launch_context.resume_session_id.is_some()
+    {
+        return Err(format!(
+            "missing D-25 must fail closed to Fallback, got: {:?}",
+            res_no_d25.launch_context
+        ));
+    }
+
+    // 2b. Record D-25 = "yes" for claude -> resumable leg now launches in Resume mode!
+    ledger
+        .append(
+            "doctor.recorded",
+            "runner",
+            json!({
+                "item": "D-25",
+                "tool": "claude",
+                "answer": "yes",
+                "value": "interactive resume supported",
+                "checked_by": "owner",
+            }),
+        )
+        .map_err(|e| e.to_string())?;
+
     let res_resume = run_leg_debrief(&home, &mut ledger, "l_resume", &debrief_runner, &turns)
         .map_err(|e| e.to_string())?;
     if res_resume.mode != DebriefMode::Resume

@@ -625,7 +625,9 @@ pub fn prepend_hard_ledger_header(
     ))
 }
 
-fn strip_forged_header_blocks(body: &str) -> String {
+/// Strips any forged `HARD_HEADER_BEGIN` .. `HARD_HEADER_END` blocks from a strategist digest body
+/// so that forged header lines cannot masquerade as ledger truth or pollute citation checks.
+pub fn strip_forged_header_blocks(body: &str) -> String {
     let mut out = Vec::new();
     let mut inside_forged = false;
     for line in body.lines() {

@@ -27,8 +27,9 @@ use hx_adapters::clock::Clock;
 use hx_core::{
     compute_vendor_clearance, export_filtered_ledger_for_strategist, is_strategist_enabled,
     load_charter, prepend_hard_ledger_header, record_strategist_notebook, requires_unsteered_lane,
-    stage_or_file_proposal, to_canonical_json, validate_strategist_notebook_with_clearance,
-    EventRecord, Ledger, ProposalOutcome, ProposalRequest, StrategistLedgerSnapshot,
+    stage_or_file_proposal, strip_forged_header_blocks, to_canonical_json,
+    validate_strategist_notebook_with_clearance, EventRecord, Ledger, ProposalOutcome,
+    ProposalRequest, StrategistLedgerSnapshot,
 };
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
@@ -1155,10 +1156,18 @@ impl StrategistRunner {
         let mut notebook_refused = None;
         let mut alerts_emitted = Vec::new();
 
-        let validated_digest_body: Option<&str> = match response.digest_body.as_deref() {
+        let validated_digest_body: Option<String> = match response.digest_body.as_deref() {
             Some(body) => {
-                match validate_strategist_notebook_with_clearance(ledger, body, Some(&clearance)) {
-                    Ok(()) => Some(body),
+                // Strip any forged `HARD_HEADER_BEGIN .. HARD_HEADER_END` blocks first (matching
+                // `record_strategist_notebook_with_clearance`), then strictly validate the real
+                // digest body so uncited numbers or forged origin tags are always rejected.
+                let cleaned_body = strip_forged_header_blocks(body);
+                match validate_strategist_notebook_with_clearance(
+                    ledger,
+                    &cleaned_body,
+                    Some(&clearance),
+                ) {
+                    Ok(()) => Some(cleaned_body),
                     Err(e) => {
                         let reason = format!("digest_invalid: {e}");
                         notebook_refused = Some(reason.clone());
@@ -1187,7 +1196,7 @@ impl StrategistRunner {
         if let Some(ref nb_text) = response.notebook {
             match validate_strategist_notebook_with_clearance(ledger, nb_text, Some(&clearance)) {
                 Ok(()) => {
-                    let rendered_digest = match validated_digest_body {
+                    let rendered_digest = match validated_digest_body.as_deref() {
                         Some(body) => Some(prepend_hard_ledger_header(ledger, goal_id, body)?),
                         None => None,
                     };
@@ -1196,7 +1205,7 @@ impl StrategistRunner {
                         goal_id,
                         &run_id,
                         nb_text,
-                        validated_digest_body,
+                        validated_digest_body.as_deref(),
                         compacted_session,
                     )?;
                     notebook_hash = Some(nb_h);
@@ -1223,7 +1232,7 @@ impl StrategistRunner {
                     )?;
                 }
             }
-        } else if let Some(body) = validated_digest_body {
+        } else if let Some(body) = validated_digest_body.as_deref() {
             digest_text = Some(prepend_hard_ledger_header(ledger, goal_id, body)?);
         }
 

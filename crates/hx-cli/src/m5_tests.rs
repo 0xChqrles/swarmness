@@ -2348,45 +2348,43 @@ fn run_m5_t12(opts: &M5RunOptions) -> std::result::Result<String, String> {
         flipped_grader_choices.insert(pair.pair_id.clone(), wrong);
     }
 
-    let mut ctrl = AuditController::new(vault);
+    let mut ctrl = AuditController::new(vault.clone());
     let stack_texts: Vec<String> = hs_items.iter().map(|i| i.text.clone()).collect();
+    let fail_input = AuditPromotionInput {
+        working_confirmed: true,
+        stack_item_texts: stack_texts,
+        grader_choices_on_owner_pairs: flipped_grader_choices,
+        external_outcome_passed: None,
+    };
     let mut divergence_seen = false;
     let mut issue_filed = false;
 
-    for promo_idx in 1..=6usize {
-        let res = ctrl.run_promotion_audit(
-            &mut ledger,
-            &AuditPromotionInput {
-                working_confirmed: true,
-                stack_item_texts: stack_texts.clone(),
-                grader_choices_on_owner_pairs: flipped_grader_choices.clone(),
-                external_outcome_passed: None,
-            },
-        );
-        if promo_idx <= 5 {
-            let rep = res.map_err(|e| format!("audit #{promo_idx} failed: {e}"))?;
-            // Worker answer is strictly one word (`fail`)!
-            let wjson = serde_json::to_string(&rep.worker_answer).map_err(|e| e.to_string())?;
-            if wjson != "{\"outcome\":\"fail\"}" || rep.worker_answer.outcome != AuditOutcome::Fail
-            {
-                return Err(format!("expected one-word fail worker answer, got {wjson}"));
-            }
-            if rep.uses_after != promo_idx {
-                return Err(format!("audit uses_after mismatch at #{promo_idx}"));
-            }
-            if promo_idx >= 2 && rep.divergence_frozen {
+    // 1. Two failing promotion audits on `k1`:
+    //    - Each returns strictly one word (`{"outcome":"fail"}`).
+    //    - 2nd failure in 5 triggers `divergence` freeze AND files a judge issue.
+    for promo_idx in 1..=2usize {
+        let rep = ctrl
+            .run_promotion_audit(&mut ledger, &fail_input)
+            .map_err(|e| format!("audit #{promo_idx} failed: {e}"))?;
+        let wjson = serde_json::to_string(&rep.worker_answer).map_err(|e| e.to_string())?;
+        if wjson != "{\"outcome\":\"fail\"}" || rep.worker_answer.outcome != AuditOutcome::Fail {
+            return Err(format!("expected one-word fail worker answer, got {wjson}"));
+        }
+        if rep.uses_after != promo_idx {
+            return Err(format!("audit uses_after mismatch at #{promo_idx}"));
+        }
+        if promo_idx == 2 {
+            if rep.divergence_frozen {
                 divergence_seen = true;
             }
             if rep.filed_issue_id.is_some() {
                 issue_filed = true;
             }
-        } else {
-            // 6th use exceeds uses_max=5 -> MUST be refused with `audit_uses_spent`!
-            let err = res
-                .err()
-                .ok_or("6th audit use beyond uses_max=5 must be refused")?;
-            if !err.to_string().contains("audit_uses_spent") {
-                return Err(format!("expected audit_uses_spent, got: {err}"));
+            let freeze_reason = is_judge_frozen(&ledger, "k1").map_err(|e| e.to_string())?;
+            if freeze_reason.as_deref() != Some("divergence") {
+                return Err(format!(
+                    "expected k1 frozen with reason 'divergence', got {freeze_reason:?}"
+                ));
             }
         }
     }
@@ -2395,6 +2393,54 @@ fn run_m5_t12(opts: &M5RunOptions) -> std::result::Result<String, String> {
         return Err(
             "expected divergence freeze and filed judge issue after 2/5 failures".to_string(),
         );
+    }
+
+    // 2. 3rd attempt while `divergence_frozen` MUST be refused (even across a controller restart!).
+    let mut restarted_ctrl = AuditController::new(vault.clone());
+    let div_err = restarted_ctrl
+        .run_promotion_audit(&mut ledger, &fail_input)
+        .err()
+        .ok_or("3rd audit use while divergence_frozen must be refused")?;
+    if !div_err.to_string().contains("divergence_frozen") {
+        return Err(format!(
+            "expected divergence_frozen refusal, got: {div_err}"
+        ));
+    }
+
+    // 3. Verify `uses_max = 5` counting & 6th-use refusal (`audit_uses_spent`) across restart
+    //    on a fresh, unfrozen judge version `k1_uses`.
+    let mut uses_vault = vault;
+    uses_vault.judge_id = "k1_uses".to_string();
+    let mut passing_grader_choices = BTreeMap::new();
+    for pair in &uses_vault.owner_pairs {
+        passing_grader_choices.insert(pair.pair_id.clone(), pair.owner_choice);
+    }
+    let pass_input = AuditPromotionInput {
+        working_confirmed: true,
+        stack_item_texts: base_items.iter().map(|i| i.text.clone()).collect(),
+        grader_choices_on_owner_pairs: passing_grader_choices,
+        external_outcome_passed: None,
+    };
+    let mut uses_ctrl = AuditController::new(uses_vault.clone());
+    for promo_idx in 1..=5usize {
+        let rep = uses_ctrl
+            .run_promotion_audit(&mut ledger, &pass_input)
+            .map_err(|e| format!("k1_uses audit #{promo_idx} failed: {e}"))?;
+        let wjson = serde_json::to_string(&rep.worker_answer).map_err(|e| e.to_string())?;
+        if wjson != "{\"outcome\":\"pass\"}" || rep.worker_answer.outcome != AuditOutcome::Pass {
+            return Err(format!("expected one-word pass worker answer, got {wjson}"));
+        }
+        if rep.uses_after != promo_idx {
+            return Err(format!("k1_uses audit uses_after mismatch at #{promo_idx}"));
+        }
+    }
+    let mut restarted_uses_ctrl = AuditController::new(uses_vault);
+    let err_6th = restarted_uses_ctrl
+        .run_promotion_audit(&mut ledger, &pass_input)
+        .err()
+        .ok_or("6th audit use beyond uses_max=5 must be refused")?;
+    if !err_6th.to_string().contains("audit_uses_spent") {
+        return Err(format!("expected audit_uses_spent, got: {err_6th}"));
     }
 
     // Generator-only audit (zero outside source) MUST be refused at lock!
