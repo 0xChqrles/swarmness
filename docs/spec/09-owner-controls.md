@@ -545,3 +545,16 @@ Amended by D59 to D64 (strategic partner and owner loop). All command lines belo
 
 - New PROPOSED alert codes: `strategist_digest` (scheduled digest ready), `strategist_discovery` (strategist flagged a high-signal verdict or unsteered-lane surprise), `proposal_awaits_owner` (one or more proposals waiting in `propose` mode).
 - `hx status` adds waiting proposals under "needs a decision" and reports interactive `hx talk` / debrief minutes beside rating minutes.
+
+## 12. Account pools, routing and service units
+
+Amended by D65 to D68 (account pools and routing). Full specification in [13-account-pools-and-routing.md](13-account-pools-and-routing.md). All command lines below are PROPOSED and persist through `control.changed` (`slot:<id>`, `routing_rule:<id>`, `fleet:config`) and `attest.recorded` (`attest:<slot_id>:<subject>`):
+
+| Command | Effect | Writes |
+|---|---|---|
+| `hx pool list` | lists configured provider slots (or default `*:default` fallback slots), `share_pct`, reserve, `enabled`, `max_concurrent` and attestation state | nothing |
+| `hx pool add\|share\|enable\|disable\|remove` | manages named subscription slots and per-slot `%` quota share (`0.0..=100.0`, default `85.0`) | `control.changed` (`slot:<slot_id>`) |
+| `hx route list\|add\|remove\|preview` | manages and dry-runs explicit task-type `RoutingRule` overrides (`fallback: auto\|wait`); unsteered lanes remain exempt (D62) | `control.changed` (`routing_rule:<rule_id>`) |
+| `hx fleet show\|set` | inspects or adjusts `FleetResourceConfig` (`max_total_legs`, `auto_balance`) | `control.changed` (`fleet:config`) |
+| `hx proposal accept <id>` | when `<id>` is a strategist `route` proposal (D67), persists the resulting `RoutingRule` as owner-confirmed | `control.changed`, `proposal.changed` |
+| `hx service print --target systemd\|launchd` | prints ready-to-install Linux `systemd` or macOS `launchd` supervisor and heartbeat unit templates (D68) | nothing |

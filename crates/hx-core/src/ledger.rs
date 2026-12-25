@@ -544,7 +544,7 @@ CREATE TABLE proposal (
   id         TEXT PRIMARY KEY,
   goal       TEXT NOT NULL REFERENCES goal (id),
   run        TEXT,
-  action     TEXT NOT NULL CHECK (action IN ('ask','pin','drop','reopen')),
+  action     TEXT NOT NULL CHECK (action IN ('ask','pin','drop','reopen','route')),
   state      TEXT NOT NULL CHECK (state IN ('staged','accepted','rejected','expired','refused')),
   payload    TEXT NOT NULL,
   question   TEXT,
@@ -1578,11 +1578,13 @@ fn parse_judge_job_state(state: &str) -> hx_judge::JobState {
 }
 
 fn record_id_from_event(counters: &mut HashMap<String, u64>, ev: &EventRecord) {
-    if let Some(id) = ev.data.get("id").and_then(Value::as_str) {
-        if let Some((prefix, num)) = split_prefixed_id(id) {
-            let entry = counters.entry(prefix.to_string()).or_insert(0);
-            if num > *entry {
-                *entry = num;
+    for field in ["id", "rule_id"] {
+        if let Some(id) = ev.data.get(field).and_then(Value::as_str) {
+            if let Some((prefix, num)) = split_prefixed_id(id) {
+                let entry = counters.entry(prefix.to_string()).or_insert(0);
+                if num > *entry {
+                    *entry = num;
+                }
             }
         }
     }
@@ -1930,6 +1932,19 @@ fn inspect_or_create_view(
     };
 
     if schema != SCHEMA_VERSION {
+        return Ok((conn, true, 0));
+    }
+
+    // Ensure pre-M7 SQLite views rebuild seamlessly so `proposal.action` accepts `'route'` (D67).
+    let proposal_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'proposal'",
+            [],
+            |r| r.get(0),
+        )
+        .ok()
+        .flatten();
+    if !proposal_sql.is_some_and(|s| s.contains("'route'")) {
         return Ok((conn, true, 0));
     }
 
@@ -2605,9 +2620,9 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
             let id = req_str(data, "id", event_type)?;
             let goal = req_str(data, "goal", event_type)?;
             let action = req_str(data, "action", event_type)?;
-            if !matches!(action, "ask" | "pin" | "drop" | "reopen") {
+            if !matches!(action, "ask" | "pin" | "drop" | "reopen" | "route") {
                 return Err(HxCoreError::Epistemic(format!(
-                    "invalid proposal action '{action}': expected 'ask', 'pin', 'drop', or 'reopen'"
+                    "invalid proposal action '{action}': expected 'ask', 'pin', 'drop', 'reopen', or 'route'"
                 )));
             }
             let state = req_str(data, "state", event_type)?;

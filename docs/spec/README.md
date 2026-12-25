@@ -6,6 +6,8 @@ Amended by D42 to D58 (any-goal judges). [11-goals-and-judges.md](11-goals-and-j
 
 Amended by D59 to D64 (strategic partner and owner loop). [12-strategist-and-owner-loop.md](12-strategist-and-owner-loop.md) elaborates decisions taken for open-ended multi-workstream goals and direct owner interaction without putting a model manager inside the execution loop. Where they narrow the issue, [decisions.md](../decisions.md#strategic-partner-and-owner-loop-d59-to-d64) says so. Each touched spec carries "Amended by D<n> (strategic partner and owner loop)".
 
+Amended by D65 to D68 (multi-account pools, smart routing, and Linux VPS operations). [13-account-pools-and-routing.md](13-account-pools-and-routing.md) elaborates named subscription slots with per-slot `%` quota allocation, pure deterministic usage-driven smart routing, owner-confirmed strategist `route` proposals, and Linux `bwrap`/`systemd` support. Each touched spec carries "Amended by D<n> (account pools and routing)".
+
 ## Reading order
 
 | File | What it specifies | Founding issue |
@@ -23,6 +25,7 @@ Amended by D59 to D64 (strategic partner and owner loop). [12-strategist-and-own
 | [10-risks-and-terms.md](10-risks-and-terms.md) | risks and responses; what the vendors' terms say and leave unsaid | 4.2 and 16 |
 | [11-goals-and-judges.md](11-goals-and-judges.md) | the goal charter, the measurement plan, the kinds of judge, a judge's own tests, the lock, origins, goals of taste, goals in the world, the actuator | none: decisions D42 to D58 |
 | [12-strategist-and-owner-loop.md](12-strategist-and-owner-loop.md) | the optional owner-side strategist, proposals, unsteered exploratory lane, team feed and direct 1-on-1 leg debriefs | none: decisions D59 to D64 |
+| [13-account-pools-and-routing.md](13-account-pools-and-routing.md) | multi-account subscription pools, per-slot `%` quota share, usage-driven smart routing, strategist `route` proposals, Linux `bwrap` sandbox and `systemd`/`launchd` service units | none: decisions D65 to D68 |
 | [open-questions.md](open-questions.md) | what is undecided or to verify, what it blocks, the default meanwhile | 17; EVIDENCE.md 6 |
 
 Beside the specs: [decisions](../decisions.md), [glossary](../glossary.md), [experiments](../experiments.md) and [milestones](../milestones/README.md).
@@ -60,6 +63,7 @@ Read [00-overview.md](00-overview.md) and [01-architecture.md](01-architecture.m
 | the toy packs of M5 | [packs/toy](../../packs/toy/README.md), [M5](../milestones/M5.md) | [fixtures](../../fixtures/README.md) |
 | the strategist, `hx talk`, `hx proposal`, unsteered lane | [12](12-strategist-and-owner-loop.md), [05](05-work-lifecycle.md#11-the-strategic-tier-and-the-unsteered-lane) | [08](08-privacy-and-release.md#15-strategist-and-debrief-boundaries), [07](07-quota.md) |
 | `hx feed` and `hx leg debrief` | [12](12-strategist-and-owner-loop.md), [09](09-owner-controls.md#11-strategist-feed-and-debriefs) | [02](02-data-model.md#13-records-of-the-strategic-tier) |
+| account pools, `%` share dial, smart routing, `route` proposals, Linux `bwrap`/`systemd` | [13](13-account-pools-and-routing.md), [07](07-quota.md) | [09](09-owner-controls.md#12-account-pools-routing-and-service-units), [12](12-strategist-and-owner-loop.md) |
 
 ## Markers
 
@@ -68,6 +72,7 @@ Read [00-overview.md](00-overview.md) and [01-architecture.md](01-architecture.m
 | `D1` to `D41` | a decision of the founding issue | follow it; only the owner changes it |
 | `D42` to `D58` | a decision of the any-goal amendment, in [decisions.md](../decisions.md#any-goal-d42-to-d58) | follow it; only the owner changes it |
 | `D59` to `D64` | a decision of the strategic-partner amendment, in [decisions.md](../decisions.md#strategic-partner-and-owner-loop-d59-to-d64) | follow it; only the owner changes it |
+| `D65` to `D68` | a decision of the account-pools and Linux-VPS amendment, in [decisions.md](../decisions.md#multi-account-pools-smart-routing-and-linux-vps-operations-d65-to-d68) | follow it; only the owner changes it |
 | `J-01` to `J-12` | a test of a judge's own suite; not an acceptance test of a milestone | see [11](11-goals-and-judges.md#62-the-suite) |
 | `PROPOSED:` | a detail chosen by the spec's writer | change it if you have a reason, and write the change back |
 | `OPEN:` | undecided | use the default in [open-questions.md](open-questions.md) if there is one, or open a decision issue |
