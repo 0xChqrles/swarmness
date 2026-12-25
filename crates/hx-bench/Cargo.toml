@@ -7,6 +7,14 @@ edition.workspace = true
 name = "hx-eval"
 path = "src/bin/hx_eval.rs"
 
+[[bin]]
+name = "hx-ask"
+path = "src/bin/hx_ask.rs"
+
+[[bin]]
+name = "hx-heartbeat"
+path = "src/bin/hx_heartbeat.rs"
+
 [dependencies]
 chrono = { workspace = true }
 clap = { workspace = true }
@@ -14,6 +22,7 @@ fs2 = { workspace = true }
 hex = { workspace = true }
 hx-core = { workspace = true }
 hx-judge = { workspace = true }
+rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
