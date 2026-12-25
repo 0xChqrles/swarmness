@@ -101,9 +101,9 @@ pub fn build_artifact_manifest(dir: &Path) -> Result<(String, Vec<u8>)> {
     let mut manifest = String::new();
     for (rel_path, is_exec, file_hash) in &entries {
         manifest.push_str(rel_path);
-        manifest.push('\t');
+        manifest.push('\0');
         manifest.push(if *is_exec { '1' } else { '0' });
-        manifest.push('\t');
+        manifest.push('\0');
         manifest.push_str(file_hash);
         manifest.push('\n');
     }

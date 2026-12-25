@@ -1,7 +1,10 @@
 use std::fs;
 use std::path::Path;
 
-use hx_core::{compute_artifact_hash, run_pack_conformance, CheckStatus, HxCoreError, Pack};
+use hx_core::{
+    build_artifact_manifest, compute_artifact_hash, run_pack_conformance, sha256_hex, CheckStatus,
+    HxCoreError, Pack,
+};
 use tempfile::TempDir;
 
 #[cfg(unix)]
@@ -285,6 +288,11 @@ fn editable_paths_and_artifact_hash_helpers() {
     fs::create_dir_all(art_dir.path().join("sub")).unwrap();
     fs::write(art_dir.path().join("sub/a.bin"), b"alpha").unwrap();
     let h1 = compute_artifact_hash(art_dir.path()).unwrap();
+    let (h1_manifest_hash, manifest_bytes) = build_artifact_manifest(art_dir.path()).unwrap();
+    let expected_manifest = format!("sub/a.bin\00\0{}\n", sha256_hex(b"alpha"));
+    assert_eq!(manifest_bytes, expected_manifest.as_bytes());
+    assert_eq!(h1, h1_manifest_hash);
+    assert_eq!(h1, sha256_hex(expected_manifest.as_bytes()));
     let h2 = compute_artifact_hash(art_dir.path()).unwrap();
     assert_eq!(h1, h2);
 
