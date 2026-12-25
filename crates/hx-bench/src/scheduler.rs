@@ -422,7 +422,7 @@ impl Scheduler {
 
         let positive_card_secs: Vec<f64> = card_secs.into_iter().filter(|&s| s > 0.0).collect();
         let expected_card_minutes = if positive_card_secs.len() < MIN_CLOSED_FOR_LEARNED_RANKING {
-            DEFAULT_PLANNING_JOBS_PER_QUESTION * self.config.job_length_minutes
+            (DEFAULT_PLANNING_JOBS_PER_QUESTION * self.config.job_length_minutes.max(0.1)).max(0.1)
         } else {
             let mean_s = positive_card_secs.iter().sum::<f64>() / positive_card_secs.len() as f64;
             (mean_s / 60.0).max(0.1)
@@ -478,8 +478,9 @@ impl Scheduler {
         Ok(ranked)
     }
 
-    /// Check if any new non-guessed fact touches a closure's `depends_on` (or closure id) and file
-    /// `origin = "reopen"` `build` questions for those closures (`05-work-lifecycle.md` §7.2).
+    /// Check if any new non-guessed fact (strictly newer than the closure) touches a closure's
+    /// `depends_on` (or closure id) and file `origin = "reopen"` `build` questions for those
+    /// closures (`05-work-lifecycle.md` §7.2).
     pub fn detect_and_file_reopenings(&self, ledger: &mut Ledger) -> Result<Vec<String>> {
         type ClosureRow = (
             String,
@@ -489,12 +490,14 @@ impl Scheduler {
             String,
             Option<String>,
             Option<String>,
+            String,
+            i64,
         );
         let closures: Vec<ClosureRow> = {
             let mut cstmt = ledger
                 .connection()
                 .prepare(
-                    "SELECT id, form, pool, base, class, sealed_to, depends_on \
+                    "SELECT id, form, pool, base, class, sealed_to, depends_on, added_at, rowid \
                      FROM claim \
                      WHERE kind = 'closure' AND withdrawn = 0 AND reopened_by IS NULL",
                 )
@@ -509,6 +512,8 @@ impl Scheduler {
                         r.get(4)?,
                         r.get(5)?,
                         r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
                     ))
                 })
                 .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?
@@ -522,16 +527,24 @@ impl Scheduler {
         }
 
         // Facts of origin `guessed` or under embargo reopen nothing (`05 §7.2`, `08 §1`).
-        type FactRow = (String, Vec<String>, String, String, Option<String>);
+        type FactRow = (
+            String,
+            Vec<String>,
+            String,
+            String,
+            Option<String>,
+            String,
+            i64,
+        );
         let facts: Vec<FactRow> = {
             let mut fstmt = ledger
                 .connection()
                 .prepare(
-                    "SELECT id, evidence, statement, class, sealed_to \
+                    "SELECT id, evidence, statement, class, sealed_to, added_at, rowid \
                      FROM claim \
                      WHERE kind = 'fact' AND origin <> 'guessed' \
                        AND withdrawn = 0 AND embargo IS NULL \
-                     ORDER BY added_at ASC, id ASC",
+                     ORDER BY added_at ASC, rowid ASC",
                 )
                 .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
             let rows = fstmt
@@ -541,8 +554,10 @@ impl Scheduler {
                     let stmt_str: String = r.get(2)?;
                     let class: String = r.get(3)?;
                     let sealed_to: Option<String> = r.get(4)?;
+                    let added_at: String = r.get(5)?;
+                    let rowid: i64 = r.get(6)?;
                     let ev: Vec<String> = serde_json::from_str(&ev_str).unwrap_or_default();
-                    Ok((id, ev, stmt_str, class, sealed_to))
+                    Ok((id, ev, stmt_str, class, sealed_to, added_at, rowid))
                 })
                 .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?
                 .collect::<std::result::Result<Vec<_>, _>>()
@@ -553,17 +568,36 @@ impl Scheduler {
         let latest_base = ledger.latest_base()?.map(|b| b.0);
         let mut filed = Vec::new();
 
-        for (cid, form, pool, cbase, closure_class, closure_sealed_to, deps_json) in closures {
+        for (
+            cid,
+            form,
+            pool,
+            cbase,
+            closure_class,
+            closure_sealed_to,
+            deps_json,
+            closure_added_at,
+            closure_rowid,
+        ) in closures
+        {
             let deps: Vec<String> = deps_json
                 .as_deref()
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or_default();
 
-            let touching_fact = facts.iter().find(|(_, ev, _, _, _)| {
-                ev.iter().any(|e| e == &cid || deps.iter().any(|d| d == e))
-            });
+            // Enforce `fact.added_at > closure.added_at` (with rowid tie-break for same-ms appends)
+            // so pre-existing facts never falsely reopen a later closure.
+            let touching_fact = facts
+                .iter()
+                .find(|(_, ev, _, _, _, fact_added_at, fact_rowid)| {
+                    let is_newer = (fact_added_at.as_str() > closure_added_at.as_str())
+                        || (fact_added_at.as_str() == closure_added_at.as_str()
+                            && *fact_rowid > closure_rowid);
+                    is_newer && ev.iter().any(|e| e == &cid || deps.iter().any(|d| d == e))
+                });
 
-            let Some((fact_id, _, fact_stmt, fact_class, fact_sealed_to)) = touching_fact else {
+            let Some((fact_id, _, fact_stmt, fact_class, fact_sealed_to, _, _)) = touching_fact
+            else {
                 continue;
             };
 
@@ -649,9 +683,11 @@ impl Scheduler {
         let mut assigned_this_pass: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
         // Check if Rule 2 new-base barrier is active (open `base_account:*` question with 0 legs).
-        let mut base_account_qid = find_pending_base_account_question(ledger)?;
+        let base_account_qid = find_pending_base_account_question(ledger)?;
 
-        // First refuse any open build questions citing a stale price so they are explicitly recorded.
+        // Refuse open build questions citing a stale price, deduplicating `start.refused`
+        // ledger events since the latest `base.changed` so repeated ticks do not spam the log.
+        let already_logged_stale = already_logged_stale_price_questions(ledger)?;
         let stale_builds = find_stale_price_build_questions(ledger)?;
         for (qid, pid) in stale_builds {
             if stale_checked.insert(qid.clone()) {
@@ -659,21 +695,22 @@ impl Scheduler {
                     question_id: qid.clone(),
                     price_claim_id: pid.clone(),
                 });
-                // Record `start.refused` with reason `stale_price` while keeping question `open`.
-                let first_provider = providers
-                    .first()
-                    .map(|p| p.provider.as_str())
-                    .unwrap_or("claude");
-                ledger.append(
-                    "start.refused",
-                    "runner",
-                    json!({
-                        "provider": first_provider,
-                        "reason": "stale_price",
-                        "question": qid,
-                        "detail": format!("price {pid} is stale after base change"),
-                    }),
-                )?;
+                if !already_logged_stale.contains(&qid) {
+                    let first_provider = providers
+                        .first()
+                        .map(|p| p.provider.as_str())
+                        .unwrap_or("claude");
+                    ledger.append(
+                        "start.refused",
+                        "runner",
+                        json!({
+                            "provider": first_provider,
+                            "reason": "stale_price",
+                            "question": qid,
+                            "detail": format!("price {pid} is stale after base change"),
+                        }),
+                    )?;
+                }
             }
         }
 
@@ -683,7 +720,7 @@ impl Scheduler {
                 break;
             }
 
-            // Determine if this slot should serve the D17 largest-pool lane:
+            // Determine if this slot should serve the D17 largest-pool / D62 unsteered lane:
             // Reserved when fleet_size >= 2, no leg occupies D17 yet, no Rule 2 base-account barrier,
             // and no pinned question needs immediate priority.
             let has_pinned =
@@ -704,13 +741,13 @@ impl Scheduler {
             let use_d17_now = d17_candidate.is_some() && (slots_left == 1 || !has_open_lift);
 
             if use_d17_now {
-                if let Some((qid, ceiling)) = d17_candidate {
+                if let Some((qid, ceiling_opt)) = d17_candidate {
                     if let Some(assign) = self.try_assign_question(
                         ledger,
                         &qid,
                         ScheduleRule::Rule5Priced,
                         true,
-                        Some(ceiling),
+                        ceiling_opt,
                         None,
                         &mut providers,
                         &mut card_lanes_used,
@@ -718,8 +755,12 @@ impl Scheduler {
                         &mut d16_skipped,
                         &mut out,
                     )? {
+                        // Only mark `d17_occupied = true` when the assignment actually occupies
+                        // the D17 lane (NOT when D19 intercepted it with an `account` probe!).
+                        if assign.is_d17_largest_pool {
+                            d17_occupied = true;
+                        }
                         out.assignments.push(assign);
-                        d17_occupied = true;
                         slots_left -= 1;
                         continue;
                     }
@@ -775,7 +816,9 @@ impl Scheduler {
             }
 
             // Rule 2: New base -> one `account` leg on stored trials BEFORE any `build` leg.
-            if let Some(ref acct_qid) = base_account_qid.clone() {
+            // Break out of the pass immediately after scheduling (or waiting for) the new-base
+            // `account` leg so no `build` leg can start in the same pass (M2-T06b)!
+            if let Some(ref acct_qid) = base_account_qid {
                 if !assigned_this_pass.contains_key(acct_qid) {
                     if let Some(assign) = self.try_assign_question(
                         ledger,
@@ -791,12 +834,8 @@ impl Scheduler {
                         &mut out,
                     )? {
                         out.assignments.push(assign);
-                        base_account_qid = None;
-                        slots_left -= 1;
-                        continue;
                     }
                 }
-                // While the new-base account leg has not started, DO NOT fall through to builds!
                 break;
             }
 
@@ -1200,6 +1239,12 @@ impl Scheduler {
                     )
                     .map(Some);
             }
+            // D16 requires changing to an untried family that is currently busy: wait for it
+            // instead of falling back to an already-tried family!
+            if matches!(d16_action, D16Action::ChangeFamily { .. }) {
+                d16_skipped.insert(q.id.clone());
+                return Ok(None);
+            }
         }
 
         if let Some(idx) = find_provider_index(
@@ -1451,7 +1496,7 @@ impl Scheduler {
             filed.push(qid);
         }
 
-        // (b) Two unembargoed `card` claims touching one `pool` (`05 §3.1 rule 4 & §7.1`).
+        // (b) Two unembargoed `card` claims on the current base touching one `pool` (`05 §3.1 rule 4 & §7.1`).
         type CardInfo = (String, String, String, Option<String>, Option<String>);
         let cards: Vec<CardInfo> = {
             let mut stmt = ledger
@@ -1461,11 +1506,12 @@ impl Scheduler {
                      FROM claim \
                      WHERE kind = 'card' AND embargo IS NULL AND withdrawn = 0 \
                        AND pool IS NOT NULL AND trim(pool) <> '' \
+                       AND (?1 IS NULL OR base IS NULL OR base = ?1) \
                      ORDER BY added_at ASC, id ASC",
                 )
                 .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
             let rows = stmt
-                .query_map([], |r| {
+                .query_map([current_base.as_deref()], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
                 })
                 .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?
@@ -1635,6 +1681,23 @@ fn has_existing_combine(ledger: &Ledger, pool: &str, current_base: Option<&str>)
     Ok(exists != 0)
 }
 
+fn already_logged_stale_price_questions(ledger: &Ledger) -> Result<BTreeSet<String>> {
+    let mut logged = BTreeSet::new();
+    for ev in ledger.all_events()?.into_iter().rev() {
+        if ev.event_type == "base.changed" {
+            break;
+        }
+        if ev.event_type == "start.refused"
+            && ev.data.get("reason").and_then(Value::as_str) == Some("stale_price")
+        {
+            if let Some(q) = ev.data.get("question").and_then(Value::as_str) {
+                logged.insert(q.to_string());
+            }
+        }
+    }
+    Ok(logged)
+}
+
 fn find_stale_price_build_questions(ledger: &Ledger) -> Result<Vec<(String, String)>> {
     let mut stmt = ledger
         .connection()
@@ -1781,16 +1844,19 @@ fn find_rule4_combines(
 fn find_largest_non_stale_priced_question(
     ledger: &Ledger,
     skipped: &BTreeSet<String>,
-) -> Result<Option<(String, f64)>> {
+) -> Result<Option<(String, Option<f64>)>> {
+    // D17 / D62: Reject strategist-originated questions on the reserved D17 / unsteered lane,
+    // and prioritize explicitly `unsteered = 1` questions first.
     let mut stmt = ledger
         .connection()
         .prepare(
             "SELECT q.id, c.value \
              FROM question q JOIN claim c ON q.price = c.id \
              WHERE q.kind = 'build' AND q.state IN ('open', 'active', 'waiting') \
+               AND q.origin <> 'strategist' \
                AND c.kind = 'price' AND c.origin = 'measured' \
                AND c.stale = 0 AND c.withdrawn = 0 AND c.value IS NOT NULL \
-             ORDER BY c.value DESC, q.id ASC",
+             ORDER BY q.unsteered DESC, c.value DESC, q.id ASC",
         )
         .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
     let rows: Vec<(String, f64)> = stmt
@@ -1799,7 +1865,31 @@ fn find_largest_non_stale_priced_question(
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
 
-    Ok(rows.into_iter().find(|(id, _)| !skipped.contains(id)))
+    if let Some((id, val)) = rows.into_iter().find(|(id, _)| !skipped.contains(id)) {
+        return Ok(Some((id, Some(val))));
+    }
+
+    // D62 fallback: honor explicitly `unsteered = 1` non-strategist questions even when unpriced
+    // (e.g. pairwise/blocks goals).
+    let mut ustmt = ledger
+        .connection()
+        .prepare(
+            "SELECT id FROM question \
+             WHERE unsteered = 1 AND origin <> 'strategist' \
+               AND state IN ('open', 'active', 'waiting') \
+             ORDER BY created_at ASC, id ASC",
+        )
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+    let urows: Vec<String> = ustmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+
+    Ok(urows
+        .into_iter()
+        .find(|id| !skipped.contains(id))
+        .map(|id| (id, None)))
 }
 
 fn count_open_non_stale_priced_questions(ledger: &Ledger) -> Result<usize> {
@@ -2087,7 +2177,7 @@ fn evaluate_d16(
     for (_lid, fam, end_class, ended_at) in &ended_legs {
         if matches!(
             end_class.as_deref(),
-            Some("QUOTA") | Some("THROTTLE") | Some("CONTEXT")
+            Some("QUOTA") | Some("THROTTLE") | Some("CONTEXT") | Some("AUTH") | Some("DENIED")
         ) {
             continue;
         }
@@ -2110,7 +2200,8 @@ fn evaluate_d16(
         return Ok((D16Action::None, None, Vec::new()));
     }
 
-    // If a new base or new price arrived AFTER the last ended leg, D16 resets (`05 §3.4`).
+    // If a new base, new measured price on this question/pool, or new non-guessed fact touching
+    // this question/pool arrived AFTER the last ended leg, D16 resets (`05 §3.4`).
     if let Some(ref last_end) = last_leg_end {
         let newer_base: i64 = ledger
             .connection()
@@ -2123,10 +2214,47 @@ fn evaluate_d16(
         if newer_base != 0 {
             return Ok((D16Action::None, None, Vec::new()));
         }
+
+        let newer_price: i64 = ledger
+            .connection()
+            .query_row(
+                "SELECT EXISTS( \
+                    SELECT 1 FROM claim \
+                    WHERE kind = 'price' AND origin = 'measured' \
+                      AND stale = 0 AND withdrawn = 0 AND added_at > ?1 \
+                      AND (id = ?2 OR (?3 IS NOT NULL AND lower(COALESCE(pool, '')) = lower(?3))) \
+                 )",
+                params![last_end, q.price, q.pool],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if newer_price != 0 {
+            return Ok((D16Action::None, None, Vec::new()));
+        }
+
+        let newer_fact: i64 = ledger
+            .connection()
+            .query_row(
+                "SELECT EXISTS( \
+                    SELECT 1 FROM claim \
+                    WHERE kind = 'fact' AND origin <> 'guessed' \
+                      AND withdrawn = 0 AND embargo IS NULL AND added_at > ?1 \
+                      AND (?2 IS NOT NULL AND lower(COALESCE(pool, '')) = lower(?2)) \
+                 )",
+                params![last_end, q.pool],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if newer_fact != 0 {
+            return Ok((D16Action::None, None, Vec::new()));
+        }
     }
 
     // Step 1: Try a cleared family that has NOT yet worked on this question.
-    let untried_cleared = providers
+    // Prefer an untried cleared family with a free session; if an untried cleared available
+    // family exists but is currently busy, still request `ChangeFamily` so we wait for it
+    // instead of prematurely falling through to `ChangeDesign` / `MoveToNextQuestion`!
+    let untried_free = providers
         .iter()
         .find(|p| {
             p.free_sessions() > 0
@@ -2135,7 +2263,26 @@ fn evaluate_d16(
         })
         .map(|p| p.family.clone());
 
-    if let Some(fam) = untried_cleared {
+    if let Some(fam) = untried_free {
+        return Ok((
+            D16Action::ChangeFamily {
+                family: fam.clone(),
+            },
+            Some(fam),
+            Vec::new(),
+        ));
+    }
+
+    let untried_busy = providers
+        .iter()
+        .find(|p| {
+            p.available
+                && p.allows_class(q.class, q.sealed_to.as_deref())
+                && !tried_families.contains(&p.family)
+        })
+        .map(|p| p.family.clone());
+
+    if let Some(fam) = untried_busy {
         return Ok((
             D16Action::ChangeFamily {
                 family: fam.clone(),

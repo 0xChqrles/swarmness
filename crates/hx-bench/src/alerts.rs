@@ -20,6 +20,13 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::time::{Duration as StdDuration, Instant};
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
+/// Default timeout for external webhook/command alert sinks (10 seconds).
+pub const DEFAULT_COMMAND_ALERT_TIMEOUT: StdDuration = StdDuration::from_secs(10);
 
 /// Default grace period after a fixed heartbeat hour before alerting (09-owner-controls.md §6.2).
 pub const DEFAULT_HEARTBEAT_GRACE_MINUTES: u32 = 15;
@@ -84,6 +91,38 @@ impl AlertCode {
             Self::QuotaJump => "quota_jump",
             Self::LegOverCap => "leg_over_cap",
             Self::LeaseEnding => "lease_ending",
+        }
+    }
+
+    /// Parse a canonical wire string back into an `AlertCode`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "providers_all_waiting" => Some(Self::ProvidersAllWaiting),
+            "limit_without_reset" => Some(Self::LimitWithoutReset),
+            "throttle_persists" => Some(Self::ThrottlePersists),
+            "question_failed_twice" => Some(Self::QuestionFailedTwice),
+            "refused_by_safeguards" => Some(Self::RefusedBySafeguards),
+            "sign_in_lost" => Some(Self::SignInLost),
+            "tool_denied" => Some(Self::ToolDenied),
+            "billing_guard" => Some(Self::BillingGuard),
+            "tool_version_changed" => Some(Self::ToolVersionChanged),
+            "restarts_repeated" => Some(Self::RestartsRepeated),
+            "offline_long" => Some(Self::OfflineLong),
+            "evaluator_held" => Some(Self::EvaluatorHeld),
+            "acceptances_frozen" => Some(Self::AcceptancesFrozen),
+            "leg_tampered" => Some(Self::LegTampered),
+            "disk_low" => Some(Self::DiskLow),
+            "release_refused" => Some(Self::ReleaseRefused),
+            "release_unknown" => Some(Self::ReleaseUnknown),
+            "heartbeat_missed" => Some(Self::HeartbeatMissed),
+            "release_recommended" => Some(Self::ReleaseRecommended),
+            "export_refused" => Some(Self::ExportRefused),
+            "evaluator_taken" => Some(Self::EvaluatorTaken),
+            "bar_moved" => Some(Self::BarMoved),
+            "quota_jump" => Some(Self::QuotaJump),
+            "leg_over_cap" => Some(Self::LegOverCap),
+            "lease_ending" => Some(Self::LeaseEnding),
+            _ => None,
         }
     }
 
@@ -197,6 +236,7 @@ impl AlertSink for FileAlertSink {
 pub struct CommandAlertSink {
     program: PathBuf,
     args: Vec<String>,
+    timeout: StdDuration,
 }
 
 impl CommandAlertSink {
@@ -204,35 +244,88 @@ impl CommandAlertSink {
         Self {
             program: program.into(),
             args,
+            timeout: DEFAULT_COMMAND_ALERT_TIMEOUT,
         }
+    }
+
+    /// Override the maximum time to wait for the external alert command before killing its process group.
+    pub fn with_timeout(mut self, timeout: StdDuration) -> Self {
+        self.timeout = timeout.max(StdDuration::from_millis(50));
+        self
     }
 }
 
 impl AlertSink for CommandAlertSink {
     fn send(&self, alert: &AlertPayload) -> std::result::Result<(), String> {
         let payload = serde_json::to_vec(alert).map_err(|e| format!("serialize alert: {e}"))?;
-        let mut child = Command::new(&self.program)
-            .args(&self.args)
+        let mut cmd = Command::new(&self.program);
+        cmd.args(&self.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("spawn alert sink failed: {e}"))?;
+        let child_pid = child.id();
+
         if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(&payload)
-                .map_err(|e| format!("write alert sink stdin failed: {e}"))?;
+            if let Err(e) = stdin.write_all(&payload) {
+                if e.kind() != std::io::ErrorKind::BrokenPipe {
+                    #[cfg(unix)]
+                    let _ = hx_adapters::adapter::stop_process_group(
+                        child_pid,
+                        StdDuration::from_millis(200),
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("write alert sink stdin failed: {e}"));
+                }
+            }
         }
-        let output = child
-            .wait_with_output()
-            .map_err(|e| format!("wait alert sink failed: {e}"))?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "alert sink exited with status {}",
-                output.status.code().unwrap_or(-1)
-            ))
+
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return if status.success() {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "alert sink exited with status {}",
+                            status.code().unwrap_or(-1)
+                        ))
+                    };
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        #[cfg(unix)]
+                        let _ = hx_adapters::adapter::stop_process_group(
+                            child_pid,
+                            StdDuration::from_millis(200),
+                        );
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!(
+                            "alert sink timed out after {}ms",
+                            self.timeout.as_millis()
+                        ));
+                    }
+                    std::thread::sleep(StdDuration::from_millis(10));
+                }
+                Err(e) => {
+                    #[cfg(unix)]
+                    let _ = hx_adapters::adapter::stop_process_group(
+                        child_pid,
+                        StdDuration::from_millis(200),
+                    );
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("wait alert sink failed: {e}"));
+                }
+            }
         }
     }
 }
@@ -284,10 +377,20 @@ pub enum AlertDispatchOutcome {
     Deduplicated,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedAlertState {
+    #[serde(default)]
+    active: Vec<(AlertCode, Option<String>)>,
+    #[serde(default)]
+    undelivered: Vec<(AlertCode, Option<String>)>,
+}
+
 /// Deduplicating alert dispatcher that logs `alert.sent` to the ledger (09-owner-controls.md §6.1).
 pub struct AlertDispatcher<S: AlertSink> {
     sink: S,
     active: BTreeSet<(AlertCode, Option<String>)>,
+    undelivered: BTreeSet<(AlertCode, Option<String>)>,
+    state_file: Option<PathBuf>,
 }
 
 impl<S: AlertSink> AlertDispatcher<S> {
@@ -295,6 +398,23 @@ impl<S: AlertSink> AlertDispatcher<S> {
         Self {
             sink,
             active: BTreeSet::new(),
+            undelivered: BTreeSet::new(),
+            state_file: None,
+        }
+    }
+
+    /// Construct a dispatcher whose active and undelivered alert sets persist across restarts.
+    pub fn with_state_file(sink: S, state_file: impl Into<PathBuf>) -> Self {
+        let path = state_file.into();
+        let persisted = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<PersistedAlertState>(&raw).ok())
+            .unwrap_or_default();
+        Self {
+            sink,
+            active: persisted.active.into_iter().collect(),
+            undelivered: persisted.undelivered.into_iter().collect(),
+            state_file: Some(path),
         }
     }
 
@@ -302,15 +422,32 @@ impl<S: AlertSink> AlertDispatcher<S> {
         &self.sink
     }
 
-    /// Returns whether `(code, record_id)` is currently active (already alerted and unresolved).
+    /// Returns whether `(code, record_id)` is currently active (already delivered and unresolved).
     pub fn is_active(&self, code: AlertCode, record_id: Option<&str>) -> bool {
         let key = (code, record_id.map(ToOwned::to_owned));
         self.active.contains(&key)
     }
 
-    /// Emit an alert if `(code, record_id)` is not already active.
+    /// Returns the number of unresolved alerts whose delivery failed and has not yet succeeded.
+    pub fn undelivered_count(&self) -> usize {
+        self.undelivered.len()
+    }
+
+    fn persist_state(&self) {
+        if let Some(ref path) = self.state_file {
+            let state = PersistedAlertState {
+                active: self.active.iter().cloned().collect(),
+                undelivered: self.undelivered.iter().cloned().collect(),
+            };
+            let _ = atomic_write_json(path, &state);
+        }
+    }
+
+    /// Emit an alert if `(code, record_id)` is not already active (delivered).
     ///
     /// Always records `alert.sent` in `ledger` (when provided) with `delivered: true|false`.
+    /// Only marks `(code, record_id)` as active/deduped when `delivered == true`, so failed
+    /// deliveries can be retried until actually delivered.
     pub fn emit(
         &mut self,
         code: AlertCode,
@@ -331,7 +468,13 @@ impl<S: AlertSink> AlertDispatcher<S> {
             at: now,
         };
         let delivered = self.sink.send(&payload).is_ok();
-        self.active.insert(key);
+        if delivered {
+            self.undelivered.remove(&key);
+            self.active.insert(key);
+        } else {
+            self.undelivered.insert(key);
+        }
+        self.persist_state();
 
         if let Some(ledger) = ledger {
             let mut data = json!({
@@ -351,7 +494,12 @@ impl<S: AlertSink> AlertDispatcher<S> {
     /// Mark `(code, record_id)` as resolved so a future occurrence will alert again.
     pub fn resolve(&mut self, code: AlertCode, record_id: Option<&str>) -> bool {
         let key = (code, record_id.map(ToOwned::to_owned));
-        self.active.remove(&key)
+        let removed_active = self.active.remove(&key);
+        let removed_undeliv = self.undelivered.remove(&key);
+        if removed_active || removed_undeliv {
+            self.persist_state();
+        }
+        removed_active
     }
 }
 
@@ -548,9 +696,11 @@ impl HeartbeatWatcher {
             at: now,
         };
         let delivered = sink.send(&payload).is_ok();
-        self.state.missed_alert_active = true;
-        self.state.last_alerted_scheduled = Some(scheduled);
-        self.persist_state()?;
+        if delivered {
+            self.state.missed_alert_active = true;
+            self.state.last_alerted_scheduled = Some(scheduled);
+            self.persist_state()?;
+        }
 
         Ok(HeartbeatCheckResult::MissedAlertSent {
             scheduled,
@@ -573,12 +723,22 @@ pub fn read_latest_heartbeat_timestamp(events_path: &Path) -> Result<Option<Date
         return Ok(None);
     }
     let file = File::open(events_path)?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
     let mut latest: Option<DateTime<Utc>> = None;
+    let mut buf = Vec::new();
 
-    for line in reader.lines() {
-        let Ok(line) = line else {
+    loop {
+        buf.clear();
+        let n = match reader.read_until(b'\n', &mut buf) {
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        if n == 0 {
             break;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            // Skip invalid UTF-8 lines without aborting the scan of subsequent lines.
+            continue;
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {

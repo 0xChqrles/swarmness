@@ -2,17 +2,19 @@
 //! automatic base changes (D18 / M2-12 / M2-T06b), stale price invalidation (D11), and
 //! permanent `never_exact` ceiling refusal in stacks (M0-T05 rerun, M2-09, M2-10, M2-12).
 
-use crate::bench::{BenchService, EvaluatedVerdict, MeasureRequest, MeasureSeriesResult};
-use crate::common::{BenchError, BuildUse, RefusalReason, Result, ScratchDir};
+use crate::bench::{
+    BenchService, BenchState, EvaluatedVerdict, MeasureRequest, MeasureSeriesResult,
+};
+use crate::common::{atomic_write_json, BenchError, BuildUse, RefusalReason, Result, ScratchDir};
 use crate::eval_agent::EvalAgent;
 use hx_core::Ledger;
 use hx_judge::{Outcome, PanelTreeInput};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Piece lifecycle state (`02-data-model.md` §10.6, `05-work-lifecycle.md` §6.1).
@@ -287,6 +289,12 @@ impl StackManager {
         if let Some(ref st) = req.sealed_to {
             ev["sealed_to"] = json!(st);
         }
+        if let Some(ref sc) = req.source_commit {
+            ev["source_commit"] = json!(sc);
+        }
+        if let Some(ref sa) = req.source_artifact {
+            ev["source_artifact"] = json!(sa);
+        }
         bench.ledger_mut().append("piece.changed", "bench", ev)?;
 
         Ok(PieceEntry {
@@ -306,8 +314,29 @@ impl StackManager {
         })
     }
 
-    /// Load all active stack pieces (`provisional` or `confirmed`) from the ledger, ordered by `id`.
+    /// Load all active stack pieces (`provisional` or `confirmed`) from the ledger, ordered by `id`,
+    /// hydrating `source_commit` and `source_artifact` so `enforce_not_ceiling` holds across reloads.
     pub fn load_active_pieces(ledger: &Ledger) -> Result<Vec<PieceEntry>> {
+        // Hydrate persisted source provenance from `piece.changed` events first.
+        let mut event_sources: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
+        for ev in ledger.all_events()? {
+            if ev.event_type == "piece.changed" {
+                if let Some(id) = ev.data.get("id").and_then(|v| v.as_str()) {
+                    let entry = event_sources.entry(id.to_string()).or_insert((None, None));
+                    if let Some(sc) = ev.data.get("source_commit").and_then(|v| v.as_str()) {
+                        if !sc.is_empty() {
+                            entry.0 = Some(sc.to_string());
+                        }
+                    }
+                    if let Some(sa) = ev.data.get("source_artifact").and_then(|v| v.as_str()) {
+                        if !sa.is_empty() {
+                            entry.1 = Some(sa.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
         let mut stmt = ledger
             .connection()
             .prepare(
@@ -339,7 +368,40 @@ impl StackManager {
 
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?);
+            let mut piece = row.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+            if let Some((sc, sa)) = event_sources.get(&piece.id) {
+                piece.source_commit = sc.clone();
+                piece.source_artifact = sa.clone();
+            }
+            // Fall back to verdict -> series -> artifact provenance in SQLite.
+            if (piece.source_commit.is_none() || piece.source_artifact.is_none())
+                && piece.verdict.is_some()
+            {
+                if let Some(ref vid) = piece.verdict {
+                    let prov: Option<(String, String)> = ledger
+                        .connection()
+                        .query_row(
+                            "SELECT a.commit_hash, s.artifact \
+                             FROM verdict v \
+                             JOIN series s ON v.series = s.id \
+                             JOIN artifact a ON s.artifact = a.hash \
+                             WHERE v.id = ?1",
+                            [vid],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()
+                        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+                    if let Some((commit_h, art_h)) = prov {
+                        if piece.source_commit.is_none() {
+                            piece.source_commit = Some(commit_h);
+                        }
+                        if piece.source_artifact.is_none() {
+                            piece.source_artifact = Some(art_h);
+                        }
+                    }
+                }
+            }
+            out.push(piece);
         }
         Ok(out)
     }
@@ -500,6 +562,46 @@ impl StackManager {
                         )?
                         .id,
                     ),
+                    Outcome::Level | Outcome::Worse => {
+                        // Spec 05 §2.5: on `level` or `worse`, record a closure for this ported
+                        // public piece on our champion base before closing the lift question.
+                        let cid = bench.ledger().next_id("c")?;
+                        bench.ledger_mut().append(
+                            "claim.added",
+                            "runner",
+                            json!({
+                                "id": cid,
+                                "kind": "closure",
+                                "statement": format!(
+                                    "Ported public piece {} ({}) measured {} on base {} ({mean:+.3})",
+                                    req.public_item_id,
+                                    req.switch,
+                                    outcome.as_str(),
+                                    req.champion_base_id
+                                ),
+                                "origin": "derived",
+                                "evidence": [final_verdict.id],
+                                "class": "private",
+                                "base": req.champion_base_id,
+                                "scope": format!(
+                                    "lift {} switch {} on base {}",
+                                    req.public_item_id, req.switch, req.champion_base_id
+                                ),
+                                "form": format!(
+                                    "public item {} switch {}",
+                                    req.public_item_id, req.switch
+                                ),
+                                "reason": format!(
+                                    "verdict {} ({}, {mean:+.3})",
+                                    final_verdict.id,
+                                    outcome.as_str()
+                                ),
+                                "depends_on": [],
+                                "verdict": final_verdict.id,
+                            }),
+                        )?;
+                        None
+                    }
                     _ => None,
                 };
 
@@ -571,16 +673,20 @@ impl StackManager {
             )?;
         }
 
-        // Load patch bytes from blob store and apply cleanly one by one.
+        // Load patch bytes from blob store and apply cleanly one by one cumulatively onto
+        // `base_commit` so pure-EOF hunk validation always anchors against `base_commit`'s EOF.
         let mut applied_pieces: Vec<(PieceEntry, Vec<u8>)> = Vec::new();
         let mut conflicting_pieces = Vec::new();
         let mut current_commit = base_commit.to_string();
 
         for piece in pieces {
             let patch_bytes = bench.ledger().read_blob(&piece.patch_hash)?;
+            let mut candidate_patches: Vec<Vec<u8>> =
+                applied_pieces.iter().map(|(_, b)| b.clone()).collect();
+            candidate_patches.push(patch_bytes.clone());
             match self.apply_patches_to_new_commit(
-                &current_commit,
-                std::slice::from_ref(&patch_bytes),
+                base_commit,
+                &candidate_patches,
                 &format!("stack include {} ({})", piece.id, piece.switch),
             ) {
                 Ok(next_commit) => {
@@ -659,6 +765,7 @@ impl StackManager {
             applied_pieces.len() >= 2 && sum_of_parts > 0.0 && stack_mean < 0.5 * sum_of_parts;
         let mut takeouts = Vec::new();
         let mut dropped_ids: BTreeSet<String> = BTreeSet::new();
+        let mut takeout_failed = false;
 
         if under_half_sum {
             for idx in 0..applied_pieces.len() {
@@ -726,6 +833,12 @@ impl StackManager {
                     .artifacts
                     .get(&without_art_hash)
                     .and_then(|a| a.expected_path.clone());
+                // Remove check-only takeout control job so `advance_evaluator_jobs` never
+                // dispatches it as a leaked priority-2 timed job.
+                let ctrl_job_id = ctrl_ready.id.clone();
+                sync_bench_state(bench, &self.repo_dir, |st| {
+                    st.jobs.remove(&ctrl_job_id);
+                })?;
 
                 // Race FULL stack (third arm) against stack-without-piece (`base_artifact`) at priority 2!
                 let to_req = MeasureRequest {
@@ -748,122 +861,140 @@ impl StackManager {
                     poll_interval_ms: 10,
                 };
 
-                if let MeasureSeriesResult::Candidate {
-                    series_id,
-                    final_verdict: to_v,
-                    ..
-                } = bench.measure_to_verdict(to_req, eval_agent)?
-                {
-                    let to_outcome = to_v.verdict.outcome;
-                    let to_mean = to_v.verdict.mean.unwrap_or(0.0);
-                    let to_se = to_v.verdict.se.unwrap_or(0.0);
-
-                    let (action_taken, closure_id) = match to_outcome {
-                        Outcome::Worse => {
-                            dropped_ids.insert(target_piece.id.clone());
-                            bench.ledger_mut().append(
-                                "piece.changed",
-                                "bench",
-                                json!({
-                                    "id": target_piece.id,
-                                    "state": "dropped",
-                                    "value": to_mean,
-                                    "se": to_se,
-                                    "base": base_id,
-                                    "verdict": to_v.id,
-                                }),
-                            )?;
-                            // Write closure "inside this stack, on this base" (04 §11, D9).
-                            let cid = bench.ledger().next_id("c")?;
-                            bench.ledger_mut().append(
-                                "claim.added",
-                                "runner",
-                                json!({
-                                    "id": cid,
-                                    "kind": "closure",
-                                    "statement": format!(
-                                        "Piece {} ({}) hurts the stack on base {base_id} (take-out mean {to_mean:+.3})",
-                                        target_piece.id, target_piece.switch
-                                    ),
-                                    "origin": "derived",
-                                    "evidence": [to_v.id],
-                                    "class": "private",
-                                    "base": base_id,
-                                    "scope": format!("inside this stack, on base {base_id}"),
-                                    "form": format!("piece {} switch {}", target_piece.id, target_piece.switch),
-                                    "reason": format!("take-out verdict {} worse ({to_mean:+.3})", to_v.id),
-                                    "depends_on": [],
-                                    "verdict": to_v.id,
-                                }),
-                            )?;
-                            (TakeoutAction::DroppedWorse, Some(cid))
-                        }
-                        Outcome::Stopped | Outcome::Level => {
-                            dropped_ids.insert(target_piece.id.clone());
-                            bench.ledger_mut().append(
-                                "piece.changed",
-                                "bench",
-                                json!({
-                                    "id": target_piece.id,
-                                    "state": "provisional",
-                                    "base": base_id,
-                                    "verdict": to_v.id,
-                                }),
-                            )?;
-                            (TakeoutAction::RemovedToProvisional, None)
-                        }
-                        _ => (TakeoutAction::Kept, None),
-                    };
-
-                    takeouts.push(TakeoutResult {
-                        piece_id: target_piece.id.clone(),
-                        switch: target_piece.switch.clone(),
+                match bench.measure_to_verdict(to_req, eval_agent)? {
+                    MeasureSeriesResult::Candidate {
                         series_id,
-                        outcome: to_outcome,
-                        mean: to_mean,
-                        se: to_se,
-                        action_taken,
-                        closure_id,
-                    });
+                        final_verdict: to_v,
+                        ..
+                    } => {
+                        let to_outcome = to_v.verdict.outcome;
+                        let to_mean = to_v.verdict.mean.unwrap_or(0.0);
+                        let to_se = to_v.verdict.se.unwrap_or(0.0);
+
+                        let (action_taken, closure_id) = match to_outcome {
+                            Outcome::Worse => {
+                                dropped_ids.insert(target_piece.id.clone());
+                                bench.ledger_mut().append(
+                                    "piece.changed",
+                                    "bench",
+                                    json!({
+                                        "id": target_piece.id,
+                                        "state": "dropped",
+                                        "value": to_mean,
+                                        "se": to_se,
+                                        "base": base_id,
+                                        "verdict": to_v.id,
+                                    }),
+                                )?;
+                                // Write closure "inside this stack, on this base" (04 §11, D9).
+                                let cid = bench.ledger().next_id("c")?;
+                                bench.ledger_mut().append(
+                                    "claim.added",
+                                    "runner",
+                                    json!({
+                                        "id": cid,
+                                        "kind": "closure",
+                                        "statement": format!(
+                                            "Piece {} ({}) hurts the stack on base {base_id} (take-out mean {to_mean:+.3})",
+                                            target_piece.id, target_piece.switch
+                                        ),
+                                        "origin": "derived",
+                                        "evidence": [to_v.id],
+                                        "class": "private",
+                                        "base": base_id,
+                                        "scope": format!("inside this stack, on base {base_id}"),
+                                        "form": format!("piece {} switch {}", target_piece.id, target_piece.switch),
+                                        "reason": format!("take-out verdict {} worse ({to_mean:+.3})", to_v.id),
+                                        "depends_on": [],
+                                        "verdict": to_v.id,
+                                    }),
+                                )?;
+                                (TakeoutAction::DroppedWorse, Some(cid))
+                            }
+                            Outcome::Stopped | Outcome::Level => {
+                                dropped_ids.insert(target_piece.id.clone());
+                                bench.ledger_mut().append(
+                                    "piece.changed",
+                                    "bench",
+                                    json!({
+                                        "id": target_piece.id,
+                                        "state": "provisional",
+                                        "base": base_id,
+                                        "verdict": to_v.id,
+                                    }),
+                                )?;
+                                (TakeoutAction::RemovedToProvisional, None)
+                            }
+                            _ => (TakeoutAction::Kept, None),
+                        };
+
+                        takeouts.push(TakeoutResult {
+                            piece_id: target_piece.id.clone(),
+                            switch: target_piece.switch.clone(),
+                            series_id,
+                            outcome: to_outcome,
+                            mean: to_mean,
+                            se: to_se,
+                            action_taken,
+                            closure_id,
+                        });
+                    }
+                    MeasureSeriesResult::Refused { .. }
+                    | MeasureSeriesResult::Voided { .. }
+                    | MeasureSeriesResult::Ceiling { .. }
+                    | MeasureSeriesResult::Trace { .. } => {
+                        // Any Refused/Voided take-out MUST block promotion of this stack!
+                        takeout_failed = true;
+                    }
                 }
             }
         }
 
-        // Promote to new private base ONLY when stack is `accepted` and did not need take-out drops.
-        let promoted_base_id = if stack_outcome == Outcome::Accepted && dropped_ids.is_empty() {
-            let new_base_id = bench.ledger().next_id("b")?;
-            let piece_ids: Vec<String> = applied_pieces.iter().map(|(p, _)| p.id.clone()).collect();
-            bench.ledger_mut().append(
-                "base.changed",
-                "bench",
-                json!({
-                    "id": new_base_id,
-                    "commit": stack_commit,
-                    "artifact": stack_artifact,
-                    "origin": "ours",
-                    "lineage": lineage,
-                    "parent": base_id,
-                    "pieces": piece_ids,
-                    "verdict": final_verdict.id,
-                    "class": "private",
-                }),
-            )?;
-            for (p, _) in &applied_pieces {
+        // Promote to new private base ONLY when stack is `accepted`, no take-out failed,
+        // and no piece was dropped by take-outs.
+        let promoted_base_id =
+            if stack_outcome == Outcome::Accepted && !takeout_failed && dropped_ids.is_empty() {
+                let new_base_id = bench.ledger().next_id("b")?;
+                let piece_ids: Vec<String> =
+                    applied_pieces.iter().map(|(p, _)| p.id.clone()).collect();
                 bench.ledger_mut().append(
-                    "piece.changed",
+                    "base.changed",
                     "bench",
                     json!({
-                        "id": p.id,
-                        "state": "confirmed",
-                        "base": new_base_id,
+                        "id": new_base_id,
+                        "commit": stack_commit,
+                        "artifact": stack_artifact,
+                        "origin": "ours",
+                        "lineage": lineage,
+                        "parent": base_id,
+                        "pieces": piece_ids,
                         "verdict": final_verdict.id,
+                        "class": "private",
                     }),
                 )?;
-            }
-            Some(new_base_id)
-        } else {
-            None
-        };
+                for (p, _) in &applied_pieces {
+                    bench.ledger_mut().append(
+                        "piece.changed",
+                        "bench",
+                        json!({
+                            "id": p.id,
+                            "state": "confirmed",
+                            "base": new_base_id,
+                            "verdict": final_verdict.id,
+                        }),
+                    )?;
+                }
+                // Sync BenchService state so `bench.state().base_ids` sees the newly promoted base
+                // immediately (ensuring standing counters and subsequent series record into ledger).
+                let sc = stack_commit.clone();
+                let nbid = new_base_id.clone();
+                sync_bench_state(bench, &self.repo_dir, |st| {
+                    st.base_ids.insert(sc, nbid);
+                })?;
+                Some(new_base_id)
+            } else {
+                None
+            };
 
         Ok(StackConfirmReport {
             base_id: base_id.to_string(),
@@ -1000,6 +1131,12 @@ impl StackManager {
                     };
 
                     if checked.state == crate::common::JobState::Ready {
+                        // Remove check-only port verification job so it never leaks as a
+                        // priority-2 `Ready` timed job into `advance_evaluator_jobs`.
+                        let checked_job_id = checked.id.clone();
+                        sync_bench_state(bench, &self.repo_dir, |st| {
+                            st.jobs.remove(&checked_job_id);
+                        })?;
                         ported_pieces.push(piece.clone());
                         ported_outcomes.push(BasePortPieceOutcome {
                             piece_id: piece.id.clone(),
@@ -1049,10 +1186,12 @@ impl StackManager {
             }
         }
 
-        // Step 3: Measure the ported stack WHOLE on the new base (single pieces via take-outs only if it disappoints).
+        // Step 3: Measure the ported stack WHOLE on the new base (single pieces via take-outs only
+        // if it disappoints). If take-outs removed bad pieces leaving survivors, re-confirm the
+        // surviving pieces before promoting.
         let (stack_confirmation, new_champion_base_id, new_champion_commit, new_champion_artifact) =
             if !ported_pieces.is_empty() {
-                let report = self.confirm_stack(
+                let mut report = self.confirm_stack(
                     bench,
                     eval_agent,
                     &new_public_base_id,
@@ -1062,6 +1201,33 @@ impl StackManager {
                     &spec.evaluator_id,
                     &ported_pieces,
                 )?;
+                if report.promoted_base_id.is_none() && !report.takeouts.is_empty() {
+                    let dropped: BTreeSet<&str> = report
+                        .takeouts
+                        .iter()
+                        .filter(|t| t.action_taken != TakeoutAction::Kept)
+                        .map(|t| t.piece_id.as_str())
+                        .collect();
+                    let survivors: Vec<PieceEntry> = ported_pieces
+                        .iter()
+                        .filter(|p| !dropped.contains(p.id.as_str()))
+                        .cloned()
+                        .collect();
+                    if !survivors.is_empty() && survivors.len() < ported_pieces.len() {
+                        if let Ok(reconfirm) = self.confirm_stack(
+                            bench,
+                            eval_agent,
+                            &new_public_base_id,
+                            &spec.public_commit,
+                            &new_pub_art.hash,
+                            &spec.lineage,
+                            &spec.evaluator_id,
+                            &survivors,
+                        ) {
+                            report = reconfirm;
+                        }
+                    }
+                }
                 if let Some(ref champ_id) = report.promoted_base_id {
                     let cid = champ_id.clone();
                     let ccommit = report.stack_commit.clone();
@@ -1139,12 +1305,14 @@ impl StackManager {
         })
     }
 
-    /// Apply a sequence of unified diff patches cleanly onto `base_commit` in a scratch git
-    /// worktree and return the resulting commit hash inside `self.repo_dir`.
+    /// Apply a sequence of unified diff patches cleanly onto `base_commit` in an isolated scratch
+    /// git repository (respecting D5: never uses `git worktree add`) and transfer the resulting
+    /// commit object into `self.repo_dir`.
     ///
     /// First tries strict `git apply`. If that fails ONLY because a patch consists solely of
-    /// pure-addition hunks at EOF (0 deleted lines, context exists in file), appends those
-    /// pure additions commutatively; any edit/deletion conflict returns `Err(reason)`.
+    /// genuine pure-EOF addition hunks (0 deleted lines, leading context matches original EOF),
+    /// appends those pure EOF additions commutatively; any mid-file hunk, path escape, or
+    /// edit/deletion conflict returns `Err(reason)`.
     pub fn apply_patches_to_new_commit(
         &self,
         base_commit: &str,
@@ -1155,66 +1323,136 @@ impl StackManager {
         let wt_dir = scratch.path().join("wt");
         let wt_str = wt_dir.to_string_lossy().into_owned();
 
-        // Create detached git worktree at base_commit.
-        run_git(
-            &self.repo_dir,
-            &["worktree", "add", "--detach", &wt_str, base_commit],
-        )
-        .map_err(|e| e.to_string())?;
+        // Resolve source repo objects dir so isolated scratch repo can read any commit (including
+        // dangling commits) read-only via git alternates without creating a git worktree (D5).
+        let obj_rel = run_git(&self.repo_dir, &["rev-parse", "--git-path", "objects"])
+            .map_err(|e| e.to_string())?;
+        let obj_path = {
+            let p = PathBuf::from(&obj_rel);
+            let joined = if p.is_absolute() {
+                p
+            } else {
+                self.repo_dir.join(p)
+            };
+            joined.canonicalize().map_err(|e| e.to_string())?
+        };
 
-        let result = (|| -> std::result::Result<String, String> {
-            for (idx, patch_bytes) in patches.iter().enumerate() {
-                if patch_bytes.is_empty() {
-                    continue;
-                }
-                let patch_file = scratch.path().join(format!("p{idx}.patch"));
-                fs::write(&patch_file, patch_bytes).map_err(|e| e.to_string())?;
-                let patch_str = patch_file.to_string_lossy().into_owned();
+        let init_out = Command::new("git")
+            .args(["init", "--quiet", &wt_str])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !init_out.status.success() {
+            return Err(format!(
+                "git init failed: {}",
+                String::from_utf8_lossy(&init_out.stderr).trim()
+            ));
+        }
 
-                let check = Command::new("git")
-                    .arg("-C")
-                    .arg(&wt_dir)
-                    .args(["apply", "--check", "--whitespace=nowarn", &patch_str])
-                    .stdin(Stdio::null())
-                    .output()
-                    .map_err(|e| e.to_string())?;
+        let alternates_path = wt_dir
+            .join(".git")
+            .join("objects")
+            .join("info")
+            .join("alternates");
+        if let Some(parent) = alternates_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&alternates_path, format!("{}\n", obj_path.display()))
+            .map_err(|e| e.to_string())?;
 
-                if check.status.success() {
-                    let applied = Command::new("git")
-                        .arg("-C")
-                        .arg(&wt_dir)
-                        .args(["apply", "--whitespace=nowarn", &patch_str])
-                        .stdin(Stdio::null())
-                        .output()
-                        .map_err(|e| e.to_string())?;
-                    if !applied.status.success() {
-                        return Err(format!(
-                            "git apply failed: {}",
-                            String::from_utf8_lossy(&applied.stderr).trim()
-                        ));
+        run_git(&wt_dir, &["checkout", "--detach", base_commit]).map_err(|e| e.to_string())?;
+
+        // Snapshot original file line counts at `base_commit` before applying any patches so
+        // pure-EOF fallback strictly rejects mid-file hunks.
+        let mut base_line_counts: BTreeMap<String, usize> = BTreeMap::new();
+
+        for (idx, patch_bytes) in patches.iter().enumerate() {
+            if patch_bytes.is_empty() {
+                continue;
+            }
+            // Record original line counts for any file touched by this patch before mutation.
+            if let Ok(text) = std::str::from_utf8(patch_bytes) {
+                for line in text.lines() {
+                    if let Some(rest) = line.strip_prefix("+++ b/") {
+                        let rel = rest.trim();
+                        if !base_line_counts.contains_key(rel) {
+                            if let Ok(target) = validate_relative_wt_path(&wt_dir, rel) {
+                                if let Ok(content) = fs::read_to_string(&target) {
+                                    base_line_counts
+                                        .insert(rel.to_string(), content.lines().count());
+                                }
+                            }
+                        }
                     }
-                } else {
-                    // Fallback ONLY for commutative pure-EOF additions (zero deleted lines).
-                    let stderr = String::from_utf8_lossy(&check.stderr).trim().to_string();
-                    let patch_text = std::str::from_utf8(patch_bytes)
-                        .map_err(|_| format!("patch conflict (non-UTF8): {stderr}"))?;
-                    apply_pure_eof_additions(&wt_dir, patch_text)
-                        .map_err(|_| format!("patch conflict: {stderr}"))?;
                 }
             }
 
-            run_git(&wt_dir, &["add", "-A"]).map_err(|e| e.to_string())?;
-            run_git(&wt_dir, &["commit", "--allow-empty", "-m", commit_message])
-                .map_err(|e| e.to_string())?;
-            let commit_hash =
-                run_git(&wt_dir, &["rev-parse", "HEAD"]).map_err(|e| e.to_string())?;
-            Ok(commit_hash)
-        })();
+            let patch_file = scratch.path().join(format!("p{idx}.patch"));
+            fs::write(&patch_file, patch_bytes).map_err(|e| e.to_string())?;
+            let patch_str = patch_file.to_string_lossy().into_owned();
 
-        // Always clean up detached worktree registration.
-        let _ = run_git(&self.repo_dir, &["worktree", "remove", "--force", &wt_str]);
-        result
+            let check = Command::new("git")
+                .arg("-C")
+                .arg(&wt_dir)
+                .args(["apply", "--check", "--whitespace=nowarn", &patch_str])
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| e.to_string())?;
+
+            if check.status.success() {
+                let applied = Command::new("git")
+                    .arg("-C")
+                    .arg(&wt_dir)
+                    .args(["apply", "--whitespace=nowarn", &patch_str])
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                if !applied.status.success() {
+                    return Err(format!(
+                        "git apply failed: {}",
+                        String::from_utf8_lossy(&applied.stderr).trim()
+                    ));
+                }
+            } else {
+                // Fallback ONLY for genuine commutative pure-EOF additions (zero deleted lines,
+                // validated symlink-free path inside `wt_dir`, hunk anchored at original EOF).
+                let stderr = String::from_utf8_lossy(&check.stderr).trim().to_string();
+                let patch_text = std::str::from_utf8(patch_bytes)
+                    .map_err(|_| format!("patch conflict (non-UTF8): {stderr}"))?;
+                apply_pure_eof_additions(&wt_dir, patch_text, &base_line_counts)
+                    .map_err(|_| format!("patch conflict: {stderr}"))?;
+            }
+        }
+
+        run_git(&wt_dir, &["add", "-A"]).map_err(|e| e.to_string())?;
+        run_git(&wt_dir, &["commit", "--allow-empty", "-m", commit_message])
+            .map_err(|e| e.to_string())?;
+        let commit_hash = run_git(&wt_dir, &["rev-parse", "HEAD"]).map_err(|e| e.to_string())?;
+        run_git(&wt_dir, &["branch", "-f", "hx-stack-out", "HEAD"]).map_err(|e| e.to_string())?;
+        // Fetch ONLY the new commit object back into `self.repo_dir` without creating refs/worktrees.
+        run_git(
+            &self.repo_dir,
+            &["fetch", "--no-tags", &wt_str, "refs/heads/hx-stack-out"],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(commit_hash)
     }
+}
+
+/// Synchronize a `BenchState` mutation (such as registering a promoted base ID or cleaning up a
+/// check-only `Ready` job) via `bench_state.json` and `BenchService::open`, without mutating `bench.rs`.
+pub(crate) fn sync_bench_state(
+    bench: &mut BenchService,
+    repo_dir: &Path,
+    mutate: impl FnOnce(&mut BenchState),
+) -> Result<()> {
+    let home_dir = bench.home_dir().to_path_buf();
+    let pack_dir = bench.core_pack().dir.clone();
+    let mut state = bench.state().clone();
+    mutate(&mut state);
+    atomic_write_json(&home_dir.join("bench_state.json"), &state)?;
+    *bench = BenchService::open(&home_dir, &pack_dir, repo_dir)?;
+    Ok(())
 }
 
 /// Mark every non-stale price claim on older bases as `stale = true` (`claim.changed`, D11).
@@ -1379,11 +1617,84 @@ fn file_base_change_account_question(
     Ok(qid)
 }
 
-/// Apply a unified diff ONLY when every hunk is a pure addition (zero `-` deletion lines)
-/// whose context lines exist in the target file. Any modification or deletion returns `Err(())`.
-fn apply_pure_eof_additions(wt_dir: &Path, patch_text: &str) -> std::result::Result<(), ()> {
+/// Validate that `rel` is a clean relative, symlink-free path strictly inside `wt_dir`
+/// (rejecting `..`, absolute paths, `.git`, and any symlink component).
+fn validate_relative_wt_path(wt_dir: &Path, rel: &str) -> std::result::Result<PathBuf, ()> {
+    if rel.is_empty() || rel.contains('\0') {
+        return Err(());
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        return Err(());
+    }
+    let mut cur = wt_dir.to_path_buf();
+    let mut has_normal = false;
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(part) => {
+                if part == ".git" {
+                    return Err(());
+                }
+                has_normal = true;
+                cur.push(part);
+                let meta = fs::symlink_metadata(&cur).map_err(|_| ())?;
+                if meta.file_type().is_symlink() {
+                    return Err(());
+                }
+            }
+            _ => return Err(()),
+        }
+    }
+    if !has_normal {
+        return Err(());
+    }
+    let canon_wt = wt_dir.canonicalize().map_err(|_| ())?;
+    let canon_target = cur.canonicalize().map_err(|_| ())?;
+    if !canon_target.starts_with(&canon_wt) || !canon_target.is_file() {
+        return Err(());
+    }
+    Ok(canon_target)
+}
+
+/// Parse `@@ -old_start[,old_count] +new_start[,new_count] @@` hunk header.
+fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let end = rest.find(" @@")?;
+    let body = &rest[..end];
+    let mut parts = body.split_whitespace();
+    let old_part = parts.next()?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+    let parse_range = |s: &str| -> Option<(usize, usize)> {
+        if let Some((a, b)) = s.split_once(',') {
+            Some((a.parse().ok()?, b.parse().ok()?))
+        } else {
+            Some((s.parse().ok()?, 1))
+        }
+    };
+    let (old_start, old_count) = parse_range(old_part)?;
+    let (new_start, new_count) = parse_range(new_part)?;
+    Some((old_start, old_count, new_start, new_count))
+}
+
+/// Apply a unified diff ONLY when every touched file has:
+/// 1. A validated relative symlink-free path strictly inside `wt_dir`,
+/// 2. Exactly one pure-EOF addition hunk (zero `-` deletion lines, zero context lines after `+`),
+/// 3. Valid `@@ -old_start,old_count +new_start,new_count @@` anchored at the original file's EOF,
+/// 4. Leading context lines matching contiguously at `old_start..old_start+old_count`.
+///
+/// Any path escape, symlink, mid-file hunk, or edit/deletion returns `Err(())`.
+fn apply_pure_eof_additions(
+    wt_dir: &Path,
+    patch_text: &str,
+    base_line_counts: &BTreeMap<String, usize>,
+) -> std::result::Result<(), ()> {
     struct FilePatch {
         path: String,
+        hunk_count: usize,
+        old_start: usize,
+        old_count: usize,
+        new_count: usize,
+        seen_add: bool,
         context_lines: Vec<String>,
         added_lines: Vec<String>,
     }
@@ -1399,25 +1710,48 @@ fn apply_pure_eof_additions(wt_dir: &Path, patch_text: &str) -> std::result::Res
             }
             current = Some(FilePatch {
                 path: rest.trim().to_string(),
+                hunk_count: 0,
+                old_start: 0,
+                old_count: 0,
+                new_count: 0,
+                seen_add: false,
                 context_lines: Vec::new(),
                 added_lines: Vec::new(),
             });
             in_hunk = false;
+        } else if line.starts_with("+++ ") {
+            // Non-`b/` target header (e.g. `+++ /dev/null` or absolute path): refuse.
+            return Err(());
         } else if line.starts_with("--- ")
             || line.starts_with("diff --git ")
             || line.starts_with("index ")
         {
             in_hunk = false;
         } else if line.starts_with("@@ ") {
+            let fp = current.as_mut().ok_or(())?;
+            let (os, oc, _ns, nc) = parse_hunk_header(line).ok_or(())?;
+            fp.hunk_count += 1;
+            if fp.hunk_count > 1 {
+                // Multiple hunks cannot all be pure-EOF additions.
+                return Err(());
+            }
+            fp.old_start = os;
+            fp.old_count = oc;
+            fp.new_count = nc;
             in_hunk = true;
         } else if in_hunk {
             let fp = current.as_mut().ok_or(())?;
             if let Some(added) = line.strip_prefix('+') {
+                fp.seen_add = true;
                 fp.added_lines.push(added.to_string());
             } else if line.starts_with('-') {
                 // Any deletion/modification is a genuine conflict!
                 return Err(());
             } else if let Some(ctx) = line.strip_prefix(' ') {
+                if fp.seen_add {
+                    // Trailing context after `+` proves this is a mid-file insertion, NOT EOF!
+                    return Err(());
+                }
                 fp.context_lines.push(ctx.to_string());
             } else if line.starts_with('\\') {
                 // "\ No newline at end of file"
@@ -1437,20 +1771,44 @@ fn apply_pure_eof_additions(wt_dir: &Path, patch_text: &str) -> std::result::Res
     // Validate all files first before mutating any file (all-or-nothing).
     let mut planned_writes: Vec<(PathBuf, String)> = Vec::new();
     for fp in &file_patches {
-        if fp.added_lines.is_empty() {
+        if fp.hunk_count != 1 || fp.added_lines.is_empty() {
             return Err(());
         }
-        let target = wt_dir.join(&fp.path);
-        if !target.is_file() {
+        if fp.context_lines.len() != fp.old_count
+            || fp.old_count + fp.added_lines.len() != fp.new_count
+        {
             return Err(());
         }
+        let target = validate_relative_wt_path(wt_dir, &fp.path)?;
         let mut content = fs::read_to_string(&target).map_err(|_| ())?;
-        // Every context line must exist in the target file.
-        for ctx in &fp.context_lines {
-            if !content.lines().any(|l| l == ctx) {
+        let target_lines: Vec<&str> = content.lines().collect();
+
+        // Anchor check: hunk must end at the original file's EOF (never mid-file!).
+        let orig_eof = base_line_counts
+            .get(&fp.path)
+            .copied()
+            .unwrap_or(target_lines.len());
+        if fp.old_count == 0 {
+            if orig_eof != 0 {
                 return Err(());
             }
+        } else {
+            if fp.old_start == 0 {
+                return Err(());
+            }
+            let start_idx = fp.old_start - 1;
+            let end_idx = start_idx.checked_add(fp.old_count).ok_or(())?;
+            if end_idx != orig_eof || end_idx > target_lines.len() {
+                return Err(());
+            }
+            // Leading context lines must match contiguously at exact `old_start..end_idx`.
+            for (i, ctx) in fp.context_lines.iter().enumerate() {
+                if target_lines[start_idx + i] != ctx {
+                    return Err(());
+                }
+            }
         }
+
         if !content.ends_with('\n') && !content.is_empty() {
             content.push('\n');
         }

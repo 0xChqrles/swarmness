@@ -17,16 +17,16 @@ use crate::filedrop::{
 };
 use crate::host_faults::{
     ClockJumpConfig, DiskSpaceProbe, DiskWatermarkConfig, DiskWatermarkManager, HostClock,
-    HostFaultCoordinator, NetworkProbe,
+    HostFaultCoordinator, NetworkProbe, NetworkState,
 };
 use crate::morning::is_supervisor_running;
 use crate::scheduler::{
-    ConflictingPiecePair, ProviderSlot, SchedulePassInput, ScheduledAssignment, Scheduler,
-    SchedulerConfig,
+    ConflictingPiecePair, FleetSizingDecision, FleetSizingInput, ProviderSlot, SchedulePassInput,
+    ScheduledAssignment, Scheduler, SchedulerConfig,
 };
 use crate::stacks::{
-    verify_question_price_not_stale, BaseChangeReport, LiftPortOutcome, LiftPortRequest,
-    NewPublicBaseSpec, StackManager,
+    sync_bench_state, verify_question_price_not_stale, BaseChangeReport, LiftPortOutcome,
+    LiftPortRequest, NewPublicBaseSpec, StackManager,
 };
 use crate::watcher::{OfficialClient, PollOutcome, PublicWatcher};
 use crate::worker_zone::{
@@ -37,7 +37,9 @@ use chrono::{DateTime, Duration, Timelike, Utc};
 use fs2::FileExt;
 use hx_adapters::adapter::{stop_process_group, Adapter, ClassifyContext};
 use hx_adapters::clock::Clock;
-use hx_adapters::quota::{ProviderState, QuotaPacer, QuotaPacerConfig, StartCheckInput};
+use hx_adapters::quota::{
+    CloseReason, ProviderRuntime, ProviderState, QuotaPacer, QuotaPacerConfig, StartCheckInput,
+};
 use hx_adapters::types::{
     Clearance, EndClass, LegCeilings, LegStartSpec, PreflightRefusalReason, ProviderKind,
     QuotaProbeRow, SessionHandle, StopReason,
@@ -1030,6 +1032,10 @@ pub struct ActiveLegRuntime {
     pub vendor_clearance: Clearance,
     pub sealed_to: Option<String>,
     pub is_d17_lane: bool,
+    pub can_request_card: bool,
+    pub card_priority: u8,
+    pub forbidden_forms: Vec<String>,
+    pub target_override: Option<f64>,
     pub base_id: String,
     pub base_commit: String,
     pub clone_dir: PathBuf,
@@ -1042,7 +1048,11 @@ pub struct ActiveLegRuntime {
     pub accumulated_agent_secs: f64,
     /// Start of current active running slice (`None` while parked).
     pub running_since: Option<DateTime<Utc>>,
+    /// Monotonic anchor for current active running slice (immune to wall-clock jumps/host sleep).
+    pub running_since_mono: Option<StdDuration>,
     pub last_activity_at: DateTime<Utc>,
+    /// Monotonic anchor for last leg activity (immune to wall-clock jumps/host sleep).
+    pub last_activity_mono: StdDuration,
     pub last_stream_bytes: u64,
     pub last_auto_snapshot_at: DateTime<Utc>,
     pub quota_before: Vec<QuotaProbeRow>,
@@ -1092,25 +1102,32 @@ pub struct StartupReport {
 }
 
 /// File-drop hook implementation backed by `BenchService` + `EvalAgent`.
-struct BenchMeasureQueue {
+struct BenchMeasureQueue<'a> {
     /// Pending measure submissions queued from leg `outbox/` to submit into `BenchService` right after
     /// `FileDropProcessor` finishes borrowing `Ledger`.
-    pending_measures: Vec<(String, String, String, String, FileDropRequest)>, // (leg_id, req_id, commit, job_id, req)
+    pending_measures: Vec<(String, String, String, String, FileDropRequest)>, // (leg_id, req_id, commit, provisional_job_id, req)
     pending_checks: Vec<(String, String, String)>, // (leg_id, req_id, commit)
-    allocated_jobs: BTreeMap<(String, String), String>,
+    /// Persistent deduplication map `(base_id, commit) -> bench job_id` shared across ticks.
+    allocated_jobs: &'a mut BTreeMap<(String, String), String>,
+    /// Next expected job sequence number from `BenchService` so provisional inbox IDs match.
+    next_job_seq_hint: u64,
 }
 
-impl BenchMeasureQueue {
-    fn new() -> Self {
+impl<'a> BenchMeasureQueue<'a> {
+    fn new(
+        allocated_jobs: &'a mut BTreeMap<(String, String), String>,
+        next_job_seq_hint: u64,
+    ) -> Self {
         Self {
             pending_measures: Vec::new(),
             pending_checks: Vec::new(),
-            allocated_jobs: BTreeMap::new(),
+            allocated_jobs,
+            next_job_seq_hint: next_job_seq_hint.max(1),
         }
     }
 }
 
-impl FileDropHooks for BenchMeasureQueue {
+impl FileDropHooks for BenchMeasureQueue<'_> {
     fn on_check(
         &mut self,
         ctx: &LegFileDropContext,
@@ -1133,7 +1150,7 @@ impl FileDropHooks for BenchMeasureQueue {
         request_id: &str,
         commit: &str,
         req: &FileDropRequest,
-        ledger: &mut Ledger,
+        _ledger: &mut Ledger,
     ) -> Result<MeasureHookOutcome> {
         let key = (ctx.base_id.clone(), commit.to_string());
         if let Some(existing_job) = self.allocated_jobs.get(&key) {
@@ -1144,7 +1161,8 @@ impl FileDropHooks for BenchMeasureQueue {
                 answer: Box::new(ans),
             });
         }
-        let job_id = ledger.next_id("j")?;
+        let job_id = format!("j{}", self.next_job_seq_hint);
+        self.next_job_seq_hint += 1;
         self.allocated_jobs.insert(key, job_id.clone());
         self.pending_measures.push((
             ctx.leg_id.clone(),
@@ -1179,9 +1197,15 @@ pub struct Supervisor<S: AlertSink> {
     disk_manager: DiskWatermarkManager,
     alerts: AlertDispatcher<S>,
     active_legs: BTreeMap<String, ActiveLegRuntime>,
+    /// Persistent measure deduplication map `(base_id, commit) -> job_id` across supervisor ticks.
+    measure_dedup: BTreeMap<(String, String), String>,
+    /// Monotonic timestamp when network entered `Offline` (so offline time never counts as hung/ceiling).
+    offline_started_mono: Option<StdDuration>,
+    /// Dynamic D27 target fleet size (bounded by `config.fleet_ceiling`).
+    target_fleet_legs: usize,
     /// Questions marked for smaller `BriefMode::Compact` brief after a `CONTEXT` failure (M1-T01d).
     compact_brief_questions: BTreeSet<String>,
-    /// Questions that already used their one `HUNG` requeue (M1-T01f).
+    /// Questions that already used their one `HUNG` requeue (M1-T01f), hydrated from SQLite on restart.
     hung_requeued_questions: BTreeSet<String>,
     /// Last `start.refused` reason per provider (deduplicates repeated refusals per Spec 07 §8).
     last_refusal: BTreeMap<String, String>,
@@ -1301,8 +1325,10 @@ impl<S: AlertSink> Supervisor<S> {
         let watcher = PublicWatcher::open(&config.home_dir)?;
         let stack_manager = StackManager::new(&config.repo_dir);
         let scheduler = Scheduler::new(config.scheduler_config.clone());
-        let mut alerts = AlertDispatcher::new(alert_sink);
+        let mut alerts =
+            AlertDispatcher::with_state_file(alert_sink, config.home_dir.join("alerts_state.json"));
         let now = clock.now();
+        let now_mono = host_clock.monotonic_now();
         let run_id = format!("r{}", now.timestamp());
 
         let provider_names: Vec<String> = registrations
@@ -1337,14 +1363,32 @@ impl<S: AlertSink> Supervisor<S> {
         };
 
         // Step 6: Reconcile running/starting legs from previous supervisor run (kill pgids,
-        // snapshot clones, requeue questions once; leave `waiting` legs untouched!).
+        // snapshot clones, requeue open/active questions once; leave `waiting` legs untouched!).
         let editable_patterns = bench.pack().editable.clone();
         let reconciled_legs = reconcile_previous_legs(
             &config.home_dir,
+            &zone.legs_dir(),
             &config.repo_dir,
             &editable_patterns,
             bench.ledger_mut(),
         )?;
+
+        // Hydrate `waiting` (parked) legs from SQLite so they are not orphaned across restarts!
+        let hydrated_waiting_legs =
+            hydrate_waiting_legs_from_ledger(&zone.legs_dir(), bench.ledger(), now, now_mono)?;
+        let hung_requeued_questions = hydrate_hung_requeued_questions(bench.ledger())?;
+
+        // Hydrate persistent measure deduplication map from non-refused jobs in bench state.
+        let mut measure_dedup: BTreeMap<(String, String), String> = BTreeMap::new();
+        for job in bench.state().jobs.values() {
+            if job.state != JobState::Refused && job.state != JobState::Void {
+                if let Some(base_id) = bench.state().base_ids.get(&job.base_commit) {
+                    measure_dedup
+                        .entry((base_id.clone(), job.commit_hash.clone()))
+                        .or_insert_with(|| job.id.clone());
+                }
+            }
+        }
 
         // Initialize QuotaPacer & register every provider.
         let mut pacer = QuotaPacer::new(config.pacer_config.clone());
@@ -1422,6 +1466,7 @@ impl<S: AlertSink> Supervisor<S> {
             preflight_ok: all_preflight_ok,
         };
 
+        let target_fleet_legs = (config.fleet_ceiling as usize).max(1);
         let mut sup = Self {
             _lock: lock,
             config,
@@ -1442,9 +1487,12 @@ impl<S: AlertSink> Supervisor<S> {
             host_faults,
             disk_manager,
             alerts,
-            active_legs: BTreeMap::new(),
+            active_legs: hydrated_waiting_legs,
+            measure_dedup,
+            offline_started_mono: None,
+            target_fleet_legs,
             compact_brief_questions: BTreeSet::new(),
-            hung_requeued_questions: BTreeSet::new(),
+            hung_requeued_questions,
             last_refusal: BTreeMap::new(),
             foreign_held_since: None,
             last_heartbeat_slot: None,
@@ -1564,10 +1612,12 @@ impl<S: AlertSink> Supervisor<S> {
         Ok(())
     }
 
-    /// Polls the public-list watcher at the supervisor's current clock time (M2-08 / M2-T05).
+    /// Polls the public-list watcher at the supervisor's current clock time (M2-08 / M2-T05),
+    /// routing `AlertCode::BarMoved` through the supervisor's alert dispatcher.
     pub fn poll_public_watcher(&mut self, client: &mut dyn OfficialClient) -> Result<PollOutcome> {
         let now = self.clock.now();
-        self.watcher.poll(client, self.bench.ledger_mut(), now)
+        self.watcher
+            .poll_with_alerts(client, self.bench.ledger_mut(), now, Some(&mut self.alerts))
     }
 
     /// Absorbs a better public tree automatically (D18 / M2-12 / M2-T06b): ports stack patch by
@@ -1690,22 +1740,60 @@ impl<S: AlertSink> Supervisor<S> {
         }
     }
 
-    /// Explicitly marks a leg as parked (`waiting`), freeing its provider slot and stopping its
-    /// agent-time ceiling clock (M1-06, M1-T01f, M1-T01o).
+    /// Explicitly marks a leg as parked (`waiting`), reaping its process cleanly before freeing
+    /// its provider slot and stopping its agent-time ceiling clock (M1-06, M1-T01f, M1-T01o).
     pub fn park_leg(&mut self, leg_id: &str, waiting_for: Vec<String>) -> Result<()> {
-        let now = self.clock.now();
+        let now_mono = self.host_clock.monotonic_now();
         let editable = self.bench.pack().editable.clone();
         let repo = self.config.repo_dir.clone();
 
+        // Reap (or politely stop and reap) the leg process BEFORE marking it `Waiting` so no
+        // zombie child process leaks while parked.
         let (question_id, clone_dir, base_commit) = {
             let leg = self
                 .active_legs
                 .get_mut(leg_id)
                 .ok_or_else(|| BenchError::InvalidJob(format!("unknown active leg '{leg_id}'")))?;
-            if let Some(since) = leg.running_since.take() {
-                leg.accumulated_agent_secs +=
-                    ((now - since).num_milliseconds().max(0) as f64) / 1000.0;
+            if leg.state != LegStateKind::Waiting
+                && leg.handle.exit_code.is_none()
+                && leg.handle.signal.is_none()
+            {
+                if let Some(reg) = self.providers.get(&leg.provider) {
+                    let deadline = Instant::now() + StdDuration::from_millis(200);
+                    let mut reaped = false;
+                    loop {
+                        match reg.adapter.try_wait(&mut leg.handle) {
+                            Ok(true) => {
+                                reaped = true;
+                                break;
+                            }
+                            Ok(false) => {
+                                if Instant::now() >= deadline {
+                                    break;
+                                }
+                                std::thread::sleep(StdDuration::from_millis(10));
+                            }
+                            Err(hx_adapters::AdapterError::Io(ref e))
+                                if e.raw_os_error() == Some(10) =>
+                            {
+                                leg.handle.signal = Some(9);
+                                leg.handle.exit_code = Some(137);
+                                reaped = true;
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if !reaped {
+                        let _ = reg.adapter.stop(&mut leg.handle, StopReason::OwnerStop);
+                        let _ = reg.adapter.try_wait(&mut leg.handle);
+                    }
+                }
             }
+            if let Some(since_mono) = leg.running_since_mono.take() {
+                leg.accumulated_agent_secs += now_mono.saturating_sub(since_mono).as_secs_f64();
+            }
+            leg.running_since = None;
             leg.state = LegStateKind::Waiting;
             leg.parked_waiting = true;
             leg.waiting_for_jobs = waiting_for.clone();
@@ -1755,12 +1843,17 @@ impl<S: AlertSink> Supervisor<S> {
         Ok(())
     }
 
-    /// Notifies the supervisor that a decisive verdict (`accepted` / `rider`) was published on
-    /// `question_id` (M1-T02a, M1-T01o).
+    /// Notifies the supervisor that a verdict was published on `question_id` (`05-work-lifecycle.md`
+    /// §2.5, M1-T02a, M1-T01o).
     ///
-    /// - For a `running` leg: starts the 4-minute grace timer (`verdict_decisive_at = Some(now)`),
-    ///   after which its process group is stopped so end is stamped <= 300s after the verdict.
-    /// - For a `waiting` (parked) leg: closes the parked leg immediately and closes the question!
+    /// Decisive outcomes depend on question kind (`05 §2.5`):
+    /// - `build`: closed by `accepted` or `rider`; left open by `level`/`worse`/`stopped`/`unresolved`.
+    /// - `lift` / `combine`: closed by the first terminal verdict (`accepted`, `rider`, `level`,
+    ///   `worse`, `stopped`, `unresolved`).
+    ///
+    /// When decisive, closes the question DIRECTLY so a clean `./ask done` during the 4-minute
+    /// grace window never reopens an accepted/closed question; starts the 4-min grace timer on
+    /// running legs and closes parked (`waiting`) legs immediately.
     pub fn notify_verdict_on_question(
         &mut self,
         question_id: &str,
@@ -1768,7 +1861,47 @@ impl<S: AlertSink> Supervisor<S> {
         outcome: &str,
     ) -> Result<()> {
         let now = self.clock.now();
-        let is_decisive = matches!(outcome, "accepted" | "rider");
+        let q_row: Option<(String, String)> = self
+            .bench
+            .ledger()
+            .connection()
+            .query_row(
+                "SELECT kind, state FROM question WHERE id = ?1",
+                [question_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        let q_kind = q_row.as_ref().map(|(k, _)| k.as_str()).unwrap_or("build");
+        let q_already_closed = q_row.as_ref().is_some_and(|(_, s)| s == "closed");
+
+        let is_decisive = match q_kind {
+            "lift" | "combine" => matches!(
+                outcome,
+                "accepted" | "rider" | "level" | "worse" | "stopped" | "unresolved"
+            ),
+            _ => matches!(outcome, "accepted" | "rider"),
+        };
+        let close_answer = match outcome {
+            "stopped" | "unresolved" => "partial",
+            other => other,
+        };
+
+        // Close the question directly when the verdict is decisive per `05 §2.5` (regardless of
+        // whether legs are running, waiting, or already ended).
+        if is_decisive && !q_already_closed {
+            self.bench.ledger_mut().append(
+                "question.changed",
+                "runner",
+                json!({
+                    "id": question_id,
+                    "state": "closed",
+                    "answer": close_answer,
+                    "reason": verdict_id,
+                }),
+            )?;
+            let _ = lift_embargo_on_question_closed(self.bench.ledger_mut(), question_id);
+        }
 
         let leg_ids: Vec<String> = self
             .active_legs
@@ -1797,19 +1930,7 @@ impl<S: AlertSink> Supervisor<S> {
                     .ledger_mut()
                     .append("leg.ended", "runner", end_ev)?;
                 self.remove_pid_record(&leg.leg_id);
-                if is_decisive {
-                    self.bench.ledger_mut().append(
-                        "question.changed",
-                        "runner",
-                        json!({
-                            "id": question_id,
-                            "state": "closed",
-                            "answer": outcome,
-                            "reason": verdict_id,
-                        }),
-                    )?;
-                    let _ = lift_embargo_on_question_closed(self.bench.ledger_mut(), question_id);
-                } else {
+                if !is_decisive && !q_already_closed {
                     let any_other = self
                         .active_legs
                         .values()
@@ -1837,11 +1958,17 @@ impl<S: AlertSink> Supervisor<S> {
     }
 
     /// Executes the full `hx stop` / `STOP`-file shutdown sequence within 30 seconds
-    /// (`01-architecture.md` §9, M1-T02b).
+    /// (`01-architecture.md` §9, M1-T02b). Idempotent: calling again when already stopped
+    /// verifies the ledger and returns without duplicating `control.changed` / `supervisor.stopped`.
     ///
     /// Returns `true` if every leg's process group is confirmed gone and ledger verification passed.
     pub fn execute_stop(&mut self) -> Result<bool> {
         write_stop_file(&self.config.home_dir)?;
+
+        if self.stopped && self.active_legs.is_empty() {
+            let consistent = self.bench.ledger().verify()?;
+            return Ok(consistent);
+        }
 
         // 1. Append control event; from here nothing is dispatched.
         self.bench.ledger_mut().append(
@@ -1855,7 +1982,7 @@ impl<S: AlertSink> Supervisor<S> {
         self.stopped = true;
 
         // 2 & 3. End every running leg's process group (SIGTERM -> SIGKILL), snapshot clone, close leg.
-        let now = self.clock.now();
+        let now_mono = self.host_clock.monotonic_now();
         let grace = StdDuration::from_millis(self.config.stop_sigterm_grace_ms);
         let editable = self.bench.pack().editable.clone();
         let repo = self.config.repo_dir.clone();
@@ -1898,7 +2025,7 @@ impl<S: AlertSink> Supervisor<S> {
                 }
             }
 
-            let agent_secs = leg_elapsed_agent_secs(&leg, now);
+            let agent_secs = leg_elapsed_agent_secs_mono(&leg, now_mono);
             let mut end_ev = json!({
                 "id": leg.leg_id,
                 "state": "closed",
@@ -1962,22 +2089,27 @@ impl<S: AlertSink> Supervisor<S> {
     pub fn tick(&mut self) -> Result<TickReport> {
         let mut report = TickReport::default();
         let now = self.clock.now();
+        let now_mono = self.host_clock.monotonic_now();
 
-        // 0. Check STOP file on disk.
+        // 0. Check STOP file on disk. Always answer any pending `control/outbox/` commands
+        //    (such as `hx stop`, which writes `STOP` before writing `control/outbox/<id>.json`!)
+        //    so `hx stop` never times out waiting for `control/inbox/<id>.json`.
         let stop_file_present = self.config.home_dir.join("STOP").exists();
         if stop_file_present && !self.stopped {
             let clean = self.execute_stop()?;
-            report.stopped = true;
+            report.processed_controls = self.process_control_outbox(now)?;
+            report.stopped = self.stopped;
             report.stop_all_groups_gone = Some(clean);
-            return Ok(report);
-        }
-        if !stop_file_present && self.stopped {
+            if self.stopped {
+                return Ok(report);
+            }
+        } else if !stop_file_present && self.stopped {
             // Owner removed STOP file / ran `hx resume`.
             self.stopped = false;
         }
 
         // 1. Process owner control outbox (`$HX_HOME/control/outbox/`) early so stop/pause/resume/lease take effect now.
-        report.processed_controls = self.process_control_outbox(now)?;
+        report.processed_controls += self.process_control_outbox(now)?;
         if self.stopped {
             report.stopped = true;
             return Ok(report);
@@ -1992,8 +2124,53 @@ impl<S: AlertSink> Supervisor<S> {
         )?;
         report.leases_suspended = fault_poll.leases_suspended;
 
+        // Shift running legs' wall-clock anchors by any detected wall-clock jump (host sleep / NTP),
+        // and track monotonic offline intervals so offline/sleep time NEVER kills running legs as
+        // `HUNG` or `Ceiling` (`01 §4.1`, `07 §6`, `09 §4`, M1-T01n).
+        if let Some(ref jump) = fault_poll.clock_jump {
+            let delta = Duration::seconds(jump.jump_seconds);
+            for leg in self.active_legs.values_mut() {
+                if leg.state != LegStateKind::Waiting {
+                    leg.last_activity_at += delta;
+                    if let Some(ref mut rs) = leg.running_since {
+                        *rs += delta;
+                    }
+                    leg.last_activity_mono = now_mono;
+                }
+            }
+        }
+        match fault_poll.network.state {
+            NetworkState::Offline { .. } => {
+                self.offline_started_mono.get_or_insert(now_mono);
+            }
+            NetworkState::Reconciling { .. } | NetworkState::Online => {
+                if let Some(off_start) = self.offline_started_mono.take() {
+                    let off_delta = now_mono.saturating_sub(off_start);
+                    let off_chrono =
+                        Duration::from_std(off_delta).unwrap_or_else(|_| Duration::seconds(0));
+                    for leg in self.active_legs.values_mut() {
+                        if leg.state != LegStateKind::Waiting {
+                            leg.last_activity_mono += off_delta;
+                            if let Some(ref mut rsm) = leg.running_since_mono {
+                                *rsm += off_delta;
+                            }
+                            leg.last_activity_at += off_chrono;
+                            if let Some(ref mut rs) = leg.running_since {
+                                *rs += off_chrono;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Remember whether this tick must suppress hung/ceiling checks even if reconciliation below
+        // lifts lease suspension within the same tick!
+        let suppress_hung_this_tick =
+            fault_poll.suppress_hung_checks || fault_poll.clock_jump.is_some();
+
         if fault_poll.reconcile_required && self.net_probe.is_online() {
-            // Probe quota for all providers before lifting suspension!
+            // Probe quota for all providers (skipping concurrent codex/agy probes) before lifting suspension!
             let quota_ok = self.probe_all_providers_quota_idle(now)?;
             let _ = self.host_faults.reconcile_after_fault(
                 &mut self.bench,
@@ -2019,7 +2196,8 @@ impl<S: AlertSink> Supervisor<S> {
             report.emitted_alerts.push(AlertCode::DiskLow);
         }
 
-        // 4. Wake Closed/Paced providers whose `until <= now` by probing quota first (Spec 07 §6).
+        // 4. Wake Closed/Paced providers whose `until <= now` by probing quota first (Spec 07 §6),
+        //    and recover session_limit after 24h clean windows.
         self.maybe_wake_providers(now, &mut report)?;
 
         // 5. Lease ending alert (60 min before expiry while open questions exist, Spec 09 §4).
@@ -2035,7 +2213,7 @@ impl<S: AlertSink> Supervisor<S> {
         report.advanced_jobs = self.advance_evaluator_jobs(now, &mut report)?;
 
         // 8. Collect active leg outboxes (`./ask` verbs) and monitor running leg processes.
-        self.collect_active_legs(now, &mut report)?;
+        self.collect_active_legs(now, now_mono, suppress_hung_this_tick, &mut report)?;
 
         // 9. Schedule & Dispatch next open question (checks 1..9 in exact order!).
         if !self.stopped {
@@ -2113,7 +2291,20 @@ impl<S: AlertSink> Supervisor<S> {
         Ok(count)
     }
 
+    /// Returns true if probing `provider` right now would violate D4 / isolation because
+    /// a leg is currently running on `codex` or `agy`.
+    fn provider_busy_for_probe(&self, provider: &str) -> bool {
+        matches!(provider, "codex" | "agy")
+            && self
+                .active_legs
+                .values()
+                .any(|l| l.provider == provider && l.state != LegStateKind::Waiting)
+    }
+
     fn probe_provider_quota_idle(&mut self, provider: &str, now: DateTime<Utc>) -> Result<bool> {
+        if self.provider_busy_for_probe(provider) {
+            return Ok(false);
+        }
         let rows_res = self
             .providers
             .get(provider)
@@ -2142,17 +2333,38 @@ impl<S: AlertSink> Supervisor<S> {
     fn probe_all_providers_quota_idle(&mut self, now: DateTime<Utc>) -> Result<bool> {
         let names = self.provider_order.clone();
         let mut any_ok = false;
+        let mut any_attempted = false;
         for name in names {
+            if self.provider_busy_for_probe(&name) {
+                continue;
+            }
+            any_attempted = true;
             if self.probe_provider_quota_idle(&name, now)? {
                 any_ok = true;
             }
         }
-        Ok(any_ok)
+        // If every provider is busy with a running codex/agy leg, don't deadlock reconciliation.
+        Ok(any_ok || !any_attempted)
     }
 
     fn maybe_wake_providers(&mut self, now: DateTime<Utc>, report: &mut TickReport) -> Result<()> {
         let names = self.provider_order.clone();
         for provider in names {
+            // Invoke 24h clean-window session limit recovery (`07-quota.md` §6).
+            let prev_lim = self.pacer.provider(&provider).map(|rt| rt.session_limit);
+            let new_lim = self.pacer.maybe_recover_session_limit(&provider, now);
+            if new_lim.is_some() && new_lim != prev_lim {
+                if let Some(ev) = self
+                    .pacer
+                    .provider(&provider)
+                    .map(enriched_provider_changed_event)
+                {
+                    self.bench
+                        .ledger_mut()
+                        .append("provider.changed", "runner", ev)?;
+                }
+            }
+
             let should_wake = self
                 .pacer
                 .provider(&provider)
@@ -2160,7 +2372,9 @@ impl<S: AlertSink> Supervisor<S> {
                 .is_some_and(|until| now >= until);
 
             if should_wake {
-                let prev_state = self.pacer.provider(&provider).map(|rt| rt.state.clone());
+                if self.provider_busy_for_probe(&provider) {
+                    continue;
+                }
                 let fresh_samples = self
                     .providers
                     .get(&provider)
@@ -2181,27 +2395,36 @@ impl<S: AlertSink> Supervisor<S> {
                         reg.last_idle_probe_at = Some(now);
                     }
                 }
-                let new_state = self.pacer.try_wake(&provider, &fresh_samples, now);
-                if new_state != prev_state {
-                    if let Some(ev) = self
-                        .pacer
-                        .provider(&provider)
-                        .map(|rt| rt.to_provider_changed_event())
-                    {
-                        self.bench
-                            .ledger_mut()
-                            .append("provider.changed", "runner", ev)?;
+                let outcome = self
+                    .pacer
+                    .try_wake_with_outcome(&provider, &fresh_samples, now);
+                if let Some(wake) = outcome {
+                    if wake.state_changed {
+                        if let Some(ev) = self
+                            .pacer
+                            .provider(&provider)
+                            .map(enriched_provider_changed_event)
+                        {
+                            self.bench
+                                .ledger_mut()
+                                .append("provider.changed", "runner", ev)?;
+                        }
                     }
-                }
-                if matches!(new_state, Some(ProviderState::Open)) {
-                    self.alerts.resolve(AlertCode::ProvidersAllWaiting, None);
-                    self.alerts.resolve(AlertCode::LimitWithoutReset, None);
-                    self.alerts.resolve(AlertCode::ThrottlePersists, None);
-                } else if let Some(rt) = self.pacer.provider(&provider) {
-                    if rt.unknown_quota_streak >= 3 {
+                    if matches!(wake.state, ProviderState::Open) {
+                        self.alerts.resolve(AlertCode::ProvidersAllWaiting, None);
+                        self.alerts
+                            .resolve(AlertCode::LimitWithoutReset, Some(&provider));
+                        self.alerts
+                            .resolve(AlertCode::ThrottlePersists, Some(&provider));
+                    } else if wake.alert.is_some()
+                        || self
+                            .pacer
+                            .provider(&provider)
+                            .is_some_and(|rt| rt.unknown_quota_streak >= 3)
+                    {
                         let out = self.alerts.emit(
                             AlertCode::LimitWithoutReset,
-                            None,
+                            Some(&provider),
                             now,
                             Some(self.bench.ledger_mut()),
                         )?;
@@ -2297,13 +2520,14 @@ impl<S: AlertSink> Supervisor<S> {
                 )
             })
             .count();
+        let alerts_undelivered = self.alerts.undelivered_count();
         emit_heartbeat(
             self.bench.ledger_mut(),
             &self.run_id,
             HeartbeatCounts {
                 legs_running,
                 jobs_queued,
-                alerts_undelivered: 0,
+                alerts_undelivered,
             },
             true,
         )?;
@@ -2642,7 +2866,13 @@ impl<S: AlertSink> Supervisor<S> {
 
     /// Processes every active leg's file-drop `outbox/`, enforces tamper / verdict-grace / ceiling /
     /// silence (`HUNG`) rules, and finalizes any exited leg processes.
-    fn collect_active_legs(&mut self, now: DateTime<Utc>, report: &mut TickReport) -> Result<()> {
+    fn collect_active_legs(
+        &mut self,
+        now: DateTime<Utc>,
+        now_mono: StdDuration,
+        suppress_hung_checks: bool,
+        report: &mut TickReport,
+    ) -> Result<()> {
         let editable = self.bench.pack().editable.clone();
         let blind_spots: Vec<String> = self
             .bench
@@ -2664,18 +2894,19 @@ impl<S: AlertSink> Supervisor<S> {
                     && verify_question_price_not_stale(self.bench.ledger(), &leg.question_id)
                         .ok()
                         .is_some_and(|r| r.is_err());
-                let q_closed = self
+                let (q_closed, q_allowance) = self
                     .bench
                     .ledger()
                     .connection()
                     .query_row(
-                        "SELECT state FROM question WHERE id = ?1",
+                        "SELECT state, card_allowance FROM question WHERE id = ?1",
                         [&leg.question_id],
-                        |r| r.get::<_, String>(0),
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
                     )
-                    .ok()
-                    .as_deref()
-                    == Some("closed");
+                    .map(|(st, allow)| (st == "closed", allow.max(0) as u32))
+                    .unwrap_or((false, 3));
+                // Honor D27 `can_request_card` from scheduler: non-card lanes get allowance 0.
+                let card_allowance = if leg.can_request_card { q_allowance } else { 0 };
                 Some(LegFileDropContext {
                     leg_id: leg.leg_id.clone(),
                     question_id: leg.question_id.clone(),
@@ -2685,7 +2916,7 @@ impl<S: AlertSink> Supervisor<S> {
                     vendor_clearance: leg.vendor_clearance.as_str().to_string(),
                     base_id: leg.base_id.clone(),
                     base_commit: leg.base_commit.clone(),
-                    card_allowance: 3,
+                    card_allowance,
                     clone_dir: leg.clone_dir.clone(),
                     question_closed: q_closed,
                     stale_price,
@@ -2693,23 +2924,42 @@ impl<S: AlertSink> Supervisor<S> {
             });
 
             if let Some(ctx) = ctx_opt {
-                let mut proc = FileDropProcessor::new(BenchMeasureQueue::new());
-                let processed = proc.process_outbox(
-                    &ctx,
-                    &repo,
-                    &editable,
-                    &blind_spots,
-                    self.bench.ledger_mut(),
-                )?;
+                let next_job_seq_hint = self.bench.state().next_job_seq;
+                let (processed, pending_measures, pending_checks) = {
+                    let mut proc = FileDropProcessor::new(BenchMeasureQueue::new(
+                        &mut self.measure_dedup,
+                        next_job_seq_hint,
+                    ));
+                    let processed = proc.process_outbox(
+                        &ctx,
+                        &repo,
+                        &editable,
+                        &blind_spots,
+                        self.bench.ledger_mut(),
+                    )?;
+                    let pm = std::mem::take(&mut proc.hooks_mut().pending_measures);
+                    let pc = std::mem::take(&mut proc.hooks_mut().pending_checks);
+                    (processed, pm, pc)
+                };
 
-                let pending_measures = std::mem::take(&mut proc.hooks_mut().pending_measures);
-                for (leg_id, req_id, commit, _alloc_job, req) in pending_measures {
-                    self.submit_leg_measure_to_bench(&leg_id, &req_id, &commit, &req)?;
+                for (leg_id, req_id, commit) in pending_checks {
+                    self.submit_leg_check_to_bench(&leg_id, &req_id, &commit)?;
+                }
+
+                for (leg_id, req_id, commit, provisional_job_id, req) in pending_measures {
+                    self.submit_leg_measure_to_bench(
+                        &leg_id,
+                        &req_id,
+                        &commit,
+                        &provisional_job_id,
+                        &req,
+                    )?;
                 }
 
                 for item in processed {
                     if let Some(leg) = self.active_legs.get_mut(&lid) {
                         leg.last_activity_at = now;
+                        leg.last_activity_mono = now_mono;
                         if let Some(ref c) = item.answer.commit {
                             leg.last_commit = Some(c.clone());
                         }
@@ -2761,6 +3011,7 @@ impl<S: AlertSink> Supervisor<S> {
                 if let Some(leg) = self.active_legs.get_mut(&lid) {
                     leg.last_stream_bytes = current_bytes;
                     leg.last_activity_at = now;
+                    leg.last_activity_mono = now_mono;
                     if leg.state == LegStateKind::Starting {
                         leg.state = LegStateKind::Running;
                         let _ = self.bench.ledger_mut().append(
@@ -2802,18 +3053,23 @@ impl<S: AlertSink> Supervisor<S> {
             }
 
             // 4. Process is still alive -> check verdict stop grace, hard ceiling, silence (HUNG), auto-snapshot.
+            //    Uses monotonic elapsed time and honors `suppress_hung_checks` so host sleep / clock
+            //    jumps NEVER falsely kill running legs as `HUNG` or `Ceiling` (M1-T01n)!
             let (verdict_due, ceiling_due, hung_due, auto_snap_due) = {
                 let leg = &self.active_legs[&lid];
                 let verdict_due = leg.verdict_decisive_at.is_some_and(|vt| {
                     (now - vt).num_seconds() >= self.config.verdict_stop_grace_secs
                 });
-                let ceiling_due =
-                    leg_elapsed_agent_secs(leg, now) >= self.config.leg_ceiling_secs as f64;
-                let silent_secs = (now - leg.last_activity_at).num_seconds().max(0) as u64;
-                let hung_due = self.host_faults.should_mark_leg_hung(
-                    StdDuration::from_secs(silent_secs),
-                    StdDuration::from_secs(self.config.hung_timeout_secs.max(1) as u64),
-                );
+                let ceiling_due = !suppress_hung_checks
+                    && !self.host_faults.leases_suspended()
+                    && leg_elapsed_agent_secs_mono(leg, now_mono)
+                        >= self.config.leg_ceiling_secs as f64;
+                let silent_dur = now_mono.saturating_sub(leg.last_activity_mono);
+                let hung_due = !suppress_hung_checks
+                    && self.host_faults.should_mark_leg_hung(
+                        silent_dur,
+                        StdDuration::from_secs(self.config.hung_timeout_secs.max(1) as u64),
+                    );
                 let auto_snap_due = (now - leg.last_auto_snapshot_at).num_seconds()
                     >= self.config.auto_snapshot_secs;
                 (verdict_due, ceiling_due, hung_due, auto_snap_due)
@@ -2868,26 +3124,134 @@ impl<S: AlertSink> Supervisor<S> {
         Ok(())
     }
 
+    fn base_artifact_for_leg(&self, base_id: &str) -> Result<String> {
+        if !base_id.is_empty() {
+            if let Some(art) = self
+                .bench
+                .ledger()
+                .connection()
+                .query_row("SELECT artifact FROM base WHERE id = ?1", [base_id], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()
+                .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?
+            {
+                return Ok(art);
+            }
+        }
+        Ok(self
+            .bench
+            .ledger()
+            .latest_base()?
+            .map(|b| b.2)
+            .unwrap_or_default())
+    }
+
+    /// Drains a leg's `./ask check` request via `BenchService` (build + exactness check only),
+    /// updates `inbox/<req_id>.json` with the final result, and removes the check-only `Ready` job
+    /// so it is never dispatched as a timed evaluator run.
+    fn submit_leg_check_to_bench(
+        &mut self,
+        leg_id: &str,
+        req_id: &str,
+        commit: &str,
+    ) -> Result<()> {
+        let Some((question_id, base_id, base_commit, clone_dir)) =
+            self.active_legs.get(leg_id).map(|l| {
+                (
+                    l.question_id.clone(),
+                    l.base_id.clone(),
+                    l.base_commit.clone(),
+                    l.clone_dir.clone(),
+                )
+            })
+        else {
+            return Ok(());
+        };
+        let base_art = self.base_artifact_for_leg(&base_id)?;
+        let mreq = MeasureRequest {
+            commit_hash: commit.to_string(),
+            base_commit,
+            base_artifact: base_art,
+            base_expected_path: Some("base".to_string()),
+            use_kind: BuildUse::Candidate,
+            priority: 6,
+            evaluator_id: self.config.evaluator_id.clone(),
+            switch: None,
+            force_check: false,
+            removes: None,
+            blind_spot: None,
+            trace_counter: None,
+            question: Some(question_id),
+            leg: Some(leg_id.to_string()),
+            device_file: self.config.device_file.clone(),
+            foreign_pid_file: self.config.foreign_pid_file.clone(),
+            poll_interval_ms: self.config.poll_interval_ms,
+        };
+        let job = self.bench.submit_measure(mreq)?;
+        let checked = if job.state == JobState::Refused {
+            job
+        } else {
+            self.bench.build_and_check_job(&job.id, &self.eval_agent)?
+        };
+
+        let answer = if checked.state == JobState::Ready {
+            let art_hash = self
+                .bench
+                .state()
+                .series
+                .get(&checked.series)
+                .and_then(|s| s.artifact.clone());
+            // Remove check-only Ready job so `advance_evaluator_jobs` does not run it timed.
+            let checked_job_id = checked.id.clone();
+            sync_bench_state(&mut self.bench, &self.config.repo_dir, |st| {
+                st.jobs.remove(&checked_job_id);
+            })?;
+            let mut ans = FileDropAnswer::empty(req_id, "done", true);
+            ans.commit = Some(commit.to_string());
+            ans.artifact = art_hash;
+            ans.exact = Some(true);
+            ans
+        } else {
+            let reason = checked
+                .refusal
+                .map(|r| r.as_str())
+                .unwrap_or("check_failed");
+            let detail = checked
+                .detail
+                .as_deref()
+                .unwrap_or("build or exactness check failed");
+            let mut ans = FileDropAnswer::refused(req_id, reason, detail);
+            ans.commit = Some(commit.to_string());
+            ans.exact = Some(false);
+            ans
+        };
+        let _ = update_request_answer(self.bench.ledger_mut(), &clone_dir, leg_id, req_id, &answer);
+        Ok(())
+    }
+
     fn submit_leg_measure_to_bench(
         &mut self,
         leg_id: &str,
         req_id: &str,
         commit: &str,
+        provisional_job_id: &str,
         req: &FileDropRequest,
     ) -> Result<()> {
-        let Some((question_id, base_commit)) = self
-            .active_legs
-            .get(leg_id)
-            .map(|l| (l.question_id.clone(), l.base_commit.clone()))
+        let Some((question_id, base_id, base_commit, clone_dir, leg_priority)) =
+            self.active_legs.get(leg_id).map(|l| {
+                (
+                    l.question_id.clone(),
+                    l.base_id.clone(),
+                    l.base_commit.clone(),
+                    l.clone_dir.clone(),
+                    l.card_priority,
+                )
+            })
         else {
             return Ok(());
         };
-        let base_art = self
-            .bench
-            .ledger()
-            .latest_base()?
-            .map(|b| b.2)
-            .unwrap_or_default();
+        let base_art = self.base_artifact_for_leg(&base_id)?;
         let use_kind = match req.kind.as_deref() {
             Some("ceiling") => BuildUse::Ceiling,
             Some("trace") => BuildUse::Trace,
@@ -2895,7 +3259,7 @@ impl<S: AlertSink> Supervisor<S> {
         };
         let priority = match use_kind {
             BuildUse::Ceiling | BuildUse::Trace => 4,
-            _ => 5,
+            _ => leg_priority.clamp(1, 6),
         };
         let mreq = MeasureRequest {
             commit_hash: commit.to_string(),
@@ -2921,6 +3285,31 @@ impl<S: AlertSink> Supervisor<S> {
             poll_interval_ms: self.config.poll_interval_ms,
         };
         let job = self.bench.submit_measure(mreq)?;
+        let dedup_key = (base_id, commit.to_string());
+
+        if job.state == JobState::Refused {
+            // Remove refused commit from dedup map and IMMEDIATELY update `inbox/<req_id>.json`
+            // as final `refused` so `one_at_a_time` never wedges permanently!
+            self.measure_dedup.remove(&dedup_key);
+            let reason = job.refusal.map(|r| r.as_str()).unwrap_or("refused");
+            let detail = job.detail.as_deref().unwrap_or("measure request refused");
+            let mut ans = FileDropAnswer::refused(req_id, reason, detail);
+            ans.job = Some(job.id.clone());
+            ans.commit = Some(commit.to_string());
+            let _ =
+                update_request_answer(self.bench.ledger_mut(), &clone_dir, leg_id, req_id, &ans);
+            return Ok(());
+        }
+
+        // Keep dedup map and `inbox/<req_id>.json` aligned with the real BenchService job ID.
+        self.measure_dedup.insert(dedup_key, job.id.clone());
+        if job.id != provisional_job_id {
+            let mut ans = FileDropAnswer::empty(req_id, "queued", false);
+            ans.job = Some(job.id.clone());
+            ans.commit = Some(commit.to_string());
+            let _ =
+                update_request_answer(self.bench.ledger_mut(), &clone_dir, leg_id, req_id, &ans);
+        }
         if let Some(leg) = self.active_legs.get_mut(leg_id) {
             leg.pending_requests
                 .insert(job.series.clone(), req_id.to_string());
@@ -2942,7 +3331,7 @@ impl<S: AlertSink> Supervisor<S> {
             if let Some(reg) = self.providers.get(&leg.provider) {
                 let _ = reg.adapter.stop(&mut leg.handle, StopReason::OwnerStop);
             }
-            let agent_secs = leg_elapsed_agent_secs(&leg, now);
+            let agent_secs = leg_elapsed_agent_secs_mono(&leg, self.host_clock.monotonic_now());
             self.bench.ledger_mut().append(
                 "leg.ended",
                 "runner",
@@ -3056,12 +3445,16 @@ impl<S: AlertSink> Supervisor<S> {
 
         let artifact_valid = validated_result.is_some();
 
-        // Probe quota after leg (07-quota.md §2.2 & M1-08).
-        let quota_after = self
-            .providers
-            .get(&leg.provider)
-            .and_then(|reg| reg.adapter.probe_quota().ok())
-            .unwrap_or_default();
+        // Probe quota after leg (07-quota.md §2.2 & M1-08), skipping concurrent codex/agy probes
+        // if another leg is still running on that provider.
+        let quota_after = if self.provider_busy_for_probe(&leg.provider) {
+            Vec::new()
+        } else {
+            self.providers
+                .get(&leg.provider)
+                .and_then(|reg| reg.adapter.probe_quota().ok())
+                .unwrap_or_default()
+        };
         if !quota_after.is_empty() {
             if let Some(reg) = self.providers.get_mut(&leg.provider) {
                 reg.last_idle_probe_at = Some(now);
@@ -3114,9 +3507,11 @@ impl<S: AlertSink> Supervisor<S> {
                         .ok()
                 });
             if let Some(resumed_handle) = resumed {
+                let now_mono = self.host_clock.monotonic_now();
                 leg.continuation_attempted = true;
                 leg.handle = resumed_handle;
                 leg.last_activity_at = now;
+                leg.last_activity_mono = now_mono;
                 leg.last_stream_bytes = 0;
                 self.write_pid_record(&leg)?;
                 self.active_legs.insert(leg.leg_id.clone(), leg);
@@ -3202,6 +3597,16 @@ impl<S: AlertSink> Supervisor<S> {
                 now,
             );
             if eval.over_early_cap {
+                // Persist `held_kinds` in `provider.changed` so kind holds survive restarts!
+                if let Some(ev) = self
+                    .pacer
+                    .provider(&leg.provider)
+                    .map(enriched_provider_changed_event)
+                {
+                    self.bench
+                        .ledger_mut()
+                        .append("provider.changed", "runner", ev)?;
+                }
                 let out = self.alerts.emit(
                     AlertCode::LegOverCap,
                     Some(&leg.leg_id),
@@ -3225,7 +3630,7 @@ impl<S: AlertSink> Supervisor<S> {
         }
 
         // Persist `leg.ended` event.
-        let agent_secs = leg_elapsed_agent_secs(&leg, now);
+        let agent_secs = leg_elapsed_agent_secs_mono(&leg, self.host_clock.monotonic_now());
         let final_leg_state = if end_class == EndClass::Ok {
             "closed"
         } else {
@@ -3264,13 +3669,20 @@ impl<S: AlertSink> Supervisor<S> {
             .pacer
             .handle_end_class(&leg.provider, &end_class, probe_arg, now);
 
-        if let Some(ref prov_ev) = action.provider_event {
-            self.bench
-                .ledger_mut()
-                .append("provider.changed", "runner", prov_ev.clone())?;
+        if action.provider_event.is_some() {
+            if let Some(prov_ev) = self
+                .pacer
+                .provider(&leg.provider)
+                .map(enriched_provider_changed_event)
+            {
+                self.bench
+                    .ledger_mut()
+                    .append("provider.changed", "runner", prov_ev)?;
+            }
         }
 
-        // Emit alerts for provider/failure-class events.
+        // Emit alerts for provider/failure-class events (scoped by `record_id: Some(provider)`
+        // for per-provider conditions so multiple providers don't collide or overwrite each other).
         match &end_class {
             EndClass::Quota(Some(_)) => {
                 if self.pacer.earliest_wake_if_all_waiting().is_some() {
@@ -3294,7 +3706,7 @@ impl<S: AlertSink> Supervisor<S> {
                 if streak >= 3 {
                     let out = self.alerts.emit(
                         AlertCode::LimitWithoutReset,
-                        None,
+                        Some(&leg.provider),
                         now,
                         Some(self.bench.ledger_mut()),
                     )?;
@@ -3322,7 +3734,7 @@ impl<S: AlertSink> Supervisor<S> {
                 if streak >= 3 {
                     let out = self.alerts.emit(
                         AlertCode::ThrottlePersists,
-                        None,
+                        Some(&leg.provider),
                         now,
                         Some(self.bench.ledger_mut()),
                     )?;
@@ -3334,7 +3746,7 @@ impl<S: AlertSink> Supervisor<S> {
             EndClass::Auth => {
                 let out = self.alerts.emit(
                     AlertCode::SignInLost,
-                    None,
+                    Some(&leg.provider),
                     now,
                     Some(self.bench.ledger_mut()),
                 )?;
@@ -3345,7 +3757,7 @@ impl<S: AlertSink> Supervisor<S> {
             EndClass::Denied => {
                 let out = self.alerts.emit(
                     AlertCode::ToolDenied,
-                    Some(&leg.leg_id),
+                    Some(&leg.provider),
                     now,
                     Some(self.bench.ledger_mut()),
                 )?;
@@ -3399,6 +3811,22 @@ impl<S: AlertSink> Supervisor<S> {
             .unwrap_or(0);
 
         let any_other_leg_on_q = self.active_legs.values().any(|l| l.question_id == *qid);
+        let cur_q_state: Option<String> = self
+            .bench
+            .ledger()
+            .connection()
+            .query_row("SELECT state FROM question WHERE id = ?1", [qid], |r| {
+                r.get(0)
+            })
+            .optional()
+            .unwrap_or(None);
+
+        // If a decisive verdict (or owner drop) already closed the question, NEVER reopen it
+        // when a leg finishes cleanly during the grace period!
+        if cur_q_state.as_deref() == Some("closed") {
+            return Ok(());
+        }
+
         let reopen_if_alone = |ledger: &mut Ledger, qid: &str| -> Result<()> {
             if !any_other_leg_on_q {
                 ledger.append(
@@ -3673,6 +4101,10 @@ impl<S: AlertSink> Supervisor<S> {
             rule_val,
             (self.config.leg_ceiling_secs / 60).max(1) as u32,
             false,
+            true,
+            5,
+            Vec::new(),
+            None,
             None,
             now,
             report,
@@ -3681,7 +4113,9 @@ impl<S: AlertSink> Supervisor<S> {
 
     /// Multi-family M2 scheduling & dispatch pass:
     /// - Evaluates every registered provider (`claude`, `codex`, `agy`) against preflight,
-    ///   `VendorClearance`, `QuotaPacer`, and host controls.
+    ///   `VendorClearance`, `QuotaPacer` (pre-filtering `quota_unknown` / `over_pace` so healthy
+    ///   families are never starved!), and host controls.
+    /// - Wires D27 `evaluate_fleet_sizing` to shrink on >30m median wait and grow when idle.
     /// - Runs the 6-rule `Scheduler` (with D16/D17/D19, stale-price refusal, blind pairs, and
     ///   cross-family takeover preference on kill or `QUOTA`).
     /// - Captures a shared board snapshot so blind-pair briefs share an identical normalized hash.
@@ -3721,17 +4155,7 @@ impl<S: AlertSink> Supervisor<S> {
             return Ok(());
         }
 
-        let active_fleet_legs = self
-            .active_legs
-            .values()
-            .filter(|l| l.state != LegStateKind::Waiting)
-            .count();
-        let fleet_ceiling = self.config.fleet_ceiling as usize;
-        if active_fleet_legs >= fleet_ceiling {
-            return Ok(());
-        }
-
-        // Preflight + quota freshness + clearance check for every registered provider.
+        // Preflight + quota freshness + pace pre-filtering + clearance check for every registered provider.
         let mut slots: Vec<ProviderSlot> = Vec::new();
         let mut preflights: BTreeMap<String, hx_adapters::PreflightOutcome> = BTreeMap::new();
         let mut clearances: BTreeMap<String, Clearance> = BTreeMap::new();
@@ -3770,7 +4194,11 @@ impl<S: AlertSink> Supervisor<S> {
                 .pacer
                 .provider(&pname)
                 .is_some_and(|rt| matches!(rt.state, ProviderState::Open));
-            if !paused_or_draining && preflight.ok && prov_open {
+            if !paused_or_draining
+                && preflight.ok
+                && prov_open
+                && !self.provider_busy_for_probe(&pname)
+            {
                 let expected_windows = self.providers[&pname].expected_windows.clone();
                 let needs_probe = expected_windows.iter().any(|w| {
                     self.pacer
@@ -3779,6 +4207,43 @@ impl<S: AlertSink> Supervisor<S> {
                 });
                 if needs_probe {
                     let _ = self.probe_provider_quota_idle(&pname, now);
+                }
+            }
+
+            // Pre-filter `quota_unknown` and `over_pace` providers BEFORE running the scheduler
+            // so unavailable providers do NOT claim slots and starve healthy families!
+            let mut pace_ok = prov_open;
+            if !paused_or_draining && preflight.ok && prov_open {
+                let prev_state = self.pacer.provider(&pname).map(|rt| rt.state.clone());
+                if let Err(refusal) = self.pacer.check_pace(&pname, now) {
+                    pace_ok = false;
+                    let new_state = self.pacer.provider(&pname).map(|rt| rt.state.clone());
+                    if new_state != prev_state {
+                        if let Some(ev) = self
+                            .pacer
+                            .provider(&pname)
+                            .map(enriched_provider_changed_event)
+                        {
+                            self.bench
+                                .ledger_mut()
+                                .append("provider.changed", "runner", ev)?;
+                        }
+                    }
+                    let reason_code = refusal.reason_code();
+                    if self.last_refusal.get(&pname).map(String::as_str)
+                        != Some(reason_code.as_str())
+                    {
+                        self.bench.ledger_mut().append(
+                            "start.refused",
+                            "runner",
+                            json!({
+                                "provider": pname,
+                                "reason": reason_code,
+                            }),
+                        )?;
+                        self.last_refusal.insert(pname.clone(), reason_code.clone());
+                    }
+                    report.refused_reasons.push(reason_code);
                 }
             }
 
@@ -3793,7 +4258,7 @@ impl<S: AlertSink> Supervisor<S> {
                 .provider(&pname)
                 .map(|rt| rt.session_limit as usize)
                 .unwrap_or(self.providers[&pname].session_ceiling as usize);
-            let available = !paused_or_draining && preflight.ok && prov_open;
+            let available = !paused_or_draining && preflight.ok && prov_open && pace_ok;
 
             let reg = &self.providers[&pname];
             slots.push(ProviderSlot {
@@ -3813,14 +4278,91 @@ impl<S: AlertSink> Supervisor<S> {
             return Ok(());
         }
 
+        // Wire D27 dynamic fleet sizing (`evaluate_fleet_sizing`, bounded by `config.fleet_ceiling`).
+        let hard_fleet_ceiling = (self.config.fleet_ceiling as usize).max(1);
+        let queued_or_ready_jobs = self
+            .bench
+            .state()
+            .jobs
+            .values()
+            .filter(|j| matches!(j.state, JobState::Queued | JobState::Ready))
+            .count();
+        let waiting_priced_questions: usize = self
+            .bench
+            .ledger()
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM question q JOIN claim c ON q.price = c.id \
+                 WHERE q.kind = 'build' AND q.state = 'open' \
+                   AND c.kind = 'price' AND c.origin = 'measured' \
+                   AND c.stale = 0 AND c.withdrawn = 0 \
+                   AND NOT EXISTS (SELECT 1 FROM leg l WHERE l.question = q.id AND l.state IN ('starting','running','waiting'))",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as usize;
+        let recent_job_waits_s: Vec<f64> = {
+            let mut stmt = self
+                .bench
+                .ledger()
+                .connection()
+                .prepare(
+                    "SELECT wait_s FROM job WHERE wait_s IS NOT NULL \
+                     ORDER BY created_at DESC, id DESC LIMIT 10",
+                )
+                .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+            let mut vals: Vec<f64> = stmt
+                .query_map([], |r| r.get::<_, f64>(0))
+                .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?
+                .filter_map(std::result::Result::ok)
+                .collect();
+            vals.reverse();
+            vals
+        };
+        let available_families = slots
+            .iter()
+            .filter(|s| s.available)
+            .map(|s| s.family.as_str())
+            .collect::<BTreeSet<_>>()
+            .len();
+        let any_spare = slots
+            .iter()
+            .any(|s| s.quota_on_pace && s.free_sessions() > 0);
+        let sizing_input = FleetSizingInput {
+            current_target_legs: self.target_fleet_legs.min(hard_fleet_ceiling).max(1),
+            queued_or_ready_jobs,
+            waiting_priced_questions,
+            any_provider_quota_on_pace_with_spare_session: any_spare,
+            recent_job_waits_s,
+            available_families,
+        };
+        self.target_fleet_legs = match self.scheduler.evaluate_fleet_sizing(&sizing_input) {
+            FleetSizingDecision::AddLeg {
+                new_target_legs, ..
+            }
+            | FleetSizingDecision::RemoveLeg {
+                new_target_legs, ..
+            } => new_target_legs.clamp(1, hard_fleet_ceiling),
+            FleetSizingDecision::Hold { target_legs, .. } => {
+                target_legs.clamp(1, hard_fleet_ceiling)
+            }
+        };
+
+        let active_fleet_legs = self
+            .active_legs
+            .values()
+            .filter(|l| l.state != LegStateKind::Waiting)
+            .count();
+        let fleet_size = self.target_fleet_legs;
+        if active_fleet_legs >= fleet_size {
+            return Ok(());
+        }
+
         let active_card_lanes = self
             .active_legs
             .values()
-            .filter(|l| {
-                l.state != LegStateKind::Waiting
-                    && l.vendor_clearance >= Clearance::Private
-                    && matches!(l.question_kind.as_str(), "build" | "combine" | "account")
-            })
+            .filter(|l| l.state != LegStateKind::Waiting && l.can_request_card)
             .count();
         let d17_occupied = self
             .d17_leg_id
@@ -3829,8 +4371,8 @@ impl<S: AlertSink> Supervisor<S> {
 
         let pass_input = SchedulePassInput {
             providers: slots.clone(),
-            fleet_size: fleet_ceiling,
-            free_slots: fleet_ceiling.saturating_sub(active_fleet_legs),
+            fleet_size,
+            free_slots: fleet_size.saturating_sub(active_fleet_legs),
             active_card_lanes,
             d17_lane_occupied: d17_occupied,
             conflicting_piece_pairs: self.conflicting_piece_pairs.clone(),
@@ -3872,6 +4414,40 @@ impl<S: AlertSink> Supervisor<S> {
             if let Some(&shared_d17) = q_d17_flag.get(&assign.question_id) {
                 assign.is_d17_largest_pool = shared_d17;
             }
+            let q_sealed = query_question_sealed_to(self.bench.ledger(), &assign.question_id)?;
+
+            // If assigned provider holds this kind (`cap_hold`), swap to another healthy cleared
+            // provider before checking the gate so healthy families are never starved!
+            let held_on_assigned = self
+                .pacer
+                .provider(assign.provider.as_str())
+                .is_some_and(|rt| rt.held_kinds.contains(&assign.kind));
+            if held_on_assigned {
+                let active_fams = self.active_families_for_question(&assign.question_id);
+                let alt_slot = slots.iter().find(|s| {
+                    let pname = s.provider.as_str();
+                    let used = s.active_sessions
+                        + extra_assigned_sessions.get(pname).copied().unwrap_or(0);
+                    let not_held = self
+                        .pacer
+                        .provider(pname)
+                        .is_none_or(|rt| !rt.held_kinds.contains(&assign.kind));
+                    pname != assign.provider.as_str()
+                        && s.available
+                        && not_held
+                        && used < s.session_limit
+                        && s.allows_class(assign.class, q_sealed.as_deref())
+                        && !active_fams.contains(&s.family)
+                        && !assigned_families_per_q
+                            .get(&assign.question_id)
+                            .is_some_and(|fs| fs.contains(&s.family))
+                });
+                if let Some(alt) = alt_slot {
+                    assign.provider = alt.provider;
+                    assign.family = alt.family.clone();
+                }
+            }
+
             // Cross-family takeover preference (M2-06 / M2-T02):
             // If this question's most recent ended leg failed (`lost`) on `assign.provider`,
             // prefer another cleared available provider/family so takeover crosses families!
@@ -3879,15 +4455,18 @@ impl<S: AlertSink> Supervisor<S> {
                 query_latest_ended_leg_with_provider(self.bench.ledger(), &assign.question_id)?
             {
                 if last_lost_provider == assign.provider.as_str() {
-                    let q_sealed =
-                        query_question_sealed_to(self.bench.ledger(), &assign.question_id)?;
                     let active_fams = self.active_families_for_question(&assign.question_id);
                     let alt_slot = slots.iter().find(|s| {
                         let pname = s.provider.as_str();
                         let used = s.active_sessions
                             + extra_assigned_sessions.get(pname).copied().unwrap_or(0);
+                        let not_held = self
+                            .pacer
+                            .provider(pname)
+                            .is_none_or(|rt| !rt.held_kinds.contains(&assign.kind));
                         pname != last_lost_provider
                             && s.available
+                            && not_held
                             && used < s.session_limit
                             && s.allows_class(assign.class, q_sealed.as_deref())
                             && !active_fams.contains(&s.family)
@@ -3998,7 +4577,7 @@ impl<S: AlertSink> Supervisor<S> {
                 if let Some(ev) = self
                     .pacer
                     .provider(provider)
-                    .map(|rt| rt.to_provider_changed_event())
+                    .map(enriched_provider_changed_event)
                 {
                     self.bench
                         .ledger_mut()
@@ -4051,6 +4630,10 @@ impl<S: AlertSink> Supervisor<S> {
             assign.rule.as_ledger_value(),
             ceiling_mins,
             assign.is_d17_largest_pool,
+            assign.can_request_card,
+            assign.card_priority,
+            assign.forbidden_forms.clone(),
+            assign.target_override,
             board_snapshot,
             now,
             report,
@@ -4068,6 +4651,10 @@ impl<S: AlertSink> Supervisor<S> {
         rule_val: Value,
         ceiling_minutes: u32,
         is_d17_lane: bool,
+        can_request_card: bool,
+        card_priority: u8,
+        forbidden_forms: Vec<String>,
+        target_override: Option<f64>,
         board_snapshot: Option<&[BoardEntry]>,
         now: DateTime<Utc>,
         report: &mut TickReport,
@@ -4124,7 +4711,7 @@ impl<S: AlertSink> Supervisor<S> {
             .unwrap_or_else(|| "units".to_string());
         breq.editable = self.bench.pack().editable.clone();
         breq.mode = brief_mode;
-        breq.largest_pool_lane = is_d17_lane;
+        breq.largest_pool_lane = is_d17_lane || target_override.is_some();
         if let Some(board) = board_snapshot {
             breq.board_snapshot = Some(board.to_vec());
         }
@@ -4142,7 +4729,40 @@ impl<S: AlertSink> Supervisor<S> {
             });
         }
 
-        let compiled = compile_brief(self.bench.ledger(), &breq)?;
+        let mut compiled = compile_brief(self.bench.ledger(), &breq)?;
+
+        // Thread D16 `forbidden_forms` (ChangeDesign) and D27 `can_request_card == false` into
+        // the brief while preserving `DispatchGate` citation safety.
+        if !forbidden_forms.is_empty() {
+            let mut addendum = String::from(
+                "\n## Design change constraint (D16)\nAvoid repeating previously tried forms:\n",
+            );
+            for form in &forbidden_forms {
+                // Keep only single-line form descriptions from ledger closures/legs.
+                let clean = form.replace(['\r', '\n'], " ");
+                addendum.push_str("- ");
+                addendum.push_str(clean.trim());
+                addendum.push('\n');
+            }
+            let candidate_text = format!("{}{}", compiled.text, addendum);
+            let gate = DispatchGate::for_leg(gate_clearance, &family_name, &leg_id, q_id);
+            if gate
+                .check_brief(
+                    self.bench.ledger(),
+                    &candidate_text,
+                    compiled.class,
+                    &[q_id.to_string()],
+                )
+                .is_ok()
+            {
+                compiled.text = candidate_text;
+            }
+        }
+        if !can_request_card {
+            compiled
+                .text
+                .push_str("\nNote: this lane is non-card-requesting (card allowance is 0); use ./ask check and hand off cleanly.\n");
+        }
 
         // Final explicit DispatchGate verification before creating clone or spawning adapter (M2-05).
         let gate = DispatchGate::for_leg(gate_clearance, &family_name, &leg_id, q_id);
@@ -4227,6 +4847,50 @@ impl<S: AlertSink> Supervisor<S> {
             .adapter
             .start(&start_spec)?;
         let tool_version = handle.tool_version.clone();
+        let now_mono = self.host_clock.monotonic_now();
+
+        let runtime = ActiveLegRuntime {
+            leg_id: leg_id.clone(),
+            question_id: q_id.to_string(),
+            question_kind: q_kind.to_string(),
+            question_class: q_class.to_string(),
+            provider: provider.to_string(),
+            family: family_name.clone(),
+            vendor_clearance,
+            sealed_to,
+            is_d17_lane,
+            can_request_card,
+            card_priority,
+            forbidden_forms: forbidden_forms.clone(),
+            target_override,
+            base_id: base_id.clone(),
+            base_commit: base_commit.clone(),
+            clone_dir: clone.clone_dir,
+            brief_text: compiled.text,
+            brief_hash: brief_hash.clone(),
+            handle,
+            state: LegStateKind::Running,
+            started_at: now,
+            accumulated_agent_secs: 0.0,
+            running_since: Some(now),
+            running_since_mono: Some(now_mono),
+            last_activity_at: now,
+            last_activity_mono: now_mono,
+            last_stream_bytes: 0,
+            last_auto_snapshot_at: now,
+            quota_before: quota_before.clone(),
+            continuation_attempted: false,
+            parked_waiting: false,
+            waiting_for_jobs: Vec::new(),
+            done_accepted: false,
+            last_commit: None,
+            verdict_decisive_at: None,
+            pending_requests: BTreeMap::new(),
+        };
+
+        // Write `pid.json` BEFORE appending `leg.started` so a crash immediately after spawn
+        // still leaves PID/PGID metadata for `reconcile_previous_legs`!
+        self.write_pid_record(&runtime)?;
 
         // Record `leg.started` and `question.changed(active)` in Ledger.
         let mut start_ev = json!({
@@ -4241,8 +4905,16 @@ impl<S: AlertSink> Supervisor<S> {
             "brief": brief_hash,
             "rule": rule_val,
             "ceiling_minutes": ceiling_minutes,
+            "can_request_card": can_request_card,
+            "card_priority": card_priority,
             "state": "running",
         });
+        if let Some(t) = target_override {
+            start_ev["target_override"] = json!(t);
+        }
+        if !forbidden_forms.is_empty() {
+            start_ev["forbidden_forms"] = json!(forbidden_forms);
+        }
         if let Some((ref prev_id, _, _)) = prev_leg {
             start_ev["succeeds"] = json!(prev_id);
         }
@@ -4265,39 +4937,6 @@ impl<S: AlertSink> Supervisor<S> {
             self.d17_leg_id = Some(leg_id.clone());
         }
 
-        let runtime = ActiveLegRuntime {
-            leg_id: leg_id.clone(),
-            question_id: q_id.to_string(),
-            question_kind: q_kind.to_string(),
-            question_class: q_class.to_string(),
-            provider: provider.to_string(),
-            family: family_name,
-            vendor_clearance,
-            sealed_to,
-            is_d17_lane,
-            base_id,
-            base_commit,
-            clone_dir: clone.clone_dir,
-            brief_text: compiled.text,
-            brief_hash,
-            handle,
-            state: LegStateKind::Running,
-            started_at: now,
-            accumulated_agent_secs: 0.0,
-            running_since: Some(now),
-            last_activity_at: now,
-            last_stream_bytes: 0,
-            last_auto_snapshot_at: now,
-            quota_before,
-            continuation_attempted: false,
-            parked_waiting: false,
-            waiting_for_jobs: Vec::new(),
-            done_accepted: false,
-            last_commit: None,
-            verdict_decisive_at: None,
-            pending_requests: BTreeMap::new(),
-        };
-        self.write_pid_record(&runtime)?;
         self.active_legs.insert(leg_id.clone(), runtime);
         report.dispatched_legs.push(leg_id);
         Ok(())
@@ -4437,19 +5076,269 @@ impl<S: AlertSink> Supervisor<S> {
 // Internal Startup & Utility Helpers
 // ---------------------------------------------------------------------------
 
-fn leg_elapsed_agent_secs(leg: &ActiveLegRuntime, now: DateTime<Utc>) -> f64 {
-    match leg.running_since {
-        Some(since) => {
-            leg.accumulated_agent_secs + ((now - since).num_milliseconds().max(0) as f64) / 1000.0
+fn leg_elapsed_agent_secs_mono(leg: &ActiveLegRuntime, now_mono: StdDuration) -> f64 {
+    match leg.running_since_mono {
+        Some(since_mono) => {
+            leg.accumulated_agent_secs + now_mono.saturating_sub(since_mono).as_secs_f64()
         }
         None => leg.accumulated_agent_secs,
     }
 }
 
+/// Builds a `provider.changed` event carrying full restart-critical fields (`until`, `reason`,
+/// `session_limit`, `held_kinds`, streaks, and throttle/recovery timestamps).
+fn enriched_provider_changed_event(rt: &ProviderRuntime) -> Value {
+    let mut ev = rt.to_provider_changed_event();
+    if let Some(obj) = ev.as_object_mut() {
+        obj.insert(
+            "held_kinds".to_string(),
+            json!(rt.held_kinds.iter().cloned().collect::<Vec<_>>()),
+        );
+        obj.insert("throttle_streak".to_string(), json!(rt.throttle_streak));
+        obj.insert(
+            "unknown_quota_streak".to_string(),
+            json!(rt.unknown_quota_streak),
+        );
+        if let Some(ts) = rt.last_throttle_at {
+            obj.insert("last_throttle_at".to_string(), json!(ts.to_rfc3339()));
+        }
+        if let Some(ts) = rt.last_session_recovery_at {
+            obj.insert(
+                "last_session_recovery_at".to_string(),
+                json!(ts.to_rfc3339()),
+            );
+        }
+    }
+    ev
+}
+
+/// Hydrate parked (`state = 'waiting'`) legs from SQLite on supervisor startup so parked legs
+/// and their pending questions/requests survive restarts without being orphaned.
+fn hydrate_waiting_legs_from_ledger(
+    work_legs_dir: &Path,
+    ledger: &Ledger,
+    now: DateTime<Utc>,
+    now_mono: StdDuration,
+) -> Result<BTreeMap<String, ActiveLegRuntime>> {
+    type WaitingRow = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        f64,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+        String,
+    );
+    let rows: Vec<WaitingRow> = {
+        let mut stmt = ledger
+            .connection()
+            .prepare(
+                "SELECT l.id, l.question, l.family, l.provider, l.base, l.base_commit, \
+                        l.brief_hash, l.started_at, COALESCE(l.agent_seconds, 0.0), \
+                        l.commit_hash, l.session, q.kind, q.class, q.sealed_to, l.tool_version \
+                 FROM leg l JOIN question q ON l.question = q.id \
+                 WHERE l.state = 'waiting' ORDER BY l.started_at ASC, l.id ASC",
+            )
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        let mapped = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
+                    r.get(13)?,
+                    r.get(14)?,
+                ))
+            })
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        mapped
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?
+    };
+
+    let mut out = BTreeMap::new();
+    for (
+        leg_id,
+        question_id,
+        family,
+        provider,
+        base_id,
+        base_commit,
+        brief_hash,
+        started_str,
+        agent_secs,
+        last_commit,
+        session,
+        q_kind,
+        q_class,
+        sealed_to,
+        tool_version,
+    ) in rows
+    {
+        let started_at = DateTime::parse_from_rfc3339(&started_str)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or(now);
+        let clone_dir = work_legs_dir.join(&leg_id);
+        let brief_text = if !brief_hash.is_empty() {
+            ledger
+                .read_blob(&brief_hash)
+                .ok()
+                .and_then(|b| String::from_utf8(b).ok())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let vendor_clearance = match q_class.as_str() {
+            "open" => Clearance::Open,
+            "sealed" => Clearance::Sealed,
+            _ => Clearance::Private,
+        };
+
+        // Reconstruct `pending_requests` (`series_id -> request_id`) from `series` table.
+        let mut pending_requests = BTreeMap::new();
+        {
+            let mut sstmt = ledger
+                .connection()
+                .prepare("SELECT id, request FROM series WHERE leg = ?1 AND request IS NOT NULL")
+                .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+            let srows = sstmt
+                .query_map([&leg_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+            for pair in srows.flatten() {
+                pending_requests.insert(pair.0, pair.1);
+            }
+        }
+        let waiting_for_jobs: Vec<String> = pending_requests.keys().cloned().collect();
+
+        let handle = SessionHandle {
+            leg: leg_id.clone(),
+            tool: provider.clone(),
+            tool_version,
+            pid: 0,
+            pgid: 0,
+            session,
+            clone: clone_dir.clone(),
+            raw_stdout: PathBuf::new(),
+            raw_stderr: PathBuf::new(),
+            started_at,
+            exit_code: Some(0),
+            signal: None,
+            stopped_by_harness: None,
+            pack_env: BTreeMap::new(),
+        };
+
+        out.insert(
+            leg_id.clone(),
+            ActiveLegRuntime {
+                leg_id,
+                question_id,
+                question_kind: q_kind,
+                question_class: q_class,
+                provider,
+                family,
+                vendor_clearance,
+                sealed_to,
+                is_d17_lane: false,
+                can_request_card: true,
+                card_priority: 5,
+                forbidden_forms: Vec::new(),
+                target_override: None,
+                base_id,
+                base_commit,
+                clone_dir,
+                brief_text,
+                brief_hash,
+                handle,
+                state: LegStateKind::Waiting,
+                started_at,
+                accumulated_agent_secs: agent_secs,
+                running_since: None,
+                running_since_mono: None,
+                last_activity_at: now,
+                last_activity_mono: now_mono,
+                last_stream_bytes: 0,
+                last_auto_snapshot_at: now,
+                quota_before: Vec::new(),
+                continuation_attempted: false,
+                parked_waiting: true,
+                waiting_for_jobs,
+                done_accepted: true,
+                last_commit,
+                verdict_decisive_at: None,
+                pending_requests,
+            },
+        );
+    }
+
+    Ok(out)
+}
+
+/// Hydrate questions that have already consumed their single free `HUNG` requeue from the ledger
+/// so supervisor restarts do not grant unlimited free `HUNG` retries.
+fn hydrate_hung_requeued_questions(ledger: &Ledger) -> Result<BTreeSet<String>> {
+    let mut hung_qs = BTreeSet::new();
+    let mut leg_to_q: BTreeMap<String, String> = BTreeMap::new();
+    for ev in ledger.all_events()? {
+        match ev.event_type.as_str() {
+            "leg.started" => {
+                if let (Some(lid), Some(qid)) = (
+                    ev.data.get("id").and_then(Value::as_str),
+                    ev.data.get("question").and_then(Value::as_str),
+                ) {
+                    leg_to_q.insert(lid.to_string(), qid.to_string());
+                }
+            }
+            "leg.ended" => {
+                if ev.data.get("end_class").and_then(Value::as_str) == Some("HUNG") {
+                    if let Some(lid) = ev.data.get("id").and_then(Value::as_str) {
+                        if let Some(qid) = leg_to_q.get(lid) {
+                            hung_qs.insert(qid.clone());
+                        }
+                    }
+                }
+            }
+            "question.changed" => {
+                // Owner reopen resets failures to 0 and clears prior HUNG requeue tracking.
+                if ev.by == "owner" && ev.data.get("state").and_then(Value::as_str) == Some("open")
+                {
+                    if let Some(qid) = ev.data.get("id").and_then(Value::as_str) {
+                        hung_qs.remove(qid);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(hung_qs)
+}
+
 /// Step 6 of `01-architecture.md` §8: terminate previous run's running/starting legs, snapshot their
-/// clones, close them as `lost`, and requeue their questions once. `waiting` legs are left untouched.
+/// clones (even if `pid.json` is missing, falling back to `$HX_WORK/legs/<leg_id>`), close them
+/// as `lost`, and requeue ONLY `active`/`waiting` questions (NEVER resurrecting `closed`/`blocked`).
+/// `waiting` legs are left untouched.
 fn reconcile_previous_legs(
     home_dir: &Path,
+    work_legs_dir: &Path,
     repo_dir: &Path,
     editable: &[String],
     ledger: &mut Ledger,
@@ -4479,6 +5368,7 @@ fn reconcile_previous_legs(
     let mut reconciled = Vec::new();
     for (leg_id, question_id, base_commit) in rows {
         let pid_path = home_dir.join("legs").join(&leg_id).join("pid.json");
+        let mut clone_dir = work_legs_dir.join(&leg_id);
         let mut commit_opt = None;
 
         if pid_path.exists() {
@@ -4487,23 +5377,26 @@ fn reconcile_previous_legs(
                     if is_process_group_alive(rec.pgid) {
                         let _ = stop_process_group(rec.pgid, StdDuration::from_millis(500));
                     }
-                    if rec.clone_dir.exists() {
-                        if let Ok(SnapshotOutcome::Committed { commit, .. }) = snapshot_and_commit(
-                            repo_dir,
-                            &rec.clone_dir,
-                            &leg_id,
-                            &base_commit,
-                            editable,
-                            SnapshotCause::End,
-                            Some(ledger),
-                            None,
-                        ) {
-                            commit_opt = Some(commit);
-                        }
-                    }
+                    clone_dir = rec.clone_dir;
                 }
             }
             let _ = fs::remove_file(&pid_path);
+        }
+
+        // Always snapshot the clone if it exists, even if `pid.json` was missing!
+        if clone_dir.exists() {
+            if let Ok(SnapshotOutcome::Committed { commit, .. }) = snapshot_and_commit(
+                repo_dir,
+                &clone_dir,
+                &leg_id,
+                &base_commit,
+                editable,
+                SnapshotCause::End,
+                Some(ledger),
+                None,
+            ) {
+                commit_opt = Some(commit);
+            }
         }
 
         let mut end_ev = json!({
@@ -4516,15 +5409,36 @@ fn reconcile_previous_legs(
         }
         ledger.append("leg.ended", "supervisor", end_ev)?;
 
-        // Requeue question once without incrementing question failures (supervisor restart != question failure).
-        ledger.append(
-            "question.changed",
-            "supervisor",
-            json!({
-                "id": question_id,
-                "state": "open",
-            }),
-        )?;
+        // Guard against resurrecting `closed` or `blocked` questions (or reopening a question
+        // that still has another active/waiting leg!).
+        let q_state: Option<String> = ledger
+            .connection()
+            .query_row(
+                "SELECT state FROM question WHERE id = ?1",
+                [&question_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        let other_legs: i64 = ledger
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM leg \
+                 WHERE question = ?1 AND id <> ?2 AND state IN ('starting', 'running', 'waiting')",
+                params![&question_id, &leg_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if matches!(q_state.as_deref(), Some("active")) && other_legs == 0 {
+            ledger.append(
+                "question.changed",
+                "supervisor",
+                json!({
+                    "id": question_id,
+                    "state": "open",
+                }),
+            )?;
+        }
 
         reconciled.push(leg_id);
     }
@@ -4546,11 +5460,68 @@ fn restore_provider_state_from_ledger(
         .and_then(Value::as_str)
         .unwrap_or("persisted")
         .to_string();
+    let until_dt = val
+        .get("until")
+        .and_then(Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+
     if let Some(rt) = pacer.provider_mut(provider) {
         if let Some(lim) = val.get("session_limit").and_then(Value::as_u64) {
-            rt.session_limit = (lim as u32).max(1);
+            rt.session_limit = (lim as u32).max(1).min(rt.session_ceiling);
+        }
+        if let Some(streak) = val.get("throttle_streak").and_then(Value::as_u64) {
+            rt.throttle_streak = streak as u32;
+        }
+        if let Some(streak) = val.get("unknown_quota_streak").and_then(Value::as_u64) {
+            rt.unknown_quota_streak = streak as u32;
+        }
+        if let Some(ts) = val
+            .get("last_throttle_at")
+            .and_then(Value::as_str)
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+        {
+            rt.last_throttle_at = Some(ts);
+        }
+        if let Some(ts) = val
+            .get("last_session_recovery_at")
+            .and_then(Value::as_str)
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+        {
+            rt.last_session_recovery_at = Some(ts);
+        }
+        if let Some(arr) = val.get("held_kinds").and_then(Value::as_array) {
+            for k in arr.iter().filter_map(Value::as_str) {
+                if !k.is_empty() {
+                    rt.held_kinds.insert(k.to_string());
+                }
+            }
         }
         match state {
+            "closed" => {
+                if let Some(until) = until_dt {
+                    let close_reason = if reason.eq_ignore_ascii_case("throttle") {
+                        CloseReason::Throttle
+                    } else {
+                        CloseReason::Quota
+                    };
+                    rt.state = ProviderState::Closed {
+                        until,
+                        reason: close_reason,
+                    };
+                }
+            }
+            "paced" => {
+                if let Some(until) = until_dt {
+                    let window = reason
+                        .strip_prefix("over_pace:")
+                        .unwrap_or("week")
+                        .to_string();
+                    rt.state = ProviderState::Paced { until, window };
+                }
+            }
             "quarantined" => {
                 rt.state = ProviderState::Quarantined { reason };
             }
@@ -4573,8 +5544,15 @@ fn handle_preflight_failure<S: AlertSink>(
     ledger: &mut Ledger,
     alerts: &mut AlertDispatcher<S>,
 ) -> Result<bool> {
-    if reason.should_quarantine() {
-        if let Some(ev) = pacer.quarantine_provider(provider, reason.as_str()) {
+    if reason.should_quarantine()
+        && pacer
+            .quarantine_provider(provider, reason.as_str())
+            .is_some()
+    {
+        if let Some(ev) = pacer
+            .provider(provider)
+            .map(enriched_provider_changed_event)
+        {
             ledger.append("provider.changed", "runner", ev)?;
         }
     }
@@ -4587,7 +5565,7 @@ fn handle_preflight_failure<S: AlertSink>(
         _ => None,
     };
     if let Some(c) = code {
-        let out = alerts.emit(c, None, now, Some(ledger))?;
+        let out = alerts.emit(c, Some(provider), now, Some(ledger))?;
         return Ok(!matches!(
             out,
             crate::alerts::AlertDispatchOutcome::Deduplicated
