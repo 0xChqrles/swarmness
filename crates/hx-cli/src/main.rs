@@ -8,6 +8,7 @@
 
 mod m0_tests;
 mod m1_tests;
+mod m2_tests;
 
 use chrono::{Duration, Utc};
 use clap::{Parser, Subcommand};
@@ -23,9 +24,10 @@ use hx_bench::morning::{
     read_status_view, write_morning_view_file,
 };
 use hx_bench::supervisor::{send_owner_command, OwnerCommand, SupervisorLock};
-use hx_core::{import_notes, run_pack_conformance, CheckStatus, Ledger};
+use hx_core::{import_notes, run_pack_conformance, CheckStatus, Ledger, PrivacyClass};
 use m0_tests::{find_hx_eval_binary, run_m0_suite, M0RunOptions, TestStatus};
 use m1_tests::{find_sibling_binary, run_m1_suite, M1RunOptions};
+use m2_tests::{run_m2_suite, M2RunOptions};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -255,6 +257,20 @@ enum SubCommand {
         dry_run: bool,
     },
 
+    /// Change the privacy class of one record (owner only; lowering requires --reason).
+    Class {
+        /// Record id (e.g. q1, c2, p3, b1).
+        record: String,
+        /// Target privacy class: open, private, or sealed.
+        class: String,
+        /// Owning family when setting class to `sealed` (claude, gpt, or gemini).
+        #[arg(long = "to-family")]
+        to_family: Option<String>,
+        /// Reason for lowering the record's class (required when lowering).
+        #[arg(long)]
+        reason: Option<String>,
+    },
+
     /// Run pack conformance checks or milestone acceptance tests.
     Test {
         #[command(subcommand)]
@@ -290,6 +306,17 @@ enum TestCommand {
         /// Path to a recorded >=12h real night ledger directory for M1-T05.
         #[arg(long = "night-ledger")]
         night_ledger: Option<PathBuf>,
+        /// Explicit path to toy pack directory (defaults to ./packs/toy).
+        #[arg(long = "toy-pack")]
+        toy_pack: Option<PathBuf>,
+    },
+    /// Run M2 acceptance tests (M2-T01..M2-T07, plus M0 toy and M1 offline tests when running all).
+    M2 {
+        /// Optional test id or prefix (e.g. M2-T01 .. M2-T07).
+        test_id: Option<String>,
+        /// Path to a recorded >=48h real-plan soak ledger directory for real-plan sign-off on M2-T07.
+        #[arg(long = "real-soak")]
+        real_soak: Option<PathBuf>,
         /// Explicit path to toy pack directory (defaults to ./packs/toy).
         #[arg(long = "toy-pack")]
         toy_pack: Option<PathBuf>,
@@ -1111,6 +1138,40 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
             Ok(0)
         }
 
+        SubCommand::Class {
+            ref record,
+            ref class,
+            ref to_family,
+            ref reason,
+        } => {
+            if PrivacyClass::parse(class).is_err() {
+                return Err(CliError::BadArgs(format!(
+                    "invalid class '{class}': expected open, private, or sealed"
+                )));
+            }
+            if let Some(ref fam) = to_family {
+                if !matches!(fam.as_str(), "claude" | "gpt" | "gemini") {
+                    return Err(CliError::BadArgs(format!(
+                        "invalid --to-family '{fam}': expected claude, gpt, or gemini"
+                    )));
+                }
+            }
+            let resp = send_owner_command(
+                &home,
+                OwnerCommand::Class {
+                    record_id: record.clone(),
+                    new_class: class.clone(),
+                    to_family: to_family.clone(),
+                    reason: reason.clone(),
+                },
+                Utc::now(),
+                StdDuration::from_secs(15),
+            )
+            .map_err(map_control_err)?;
+            print_control_response(&resp, json_mode)?;
+            Ok(if resp.ok { 0 } else { 1 })
+        }
+
         SubCommand::Test { ref target } => match target {
             TestCommand::Pack { directory } => {
                 let report =
@@ -1186,6 +1247,38 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
                     hx_ask_bin: find_sibling_binary("hx-ask", "HX_ASK_BIN"),
                 };
                 let results = run_m1_suite(test_id.as_deref(), &opts).map_err(CliError::BadArgs)?;
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&results)
+                            .map_err(|e| CliError::Failed(e.to_string()))?
+                    );
+                } else {
+                    for r in &results {
+                        println!("{} {:<7} {}", r.id, r.status.as_str(), r.reason);
+                    }
+                }
+                let all_pass = results.iter().all(|r| r.status == TestStatus::Pass);
+                Ok(if all_pass { 0 } else { 1 })
+            }
+            TestCommand::M2 {
+                test_id,
+                real_soak,
+                toy_pack,
+            } => {
+                let toy_pack_raw = match toy_pack {
+                    Some(p) => p.clone(),
+                    None => resolve_pack(&cli, &home)?,
+                };
+                let toy_pack_dir = std::fs::canonicalize(&toy_pack_raw).unwrap_or(toy_pack_raw);
+                let opts = M2RunOptions {
+                    toy_pack_dir,
+                    real_soak_dir: real_soak.clone(),
+                    hx_eval_bin: find_hx_eval_binary(),
+                    hx_stub_bin: find_sibling_binary("hx-stub", "HX_STUB_BIN"),
+                    hx_ask_bin: find_sibling_binary("hx-ask", "HX_ASK_BIN"),
+                };
+                let results = run_m2_suite(test_id.as_deref(), &opts).map_err(CliError::BadArgs)?;
                 if json_mode {
                     println!(
                         "{}",
@@ -1330,6 +1423,29 @@ mod tests {
                 .unwrap()
                 .command,
             SubCommand::Import { dry_run: true, .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "hx",
+                "class",
+                "q1",
+                "sealed",
+                "--to-family",
+                "claude",
+                "--reason",
+                "owner seal"
+            ])
+            .unwrap()
+            .command,
+            SubCommand::Class { .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "test", "m2", "M2-T01"])
+                .unwrap()
+                .command,
+            SubCommand::Test {
+                target: TestCommand::M2 { .. }
+            }
         ));
     }
 }
