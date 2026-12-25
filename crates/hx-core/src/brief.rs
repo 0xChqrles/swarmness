@@ -1,7 +1,7 @@
-//! Brief compiler (`account` and `build` templates), strict citation validator,
-//! and `result.json` validator (`docs/spec/05-work-lifecycle.md` §8,
-//! `docs/spec/02-data-model.md` §9.1–§9.2, `docs/spec/08-privacy-and-release.md`,
-//! M1-11, M1-T04a, M1-T01d, D11, D28, D31).
+//! Brief compiler (`account`, `build`, `lift`, and `combine` templates),
+//! strict citation validator, blind-pair hash verifier, and `result.json` validator
+//! (`docs/spec/05-work-lifecycle.md` §8, `docs/spec/02-data-model.md` §9.1–§9.2,
+//! `docs/spec/08-privacy-and-release.md`, M1-11, M2-07, M2-09, M2-10, D11, D26, D28, D31).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,12 +12,20 @@ use serde_json::Value;
 use crate::canonical::sha256_hex;
 use crate::error::{HxCoreError, Result};
 use crate::ledger::Ledger;
+use crate::privacy::DispatchGate;
+pub use crate::privacy::PrivacyClass;
 
 /// Text template for `account` legs (`docs/spec/05-work-lifecycle.md` §8.3).
 pub const ACCOUNT_TEMPLATE: &str = include_str!("../templates/account.txt");
 
 /// Text template for `build` legs (`docs/spec/05-work-lifecycle.md` §8.4).
 pub const BUILD_TEMPLATE: &str = include_str!("../templates/build.txt");
+
+/// Text template for `lift` legs (`docs/spec/05-work-lifecycle.md` §8.5).
+pub const LIFT_TEMPLATE: &str = include_str!("../templates/lift.txt");
+
+/// Text template for `combine` legs (`docs/spec/05-work-lifecycle.md` §8.6).
+pub const COMBINE_TEMPLATE: &str = include_str!("../templates/combine.txt");
 
 /// Maximum lines of measured/derived facts in a standard brief (one page, §8.1 rule 4).
 pub const MAX_FACT_LINES: usize = 40;
@@ -34,63 +42,8 @@ pub const MAX_CARDS_PER_LEG: usize = 3;
 /// Default leg ceiling in minutes (`05-work-lifecycle.md` §5.3).
 pub const DEFAULT_CEILING_MINUTES: u32 = 90;
 
-/// Privacy class ordering: `Open < Private < Sealed` (`08-privacy-and-release.md` §1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PrivacyClass {
-    Open = 0,
-    Private = 1,
-    Sealed = 2,
-}
-
-impl PrivacyClass {
-    /// Parses `"open"`, `"private"`, or `"sealed"`.
-    pub fn parse(s: &str) -> Result<Self> {
-        match s {
-            "open" => Ok(Self::Open),
-            "private" => Ok(Self::Private),
-            "sealed" => Ok(Self::Sealed),
-            other => Err(HxCoreError::Epistemic(format!(
-                "invalid privacy class '{other}'"
-            ))),
-        }
-    }
-
-    /// Canonical lowercase string representation.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::Private => "private",
-            Self::Sealed => "sealed",
-        }
-    }
-
-    /// Returns the stricter of two classes.
-    pub fn strictest(self, other: Self) -> Self {
-        if self >= other {
-            self
-        } else {
-            other
-        }
-    }
-
-    /// Returns `true` if a record of class `self` (with optional `sealed_to`) is visible
-    /// to a leg of `family` whose vendor has `vendor_clearance`.
-    pub fn is_visible_to(
-        self,
-        vendor_clearance: PrivacyClass,
-        family: &str,
-        sealed_to: Option<&str>,
-    ) -> bool {
-        if self > vendor_clearance {
-            return false;
-        }
-        match self {
-            Self::Open | Self::Private => true,
-            Self::Sealed => sealed_to == Some(family),
-        }
-    }
-}
+/// Default leg ceiling in minutes for `lift` legs (`05-work-lifecycle.md` §5.3).
+pub const DEFAULT_LIFT_CEILING_MINUTES: u32 = 20;
 
 /// Compilation mode controlling brief size (`Standard` vs `Compact` for M1-T01d `CONTEXT` recovery).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +104,32 @@ pub struct ReopenContext {
     pub fact_id: String,
 }
 
+/// Context for a `lift` question (`05-work-lifecycle.md` §2.6 & §8.5, M2-09).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiftContext {
+    /// Public item ID (`u*`) stored in `public_item`.
+    pub item_id: String,
+    /// Where the item was published (digit-free prose, e.g. `"public list"`).
+    pub item_source: Option<String>,
+    /// Target public tree hash to port onto (defaults to best `open` base commit or item parent).
+    pub public_tree: Option<String>,
+    /// Optional override for the rival mechanism text (defaults to `public_item.note_hash` / `pieces`).
+    pub mechanism_text: Option<String>,
+}
+
+/// One piece entry for a `combine` brief (`05-work-lifecycle.md` §8.2 & §8.6, M2-10).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CombinePieceSpec {
+    pub piece_id: String,
+    pub patch_file: String,
+}
+
+/// Context for a `combine` question (`05-work-lifecycle.md` §8.6, M2-10).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CombineContext {
+    pub pieces: Vec<CombinePieceSpec>,
+}
+
 /// Input parameters for [`compile_brief`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BriefRequest {
@@ -174,6 +153,10 @@ pub struct BriefRequest {
     pub handoff: Option<HandoffContext>,
     /// Present for reopening a closure (`build` only, rule 3).
     pub reopen: Option<ReopenContext>,
+    /// Optional context for `lift` questions (M2-09); auto-resolved from `question.sources` when `None`.
+    pub lift: Option<LiftContext>,
+    /// Optional context for `combine` questions (M2-10); auto-resolved from `question.sources` when `None`.
+    pub combine: Option<CombineContext>,
     /// Marks the D17 largest-measured-pool lane (`build` only).
     pub largest_pool_lane: bool,
     /// `Standard` (up to 40 fact lines) or `Compact` (smaller brief for M1-T01d `CONTEXT` recovery).
@@ -205,6 +188,8 @@ impl BriefRequest {
             account_rows: Vec::new(),
             handoff: None,
             reopen: None,
+            lift: None,
+            combine: None,
             largest_pool_lane: false,
             mode: BriefMode::Standard,
             board_snapshot: None,
@@ -263,6 +248,7 @@ struct QuestionRow {
     sealed_to: Option<String>,
     card_allowance: i64,
     base: Option<String>,
+    sources: Vec<String>,
 }
 
 struct BaseRow {
@@ -304,14 +290,17 @@ struct PieceRow {
     sealed_to: Option<String>,
 }
 
-/// Compiles a method-free brief for an `account` or `build` question from `ledger`.
+/// Compiles a method-free brief for an `account`, `build`, `lift`, or `combine`
+/// question from `ledger`.
 ///
 /// Enforces:
 /// - D11: refuses with `stale_price` when a `build` question cites a stale price.
 /// - D28: targets and no method prose; `"This pool was measured at ..."` /
 ///   `"Assume an exact form exists"` appear ONLY when a non-stale `measured` price exists.
-/// - Privacy wall (`08-privacy-and-release.md`): compiled class never exceeds `vendor_clearance`,
-///   and `sealed` records are visible only to their `sealed_to` family.
+/// - Privacy wall (`08-privacy-and-release.md`): every brief passes [`DispatchGate`];
+///   `lift` briefs are strictly `Open` and contain ZERO private records or prices;
+///   compiled class never exceeds `vendor_clearance`, and `sealed` records are visible
+///   only to their `sealed_to` family.
 /// - Embargo (D26, D29): embargoed claims and withdrawn claims never enter the brief.
 /// - Page limit & compaction: at most 40 lines of `measured`/`derived` facts (`guessed` excluded),
 ///   or fewer under [`BriefMode::Compact`] (M1-T01d).
@@ -331,15 +320,33 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
     }
 
     let question = load_question(ledger, &req.question_id)?;
-    if !matches!(question.kind.as_str(), "account" | "build") {
+    if !matches!(
+        question.kind.as_str(),
+        "account" | "build" | "lift" | "combine"
+    ) {
         return Err(HxCoreError::Epistemic(format!(
-            "brief compiler supports 'account' and 'build' in M1, got '{}'",
+            "brief compiler supports 'account', 'build', 'lift', and 'combine', got '{}'",
             question.kind
         )));
     }
 
+    // Per `05-work-lifecycle.md` §2.6 & §8.7: every `lift` brief is strictly `open`
+    // and holds zero private records/prices, regardless of vendor clearance.
+    if question.kind == "lift" && question.class != PrivacyClass::Open {
+        return Err(HxCoreError::Epistemic(format!(
+            "class: lift question '{}' must have class 'open', got '{}'",
+            question.id,
+            question.class.as_str()
+        )));
+    }
+    let effective_clearance = if question.kind == "lift" {
+        PrivacyClass::Open
+    } else {
+        req.vendor_clearance
+    };
+
     if !question.class.is_visible_to(
-        req.vendor_clearance,
+        effective_clearance,
         &req.family,
         question.sealed_to.as_deref(),
     ) {
@@ -347,27 +354,12 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
             "class: question '{}' (class '{}') exceeds clearance '{}' for family '{}'",
             question.id,
             question.class.as_str(),
-            req.vendor_clearance.as_str(),
+            effective_clearance.as_str(),
             req.family
         )));
     }
 
-    let base = load_base(ledger, question.base.as_deref())?;
-    if !base
-        .class
-        .is_visible_to(req.vendor_clearance, &req.family, None)
-    {
-        return Err(HxCoreError::Epistemic(format!(
-            "class: base '{}' (class '{}') exceeds clearance '{}' for family '{}'",
-            base.id,
-            base.class.as_str(),
-            req.vendor_clearance.as_str(),
-            req.family
-        )));
-    }
-
-    let mut effective_class = question.class.strictest(base.class);
-
+    let mut explicit_records: Vec<String> = vec![question.id.clone()];
     let mut topic_filters: BTreeSet<String> = req
         .topics
         .iter()
@@ -389,208 +381,87 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
         BriefMode::Standard => MAX_FACT_LINES,
         BriefMode::Compact { max_fact_lines } => max_fact_lines.min(MAX_FACT_LINES),
     };
-
-    let (facts_text, facts_class) = render_facts(
-        ledger,
-        &base.id,
-        &topic_filters,
-        req.vendor_clearance,
-        &req.family,
-        max_facts,
-    )?;
-    effective_class = effective_class.strictest(facts_class);
-
     let max_closed = match req.mode {
         BriefMode::Standard => usize::MAX,
         BriefMode::Compact { max_fact_lines } => max_fact_lines.max(2),
     };
-    let (closed_text, closed_class) = render_closed_and_claimed(
-        ledger,
-        question.pool.as_deref(),
-        &topic_filters,
-        &req.unit,
-        req.vendor_clearance,
-        &req.family,
-        max_closed,
-    )?;
-    effective_class = effective_class.strictest(closed_class);
-
-    let (board_text, board_class) = render_board(
-        ledger,
-        req.board_snapshot.as_deref(),
-        req.vendor_clearance,
-        &req.family,
-    )?;
-    effective_class = effective_class.strictest(board_class);
-
-    let (handoff_text, handoff_class) = match &req.handoff {
-        Some(h) => render_handoff(
-            ledger,
-            &question.id,
-            h,
-            req.vendor_clearance,
-            &req.family,
-            matches!(req.mode, BriefMode::Compact { .. }),
-        )?,
-        None => (String::new(), PrivacyClass::Open),
-    };
-    effective_class = effective_class.strictest(handoff_class);
-
     let editable_str = if req.editable.is_empty() {
         "none".to_string()
     } else {
         req.editable.join(", ")
     };
 
-    let rendered = if question.kind == "account" {
-        let subsystem = req
-            .subsystem
-            .as_deref()
-            .or(question.pool.as_deref())
-            .unwrap_or("general");
-        let sources = match &req.sources_description {
-            Some(s) if !s.trim().is_empty() => s.trim().to_string(),
-            _ => {
-                if effective_class == PrivacyClass::Open
-                    && req.vendor_clearance == PrivacyClass::Open
-                {
-                    "Public trees and public data.".to_string()
-                } else {
-                    format!(
-                        "Stored trials on base {} and the standing counters of base {}.",
-                        base.id, base.id
-                    )
-                }
+    let (rendered, effective_class) = if question.kind == "lift" {
+        let lift_item = resolve_lift_item(ledger, &question, req.lift.as_ref())?;
+        explicit_records.push(lift_item.item_id.clone());
+
+        // If question names an open base, verify it is `open` and record it.
+        let base_id_for_facts = if let Some(ref bid) = question.base {
+            let b = load_base(ledger, Some(bid))?;
+            if b.class != PrivacyClass::Open {
+                return Err(HxCoreError::Epistemic(format!(
+                    "class: lift question '{}' cannot reference non-open base '{}'",
+                    question.id, b.id
+                )));
             }
+            explicit_records.push(b.id.clone());
+            b.id
+        } else {
+            String::new()
         };
 
-        let mut out = ACCOUNT_TEMPLATE.to_string();
-        let replacements = [
-            ("{leg}", req.leg_id.as_str()),
-            ("{question}", question.id.as_str()),
-            ("{base}", base.id.as_str()),
-            ("{base_commit}", base.commit_hash.as_str()),
-            ("{class}", effective_class.as_str()),
-            ("{allowance}", &question.card_allowance.to_string()),
-            ("{statement}", question.statement.as_str()),
-            ("{subsystem}", subsystem),
-            ("{sources}", sources.as_str()),
-            ("{contract}", req.contract_path.as_str()),
-            ("{facts}", facts_text.as_str()),
-            ("{closed}", closed_text.as_str()),
-            ("{board}", board_text.as_str()),
-            ("{handoff_block}", handoff_text.as_str()),
-            ("{editable}", editable_str.as_str()),
-            ("{minutes}", &req.ceiling_minutes.to_string()),
-        ];
-        for (slot, val) in replacements {
-            out = out.replace(slot, val);
-        }
-        out
-    } else {
-        // `build` kind
-        let (price_block, measured_price, price_class) = resolve_price_block(
+        // Strictly `Open` facts, board, and handoff (zero private records/prices!).
+        let (facts_text, facts_class) = render_facts(
             ledger,
-            &question,
-            &base.id,
-            &req.unit,
-            req.vendor_clearance,
+            &base_id_for_facts,
+            &topic_filters,
+            PrivacyClass::Open,
+            &req.family,
+            max_facts,
+        )?;
+        let (board_text, board_class) = render_board(
+            ledger,
+            req.board_snapshot.as_deref(),
+            PrivacyClass::Open,
             &req.family,
         )?;
-        effective_class = effective_class.strictest(price_class);
-
-        let target_line = if req.largest_pool_lane {
-            if let Some(ref p) = measured_price {
-                format!(
-                    "Target: {} {} [{}].",
-                    format_number(p.value.unwrap_or(0.0)),
-                    req.unit,
-                    p.id
-                )
-            } else if let Some(t) = question.target {
-                format!(
-                    "Target: {} {} [{}].",
-                    format_number(t),
-                    req.unit,
-                    question.id
-                )
-            } else {
-                "Target: smallest useful gain (unpriced).".to_string()
-            }
-        } else if let Some(t) = question.target {
-            format!(
-                "Target: {} {} [{}].",
-                format_number(t),
-                req.unit,
-                question.id
-            )
-        } else if let Some(ref p) = measured_price {
-            format!(
-                "Target: {} {} [{}].",
-                format_number(p.value.unwrap_or(0.0)),
-                req.unit,
-                p.id
-            )
-        } else {
-            "Target: smallest useful gain (unpriced).".to_string()
-        };
-
-        let largest_pool_line = if req.largest_pool_lane {
-            "This is the largest measured pool. A structural change is in scope here."
-        } else {
-            ""
-        };
-
-        let (account_rows_text, acct_class) = if req.account_rows.is_empty()
-            || matches!(req.mode, BriefMode::Compact { max_fact_lines: 0 })
-        {
-            (String::new(), PrivacyClass::Open)
-        } else {
-            render_account_rows(
+        let (handoff_text, handoff_class) = match &req.handoff {
+            Some(h) => render_handoff(
                 ledger,
-                &req.account_rows,
-                req.vendor_clearance,
+                &question.id,
+                h,
+                PrivacyClass::Open,
                 &req.family,
                 matches!(req.mode, BriefMode::Compact { .. }),
-            )?
-        };
-        effective_class = effective_class.strictest(acct_class);
-
-        let (closure_block, reopen_class) = match &req.reopen {
-            Some(reopen) => render_reopen_block(ledger, reopen, req.vendor_clearance, &req.family)?,
+            )?,
             None => (String::new(), PrivacyClass::Open),
         };
-        effective_class = effective_class.strictest(reopen_class);
-
-        if effective_class > req.vendor_clearance {
+        let eff = question
+            .class
+            .strictest(facts_class)
+            .strictest(board_class)
+            .strictest(handoff_class);
+        if eff != PrivacyClass::Open {
             return Err(HxCoreError::Epistemic(format!(
-                "class: compiled brief class '{}' exceeds vendor clearance '{}'",
-                effective_class.as_str(),
-                req.vendor_clearance.as_str()
+                "class: lift brief must remain 'open', got '{}'",
+                eff.as_str()
             )));
         }
 
-        let pool = question.pool.as_deref().unwrap_or("unspecified");
         let allowance_str = question.card_allowance.to_string();
         let minutes_str = req.ceiling_minutes.to_string();
-
-        let mut out = BUILD_TEMPLATE.to_string();
+        let mut out = LIFT_TEMPLATE.to_string();
         let replacements = [
             ("{leg}", req.leg_id.as_str()),
             ("{question}", question.id.as_str()),
-            ("{base}", base.id.as_str()),
-            ("{base_commit}", base.commit_hash.as_str()),
-            ("{class}", effective_class.as_str()),
+            ("{public_tree}", lift_item.public_tree.as_str()),
+            ("{class}", eff.as_str()),
             ("{allowance}", allowance_str.as_str()),
             ("{statement}", question.statement.as_str()),
-            ("{pool}", pool),
-            ("{target_line}", target_line.as_str()),
-            ("{largest_pool_line}", largest_pool_line),
-            ("{price_block}", price_block.as_str()),
-            ("{account_rows}", account_rows_text.as_str()),
+            ("{item}", lift_item.item_id.as_str()),
+            ("{item_source}", lift_item.item_source.as_str()),
+            ("{mechanism_text}", lift_item.mechanism_text.as_str()),
             ("{facts}", facts_text.as_str()),
-            ("{closed}", closed_text.as_str()),
-            ("{closure_block}", closure_block.as_str()),
             ("{board}", board_text.as_str()),
             ("{handoff_block}", handoff_text.as_str()),
             ("{editable}", editable_str.as_str()),
@@ -599,20 +470,273 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
         for (slot, val) in replacements {
             out = out.replace(slot, val);
         }
-        out
-    };
+        (out, eff)
+    } else {
+        let base = load_base(ledger, question.base.as_deref())?;
+        if !base
+            .class
+            .is_visible_to(effective_clearance, &req.family, None)
+        {
+            return Err(HxCoreError::Epistemic(format!(
+                "class: base '{}' (class '{}') exceeds clearance '{}' for family '{}'",
+                base.id,
+                base.class.as_str(),
+                effective_clearance.as_str(),
+                req.family
+            )));
+        }
+        explicit_records.push(base.id.clone());
 
-    if effective_class > req.vendor_clearance {
-        return Err(HxCoreError::Epistemic(format!(
-            "class: compiled brief class '{}' exceeds vendor clearance '{}'",
-            effective_class.as_str(),
-            req.vendor_clearance.as_str()
-        )));
-    }
+        let mut effective_class = question.class.strictest(base.class);
+
+        let (facts_text, facts_class) = render_facts(
+            ledger,
+            &base.id,
+            &topic_filters,
+            effective_clearance,
+            &req.family,
+            max_facts,
+        )?;
+        effective_class = effective_class.strictest(facts_class);
+
+        let (closed_text, closed_class) = render_closed_and_claimed(
+            ledger,
+            question.pool.as_deref(),
+            &topic_filters,
+            &req.unit,
+            effective_clearance,
+            &req.family,
+            max_closed,
+        )?;
+        effective_class = effective_class.strictest(closed_class);
+
+        let (board_text, board_class) = render_board(
+            ledger,
+            req.board_snapshot.as_deref(),
+            effective_clearance,
+            &req.family,
+        )?;
+        effective_class = effective_class.strictest(board_class);
+
+        let (handoff_text, handoff_class) = match &req.handoff {
+            Some(h) => render_handoff(
+                ledger,
+                &question.id,
+                h,
+                effective_clearance,
+                &req.family,
+                matches!(req.mode, BriefMode::Compact { .. }),
+            )?,
+            None => (String::new(), PrivacyClass::Open),
+        };
+        effective_class = effective_class.strictest(handoff_class);
+
+        let out = if question.kind == "account" {
+            let subsystem = req
+                .subsystem
+                .as_deref()
+                .or(question.pool.as_deref())
+                .unwrap_or("general");
+            let sources = match &req.sources_description {
+                Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+                _ => {
+                    if effective_class == PrivacyClass::Open
+                        && effective_clearance == PrivacyClass::Open
+                    {
+                        "Public trees and public data.".to_string()
+                    } else {
+                        format!(
+                            "Stored trials on base {} and the standing counters of base {}.",
+                            base.id, base.id
+                        )
+                    }
+                }
+            };
+
+            let allowance_str = question.card_allowance.to_string();
+            let minutes_str = req.ceiling_minutes.to_string();
+            let mut out = ACCOUNT_TEMPLATE.to_string();
+            let replacements = [
+                ("{leg}", req.leg_id.as_str()),
+                ("{question}", question.id.as_str()),
+                ("{base}", base.id.as_str()),
+                ("{base_commit}", base.commit_hash.as_str()),
+                ("{class}", effective_class.as_str()),
+                ("{allowance}", allowance_str.as_str()),
+                ("{statement}", question.statement.as_str()),
+                ("{subsystem}", subsystem),
+                ("{sources}", sources.as_str()),
+                ("{contract}", req.contract_path.as_str()),
+                ("{facts}", facts_text.as_str()),
+                ("{closed}", closed_text.as_str()),
+                ("{board}", board_text.as_str()),
+                ("{handoff_block}", handoff_text.as_str()),
+                ("{editable}", editable_str.as_str()),
+                ("{minutes}", minutes_str.as_str()),
+            ];
+            for (slot, val) in replacements {
+                out = out.replace(slot, val);
+            }
+            out
+        } else if question.kind == "combine" {
+            let (patches_text, piece_ids, pieces_class) = render_combine_pieces(
+                ledger,
+                &question,
+                req.combine.as_ref(),
+                &req.unit,
+                effective_clearance,
+                &req.family,
+            )?;
+            explicit_records.extend(piece_ids);
+            effective_class = effective_class.strictest(pieces_class);
+
+            let allowance_str = question.card_allowance.to_string();
+            let minutes_str = req.ceiling_minutes.to_string();
+            let mut out = COMBINE_TEMPLATE.to_string();
+            let replacements = [
+                ("{leg}", req.leg_id.as_str()),
+                ("{question}", question.id.as_str()),
+                ("{base}", base.id.as_str()),
+                ("{base_commit}", base.commit_hash.as_str()),
+                ("{class}", effective_class.as_str()),
+                ("{allowance}", allowance_str.as_str()),
+                ("{statement}", question.statement.as_str()),
+                ("{patches}", patches_text.as_str()),
+                ("{facts}", facts_text.as_str()),
+                ("{closed}", closed_text.as_str()),
+                ("{board}", board_text.as_str()),
+                ("{handoff_block}", handoff_text.as_str()),
+                ("{editable}", editable_str.as_str()),
+                ("{minutes}", minutes_str.as_str()),
+            ];
+            for (slot, val) in replacements {
+                out = out.replace(slot, val);
+            }
+            out
+        } else {
+            // `build` kind
+            let (price_block, measured_price, price_class) = resolve_price_block(
+                ledger,
+                &question,
+                &base.id,
+                &req.unit,
+                effective_clearance,
+                &req.family,
+            )?;
+            if let Some(ref mp) = measured_price {
+                explicit_records.push(mp.id.clone());
+            }
+            effective_class = effective_class.strictest(price_class);
+
+            let target_line = if req.largest_pool_lane {
+                if let Some(ref p) = measured_price {
+                    format!(
+                        "Target: {} {} [{}].",
+                        format_number(p.value.unwrap_or(0.0)),
+                        req.unit,
+                        p.id
+                    )
+                } else if let Some(t) = question.target {
+                    format!(
+                        "Target: {} {} [{}].",
+                        format_number(t),
+                        req.unit,
+                        question.id
+                    )
+                } else {
+                    "Target: smallest useful gain (unpriced).".to_string()
+                }
+            } else if let Some(t) = question.target {
+                format!(
+                    "Target: {} {} [{}].",
+                    format_number(t),
+                    req.unit,
+                    question.id
+                )
+            } else if let Some(ref p) = measured_price {
+                format!(
+                    "Target: {} {} [{}].",
+                    format_number(p.value.unwrap_or(0.0)),
+                    req.unit,
+                    p.id
+                )
+            } else {
+                "Target: smallest useful gain (unpriced).".to_string()
+            };
+
+            let largest_pool_line = if req.largest_pool_lane {
+                "This is the largest measured pool. A structural change is in scope here."
+            } else {
+                ""
+            };
+
+            let (account_rows_text, acct_class) = if req.account_rows.is_empty()
+                || matches!(req.mode, BriefMode::Compact { max_fact_lines: 0 })
+            {
+                (String::new(), PrivacyClass::Open)
+            } else {
+                render_account_rows(
+                    ledger,
+                    &req.account_rows,
+                    effective_clearance,
+                    &req.family,
+                    matches!(req.mode, BriefMode::Compact { .. }),
+                )?
+            };
+            effective_class = effective_class.strictest(acct_class);
+
+            let (closure_block, reopen_class) = match &req.reopen {
+                Some(reopen) => {
+                    explicit_records.push(reopen.closure_id.clone());
+                    explicit_records.push(reopen.fact_id.clone());
+                    render_reopen_block(ledger, reopen, effective_clearance, &req.family)?
+                }
+                None => (String::new(), PrivacyClass::Open),
+            };
+            effective_class = effective_class.strictest(reopen_class);
+
+            let pool = question.pool.as_deref().unwrap_or("unspecified");
+            let allowance_str = question.card_allowance.to_string();
+            let minutes_str = req.ceiling_minutes.to_string();
+
+            let mut out = BUILD_TEMPLATE.to_string();
+            let replacements = [
+                ("{leg}", req.leg_id.as_str()),
+                ("{question}", question.id.as_str()),
+                ("{base}", base.id.as_str()),
+                ("{base_commit}", base.commit_hash.as_str()),
+                ("{class}", effective_class.as_str()),
+                ("{allowance}", allowance_str.as_str()),
+                ("{statement}", question.statement.as_str()),
+                ("{pool}", pool),
+                ("{target_line}", target_line.as_str()),
+                ("{largest_pool_line}", largest_pool_line),
+                ("{price_block}", price_block.as_str()),
+                ("{account_rows}", account_rows_text.as_str()),
+                ("{facts}", facts_text.as_str()),
+                ("{closed}", closed_text.as_str()),
+                ("{closure_block}", closure_block.as_str()),
+                ("{board}", board_text.as_str()),
+                ("{handoff_block}", handoff_text.as_str()),
+                ("{editable}", editable_str.as_str()),
+                ("{minutes}", minutes_str.as_str()),
+            ];
+            for (slot, val) in replacements {
+                out = out.replace(slot, val);
+            }
+            out
+        };
+
+        (out, effective_class)
+    };
 
     let text = normalize_blank_lines(&rendered);
 
-    // Validate citations strictly before returning.
+    // 1. Run the single deterministic DispatchGate on every compiled brief (M2-05, M2-T03).
+    let gate = DispatchGate::for_leg(effective_clearance, &req.family, &req.leg_id, &question.id);
+    let gated_class = gate.check_brief(ledger, &text, effective_class, &explicit_records)?;
+
+    // 2. Validate citations strictly before returning (M1-T04a).
     // If `req.leg_id` is not yet written to `leg` (normal flow: compile brief to get sha256
     // before appending `leg.started`), supply `(req.leg_id, req.ceiling_minutes)` as the pending
     // leg ceiling; every other record ID must already exist in the ledger.
@@ -630,9 +754,65 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
     Ok(CompiledBrief {
         text,
         sha256,
-        class: effective_class,
+        class: gated_class,
         line_count,
     })
+}
+
+/// Computes the canonical SHA-256 hash of a brief with its `{leg}` id normalized out,
+/// so blind-pair builders on one question can be verified to receive identical briefs
+/// (`05-work-lifecycle.md` §7.1 & §8.8, M2-07).
+pub fn normalized_brief_hash_without_leg(brief_text: &str, leg_id: &str) -> String {
+    let normalized = normalize_brief_without_leg(brief_text, leg_id);
+    sha256_hex(normalized.as_bytes())
+}
+
+fn normalize_brief_without_leg(brief_text: &str, leg_id: &str) -> String {
+    brief_text
+        .replace(&format!("LEG {leg_id} "), "LEG {leg} ")
+        .replace(&format!("[{leg_id}]"), "[{leg}]")
+}
+
+/// Verifies the D26 blind-pair invariant: two builders from different families on one
+/// question received briefs with identical SHA-256 hashes apart from `{leg}` id
+/// (`05-work-lifecycle.md` §7.1 & §8.8, M2-07, M2-T03b).
+///
+/// Returns the shared normalized SHA-256 hash on success.
+pub fn verify_blind_pair_briefs(
+    brief_a: &CompiledBrief,
+    leg_a: &str,
+    family_a: &str,
+    brief_b: &CompiledBrief,
+    leg_b: &str,
+    family_b: &str,
+) -> Result<String> {
+    if family_a == family_b {
+        return Err(HxCoreError::Epistemic(format!(
+            "blind_pair: builders must come from different families, both are '{family_a}' (D26)"
+        )));
+    }
+    if leg_a == leg_b {
+        return Err(HxCoreError::Epistemic(format!(
+            "blind_pair: builders must have distinct leg ids, both are '{leg_a}'"
+        )));
+    }
+    if brief_a.class != brief_b.class {
+        return Err(HxCoreError::Epistemic(format!(
+            "blind_pair: brief classes differ ('{}' vs '{}')",
+            brief_a.class.as_str(),
+            brief_b.class.as_str()
+        )));
+    }
+    let norm_a = normalize_brief_without_leg(&brief_a.text, leg_a);
+    let norm_b = normalize_brief_without_leg(&brief_b.text, leg_b);
+    let hash_a = sha256_hex(norm_a.as_bytes());
+    let hash_b = sha256_hex(norm_b.as_bytes());
+    if hash_a != hash_b || norm_a != norm_b {
+        return Err(HxCoreError::Epistemic(format!(
+            "blind_pair: briefs for '{leg_a}' ({family_a}) and '{leg_b}' ({family_b}) differ beyond leg id ({hash_a} vs {hash_b})"
+        )));
+    }
+    Ok(hash_a)
 }
 
 /// Strictly validates that EVERY number in `text` (excluding IDs and hashes) resolves to an
@@ -654,10 +834,30 @@ fn validate_brief_citations_inner(
     let mut statement_numbers: Vec<(usize, String, f64)> = Vec::new();
 
     let mut in_question_statement = false;
+    let mut in_rival_data_block = false;
+    let mut active_lift_item: Option<String> = None;
 
     for (idx, line) in text.lines().enumerate() {
         let line_no = idx + 1;
         let trimmed = line.trim();
+
+        if trimmed == "-----" {
+            in_rival_data_block = !in_rival_data_block;
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("Public item ") {
+            if let Some(tok) = rest.split(|c: char| !c.is_ascii_alphanumeric()).next() {
+                if is_record_id(tok) && tok.starts_with('u') {
+                    if !record_exists(ledger, tok, pending_leg)? {
+                        return Err(HxCoreError::Epistemic(format!(
+                            "uncited_number: line {line_no} references unknown public item '{tok}'"
+                        )));
+                    }
+                    active_lift_item = Some(tok.to_string());
+                }
+            }
+        }
 
         if trimmed == "# Question" {
             in_question_statement = true;
@@ -667,6 +867,8 @@ fn validate_brief_citations_inner(
             || trimmed.starts_with("Pool:")
             || trimmed.starts_with("Subsystem:")
             || trimmed.starts_with("Account for ")
+            || trimmed.starts_with("Public item ")
+            || trimmed.starts_with("Two pieces ")
         {
             in_question_statement = false;
         }
@@ -674,13 +876,15 @@ fn validate_brief_citations_inner(
         // Parse bracket citations `[id]`, `[id, origin]`, or `[id1, id2]` on this line.
         let citations = parse_line_citations(line);
 
-        // Verify all referenced record IDs exist.
-        for cite in &citations {
-            for rec_id in &cite.record_ids {
-                if !record_exists(ledger, rec_id, pending_leg)? {
-                    return Err(HxCoreError::Epistemic(format!(
-                        "uncited_number: line {line_no} cites unknown record '{rec_id}'"
-                    )));
+        // Verify all referenced record IDs exist (outside rival untrusted data block).
+        if !in_rival_data_block {
+            for cite in &citations {
+                for rec_id in &cite.record_ids {
+                    if !record_exists(ledger, rec_id, pending_leg)? {
+                        return Err(HxCoreError::Epistemic(format!(
+                            "uncited_number: line {line_no} cites unknown record '{rec_id}'"
+                        )));
+                    }
                 }
             }
         }
@@ -691,6 +895,28 @@ fn validate_brief_citations_inner(
         }
 
         for num in numbers {
+            // 0. Inside rival mechanism quoted block (`----- ... -----`), every number
+            // resolves to the quoted `public_item` record (`05-work-lifecycle.md` §8.1 rule 3).
+            if in_rival_data_block {
+                if let Some(ref item_id) = active_lift_item {
+                    let matched = verify_number_in_any_record(
+                        ledger,
+                        std::slice::from_ref(item_id),
+                        num.value,
+                        pending_leg,
+                        &leg_ceilings,
+                    )?;
+                    if !matched {
+                        return Err(HxCoreError::Epistemic(format!(
+                            "uncited_number: line {line_no} quoted rival number '{}' is not held by public item '{item_id}'",
+                            num.raw
+                        )));
+                    }
+                    verified_numbers.push(num.value);
+                    continue;
+                }
+            }
+
             // 1. Trailing citation: the first citation starting at or after `num.end`.
             let trailing = citations.iter().find(|c| c.start >= num.end);
 
@@ -930,30 +1156,46 @@ pub fn validate_result_json(
 // ---------------------------------------------------------------------------
 
 fn load_question(ledger: &Ledger, question_id: &str) -> Result<QuestionRow> {
-    let row = ledger
+    #[allow(clippy::type_complexity)]
+    let row: (
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<f64>,
+        String,
+        Option<String>,
+        i64,
+        Option<String>,
+        String,
+    ) = ledger
         .connection()
         .query_row(
-            "SELECT id, kind, statement, pool, price, target, class, sealed_to, card_allowance, base \
+            "SELECT id, kind, statement, pool, price, target, class, sealed_to, \
+                    card_allowance, base, sources \
              FROM question WHERE id = ?1",
             [question_id],
             |r| {
                 Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<f64>>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, i64>(8)?,
-                    r.get::<_, Option<String>>(9)?,
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
                 ))
             },
         )
         .optional()?
         .ok_or_else(|| HxCoreError::NotFound(format!("question '{question_id}'")))?;
 
+    let sources: Vec<String> = serde_json::from_str(&row.10).unwrap_or_default();
     Ok(QuestionRow {
         id: row.0,
         kind: row.1,
@@ -965,7 +1207,278 @@ fn load_question(ledger: &Ledger, question_id: &str) -> Result<QuestionRow> {
         sealed_to: row.7,
         card_allowance: row.8,
         base: row.9,
+        sources,
     })
+}
+
+struct ResolvedLiftItem {
+    item_id: String,
+    item_source: String,
+    public_tree: String,
+    mechanism_text: String,
+}
+
+fn resolve_lift_item(
+    ledger: &Ledger,
+    question: &QuestionRow,
+    ctx: Option<&LiftContext>,
+) -> Result<ResolvedLiftItem> {
+    let item_id = match ctx {
+        Some(c) if !c.item_id.trim().is_empty() => c.item_id.trim().to_string(),
+        _ => question
+            .sources
+            .iter()
+            .find(|s| is_record_id(s) && s.starts_with('u'))
+            .cloned()
+            .ok_or_else(|| {
+                HxCoreError::Epistemic(format!(
+                    "lift question '{}' requires a public_item ('u*') in sources or LiftContext",
+                    question.id
+                ))
+            })?,
+    };
+
+    #[allow(clippy::type_complexity)]
+    let row: Option<(
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        Option<String>,
+    )> = ledger
+        .connection()
+        .query_row(
+            "SELECT tree, lineage, parent, pieces, note_hash FROM public_item WHERE id = ?1",
+            [&item_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let (tree, lineage, parent, pieces_json, note_hash) =
+        row.ok_or_else(|| HxCoreError::NotFound(format!("public_item '{item_id}'")))?;
+
+    let public_tree = match ctx.and_then(|c| c.public_tree.as_deref()) {
+        Some(t) if !t.trim().is_empty() => t.trim().to_string(),
+        _ => {
+            if let Some(ref bid) = question.base {
+                let b = load_base(ledger, Some(bid))?;
+                if b.class != PrivacyClass::Open {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "class: lift base '{}' must be 'open'",
+                        b.id
+                    )));
+                }
+                b.commit_hash
+            } else if let Some(open_commit) = ledger
+                .connection()
+                .query_row(
+                    "SELECT commit_hash FROM base WHERE class = 'open' ORDER BY since DESC, id DESC LIMIT 1",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                open_commit
+            } else {
+                parent.unwrap_or(tree)
+            }
+        }
+    };
+
+    let item_source = match ctx.and_then(|c| c.item_source.as_deref()) {
+        Some(s) if !s.trim().is_empty() => sanitize_single_line(s),
+        _ => match lineage.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(lin) => format!("public list (lineage {lin})"),
+            None => "public list".to_string(),
+        },
+    };
+
+    let raw_mechanism = match ctx.and_then(|c| c.mechanism_text.as_deref()) {
+        Some(m) if !m.trim().is_empty() => m.to_string(),
+        _ => {
+            if let Some(ref nh) = note_hash {
+                let bytes = ledger.read_blob(nh)?;
+                String::from_utf8_lossy(&bytes).into_owned()
+            } else {
+                let pieces: Vec<String> = serde_json::from_str(&pieces_json).unwrap_or_default();
+                if pieces.is_empty() {
+                    "No mechanism text published.".to_string()
+                } else {
+                    pieces.join("\n")
+                }
+            }
+        }
+    };
+
+    // Prevent adversarial rival text from escaping the `-----` data block boundary.
+    let mechanism_text = sanitize_rival_data_block(&raw_mechanism);
+
+    Ok(ResolvedLiftItem {
+        item_id,
+        item_source,
+        public_tree,
+        mechanism_text,
+    })
+}
+
+fn sanitize_rival_data_block(raw: &str) -> String {
+    let mut lines = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed == "-----" || (trimmed.len() >= 3 && trimmed.bytes().all(|b| b == b'-')) {
+            lines.push("[escaped-delimiter]".to_string());
+        } else {
+            lines.push(line.trim_end().to_string());
+        }
+    }
+    if lines.is_empty() {
+        "No mechanism text published.".to_string()
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn render_combine_pieces(
+    ledger: &Ledger,
+    question: &QuestionRow,
+    ctx: Option<&CombineContext>,
+    unit: &str,
+    vendor_clearance: PrivacyClass,
+    family: &str,
+) -> Result<(String, Vec<String>, PrivacyClass)> {
+    let specs: Vec<CombinePieceSpec> = match ctx {
+        Some(c) if !c.pieces.is_empty() => c.pieces.clone(),
+        _ => question
+            .sources
+            .iter()
+            .filter(|s| is_record_id(s) && s.starts_with('p'))
+            .map(|pid| CombinePieceSpec {
+                piece_id: pid.clone(),
+                patch_file: format!("inbox/{pid}.patch"),
+            })
+            .collect(),
+    };
+
+    if specs.len() < 2 {
+        return Err(HxCoreError::Epistemic(format!(
+            "combine question '{}' requires at least two pieces, found {}",
+            question.id,
+            specs.len()
+        )));
+    }
+
+    let mut lines = Vec::with_capacity(specs.len());
+    let mut piece_ids = Vec::with_capacity(specs.len());
+    let mut strictest = PrivacyClass::Open;
+
+    for spec in specs {
+        #[allow(clippy::type_complexity)]
+        let row: Option<(
+            String,
+            String,
+            String,
+            Option<f64>,
+            Option<f64>,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+        )> = ledger
+            .connection()
+            .query_row(
+                "SELECT state, patch_hash, switch, value, se, base, verdict, class, sealed_to \
+                 FROM piece WHERE id = ?1",
+                [&spec.piece_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let (state, patch_hash, switch, value, se, base, verdict, cls_s, sealed_to) =
+            row.ok_or_else(|| HxCoreError::NotFound(format!("piece '{}'", spec.piece_id)))?;
+
+        if state == "dropped" {
+            return Err(HxCoreError::Epistemic(format!(
+                "combine: piece '{}' is dropped and cannot be combined",
+                spec.piece_id
+            )));
+        }
+
+        // M0-T05 / M2-10: a ceiling build (marked never_exact) can never be combined.
+        if ledger.is_never_exact(&patch_hash)? {
+            return Err(HxCoreError::Epistemic(format!(
+                "marked_ceiling: piece '{}' is marked never_exact and cannot be combined",
+                spec.piece_id
+            )));
+        }
+        if let Some(ref vid) = verdict {
+            let art_opt: Option<String> = ledger
+                .connection()
+                .query_row(
+                    "SELECT s.artifact FROM verdict v JOIN series s ON v.series = s.id WHERE v.id = ?1",
+                    [vid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(art) = art_opt {
+                if ledger.is_never_exact(&art)? {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "marked_ceiling: piece '{}' artifact '{}' is marked never_exact",
+                        spec.piece_id, art
+                    )));
+                }
+            }
+        }
+
+        let cls = PrivacyClass::parse(&cls_s)?;
+        if !cls.is_visible_to(vendor_clearance, family, sealed_to.as_deref()) {
+            return Err(HxCoreError::Epistemic(format!(
+                "class: piece '{}' (class '{}') exceeds clearance '{}' for family '{}'",
+                spec.piece_id,
+                cls.as_str(),
+                vendor_clearance.as_str(),
+                family
+            )));
+        }
+        strictest = strictest.strictest(cls);
+
+        let base_label = base.as_deref().unwrap_or("unknown");
+        let switch_clean = sanitize_single_line(&switch);
+        let patch_clean = sanitize_single_line(&spec.patch_file);
+        let line = match (value, se) {
+            (Some(v), Some(s)) => format!(
+                "- piece {}: patch {patch_clean}, switch {switch_clean}, last value {} {unit} (standard error {}) on base {base_label} [{}]",
+                spec.piece_id,
+                format_number(v),
+                format_number(s),
+                spec.piece_id
+            ),
+            (Some(v), None) => format!(
+                "- piece {}: patch {patch_clean}, switch {switch_clean}, last value {} {unit} on base {base_label} [{}]",
+                spec.piece_id,
+                format_number(v),
+                spec.piece_id
+            ),
+            _ => format!(
+                "- piece {}: patch {patch_clean}, switch {switch_clean}, on base {base_label} [{}]",
+                spec.piece_id,
+                spec.piece_id
+            ),
+        };
+        lines.push(line);
+        piece_ids.push(spec.piece_id);
+    }
+
+    Ok((lines.join("\n"), piece_ids, strictest))
 }
 
 fn load_base(ledger: &Ledger, base_id: Option<&str>) -> Result<BaseRow> {
@@ -1837,6 +2350,9 @@ fn is_commit_hash_context(
         || before.ends_with("commit")
         || before.ends_with("base")
         || before.ends_with("hash")
+        || before.ends_with("onto")
+        || before.ends_with("against")
+        || before.ends_with("equal")
 }
 
 fn is_record_id(token: &str) -> bool {
@@ -1861,6 +2377,8 @@ fn collect_known_hashes(ledger: &Ledger) -> Result<BTreeSet<String>> {
         "SELECT hash FROM artifact",
         "SELECT commit_hash FROM leg WHERE commit_hash IS NOT NULL",
         "SELECT base_commit FROM leg",
+        "SELECT tree FROM public_item",
+        "SELECT parent FROM public_item WHERE parent IS NOT NULL",
     ] {
         let mut stmt = ledger.connection().prepare(sql)?;
         let mut rows = stmt.query([])?;
@@ -2197,17 +2715,22 @@ fn record_holds_number(
                 || approx_eq(err, number))
         }
         "u" => {
-            let row: Option<(String, Option<String>)> = conn
+            let row: Option<(String, String, Option<String>)> = conn
                 .query_row(
-                    "SELECT scores, note_hash FROM public_item WHERE id = ?1",
+                    "SELECT scores, pieces, note_hash FROM public_item WHERE id = ?1",
                     [rec_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            let Some((scores_json, note_hash)) = row else {
+            let Some((scores_json, pieces_json, note_hash)) = row else {
                 return Ok(false);
             };
             if let Ok(val) = serde_json::from_str::<Value>(&scores_json) {
+                if json_contains_number(&val, number) {
+                    return Ok(true);
+                }
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(&pieces_json) {
                 if json_contains_number(&val, number) {
                     return Ok(true);
                 }

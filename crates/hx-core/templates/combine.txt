@@ -1,0 +1,61 @@
+LEG {leg} | question {question} | kind combine | base {base} at {base_commit} | class {class} | allowance {allowance} [{question}]
+
+# Question
+
+{statement}
+
+Two pieces were found apart. Put both into one tree and measure the pair.
+
+# The pieces
+
+{patches}
+
+Pieces do not add: a pair can be worth less than its parts, and sometimes more. Only the measurement says which.
+
+# Facts
+
+{facts}
+
+# Closed or claimed
+
+{closed}
+
+# Who is working on what
+
+{board}
+
+{handoff_block}
+
+# What to deliver
+
+- One tree that holds both pieces, each behind its own switch, exact with both on, and equal to the base with both off.
+- Where the two patches touch the same code, reconcile them without changing what either does. If that is impossible, say why and hand in.
+- One measurement of the pair: ./ask measure --kind candidate, with both switches on.
+
+If the pair reads under half the sum of its parts, the service removes one piece at a time by itself. You do not need to.
+
+# Rules
+
+- Work only in this directory. You may change only: {editable}.
+- Do not commit and do not push. The harness takes a snapshot of this directory and commits it when you call ./ask check, ./ask measure or ./ask done.
+- The output must be exact. ./ask check builds your snapshot in a clean tree and runs the exactness check, without the card.
+- If a piece has a fallback path, the run must report the path it took. A silent fallback voids the job.
+- Never wait in a loop for the card. ./ask measure answers at once with a job id. If you have nothing else to do, call ./ask done --waiting and exit.
+- You have {allowance} [{question}] requests for the card, one at a time. Later looks are scheduled for you and do not count.
+- Stop at the first verdict on the pair, whatever it says.
+- Your limit is {minutes} [{leg}] minutes of working time. Time spent parked does not count.
+- State no number without the id of the record it comes from.
+- You cannot talk to other legs.
+
+# Hand in
+
+Write result.json in this directory, then call ./ask done.
+
+- question: {question}
+- answer: decisive if a verdict on the pair exists, partial if the tree is ready without a verdict, blocked if the pieces cannot live in one tree
+- summary: one or two sentences
+- commit: last
+- evidence: the ids of the verdict and of the two pieces
+- cards: up to three. For each: the mechanism, its origin (derived or guessed), the count behind it, and the cheapest test that would settle it
+- surprises: anything that contradicts a fact above
+- unfinished: what a successor should know

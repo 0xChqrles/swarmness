@@ -45,6 +45,7 @@ pub const KNOWN_EVENT_TYPES: &[&str] = &[
     "control.changed",
     "attest.recorded",
     "class.lowered",
+    "class.changed",
     "doctor.recorded",
     "alert.sent",
     "heartbeat.sent",
@@ -1730,6 +1731,77 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
                 )));
             }
         }
+        "class.lowered" => {
+            if !matches!(by, "owner" | "release") {
+                return Err(HxCoreError::Epistemic(format!(
+                    "only 'owner' or 'release' may lower a class, got by='{by}'"
+                )));
+            }
+            let _record = req_str(data, "record", event_type)?;
+            let from = req_str(data, "from", event_type)?;
+            let to = req_str(data, "to", event_type)?;
+            if opt_nonempty_str(data, "reason").is_none() {
+                return Err(HxCoreError::Epistemic(
+                    "class.lowered requires a non-empty 'reason'".to_string(),
+                ));
+            }
+            let from_cls = crate::privacy::PrivacyClass::parse(from)?;
+            let to_cls = crate::privacy::PrivacyClass::parse(to)?;
+            if to_cls >= from_cls {
+                return Err(HxCoreError::Epistemic(format!(
+                    "class.lowered requires to ('{to}') < from ('{from}')"
+                )));
+            }
+        }
+        "class.changed" => {
+            let _record = req_str(data, "record", event_type)?;
+            let from = req_str(data, "from", event_type)?;
+            let to = req_str(data, "to", event_type)?;
+            let from_cls = crate::privacy::PrivacyClass::parse(from)?;
+            let to_cls = crate::privacy::PrivacyClass::parse(to)?;
+            if to_cls == crate::privacy::PrivacyClass::Sealed
+                && opt_nonempty_str(data, "sealed_to").is_none()
+            {
+                return Err(HxCoreError::Epistemic(
+                    "class.changed to 'sealed' requires non-empty 'sealed_to'".to_string(),
+                ));
+            }
+            if to_cls < from_cls {
+                if !matches!(by, "owner" | "release") {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "only 'owner' or 'release' may lower a class, got by='{by}'"
+                    )));
+                }
+                if opt_nonempty_str(data, "reason").is_none() {
+                    return Err(HxCoreError::Epistemic(
+                        "lowering a class requires a non-empty 'reason'".to_string(),
+                    ));
+                }
+            }
+        }
+        "question.created" => {
+            let class = req_str(data, "class", event_type)?;
+            let cls = crate::privacy::PrivacyClass::parse(class)?;
+            if cls == crate::privacy::PrivacyClass::Sealed
+                && opt_nonempty_str(data, "sealed_to").is_none()
+            {
+                return Err(HxCoreError::Epistemic(
+                    "sealed question requires non-empty 'sealed_to'".to_string(),
+                ));
+            }
+        }
+        "piece.changed" => {
+            if let Some(class) = opt_nonempty_str(data, "class") {
+                let cls = crate::privacy::PrivacyClass::parse(class)?;
+                if cls == crate::privacy::PrivacyClass::Sealed
+                    && opt_nonempty_str(data, "sealed_to").is_none()
+                {
+                    return Err(HxCoreError::Epistemic(
+                        "sealed piece requires non-empty 'sealed_to'".to_string(),
+                    ));
+                }
+            }
+        }
         "claim.added" => {
             let kind = req_str(data, "kind", event_type)?;
             let origin = req_str(data, "origin", event_type)?;
@@ -1744,6 +1816,12 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
                 return Err(HxCoreError::Epistemic(format!(
                     "only 'bench' may write origin='measured' claims, got by='{by}' (D8)"
                 )));
+            }
+            if origin == "measured" && class == "open" {
+                return Err(HxCoreError::Epistemic(
+                    "class: D35 every measurement we make is at least 'private', never 'open'"
+                        .to_string(),
+                ));
             }
             if class == "sealed" && opt_nonempty_str(data, "sealed_to").is_none() {
                 return Err(HxCoreError::Epistemic(
@@ -1908,6 +1986,33 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
                     "UPDATE piece SET class = ?1, sealed_to = NULL, changed_at = ?2 WHERE id = ?3",
                     params![to_class, ts, record_id],
                 )?;
+                conn.execute(
+                    "UPDATE base SET class = ?1 WHERE id = ?2",
+                    params![to_class, record_id],
+                )?;
+            }
+        }
+        "class.changed" => {
+            let record_id = req_str(d, "record", t)?;
+            let to_class = req_str(d, "to", t)?;
+            let sealed_to = if to_class == "sealed" {
+                opt_nonempty_str(d, "sealed_to")
+            } else {
+                None
+            };
+            conn.execute(
+                "UPDATE question SET class = ?1, sealed_to = ?2, changed_at = ?3 WHERE id = ?4",
+                params![to_class, sealed_to, ts, record_id],
+            )?;
+            conn.execute(
+                "UPDATE claim SET class = ?1, sealed_to = ?2 WHERE id = ?3",
+                params![to_class, sealed_to, record_id],
+            )?;
+            conn.execute(
+                "UPDATE piece SET class = ?1, sealed_to = ?2, changed_at = ?3 WHERE id = ?4",
+                params![to_class, sealed_to, ts, record_id],
+            )?;
+            if to_class != "sealed" {
                 conn.execute(
                     "UPDATE base SET class = ?1 WHERE id = ?2",
                     params![to_class, record_id],

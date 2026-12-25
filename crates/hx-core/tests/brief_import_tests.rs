@@ -772,16 +772,17 @@ fn privacy_class_and_embargo_filtering() {
     let mut ledger = Ledger::open(dir.path()).unwrap();
     setup_base(&mut ledger, "b1", "a1b2c3d", "open");
 
-    // Open fact, private fact, sealed-to-claude fact, embargoed fact.
+    // Open fact (derived from public data — D35 forbids origin='measured' on class='open'),
+    // private fact, sealed-to-claude fact, embargoed fact.
     ledger
         .append(
             "claim.added",
-            "bench",
+            "runner",
             json!({
                 "id": "c1",
                 "kind": "fact",
                 "statement": "Open public observation",
-                "origin": "measured",
+                "origin": "derived",
                 "evidence": [],
                 "class": "open",
                 "base": "b1",
