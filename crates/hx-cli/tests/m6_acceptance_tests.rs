@@ -978,7 +978,7 @@ fn hx_test_m6_cli_passes_all_ten_acceptance_tests() {
         );
     }
 
-    // Verify unknown test id returns exit 2.
+    // Verify unknown test id returns exit 1 (Spec 09 §2: hx test uses only 0 and 1).
     let bad = run_hx(&["test", "m6", "M6-T99"]);
-    assert_eq!(bad.status.code(), Some(2));
+    assert_eq!(bad.status.code(), Some(1));
 }

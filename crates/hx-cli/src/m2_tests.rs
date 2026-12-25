@@ -441,18 +441,20 @@ fn build_provider_registration(
 }
 
 fn healthy_quota_entries(kind: ProviderKind) -> Vec<StubQuotaEntry> {
+    let week_reset = (fixed_m2_start() + Duration::hours(120)).to_rfc3339();
+    let five_h_reset = (fixed_m2_start() + Duration::hours(4)).to_rfc3339();
     match kind {
         ProviderKind::Claude => vec![StubQuotaEntry {
             window: "week".to_string(),
             used_fraction: Some(0.15),
-            resets_at: Some(json!("+120h")),
+            resets_at: Some(json!(week_reset)),
             window_duration_secs: Some(7 * 86_400),
             source: Some("status line".to_string()),
         }],
         ProviderKind::Codex => vec![StubQuotaEntry {
             window: "week".to_string(),
             used_fraction: Some(0.20),
-            resets_at: Some(json!("+120h")),
+            resets_at: Some(json!(week_reset)),
             window_duration_secs: Some(7 * 86_400),
             source: Some("account/rateLimits/read".to_string()),
         }],
@@ -460,14 +462,14 @@ fn healthy_quota_entries(kind: ProviderKind) -> Vec<StubQuotaEntry> {
             StubQuotaEntry {
                 window: "five_hour".to_string(),
                 used_fraction: Some(0.10),
-                resets_at: Some(json!("+4h")),
+                resets_at: Some(json!(five_h_reset)),
                 window_duration_secs: Some(5 * 3600),
                 source: Some("agy usage --json".to_string()),
             },
             StubQuotaEntry {
                 window: "week".to_string(),
                 used_fraction: Some(0.15),
-                resets_at: Some(json!("+120h")),
+                resets_at: Some(json!(week_reset)),
                 window_duration_secs: Some(7 * 86_400),
                 source: Some("agy usage --json".to_string()),
             },

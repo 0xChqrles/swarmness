@@ -108,6 +108,13 @@ needs = "none"
 cost = {{ seconds = 1 }}
 
 [[stage]]
+id = "facts"
+type = "tripwire"
+part = "working"
+needs = "none"
+cost = {{ seconds = 1 }}
+
+[[stage]]
 id = "compare"
 type = "metric"
 part = "working"
