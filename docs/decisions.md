@@ -113,7 +113,7 @@ Add a row when the owner settles an [open question](spec/open-questions.md) or c
 
 | Date | Subject | Choice | Reason | Changes |
 |---|---|---|---|---|
-| | Implementation language | OPEN: the builder's choice, made once in M0 | | |
+| 2026-12-25 | Implementation language | Rust (stable, Cargo workspace) | owner's choice; single binaries (`hx`, `hx-eval`), strong type and memory safety, compile-time pure crate boundary (`hx-judge`) with zero I/O dependencies, bundled SQLite | settles the OPEN language choice in `AGENTS.md` |
 | 2026-12-24 | Any goal, and judges that legs build | D42 to D58, in the [section below](#any-goal-d42-to-d58) | the owner's request: state any goal in plain language, and let the swarm design and build the judge for it | extends goal 6 and D1, D2, D6, D8, D9, D11, D13 to D16, D18, D20 to D23, D26, D30, D37, D38, D40 and D41. Narrows three non-goals and adds three templates to a contested point; those four points wait for the owner's yes ([Q17](spec/open-questions.md#q17)) |
 | 2026-12-25 | Strategic partner and owner loop | D59 to D64, in the [section below](#strategic-partner-and-owner-loop-d59-to-d64) | the owner's request: keep a persistent strategic partner for open-ended goals and allow direct 1-on-1 debriefs with legs without breaking the stateless execution tier | extends D1, D7, D8, D12, D15, D17, D26, D28, D32, D35, D36, D43, D47, D48 and D52; narrows the non-goal "manager agents" (waits for the owner's yes in [Q20](spec/open-questions.md#q20)) |
 

@@ -39,9 +39,14 @@ Read in this order. If two files disagree, the higher one wins.
 
 The gates of the milestones are passed in order; [their README](docs/milestones/README.md) says what may be built in parallel. Do not build what section 13 of the founding issue lists under "Not built until shown to pay".
 
-The implementation language is the builder's choice, made once in M0 and recorded in [docs/decisions.md](docs/decisions.md).
+The implementation language is Rust (stable, Cargo workspace), recorded in [docs/decisions.md](docs/decisions.md).
 
-OPEN: the commands to build, to run the tests and to check style. Task M0-02 writes them here.
+Commands (from repository root):
+
+- Build: `cargo build --workspace`
+- Test: `cargo test --workspace`
+- Lint: `cargo clippy --workspace --all-targets -- -D warnings`
+- Format check: `cargo fmt --all --check`
 
 ## Rules the design imposes
 
