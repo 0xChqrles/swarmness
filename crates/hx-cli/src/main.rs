@@ -451,6 +451,17 @@ enum SubCommand {
         action: StrategistCommand,
     },
 
+    /// Launch the interactive Precision Mission Control Terminal UI (alias: `hx ui`).
+    #[command(visible_alias = "ui")]
+    Tui {
+        /// Launch an interactive demo mission seeded in a clean temporary ledger.
+        #[arg(long)]
+        demo: bool,
+        /// Periodic ledger refresh interval in milliseconds.
+        #[arg(long = "refresh-ms", default_value_t = 2000)]
+        refresh_ms: u64,
+    },
+
     /// Run pack conformance checks or milestone acceptance tests.
     Test {
         #[command(subcommand)]
@@ -1807,6 +1818,16 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
 
         SubCommand::Strategist { ref action } => {
             handle_strategist_command(&home, action, json_mode)
+        }
+
+        SubCommand::Tui { demo, refresh_ms } => {
+            let cfg = hx_tui::TuiConfig {
+                home: home.clone(),
+                demo,
+                refresh_ms,
+            };
+            hx_tui::run_tui(cfg).map_err(|e| CliError::Failed(e.to_string()))?;
+            Ok(0)
         }
 
         SubCommand::Test { ref target } => match target {
@@ -5682,5 +5703,43 @@ mod tests {
                 target: TestCommand::M6 { .. }
             }
         ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "tui"]).unwrap().command,
+            SubCommand::Tui {
+                demo: false,
+                refresh_ms: 2000
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "tui", "--demo", "--refresh-ms", "500"])
+                .unwrap()
+                .command,
+            SubCommand::Tui {
+                demo: true,
+                refresh_ms: 500
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "ui", "--demo"]).unwrap().command,
+            SubCommand::Tui {
+                demo: true,
+                refresh_ms: 2000
+            }
+        ));
+    }
+
+    #[test]
+    fn tui_and_ui_help_flags_render_cleanly() {
+        let err_tui = Cli::try_parse_from(["hx", "tui", "--help"]).unwrap_err();
+        assert_eq!(err_tui.kind(), clap::error::ErrorKind::DisplayHelp);
+        let tui_help = err_tui.to_string();
+        assert!(tui_help.contains("--demo"));
+        assert!(tui_help.contains("--refresh-ms"));
+
+        let err_ui = Cli::try_parse_from(["hx", "ui", "--help"]).unwrap_err();
+        assert_eq!(err_ui.kind(), clap::error::ErrorKind::DisplayHelp);
+        let ui_help = err_ui.to_string();
+        assert!(ui_help.contains("--demo"));
+        assert!(ui_help.contains("--refresh-ms"));
     }
 }
