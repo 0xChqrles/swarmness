@@ -812,6 +812,81 @@ fn validate_plan(plan: &ExperimentPlan) -> Result<()> {
             plan.id
         )));
     }
+    match &plan.decision_rule {
+        DecisionRule::KeepIfNoWorse {
+            treatment_arm,
+            control_arm,
+            tolerance,
+        } => {
+            if !unique.contains(treatment_arm.as_str()) || !unique.contains(control_arm.as_str()) {
+                return Err(BenchError::InvalidJob(format!(
+                    "experiment '{}' references unknown arm(s) in KeepIfNoWorse ('{treatment_arm}', '{control_arm}')",
+                    plan.id
+                )));
+            }
+            if treatment_arm == control_arm {
+                return Err(BenchError::InvalidJob(format!(
+                    "experiment '{}' treatment_arm and control_arm must differ",
+                    plan.id
+                )));
+            }
+            if !tolerance.is_finite() {
+                return Err(BenchError::InvalidJob(format!(
+                    "experiment '{}' tolerance must be finite",
+                    plan.id
+                )));
+            }
+        }
+        DecisionRule::RequireStrictlyBetter {
+            treatment_arm,
+            control_arm,
+            min_margin,
+        } => {
+            if !unique.contains(treatment_arm.as_str()) || !unique.contains(control_arm.as_str()) {
+                return Err(BenchError::InvalidJob(format!(
+                    "experiment '{}' references unknown arm(s) in RequireStrictlyBetter ('{treatment_arm}', '{control_arm}')",
+                    plan.id
+                )));
+            }
+            if treatment_arm == control_arm {
+                return Err(BenchError::InvalidJob(format!(
+                    "experiment '{}' treatment_arm and control_arm must differ",
+                    plan.id
+                )));
+            }
+            if !min_margin.is_finite() {
+                return Err(BenchError::InvalidJob(format!(
+                    "experiment '{}' min_margin must be finite",
+                    plan.id
+                )));
+            }
+        }
+        DecisionRule::DifferenceThreshold {
+            arm_a,
+            arm_b,
+            min_diff,
+        } => {
+            if !unique.contains(arm_a.as_str()) || !unique.contains(arm_b.as_str()) {
+                return Err(BenchError::InvalidJob(format!(
+                    "experiment '{}' references unknown arm(s) in DifferenceThreshold ('{arm_a}', '{arm_b}')",
+                    plan.id
+                )));
+            }
+            if arm_a == arm_b {
+                return Err(BenchError::InvalidJob(format!(
+                    "experiment '{}' arm_a and arm_b must differ",
+                    plan.id
+                )));
+            }
+            if !min_diff.is_finite() {
+                return Err(BenchError::InvalidJob(format!(
+                    "experiment '{}' min_diff must be finite",
+                    plan.id
+                )));
+            }
+        }
+        DecisionRule::BestFamilyByCardJob | DecisionRule::TwoOfThreeBlocksNoLoss => {}
+    }
     Ok(())
 }
 
@@ -1908,9 +1983,20 @@ pub fn apply_experiment_decisions(
 
 /// Loads the recorded [`HarnessModeConfig`] from the ledger (`state` table).
 pub fn load_harness_mode_config(ledger: &Ledger) -> Result<Option<HarnessModeConfig>> {
-    let Some(val) = ledger.get_state(HARNESS_MODE_CONFIG_KEY)? else {
+    use rusqlite::OptionalExtension;
+    let row: Option<(String, String)> = ledger
+        .connection()
+        .query_row(
+            "SELECT value, since FROM state WHERE key = ?1",
+            [HARNESS_MODE_CONFIG_KEY],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+    let Some((raw_val, since_str)) = row else {
         return Ok(None);
     };
+    let val: Value = serde_json::from_str(&raw_val)?;
     let mode_s = val
         .get("default_mode")
         .and_then(Value::as_str)
@@ -1933,7 +2019,17 @@ pub fn load_harness_mode_config(ledger: &Ledger) -> Result<Option<HarnessModeCon
         .to_string();
     let components: BTreeMap<String, ComponentDecision> =
         serde_json::from_value(val.get("components").cloned().unwrap_or_else(|| json!({})))?;
-    let updated_at = Utc::now();
+    let updated_at = val
+        .get("updated_at")
+        .and_then(Value::as_str)
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .or_else(|| DateTime::parse_from_rfc3339(&since_str).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+        .ok_or_else(|| {
+            BenchError::InvalidJob(format!(
+                "invalid persisted timestamp '{since_str}' in harness_mode_config"
+            ))
+        })?;
     Ok(Some(HarnessModeConfig {
         default_mode,
         routing_best_family,

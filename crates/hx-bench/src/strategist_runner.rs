@@ -118,6 +118,84 @@ impl HighSignalReason {
     }
 }
 
+/// Checks whether `ev` belongs to `goal_id` (or is a global event without a conflicting goal).
+fn event_belongs_to_goal(ledger: Option<&Ledger>, ev: &EventRecord, goal_id: &str) -> bool {
+    let d = &ev.data;
+    if let Some(g) = d.get("goal").and_then(Value::as_str) {
+        return g == goal_id;
+    }
+    match ev.event_type.as_str() {
+        "charter.changed" => d
+            .get("id")
+            .and_then(Value::as_str)
+            .is_none_or(|id| id == goal_id),
+        "alert.sent" if d.get("code").and_then(Value::as_str) == Some("horizon_reached") => d
+            .get("record")
+            .and_then(Value::as_str)
+            .is_none_or(|r| r == goal_id),
+        "question.changed" => {
+            if let (Some(l), Some(qid)) = (ledger, d.get("id").and_then(Value::as_str)) {
+                let q_goal: Option<Option<String>> = l
+                    .connection()
+                    .query_row("SELECT goal FROM question WHERE id = ?1", [qid], |r| {
+                        r.get(0)
+                    })
+                    .optional()
+                    .ok();
+                if let Some(Some(g)) = q_goal {
+                    return g == goal_id;
+                }
+            }
+            true
+        }
+        "freeze.changed" => {
+            if let (Some(l), Some(jid)) = (ledger, d.get("judge").and_then(Value::as_str)) {
+                let j_goal: Option<String> = l
+                    .connection()
+                    .query_row("SELECT goal FROM judge WHERE id = ?1", [jid], |r| r.get(0))
+                    .optional()
+                    .ok()
+                    .flatten();
+                if let Some(g) = j_goal {
+                    return g == goal_id;
+                }
+            }
+            true
+        }
+        "verdict.recorded" => {
+            if let (Some(l), Some(sid)) = (ledger, d.get("series").and_then(Value::as_str)) {
+                let s_goal: Option<Option<String>> = l
+                    .connection()
+                    .query_row(
+                        "SELECT q.goal FROM series s LEFT JOIN question q ON q.id = s.question WHERE s.id = ?1",
+                        [sid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .ok();
+                if let Some(Some(g)) = s_goal {
+                    return g == goal_id;
+                }
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+/// Classifies whether an [`EventRecord`] is a high-signal wake-up trigger for `goal_id` (§4.1).
+pub fn is_high_signal_event_for_goal(
+    ledger: Option<&Ledger>,
+    goal_id: &str,
+    ev: &EventRecord,
+    big_gain_threshold: f64,
+) -> Option<HighSignalReason> {
+    if !event_belongs_to_goal(ledger, ev, goal_id) {
+        return None;
+    }
+    is_high_signal_event(ev, big_gain_threshold)
+}
+
 /// Classifies whether an [`EventRecord`] is a high-signal wake-up trigger for the strategist (§4.1).
 pub fn is_high_signal_event(ev: &EventRecord, big_gain_threshold: f64) -> Option<HighSignalReason> {
     let d = &ev.data;
@@ -435,15 +513,106 @@ impl StrategistRunner {
             .unwrap_or(0)
     }
 
+    /// Hydrates persisted debounce timestamps, last seen sequence number, and turn counters for
+    /// `goal_id` from SQLite so supervisor restarts never bypass the 30-minute debounce or replay
+    /// already-processed events.
+    pub fn hydrate_goal_state(&mut self, ledger: &Ledger, goal_id: &str) -> Result<()> {
+        let st = self.goals.entry(goal_id.to_string()).or_default();
+        if let Some(val) = ledger.get_state(&format!("strategist_debounce:{goal_id}"))? {
+            if let Some(seq) = val.get("last_seen_seq").and_then(Value::as_u64) {
+                if seq > st.last_seen_seq {
+                    st.last_seen_seq = seq;
+                }
+            }
+            if st.last_automated_wakeup_at.is_none() {
+                st.last_automated_wakeup_at = val
+                    .get("last_automated_wakeup_at")
+                    .and_then(Value::as_str)
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&Utc));
+            }
+            if st.session_started_at.is_none() {
+                st.session_started_at = val
+                    .get("session_started_at")
+                    .and_then(Value::as_str)
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|dt| dt.with_timezone(&Utc));
+            }
+            if let Some(turns) = val.get("turns_since_reset").and_then(Value::as_u64) {
+                if turns as usize > st.turns_since_reset {
+                    st.turns_since_reset = turns as usize;
+                }
+            }
+            if val
+                .get("budget_alert_sent")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                st.budget_alert_sent = true;
+            }
+        }
+        // Fallback: also hydrate latest automated wakeup timestamp from `strategist_run` table.
+        if st.last_automated_wakeup_at.is_none() {
+            let latest: Option<String> = ledger
+                .connection()
+                .query_row(
+                    "SELECT COALESCE(ended_at, started_at) FROM strategist_run \
+                     WHERE goal = ?1 AND trigger IN ('event', 'digest') \
+                     ORDER BY started_at DESC, id DESC LIMIT 1",
+                    [goal_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+            if let Some(ts) = latest {
+                if let Ok(dt) = DateTime::parse_from_rfc3339(&ts) {
+                    st.last_automated_wakeup_at = Some(dt.with_timezone(&Utc));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn persist_goal_state(&self, ledger: &mut Ledger, goal_id: &str) -> Result<()> {
+        let Some(st) = self.goals.get(goal_id) else {
+            return Ok(());
+        };
+        ledger.append(
+            "control.changed",
+            "runner",
+            json!({
+                "control": format!("strategist_debounce:{goal_id}"),
+                "goal": goal_id,
+                "last_seen_seq": st.last_seen_seq,
+                "last_automated_wakeup_at": st.last_automated_wakeup_at.map(|t| t.to_rfc3339()),
+                "session_started_at": st.session_started_at.map(|t| t.to_rfc3339()),
+                "turns_since_reset": st.turns_since_reset,
+                "budget_alert_sent": st.budget_alert_sent,
+            }),
+        )?;
+        Ok(())
+    }
+
     /// Ingests one ledger event for `goal_id`. Returns `true` if it matched a high-signal trigger
-    /// and was queued for debounced wake-up.
+    /// for `goal_id` and was queued for debounced wake-up.
     pub fn ingest_event(&mut self, goal_id: &str, ev: &EventRecord) -> bool {
+        self.ingest_event_with_ledger(None, goal_id, ev)
+    }
+
+    fn ingest_event_with_ledger(
+        &mut self,
+        ledger: Option<&Ledger>,
+        goal_id: &str,
+        ev: &EventRecord,
+    ) -> bool {
         let now = self.clock.now();
         let st = self.goals.entry(goal_id.to_string()).or_default();
         if ev.seq > st.last_seen_seq {
             st.last_seen_seq = ev.seq;
         }
-        let Some(reason) = is_high_signal_event(ev, self.config.big_gain_threshold) else {
+        let Some(reason) =
+            is_high_signal_event_for_goal(ledger, goal_id, ev, self.config.big_gain_threshold)
+        else {
             return false;
         };
         if !st.pending_events.contains_key(&ev.seq) {
@@ -458,8 +627,10 @@ impl StrategistRunner {
     }
 
     /// Scans `ledger` for any events newer than `last_seen_seq` for `goal_id` and queues
-    /// high-signal events into the debouncer. Returns how many new high-signal events were queued.
+    /// high-signal events belonging to `goal_id` into the debouncer. Returns how many new
+    /// high-signal events were queued.
     pub fn poll_ledger_events(&mut self, ledger: &Ledger, goal_id: &str) -> Result<usize> {
+        self.hydrate_goal_state(ledger, goal_id)?;
         let last_seq = self
             .goals
             .get(goal_id)
@@ -471,7 +642,7 @@ impl StrategistRunner {
             if ev.seq <= last_seq {
                 continue;
             }
-            if self.ingest_event(goal_id, ev) {
+            if self.ingest_event_with_ledger(Some(ledger), goal_id, ev) {
                 added += 1;
             }
         }
@@ -498,6 +669,7 @@ impl StrategistRunner {
                 reason: StrategistWakeupBlockedReason::Disabled,
             });
         }
+        self.hydrate_goal_state(ledger, goal_id)?;
 
         let now = self.clock.now();
         {
@@ -566,6 +738,7 @@ impl StrategistRunner {
         st.pending_events.clear();
         st.pending_since = None;
         st.last_automated_wakeup_at = Some(now);
+        self.persist_goal_state(ledger, goal_id)?;
 
         Ok(StrategistWakeupOutcome::Woke(Box::new(report)))
     }
@@ -589,6 +762,7 @@ impl StrategistRunner {
                 reason: StrategistWakeupBlockedReason::Disabled,
             });
         }
+        self.hydrate_goal_state(ledger, goal_id)?;
 
         let now = self.clock.now();
         if let Some(last) = self
@@ -638,6 +812,7 @@ impl StrategistRunner {
         st.pending_events.clear();
         st.pending_since = None;
         st.last_automated_wakeup_at = Some(now);
+        self.persist_goal_state(ledger, goal_id)?;
 
         Ok(StrategistWakeupOutcome::Woke(Box::new(report)))
     }
@@ -929,10 +1104,34 @@ impl StrategistRunner {
         };
 
         // Mount snapshot_dir read-only (`0o555`) during session execution; restore `0o755` after.
+        // If `run_session` returns an error, close `strategist.woke` cleanly (`end_class = "ERROR"`)
+        // before propagating so no unclosed `strategist_run` row is left dangling.
         set_dir_readonly(&snapshot_dir, true)?;
         let session_res = session_runner.run_session(&ctx);
         let _ = set_dir_readonly(&snapshot_dir, false);
-        let response = session_res?;
+        let response = match session_res {
+            Ok(resp) => resp,
+            Err(err) => {
+                let err_at = self.clock.now();
+                let _ = ledger.append(
+                    "strategist.woke",
+                    "runner",
+                    json!({
+                        "id": run_id,
+                        "goal": goal_id,
+                        "trigger": trigger.as_str(),
+                        "provider": provider,
+                        "model": model,
+                        "tool_version": tool_version,
+                        "started_at": now.to_rfc3339(),
+                        "ended_at": err_at.to_rfc3339(),
+                        "end_class": "ERROR",
+                        "reason": err.to_string(),
+                    }),
+                );
+                return Err(err);
+            }
+        };
 
         let ended_at = self.clock.now();
         let quota_delta = response.quota_used_delta.max(0.0);
@@ -946,17 +1145,49 @@ impl StrategistRunner {
             refused_forbidden_actions.push(refused);
         }
 
-        // 6. Validate and record notebook + immutable hard-header digest (M6-T04).
+        // 6. Validate and record notebook + immutable hard-header digest (M6-T04, D64).
+        //    BOTH `response.notebook` AND `response.digest_body` must pass
+        //    `validate_strategist_notebook_with_clearance` so uncited numbers or forged origins
+        //    can never enter a rendered digest or alert.
         let mut notebook_hash = None;
         let mut digest_hash = None;
         let mut digest_text = None;
         let mut notebook_refused = None;
         let mut alerts_emitted = Vec::new();
 
+        let validated_digest_body: Option<&str> = match response.digest_body.as_deref() {
+            Some(body) => {
+                match validate_strategist_notebook_with_clearance(ledger, body, Some(&clearance)) {
+                    Ok(()) => Some(body),
+                    Err(e) => {
+                        let reason = format!("digest_invalid: {e}");
+                        notebook_refused = Some(reason.clone());
+                        let bad_hash = ledger.store_blob(body.as_bytes())?;
+                        let note_id = ledger.next_id("sn")?;
+                        ledger.append(
+                            "strategist.noted",
+                            "runner",
+                            json!({
+                                "id": note_id,
+                                "goal": goal_id,
+                                "run": run_id,
+                                "notebook": bad_hash,
+                                "valid": false,
+                                "compacted": false,
+                                "reason": reason,
+                            }),
+                        )?;
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+
         if let Some(ref nb_text) = response.notebook {
             match validate_strategist_notebook_with_clearance(ledger, nb_text, Some(&clearance)) {
                 Ok(()) => {
-                    let rendered_digest = match response.digest_body.as_deref() {
+                    let rendered_digest = match validated_digest_body {
                         Some(body) => Some(prepend_hard_ledger_header(ledger, goal_id, body)?),
                         None => None,
                     };
@@ -965,7 +1196,7 @@ impl StrategistRunner {
                         goal_id,
                         &run_id,
                         nb_text,
-                        response.digest_body.as_deref(),
+                        validated_digest_body,
                         compacted_session,
                     )?;
                     notebook_hash = Some(nb_h);
@@ -992,11 +1223,18 @@ impl StrategistRunner {
                     )?;
                 }
             }
-        } else if let Some(ref body) = response.digest_body {
+        } else if let Some(body) = validated_digest_body {
             digest_text = Some(prepend_hard_ledger_header(ledger, goal_id, body)?);
         }
 
         // 7. Process strategist proposals / filings with crash-idempotent deduplication (D61, D62).
+        let bound_unsteered_qid: Option<String> = ledger
+            .get_state(&format!("unsteered_lane:{goal_id}"))?
+            .and_then(|v| {
+                v.get("question_id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            });
         let mut proposal_outcomes = Vec::new();
         let mut proposal_refusals = Vec::new();
         let mut staged_count = 0usize;
@@ -1006,6 +1244,11 @@ impl StrategistRunner {
             prop_req.run_id = Some(run_id.clone());
             if prop_req.now_ts.is_none() {
                 prop_req.now_ts = Some(ended_at.to_rfc3339());
+            }
+            if let Some(ref uq) = bound_unsteered_qid {
+                if prop_req.target_question.as_deref() == Some(uq.as_str()) {
+                    prop_req.target_unsteered = true;
+                }
             }
             if let Some(existing_id) = find_duplicate_staged_proposal(ledger, &prop_req)? {
                 proposal_outcomes.push(ProposalOutcome::Staged {
@@ -1524,6 +1767,33 @@ pub fn assign_unsteered_lane(
         question_id: question_id.clone(),
         lineage: lineage.clone(),
     };
+
+    // Mark the bound question `unsteered = 1` in SQLite (and record in event log) so
+    // `check_unsteered_lane_protection` (D62) enforces protection against strategist proposals.
+    if let Some(ref qid) = question_id {
+        let already_unsteered: i64 = ledger
+            .connection()
+            .query_row("SELECT unsteered FROM question WHERE id = ?1", [qid], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?
+            .unwrap_or(0);
+        if already_unsteered == 0 {
+            ledger.append(
+                "question.changed",
+                "supervisor",
+                json!({
+                    "id": qid,
+                    "unsteered": true,
+                }),
+            )?;
+            ledger
+                .connection()
+                .execute("UPDATE question SET unsteered = 1 WHERE id = ?1", [qid])
+                .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        }
+    }
 
     ledger.append(
         "control.changed",

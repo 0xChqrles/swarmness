@@ -7,9 +7,9 @@
 use crate::common::{
     atomic_write_bytes, atomic_write_json, build_d20_order, build_step_env, compute_artifact_hash,
     copy_dir_readonly, copy_dir_writable, current_program_hash, default_safe_path, hash_bytes,
-    is_process_alive, remove_tree_force, set_tree_readonly, terminate_own_process_group, ArmRole,
-    ArmSpec, BenchError, ForeignSighting, ProtocolClock, ProtocolConfig, Result, ScratchDir,
-    TrialRecord, VoidReason,
+    is_process_alive, remove_tree_force, set_tree_readonly, terminate_own_process_group,
+    validate_d20_arm_name, validate_job_id, ArmRole, ArmSpec, BenchError, ForeignSighting,
+    ProtocolClock, ProtocolConfig, Result, ScratchDir, TrialRecord, VoidReason,
 };
 use chrono::{DateTime, Utc};
 use fs2::FileExt;
@@ -236,19 +236,11 @@ impl EvalJobSpec {
                 self.v
             )));
         }
-        if self.job_id.is_empty()
-            || self.job_id.contains('/')
-            || self.job_id.contains('\\')
-            || self.job_id.contains("..")
-        {
-            return Err(BenchError::InvalidJob(format!(
-                "invalid job_id '{}'",
-                self.job_id
-            )));
-        }
+        validate_job_id(&self.job_id)?;
 
         let is_trace = self.arms.len() == 1 && self.arms[0].role == ArmRole::Trace;
         if is_trace {
+            validate_d20_arm_name(&self.arms[0].name)?;
             if self.run_order.is_empty() {
                 return Err(BenchError::InvalidJob(
                     "trace job must have at least one run".to_string(),
@@ -264,12 +256,22 @@ impl EvalJobSpec {
             return Ok(());
         }
 
-        // Standard D20 job: exactly 3 arms (base, copy, third arm).
+        // Standard D20 job: exactly 3 arms (base, copy, third arm) with names strictly in {"a","b","c"}.
         if self.arms.len() != 3 {
             return Err(BenchError::InvalidJob(format!(
                 "D20 job requires exactly 3 arms (base, copy, third), got {}",
                 self.arms.len()
             )));
+        }
+        let mut seen_names = std::collections::BTreeSet::new();
+        for arm in &self.arms {
+            validate_d20_arm_name(&arm.name)?;
+            if !seen_names.insert(arm.name.as_str()) {
+                return Err(BenchError::InvalidJob(format!(
+                    "duplicate D20 arm name '{}'",
+                    arm.name
+                )));
+            }
         }
         let has_base = self.arms.iter().any(|a| a.role == ArmRole::Base);
         let has_copy = self.arms.iter().any(|a| a.role == ArmRole::Copy);
@@ -439,8 +441,9 @@ impl EvalAgent {
         self.root.join("artifacts").join(hash)
     }
 
-    pub fn job_dir(&self, job_id: &str) -> PathBuf {
-        self.root.join("jobs").join(job_id)
+    pub fn job_dir(&self, job_id: &str) -> Result<PathBuf> {
+        validate_job_id(job_id)?;
+        Ok(self.root.join("jobs").join(job_id))
     }
 
     pub fn lock_path(&self) -> PathBuf {
@@ -619,7 +622,7 @@ impl EvalAgent {
     /// Returns `(already_existed, current_status)`.
     pub fn register_job(&self, spec: &EvalJobSpec) -> Result<(bool, EvalStatusResponse)> {
         spec.validate()?;
-        let job_dir = self.job_dir(&spec.job_id);
+        let job_dir = self.job_dir(&spec.job_id)?;
         let state_path = job_dir.join("state.json");
         if state_path.exists() {
             // Idempotent: known job id returns its present state and starts nothing (M0-T07).
@@ -687,7 +690,7 @@ impl EvalAgent {
             Some(p) => p.clone(),
             None => std::env::current_exe()?,
         };
-        let job_dir = self.job_dir(&spec.job_id);
+        let job_dir = self.job_dir(&spec.job_id)?;
         let log_file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -722,7 +725,14 @@ impl EvalAgent {
 
     /// Execute a registered job synchronously (invoked by detached `_run-job` or directly in tests).
     pub fn execute_job_sync(&self, job_id: &str) -> Result<EvalCollectResult> {
-        let job_dir = self.job_dir(job_id);
+        let job_dir = self.job_dir(job_id)?;
+        // Hold a per-job exclusive worker lock while executing so `cancel()` and `status()` can
+        // verify process identity and never signal a recycled PID.
+        let _worker_lock = acquire_file_lock(&job_dir.join("worker.lock"))?;
+        let _ = atomic_write_bytes(
+            &job_dir.join("worker.pid"),
+            std::process::id().to_string().as_bytes(),
+        );
         let spec: EvalJobSpec =
             serde_json::from_str(&fs::read_to_string(job_dir.join("job.json"))?)?;
         let state_path = job_dir.join("state.json");
@@ -841,21 +851,26 @@ impl EvalAgent {
                         break;
                     }
                     match d.temp_c {
-                        Some(t) if t <= max_temp => {
+                        Some(t) if t.is_finite() && t <= max_temp => {
                             gate_ok = true;
                             break;
                         }
                         None => {
-                            gate_ok = true;
-                            break;
+                            // Fail closed: unavailable temperature must wait until a valid reading
+                            // arrives or gate_timeout_s expires.
                         }
                         Some(_) => {}
                     }
                     if gate_start.elapsed().as_secs_f64() >= timeout_s {
                         fault = Some(VoidReason::TemperatureGate);
-                        detail = Some(format!(
-                            "temperature did not reach <= {max_temp}C within {timeout_s}s before trial {idx}"
-                        ));
+                        detail = Some(match d.temp_c {
+                            None => format!(
+                                "temperature reading unavailable (temp_c=None) within {timeout_s}s before trial {idx}"
+                            ),
+                            Some(t) => format!(
+                                "temperature {t}C did not reach <= {max_temp}C within {timeout_s}s before trial {idx}"
+                            ),
+                        });
                         break;
                     }
                     std::thread::sleep(poll_interval);
@@ -871,7 +886,14 @@ impl EvalAgent {
             let arm_dir = job_dir.join("arms").join(&arm.name);
             let lead_in = idx < spec.protocol.lead_in;
 
-            let trial_outcome = self.run_single_trial(&spec, arm, &arm_dir, idx, lead_in)?;
+            let trial_outcome =
+                self.run_single_trial(&spec, &job_dir, arm, &arm_dir, idx, lead_in)?;
+
+            if matches!(trial_outcome, TrialExecOutcome::Cancelled) {
+                drop(lock_guard);
+                state.held_s = held_start.elapsed().as_secs_f64();
+                return self.finalize_cancelled(job_id, &mut state);
+            }
 
             // Check foreign process immediately after trial too (detect appearance during trial).
             let dev_post = probe.probe()?;
@@ -947,6 +969,11 @@ impl EvalAgent {
                     detail = Some(format!("trial {idx} failed: {reason}"));
                     break;
                 }
+                TrialExecOutcome::Cancelled => {
+                    drop(lock_guard);
+                    state.held_s = held_start.elapsed().as_secs_f64();
+                    return self.finalize_cancelled(job_id, &mut state);
+                }
             }
         }
 
@@ -1002,12 +1029,16 @@ impl EvalAgent {
     fn run_single_trial(
         &self,
         spec: &EvalJobSpec,
+        job_dir: &Path,
         arm: &ArmSpec,
         arm_dir: &Path,
         idx: u32,
         lead_in: bool,
     ) -> Result<TrialExecOutcome> {
         let scratch = ScratchDir::new("device")?;
+        // Capture stdout/stderr in a separate harness-owned directory outside the child's
+        // cwd/HOME/TMPDIR so code under test cannot overwrite `.hx_stdout.json` to forge scores.
+        let capture_dir = ScratchDir::new("trial-io")?;
         let env = build_step_env(
             &self.path_var,
             scratch.path(),
@@ -1015,8 +1046,8 @@ impl EvalAgent {
             Some((&spec.job_id, idx, spec.protocol.start_age_s)),
         )?;
 
-        let stdout_path = scratch.path().join(".hx_stdout.json");
-        let stderr_path = scratch.path().join(".hx_stderr.log");
+        let stdout_path = capture_dir.path().join(".hx_stdout.json");
+        let stderr_path = capture_dir.path().join(".hx_stderr.log");
         let stdout_file = File::create(&stdout_path)?;
         let stderr_file = File::create(&stderr_path)?;
 
@@ -1052,11 +1083,28 @@ impl EvalAgent {
         };
 
         let child_pid = child.id();
+        let trial_pid_path = job_dir.join("trial.pid");
+        let _ = atomic_write_bytes(&trial_pid_path, child_pid.to_string().as_bytes());
+        struct TrialPidCleanup(PathBuf);
+        impl Drop for TrialPidCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let _trial_pid_cleanup = TrialPidCleanup(trial_pid_path);
+
         let timeout = spec.run_timeout_s.map(Duration::from_secs);
+        let mut was_cancelled = false;
         let exit_status = loop {
             match child.try_wait()? {
                 Some(status) => break Some(status),
                 None => {
+                    if self.is_cancelled(&spec.job_id) {
+                        was_cancelled = true;
+                        terminate_own_process_group(child_pid, 200);
+                        let _ = child.wait();
+                        break None;
+                    }
                     if let Some(limit) = timeout {
                         if wall_start.elapsed() > limit {
                             terminate_own_process_group(child_pid, 200);
@@ -1068,6 +1116,10 @@ impl EvalAgent {
                 }
             }
         };
+
+        if was_cancelled {
+            return Ok(TrialExecOutcome::Cancelled);
+        }
 
         let elapsed_s = wall_start.elapsed().as_secs_f64();
         let Some(status) = exit_status else {
@@ -1138,7 +1190,7 @@ impl EvalAgent {
 
     /// `hx-eval status <job-id>`: report current state and trials collected so far.
     pub fn status(&self, job_id: &str) -> Result<EvalStatusResponse> {
-        let job_dir = self.job_dir(job_id);
+        let job_dir = self.job_dir(job_id)?;
         let state_path = job_dir.join("state.json");
         if !state_path.exists() {
             return Ok(EvalStatusResponse {
@@ -1160,30 +1212,36 @@ impl EvalAgent {
         let state: EvalJobStateFile = serde_json::from_str(&fs::read_to_string(&state_path)?)?;
         let trials = read_trials_jsonl(&job_dir.join("trials.jsonl"))?;
 
-        // If a detached worker PID was recorded and state is still Waiting/Running, check liveness.
+        // If a detached worker PID/lock was recorded and state is still Waiting/Running, check liveness.
         let mut effective_status = state.status;
         if matches!(
             state.status,
             EvalJobStatus::Waiting | EvalJobStatus::Running
         ) {
+            let lock_path = job_dir.join("worker.lock");
             let pid_path = job_dir.join("worker.pid");
-            if pid_path.exists() {
-                if let Ok(pid_str) = fs::read_to_string(&pid_path) {
-                    if let Ok(pid) = pid_str.trim().parse::<u32>() {
-                        if !is_process_alive(pid) {
-                            // Re-read state.json once in case the worker finished right as it exited.
-                            let refreshed: EvalJobStateFile =
-                                serde_json::from_str(&fs::read_to_string(&state_path)?)?;
-                            if matches!(
-                                refreshed.status,
-                                EvalJobStatus::Waiting | EvalJobStatus::Running
-                            ) {
-                                effective_status = EvalJobStatus::Failed;
-                            } else {
-                                effective_status = refreshed.status;
-                            }
-                        }
-                    }
+            let worker_dead = if lock_path.exists() {
+                !is_file_lock_held(&lock_path)
+            } else if pid_path.exists() {
+                fs::read_to_string(&pid_path)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .map(|pid| !is_process_alive(pid))
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if worker_dead {
+                // Re-read state.json once in case the worker finished right as it exited.
+                let refreshed: EvalJobStateFile =
+                    serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+                if matches!(
+                    refreshed.status,
+                    EvalJobStatus::Waiting | EvalJobStatus::Running
+                ) {
+                    effective_status = EvalJobStatus::Failed;
+                } else {
+                    effective_status = refreshed.status;
                 }
             }
         }
@@ -1206,7 +1264,7 @@ impl EvalAgent {
 
     /// `hx-eval collect <job-id>`: return complete raw result and its SHA-256 hash.
     pub fn collect(&self, job_id: &str) -> Result<EvalCollectResult> {
-        let job_dir = self.job_dir(job_id);
+        let job_dir = self.job_dir(job_id)?;
         let state_path = job_dir.join("state.json");
         if !state_path.exists() {
             return Err(BenchError::JobNotFound(job_id.to_string()));
@@ -1257,7 +1315,7 @@ impl EvalAgent {
 
     /// `hx-eval forget <job-id>`: delete a job's files once collected by the harness (idempotent).
     pub fn forget(&self, job_id: &str) -> Result<serde_json::Value> {
-        let job_dir = self.job_dir(job_id);
+        let job_dir = self.job_dir(job_id)?;
         if job_dir.exists() {
             remove_tree_force(&job_dir)?;
         }
@@ -1275,7 +1333,7 @@ impl EvalAgent {
     ///
     /// Never signals or kills any foreign process.
     pub fn cancel(&self, job_id: &str) -> Result<EvalStatusResponse> {
-        let job_dir = self.job_dir(job_id);
+        let job_dir = self.job_dir(job_id)?;
         let state_path = job_dir.join("state.json");
         if !state_path.exists() {
             return self.status(job_id);
@@ -1291,8 +1349,37 @@ impl EvalAgent {
 
         atomic_write_bytes(&job_dir.join("cancel.flag"), b"cancelled\n")?;
 
-        let pid_path = job_dir.join("worker.pid");
-        if pid_path.exists() {
+        // Give the running worker a brief cooperative window to notice `cancel.flag`, cleanly
+        // terminate its child trial process group, release `$HX_EVAL/lock`, and update state.json.
+        let worker_lock_path = job_dir.join("worker.lock");
+        let coop_deadline = Instant::now() + Duration::from_millis(600);
+        while Instant::now() < coop_deadline {
+            let refreshed: EvalJobStateFile =
+                serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+            if matches!(
+                refreshed.status,
+                EvalJobStatus::Finished | EvalJobStatus::Failed
+            ) {
+                break;
+            }
+            if worker_lock_path.exists() && !is_file_lock_held(&worker_lock_path) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Only signal recorded PIDs when `worker.lock` is STILL exclusively held by our worker,
+        // preventing PID-reuse signalling against unrelated processes.
+        if worker_lock_path.exists() && is_file_lock_held(&worker_lock_path) {
+            let trial_pid_path = job_dir.join("trial.pid");
+            if let Ok(tpid_str) = fs::read_to_string(&trial_pid_path) {
+                if let Ok(tpid) = tpid_str.trim().parse::<u32>() {
+                    if tpid != std::process::id() {
+                        terminate_own_process_group(tpid, 300);
+                    }
+                }
+            }
+            let pid_path = job_dir.join("worker.pid");
             if let Ok(pid_str) = fs::read_to_string(&pid_path) {
                 if let Ok(pid) = pid_str.trim().parse::<u32>() {
                     if pid != std::process::id() {
@@ -1348,7 +1435,9 @@ impl EvalAgent {
     }
 
     fn is_cancelled(&self, job_id: &str) -> bool {
-        self.job_dir(job_id).join("cancel.flag").exists()
+        self.job_dir(job_id)
+            .map(|d| d.join("cancel.flag").exists())
+            .unwrap_or(false)
     }
 
     fn finalize_cancelled(
@@ -1356,7 +1445,7 @@ impl EvalAgent {
         job_id: &str,
         state: &mut EvalJobStateFile,
     ) -> Result<EvalCollectResult> {
-        let job_dir = self.job_dir(job_id);
+        let job_dir = self.job_dir(job_id)?;
         let trials_path = job_dir.join("trials.jsonl");
         let mut trials = read_trials_jsonl(&trials_path)?;
         for t in &mut trials {
@@ -1418,6 +1507,44 @@ enum TrialExecOutcome {
     Failed {
         reason: String,
     },
+    Cancelled,
+}
+
+struct FileLockGuard {
+    file: File,
+}
+
+impl Drop for FileLockGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn acquire_file_lock(path: &Path) -> Result<FileLockGuard> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
+    file.lock_exclusive()?;
+    Ok(FileLockGuard { file })
+}
+
+fn is_file_lock_held(path: &Path) -> bool {
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
+        return false;
+    };
+    match file.try_lock_exclusive() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(_) => true,
+    }
 }
 
 fn validate_hash_string(hash: &str) -> Result<()> {

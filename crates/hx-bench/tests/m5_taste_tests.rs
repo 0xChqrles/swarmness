@@ -118,6 +118,14 @@ needs = "none"
 cost = {{ seconds = 1 }}
 
 [[stage]]
+id = "facts"
+type = "tripwire"
+part = "working"
+cmd = "judge/wire_facts"
+needs = "none"
+cost = {{ seconds = 1 }}
+
+[[stage]]
 id = "compare"
 type = "metric"
 part = "working"
@@ -1832,10 +1840,10 @@ fn m5_t12_audit_catches_house_style_divergence_freeze_uses_max_and_generator_onl
         .run_promotion_audit(&mut ledger, &bad_input)
         .is_err());
 
-    // Run promotion audit 5 times (up to uses_max = 5):
+    // Run promotion audit twice with failing house-style stack:
     // - Each returns strictly ONE word: `AuditOutcome::Fail`.
     // - On the 2nd failure in 5 promotions: freezes with `divergence` AND files a judge issue!
-    for attempt in 1..=5usize {
+    for attempt in 1..=2usize {
         let res = controller.run_promotion_audit(&mut ledger, &input).unwrap();
         assert_eq!(res.worker_answer.outcome, AuditOutcome::Fail);
         assert_eq!(res.uses_after, attempt);
@@ -1851,9 +1859,44 @@ fn m5_t12_audit_catches_house_style_divergence_freeze_uses_max_and_generator_onl
         }
     }
 
-    // 6th use (beyond uses_max = 5) is refused with `audit_uses_spent`!
-    let err_6th = controller
+    // 3rd attempt while `divergence_frozen` MUST be refused (even across a fresh controller restart!).
+    let mut restarted_ctrl = AuditController::new(controller.vault.clone());
+    let err_div = restarted_ctrl
         .run_promotion_audit(&mut ledger, &input)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_div.contains("divergence_frozen"),
+        "audit while divergence_frozen must be refused, got: {err_div}"
+    );
+
+    // Verify `uses_max = 5` counting & 6th-use refusal (`audit_uses_spent`) across restart on a
+    // clean non-diverged judge `k1_uses`.
+    let mut uses_vault = controller.vault.clone();
+    uses_vault.judge_id = "k1_uses".to_string();
+    let mut pass_choices = BTreeMap::new();
+    for p in &uses_vault.owner_pairs {
+        pass_choices.insert(p.pair_id.clone(), p.owner_choice);
+    }
+    let pass_input = AuditPromotionInput {
+        working_confirmed: true,
+        stack_item_texts: base_items.iter().map(|i| i.text.clone()).collect(),
+        grader_choices_on_owner_pairs: pass_choices,
+        external_outcome_passed: None,
+    };
+    let mut uses_ctrl = AuditController::new(uses_vault.clone());
+    for attempt in 1..=5usize {
+        let res = uses_ctrl
+            .run_promotion_audit(&mut ledger, &pass_input)
+            .unwrap();
+        assert_eq!(res.worker_answer.outcome, AuditOutcome::Pass);
+        assert_eq!(res.uses_after, attempt);
+    }
+
+    // 6th use (beyond uses_max = 5) is refused with `audit_uses_spent` even on a restarted controller!
+    let mut restarted_uses_ctrl = AuditController::new(uses_vault);
+    let err_6th = restarted_uses_ctrl
+        .run_promotion_audit(&mut ledger, &pass_input)
         .unwrap_err()
         .to_string();
     assert!(

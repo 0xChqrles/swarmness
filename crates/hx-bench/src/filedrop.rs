@@ -12,7 +12,15 @@
 //! - `done` validates `result.json` (02-data-model.md §9.2)
 //! - Atomic write-by-rename for `outbox/<id>.json` and `inbox/<id>.json`
 
-use crate::common::{atomic_write_bytes, hash_bytes, BenchError, Result};
+#[cfg(not(unix))]
+use crate::common::open_regular_file_nofollow;
+#[cfg(unix)]
+use crate::common::openat_regular_file_nofollow;
+use crate::common::{
+    atomic_write_bytes, ensure_not_symlink, hash_bytes, open_dir_nofollow,
+    read_contained_to_string_bounded, read_open_file_bounded, read_to_string_bounded_nofollow,
+    verify_contained_no_symlinks, BenchError, Result,
+};
 use crate::worker_zone::{snapshot_and_commit, write_inbox_file, SnapshotCause, SnapshotOutcome};
 use chrono::Utc;
 use hx_core::{sha256_hex, to_canonical_json, Ledger};
@@ -361,12 +369,15 @@ pub fn submit_and_wait(
     let outbox_path = clone_dir
         .join("outbox")
         .join(format!("{}.json", request.id));
+    let inbox_path = clone_dir.join("inbox").join(format!("{}.json", request.id));
+    let had_preexisting_inbox = inbox_path.exists();
     atomic_write_bytes(&outbox_path, &payload)?;
 
-    let inbox_path = clone_dir.join("inbox").join(format!("{}.json", request.id));
     let deadline = Instant::now() + timeout;
     loop {
-        if inbox_path.exists() {
+        // Ignore a stale pre-existing `inbox/<id>.json` until the supervisor consumes `outbox/<id>.json`.
+        let ready_to_read = !had_preexisting_inbox || !outbox_path.exists();
+        if ready_to_read && inbox_path.exists() {
             if let Ok(raw_json) = fs::read_to_string(&inbox_path) {
                 if let Ok(answer) = serde_json::from_str::<FileDropAnswer>(&raw_json) {
                     return Ok(ClientWaitOutcome::Answered {
@@ -537,7 +548,13 @@ impl FileDropHooks for DefaultFileDropHooks {
     ) -> Result<MeasureHookOutcome> {
         let key = (ctx.base_id.clone(), commit.to_string());
         if let Some(existing_job) = self.seen_series.get(&key) {
-            let mut ans = FileDropAnswer::empty(request_id, "queued", false);
+            // Do not wedge `one_at_a_time` if the deduplicated job has already completed.
+            let already_done = is_job_completed_in_ledger(ledger, existing_job).unwrap_or(false);
+            let mut ans = if already_done {
+                FileDropAnswer::empty(request_id, "done", true)
+            } else {
+                FileDropAnswer::empty(request_id, "queued", false)
+            };
             ans.job = Some(existing_job.clone());
             ans.commit = Some(commit.to_string());
             return Ok(MeasureHookOutcome::ExistingSeries {
@@ -640,31 +657,44 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
         ledger: &mut Ledger,
     ) -> Result<Vec<ProcessedRequest>> {
         let outbox_dir = ctx.clone_dir.join("outbox");
-        if !outbox_dir.exists() {
+        if matches!(
+            fs::symlink_metadata(&outbox_dir),
+            Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+        ) {
             return Ok(Vec::new());
         }
+        // Refuse symlink on `outbox/` and `inbox/` so a leg can never redirect Zone H writes/deletes.
+        verify_contained_no_symlinks(&ctx.clone_dir, &outbox_dir)?;
+        let outbox_fd = open_dir_nofollow(&outbox_dir)?;
+        ensure_not_symlink(&ctx.clone_dir.join("inbox"))?;
 
-        let mut files: Vec<PathBuf> = Vec::new();
+        let mut files: Vec<(String, PathBuf)> = Vec::new();
         for entry in fs::read_dir(&outbox_dir)? {
             let entry = entry?;
             let path = entry.path();
-            let meta = fs::symlink_metadata(&path)?;
-            if !meta.is_file() {
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(BenchError::Io(e)),
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
                 continue;
             }
             let name = entry.file_name();
-            let name_str = name.to_string_lossy();
+            let name_str = name.to_string_lossy().into_owned();
             // Ignore temp files written by atomic rename and non-json files.
             if name_str.starts_with('.') || !name_str.ends_with(".json") {
                 continue;
             }
-            files.push(path);
+            files.push((name_str, path));
         }
-        files.sort();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut results = Vec::new();
-        for path in files {
+        for (name, path) in files {
             let processed = self.process_single_file(
+                &outbox_fd,
+                &name,
                 &path,
                 ctx,
                 source_git,
@@ -677,8 +707,11 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
         Ok(results)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_single_file(
         &mut self,
+        outbox_fd: &fs::File,
+        file_name: &str,
         file_path: &Path,
         ctx: &LegFileDropContext,
         source_git: &Path,
@@ -686,36 +719,66 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
         blind_spots: &[String],
         ledger: &mut Ledger,
     ) -> Result<ProcessedRequest> {
+        let outbox_dir = ctx.clone_dir.join("outbox");
         let inbox_dir = ctx.clone_dir.join("inbox");
         let stem_id = file_path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .filter(|s| is_valid_request_id(s));
 
-        // 1. Enforce 64 KiB maximum size (02-data-model.md §8.1).
-        let meta = fs::symlink_metadata(file_path)?;
-        if meta.len() as usize > MAX_REQUEST_BYTES {
-            move_to_bad(file_path, &ctx.clone_dir.join("outbox"))?;
-            let id = stem_id.unwrap_or_else(|| "unknown".to_string());
-            let ans = FileDropAnswer::error(
-                &id,
-                "too_large",
-                format!("request exceeds {MAX_REQUEST_BYTES} byte limit"),
-            );
-            if id != "unknown" {
-                write_inbox_answer(&inbox_dir, &ans)?;
+        // 1. Open safely with O_NOFOLLOW | O_NONBLOCK + fstat (`S_ISREG`) and read bounded to 64 KiB
+        //    to eliminate symlink/FIFO TOCTOU and sparse-file OOM (02-data-model.md §8.1).
+        #[cfg(unix)]
+        let opened = openat_regular_file_nofollow(outbox_fd, file_name);
+        #[cfg(not(unix))]
+        let opened = {
+            let _ = (outbox_fd, file_name);
+            open_regular_file_nofollow(file_path)
+        };
+        let file = match opened {
+            Ok(f) => f,
+            Err(BenchError::Refused(msg)) => {
+                let id = stem_id.unwrap_or_else(|| "unknown".to_string());
+                let ans = FileDropAnswer::error(&id, "bad_request", msg);
+                if id != "unknown" {
+                    let _ = write_inbox_answer(&inbox_dir, &ans);
+                }
+                return Ok(ProcessedRequest {
+                    request_id: id,
+                    verb: None,
+                    answer: ans,
+                    idempotent_replay: false,
+                    moved_to_bad: false,
+                });
             }
-            return Ok(ProcessedRequest {
-                request_id: id,
-                verb: None,
-                answer: ans,
-                idempotent_replay: false,
-                moved_to_bad: true,
-            });
-        }
+            Err(e) => return Err(e),
+        };
+
+        let bytes = match read_open_file_bounded(file, MAX_REQUEST_BYTES) {
+            Ok(b) => b,
+            Err(BenchError::Refused(_)) => {
+                move_to_bad(file_path, &outbox_dir)?;
+                let id = stem_id.unwrap_or_else(|| "unknown".to_string());
+                let ans = FileDropAnswer::error(
+                    &id,
+                    "too_large",
+                    format!("request exceeds {MAX_REQUEST_BYTES} byte limit"),
+                );
+                if id != "unknown" {
+                    write_inbox_answer(&inbox_dir, &ans)?;
+                }
+                return Ok(ProcessedRequest {
+                    request_id: id,
+                    verb: None,
+                    answer: ans,
+                    idempotent_replay: false,
+                    moved_to_bad: true,
+                });
+            }
+            Err(e) => return Err(e),
+        };
 
         // 2. Parse raw JSON envelope.
-        let bytes = fs::read(file_path)?;
         let raw_val: Value = match serde_json::from_slice::<Value>(&bytes) {
             Ok(v) if v.is_object() => v,
             _ => {
@@ -920,13 +983,17 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
             if q_kind.as_deref() == Some("measure-design") {
                 if let Some(ref charter) = policy.charter {
                     let plan_path = ctx.clone_dir.join("plan.toml");
-                    let raw = match fs::read_to_string(&plan_path) {
+                    let raw = match read_contained_to_string_bounded(
+                        &ctx.clone_dir,
+                        &plan_path,
+                        MAX_REQUEST_BYTES,
+                    ) {
                         Ok(s) => s,
                         Err(e) => {
                             return Ok(FileDropAnswer::refused(
                                 &req.id,
                                 "plan_invalid",
-                                format!("plan.toml missing or unreadable: {e}"),
+                                format!("plan.toml missing, symlinked, or unreadable: {e}"),
                             ));
                         }
                     };
@@ -1100,6 +1167,18 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
         {
             GradeHookOutcome::Done => {
                 self.completed_sheets.insert(sheet.to_string());
+                // Persist graded-sheet marker into Zone H ledger/SQLite state so restarts
+                // and JSON-escape variants can never grade the same sheet twice.
+                ledger.append(
+                    "control.changed",
+                    "runner",
+                    json!({
+                        "control": format!("graded_sheet:{sheet}"),
+                        "sheet": sheet,
+                        "leg": ctx.leg_id,
+                        "graded": true,
+                    }),
+                )?;
                 Ok(FileDropAnswer::empty(&req.id, "done", true))
             }
             GradeHookOutcome::Refused { reason, detail } => {
@@ -1439,8 +1518,16 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
                 continue;
             }
 
-            // Class filter: trial takes its question's class, or `private` if none (02-data-model.md §8.4).
-            let effective_class = q_class.as_deref().unwrap_or("private");
+            // Spec 11 §6.3: exploit series trials are NEVER returned to legs.
+            if series_use == "exploit" {
+                continue;
+            }
+
+            // D35: every local measurement is at least `private`; preserve `sealed`, clamp `open` -> `private`.
+            let effective_class = match q_class.as_deref() {
+                Some("sealed") => "sealed",
+                _ => "private",
+            };
             if !ctx.can_see_class(effective_class, q_sealed_to.as_deref()) {
                 withheld += 1;
                 continue;
@@ -1831,7 +1918,33 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
             "guessed"
         };
 
-        let mut data = claim_obj.clone();
+        // Strictly allow-list leg-authored fields in `claim.added` so untrusted payloads can never
+        // inject `source`, `written_by`, `stale`, `withdrawn`, `value`, `se`, `jobs`, or clear `embargo`.
+        const ALLOWED_LEG_CLAIM_FIELDS: &[&str] = &[
+            "base",
+            "scope",
+            "topics",
+            "source_line",
+            "pool",
+            "form",
+            "reason",
+            "killed_by",
+            "depends_on",
+            "verdict",
+            "mechanism",
+            "count",
+            "count_behind",
+            "cheapest_test",
+            "judge",
+            "stage",
+            "direction",
+        ];
+        let mut data = serde_json::Map::new();
+        for key in ALLOWED_LEG_CLAIM_FIELDS {
+            if let Some(val) = claim_obj.get(*key) {
+                data.insert((*key).to_string(), val.clone());
+            }
+        }
         let claim_id = ledger.next_id("c")?;
         data.insert("id".to_string(), json!(claim_id));
         data.insert("kind".to_string(), json!(kind));
@@ -1842,6 +1955,13 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
         data.insert("leg".to_string(), json!(ctx.leg_id));
         if let Some(ref sealed) = ctx.sealed_to {
             data.insert("sealed_to".to_string(), json!(sealed));
+        }
+        // D26 / 05-work-lifecycle.md §7.1: a `card` claim written by a leg is always embargoed
+        // until the judge rules on its series (or the question closes if it asked for none).
+        if kind == "card" {
+            let embargo_target = find_latest_series_for_leg(ledger, &ctx.leg_id)?
+                .unwrap_or_else(|| ctx.question_id.clone());
+            data.insert("embargo".to_string(), json!(embargo_target));
         }
 
         match ledger.append("claim.added", "runner", Value::Object(data)) {
@@ -1898,11 +2018,25 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
                     }
                     SnapshotOutcome::Committed { commit, .. } => commit,
                 };
-                let waiting_for = req
-                    .waiting_for
-                    .clone()
-                    .filter(|w| !w.is_empty())
-                    .unwrap_or(active_jobs);
+                let waiting_for = match req.waiting_for.clone().filter(|w| !w.is_empty()) {
+                    Some(requested) => {
+                        if let Some(bad) = requested
+                            .iter()
+                            .find(|id| !active_jobs.iter().any(|a| a == *id))
+                        {
+                            return Ok(FileDropAnswer::refused(
+                                &req.id,
+                                "nothing_to_wait_for",
+                                format!(
+                                    "waiting_for job '{bad}' is not an active job owned by leg '{}'",
+                                    ctx.leg_id
+                                ),
+                            ));
+                        }
+                        requested
+                    }
+                    None => active_jobs,
+                };
                 ledger.append(
                     "leg.changed",
                     "runner",
@@ -1919,12 +2053,41 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
             }
             "finished" => {
                 let result_path = ctx.clone_dir.join("result.json");
+                if let Err(e) = verify_contained_no_symlinks(&ctx.clone_dir, &result_path) {
+                    return Ok(FileDropAnswer::refused(
+                        &req.id,
+                        "result_invalid",
+                        format!("result.json: {e}"),
+                    ));
+                }
                 let result_val = match validate_result_json(&result_path, &ctx.question_id) {
                     Ok(v) => v,
                     Err(detail) => {
                         return Ok(FileDropAnswer::refused(&req.id, "result_invalid", detail));
                     }
                 };
+                // Verify every declared evidence id exists and is visible to this leg.
+                if let Some(ev_arr) = result_val.get("evidence").and_then(Value::as_array) {
+                    for item in ev_arr {
+                        let Some(eid) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                        else {
+                            return Ok(FileDropAnswer::refused(
+                                &req.id,
+                                "result_invalid",
+                                "evidence: every entry must be a non-empty record id string",
+                            ));
+                        };
+                        if !evidence_exists_for_leg(ledger, eid, ctx)? {
+                            return Ok(FileDropAnswer::refused(
+                                &req.id,
+                                "result_invalid",
+                                format!(
+                                    "evidence: record '{eid}' does not exist or is not visible to this leg"
+                                ),
+                            ));
+                        }
+                    }
+                }
                 let snap = snapshot_and_commit(
                     source_git,
                     &ctx.clone_dir,
@@ -1948,9 +2111,33 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
                 let final_commit = if declared_commit == "last" {
                     snap_commit
                 } else {
-                    // D31, 02-data-model.md §9.2: a declared commit must actually exist in source_git.
+                    // D31, 02-data-model.md §9.2: a declared commit must exist in source_git
+                    // AND belong to this leg (base_commit, current snapshot, or a snapshot of this leg).
                     match resolve_commit_in_bare(source_git, declared_commit) {
-                        Some(resolved) => resolved,
+                        Some(resolved) => {
+                            let canonical_base =
+                                resolve_commit_in_bare(source_git, &ctx.base_commit)
+                                    .unwrap_or_else(|| ctx.base_commit.clone());
+                            let owned = resolved == canonical_base
+                                || resolved == snap_commit
+                                || commit_belongs_to_leg(
+                                    ledger,
+                                    source_git,
+                                    &ctx.leg_id,
+                                    &resolved,
+                                )?;
+                            if !owned {
+                                return Ok(FileDropAnswer::refused(
+                                    &req.id,
+                                    "result_invalid",
+                                    format!(
+                                        "commit: '{declared_commit}' does not belong to leg '{}'",
+                                        ctx.leg_id
+                                    ),
+                                ));
+                            }
+                            resolved
+                        }
                         None => {
                             return Ok(FileDropAnswer::refused(
                                 &req.id,
@@ -2003,11 +2190,14 @@ pub fn validate_result_json(
     result_path: &Path,
     expected_question: &str,
 ) -> std::result::Result<Value, String> {
+    if let Err(e) = ensure_not_symlink(result_path) {
+        return Err(format!("result.json: {e}"));
+    }
     if !result_path.exists() {
         return Err("result.json: missing".to_string());
     }
-    let raw =
-        fs::read_to_string(result_path).map_err(|e| format!("result.json: unreadable ({e})"))?;
+    let raw = read_to_string_bounded_nofollow(result_path, MAX_REQUEST_BYTES)
+        .map_err(|e| format!("result.json: unreadable ({e})"))?;
     let val: Value =
         serde_json::from_str(&raw).map_err(|e| format!("result.json: invalid JSON ({e})"))?;
     let Some(obj) = val.as_object() else {
@@ -2088,8 +2278,22 @@ fn write_inbox_answer(inbox_dir: &Path, answer: &FileDropAnswer) -> Result<()> {
 }
 
 fn move_to_bad(file_path: &Path, outbox_dir: &Path) -> Result<()> {
+    ensure_not_symlink(outbox_dir)?;
+    ensure_not_symlink(file_path)?;
     let bad_dir = outbox_dir.join("bad");
-    fs::create_dir_all(&bad_dir)?;
+    // Refuse if `outbox/bad` is a symlink (prevents Zone W -> Zone H file-move escalation).
+    ensure_not_symlink(&bad_dir)?;
+    if !bad_dir.exists() {
+        fs::create_dir_all(&bad_dir)?;
+    }
+    verify_contained_no_symlinks(outbox_dir, &bad_dir)?;
+    let bad_meta = fs::symlink_metadata(&bad_dir)?;
+    if !bad_meta.is_dir() {
+        return Err(BenchError::Refused(format!(
+            "outbox/bad is not a directory: {}",
+            bad_dir.display()
+        )));
+    }
     let name = file_path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -2099,6 +2303,7 @@ fn move_to_bad(file_path: &Path, outbox_dir: &Path) -> Result<()> {
         let ts = Utc::now().timestamp_millis();
         dst = bad_dir.join(format!("{ts}-{name}"));
     }
+    ensure_not_symlink(&dst)?;
     fs::rename(file_path, dst)?;
     Ok(())
 }
@@ -2119,37 +2324,157 @@ fn lookup_request(
         .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))
 }
 
-/// Count accepted `measure` requests and detect whether any measure request for `leg_id` is still in flight.
+/// Count accepted `measure` requests (charged per distinct scheduled job ID so deduplicated
+/// `ExistingSeries` hits do not double-charge) and detect whether any measure job for `leg_id`
+/// is still in flight.
 fn query_measure_allowance_state(ledger: &Ledger, leg_id: &str) -> Result<(u32, bool)> {
     let mut stmt = ledger
         .connection()
         .prepare(
-            "SELECT status, answer FROM request \
-             WHERE leg = ?1 AND verb = 'measure' AND status IN ('queued', 'done')",
+            "SELECT id, status, answer FROM request \
+             WHERE leg = ?1 AND verb = 'measure' AND status IN ('queued', 'done') \
+             ORDER BY received_at ASC, id ASC",
         )
         .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
 
     let rows = stmt
         .query_map([leg_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
         })
         .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
 
-    let mut accepted_count = 0u32;
-    let mut has_in_flight = false;
+    // Track each distinct scheduled job (or request fallback if job field absent) -> whether done.
+    let mut distinct_jobs: BTreeMap<String, bool> = BTreeMap::new();
     for row in rows {
-        let (status, answer_json) =
+        let (req_id, status, answer_json) =
             row.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
-        accepted_count += 1;
-        let is_final = serde_json::from_str::<Value>(&answer_json)
-            .ok()
+        let parsed = serde_json::from_str::<Value>(&answer_json).ok();
+        let is_final = parsed
+            .as_ref()
             .and_then(|v| v.get("final").and_then(Value::as_bool))
             .unwrap_or(status == "done");
-        if status == "queued" || !is_final {
-            has_in_flight = true;
+        let row_done = status == "done" && is_final;
+        let job_id = parsed
+            .as_ref()
+            .and_then(|v| v.get("job").and_then(Value::as_str))
+            .map(ToOwned::to_owned);
+        let key = match &job_id {
+            Some(j) => format!("job:{j}"),
+            None => format!("req:{req_id}"),
+        };
+        let ledger_done = job_id
+            .as_deref()
+            .and_then(|j| is_job_completed_in_ledger(ledger, j).ok())
+            .unwrap_or(false);
+        let entry = distinct_jobs.entry(key).or_insert(false);
+        if row_done || ledger_done {
+            *entry = true;
         }
     }
+    let accepted_count = distinct_jobs.len() as u32;
+    let has_in_flight = distinct_jobs.values().any(|done| !*done);
     Ok((accepted_count, has_in_flight))
+}
+
+fn is_job_completed_in_ledger(ledger: &Ledger, job_id: &str) -> Result<bool> {
+    let state: Option<String> = ledger
+        .connection()
+        .query_row("SELECT state FROM job WHERE id = ?1", [job_id], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+    if let Some(st) = state {
+        return Ok(matches!(st.as_str(), "done" | "refused" | "void"));
+    }
+    // Fallback for lightweight hooks without a `job` row: check if any `request` for this job is `done`.
+    let mut stmt = ledger
+        .connection()
+        .prepare("SELECT status, answer FROM request WHERE verb = 'measure' AND status = 'done'")
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+    for row in rows {
+        let (_st, ans_json) = row.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        if let Ok(val) = serde_json::from_str::<Value>(&ans_json) {
+            if val.get("job").and_then(Value::as_str) == Some(job_id)
+                && val.get("final").and_then(Value::as_bool).unwrap_or(true)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn find_latest_series_for_leg(ledger: &Ledger, leg_id: &str) -> Result<Option<String>> {
+    ledger
+        .connection()
+        .query_row(
+            "SELECT id FROM series WHERE leg = ?1 ORDER BY opened_at DESC, id DESC LIMIT 1",
+            [leg_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))
+}
+
+fn commit_belongs_to_leg(
+    ledger: &Ledger,
+    source_git: &Path,
+    leg_id: &str,
+    commit_sha: &str,
+) -> Result<bool> {
+    // Check SQLite `job` joined with `series` for commits measured by this leg.
+    let in_job: i64 = ledger
+        .connection()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM job j JOIN series s ON s.id = j.series \
+             WHERE s.leg = ?1 AND j.commit_hash = ?2)",
+            params![leg_id, commit_sha],
+            |r| r.get(0),
+        )
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+    if in_job != 0 {
+        return Ok(true);
+    }
+    // Check `request` answers for commits returned by `check`/`measure`/`done` of this leg.
+    let mut stmt = ledger
+        .connection()
+        .prepare("SELECT answer FROM request WHERE leg = ?1")
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+    let rows = stmt
+        .query_map([leg_id], |r| r.get::<_, String>(0))
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+    for row in rows {
+        let ans_json = row.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        if let Ok(val) = serde_json::from_str::<Value>(&ans_json) {
+            if val.get("commit").and_then(Value::as_str) == Some(commit_sha) {
+                return Ok(true);
+            }
+        }
+    }
+    // Check `refs/legs/<leg_id>/{head,auto}` in source_git.
+    for suffix in ["head", "auto"] {
+        let ref_name = format!("refs/legs/{leg_id}/{suffix}");
+        if let Ok(out) = std::process::Command::new("git")
+            .arg("--git-dir")
+            .arg(source_git)
+            .args(["rev-parse", "--verify", "--quiet", &ref_name])
+            .stdin(std::process::Stdio::null())
+            .output()
+        {
+            if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == commit_sha {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn find_active_jobs_for_leg(ledger: &Ledger, leg_id: &str) -> Result<Vec<String>> {
@@ -2363,60 +2688,50 @@ fn is_marked_exploit_commit(ledger: &Ledger, commit: &str) -> Result<bool> {
 }
 
 fn sheet_already_graded(ledger: &Ledger, sheet: &str) -> Result<bool> {
-    let mut stmt = ledger
-        .connection()
-        .prepare("SELECT answer FROM request WHERE verb = 'grade' AND status = 'done'")
-        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
-    let mut rows = stmt
-        .query([])
-        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
-    while let Some(row) = rows
-        .next()
-        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?
+    // 1. Authoritative SQLite `state` table check (persisted via `control.changed`).
+    if ledger
+        .get_state(&format!("graded_sheet:{sheet}"))?
+        .is_some()
     {
-        let _ans: String = row
-            .get(0)
-            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        return Ok(true);
     }
-    // Check events via request table body hash isn't direct; inspect events.jsonl-projected blobs or
-    // check `events.jsonl`? Better: query `trial` table or keep `sheet` in `state`? No — check
-    // `request` rows where `verb = 'grade' AND status = 'done'` by looking up `events.jsonl`?
-    // Even simpler: check `trial` or `events.jsonl`? Wait: `request.received` was appended to `events.jsonl`
-    // and we can check `state` or `request`! Let's scan `events.jsonl`? No, check `events_path`?
-    // Actually we can check `ledger.events_path()` ONLY for `request.received` of `verb == 'grade'`
-    // matching `sheet`, OR even better: store `"sheet"` inside `FileDropAnswer`? No, keep answer
-    // schema clean (`02-data-model.md` §12.6). Scanning `events.jsonl` for `request.received` with
-    // `verb == "grade"` is fast and survives rebuilds!
-    let _ = sheet;
-    if let Ok(raw) = fs::read_to_string(ledger.events_path()) {
-        for line in raw.lines() {
-            if !line.contains("\"grade\"") || !line.contains(sheet) {
-                continue;
-            }
-            if let Ok(ev) = serde_json::from_str::<hx_core::EventRecord>(line) {
-                if ev.event_type == "request.received"
-                    && ev.data.get("verb").and_then(Value::as_str) == Some("grade")
-                    && ev
-                        .data
-                        .get("body")
-                        .and_then(|b| b.get("sheet"))
-                        .and_then(Value::as_str)
-                        == Some(sheet)
-                {
-                    let leg = ev.data.get("leg").and_then(Value::as_str).unwrap_or("");
-                    let req_id = ev.data.get("request").and_then(Value::as_str).unwrap_or("");
-                    let done: i64 = ledger
-                        .connection()
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM request WHERE leg = ?1 AND id = ?2 AND status = 'done')",
-                            params![leg, req_id],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or(0);
-                    if done != 0 {
-                        return Ok(true);
-                    }
-                }
+
+    // 2. Fallback scan of `events.jsonl` for legacy ledgers without `graded_sheet:*` state.
+    //    Fail closed on I/O or SQL error and parse JSON without raw substring matching so JSON
+    //    escapes cannot bypass duplicate-sheet detection.
+    if !ledger.events_path().exists() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(ledger.events_path())?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.contains("request.received") {
+            continue;
+        }
+        let Ok(ev) = serde_json::from_str::<hx_core::EventRecord>(trimmed) else {
+            continue;
+        };
+        if ev.event_type == "request.received"
+            && ev.data.get("verb").and_then(Value::as_str) == Some("grade")
+            && ev
+                .data
+                .get("body")
+                .and_then(|b| b.get("sheet"))
+                .and_then(Value::as_str)
+                == Some(sheet)
+        {
+            let leg = ev.data.get("leg").and_then(Value::as_str).unwrap_or("");
+            let req_id = ev.data.get("request").and_then(Value::as_str).unwrap_or("");
+            let done: i64 = ledger
+                .connection()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM request WHERE leg = ?1 AND id = ?2 AND status = 'done')",
+                    params![leg, req_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+            if done != 0 {
+                return Ok(true);
             }
         }
     }

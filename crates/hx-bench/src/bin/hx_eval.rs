@@ -113,6 +113,7 @@ fn run_cli(
             Ok(serde_json::to_value(resp)?)
         }
         Command::Start { job_id } => {
+            hx_bench::common::validate_job_id(&job_id)?;
             let mut buf = String::new();
             io::stdin().read_to_string(&mut buf)?;
             let spec: EvalJobSpec = serde_json::from_str(&buf)?;
@@ -126,15 +127,21 @@ fn run_cli(
             Ok(serde_json::to_value(resp)?)
         }
         Command::Status { job_id } => {
+            hx_bench::common::validate_job_id(&job_id)?;
             let resp = agent.status(&job_id)?;
             Ok(serde_json::to_value(resp)?)
         }
         Command::Collect { job_id } => {
+            hx_bench::common::validate_job_id(&job_id)?;
             let resp = agent.collect(&job_id)?;
             Ok(serde_json::to_value(resp)?)
         }
-        Command::Forget { job_id } => agent.forget(&job_id),
+        Command::Forget { job_id } => {
+            hx_bench::common::validate_job_id(&job_id)?;
+            agent.forget(&job_id)
+        }
         Command::Cancel { job_id } => {
+            hx_bench::common::validate_job_id(&job_id)?;
             let resp = agent.cancel(&job_id)?;
             Ok(serde_json::to_value(resp)?)
         }
@@ -164,6 +171,7 @@ fn run_cli(
             Ok(serde_json::to_value(resp)?)
         }
         Command::RunJob { job_id } => {
+            hx_bench::common::validate_job_id(&job_id)?;
             let resp = agent.execute_job_sync(&job_id)?;
             Ok(serde_json::to_value(resp)?)
         }
