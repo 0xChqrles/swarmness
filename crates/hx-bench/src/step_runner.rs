@@ -11,6 +11,10 @@
 //! - On macOS, wraps execution with `/usr/bin/sandbox-exec` using a Seatbelt profile that
 //!   enforces kernel-level `(deny network*)` and `(deny file-read* / file-write*)` over every
 //!   forbidden path (`HX_HOME`, ledger, audit, credential files).
+//! - On Linux, wraps execution with `bwrap` (bubblewrap) using a default-deny mount/network/PID
+//!   namespace (`--unshare-net`, `--unshare-pid`, `--die-with-parent`, `--new-session`,
+//!   `--clearenv`), binding ONLY `scratch_dir` read-write and minimal system roots + `pack_dir` +
+//!   `staged_input` read-only. Never mounts `$HX_HOME`, ledger, audit vault, or credentials.
 //! - Refuses any stage executable whose path escapes its allowed root (symlinks, `..`).
 //! - Parses ONLY structured JSON output (`v == 1`) and returns a sanitized [`StepWorkerView`]
 //!   containing zero free text, zero stderr, and zero leaked error strings for Zone W.
@@ -454,6 +458,7 @@ pub fn run_isolated_stage(
         scratch.path(),
         &staged_input,
         allowed_root,
+        &env,
         policy,
     )?;
     cmd.current_dir(scratch.path())
@@ -616,16 +621,161 @@ pub fn run_isolated_stage(
     })
 }
 
+/// Build a strict default-deny Linux `bwrap` (bubblewrap) argument list for a leg-written
+/// judge stage (D58 / D68 / S7).
+///
+/// Guarantees:
+/// - Network namespace isolated (`--unshare-net`), PID namespace isolated (`--unshare-pid`),
+///   lifecycle tied to parent (`--die-with-parent`, `--new-session`), and environment wiped
+///   (`--clearenv`).
+/// - Minimal read-only system roots (`/usr`, `/bin`, `/lib`, plus `/lib64`, `/etc/alternatives`,
+///   and `/etc/ld.so.cache` when present), `/proc`, `/dev`, and fresh `--tmpfs /tmp`.
+/// - `scratch_dir` is the ONLY writable host `--bind` directory (`--chdir <scratch_dir>`).
+/// - `pack_dir` (when set) and `staged_input` are mounted strictly `--ro-bind` (with
+///   `staged_input` bound after `scratch_dir` so it remains read-only even inside `scratch_dir`).
+/// - Never mounts `$HX_HOME`, ledger, audit vault, `~/.ssh`, `~/.claude`, `~/.codex`, or any
+///   credential directory.
+pub fn build_bwrap_args(
+    exe: &Path,
+    args: &[String],
+    scratch_dir: &Path,
+    staged_input: &Path,
+    pack_dir: Option<&Path>,
+) -> Vec<String> {
+    build_bwrap_args_internal(exe, args, scratch_dir, staged_input, pack_dir, true, None)
+}
+
+fn build_bwrap_args_internal(
+    exe: &Path,
+    args: &[String],
+    scratch_dir: &Path,
+    staged_input: &Path,
+    pack_dir: Option<&Path>,
+    deny_network: bool,
+    env: Option<&BTreeMap<String, String>>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if deny_network {
+        out.push("--unshare-net".to_string());
+    }
+    out.push("--unshare-pid".to_string());
+    out.push("--die-with-parent".to_string());
+    out.push("--new-session".to_string());
+    out.push("--clearenv".to_string());
+
+    if let Some(env_map) = env {
+        for (k, v) in env_map {
+            out.push("--setenv".to_string());
+            out.push(k.clone());
+            out.push(v.clone());
+        }
+    }
+
+    // Minimal read-only system roots.
+    for root in ["/usr", "/bin", "/lib"] {
+        out.push("--ro-bind".to_string());
+        out.push(root.to_string());
+        out.push(root.to_string());
+    }
+    for opt_root in ["/lib64", "/etc/alternatives", "/etc/ld.so.cache"] {
+        if Path::new(opt_root).exists() {
+            out.push("--ro-bind".to_string());
+            out.push(opt_root.to_string());
+            out.push(opt_root.to_string());
+        }
+    }
+
+    out.push("--proc".to_string());
+    out.push("/proc".to_string());
+    out.push("--dev".to_string());
+    out.push("/dev".to_string());
+    out.push("--tmpfs".to_string());
+    out.push("/tmp".to_string());
+
+    // `scratch_dir` is the ONLY writable host directory (`--bind`).
+    // Placed after `--tmpfs /tmp` so scratch dirs under `/tmp` remain mounted, and before
+    // `--ro-bind staged_input` so `staged_input` overlays as read-only even inside `scratch_dir`.
+    let scratch_s = scratch_dir.display().to_string();
+    out.push("--bind".to_string());
+    out.push(scratch_s.clone());
+    out.push(scratch_s.clone());
+
+    if let Some(pack) = pack_dir {
+        let pack_s = pack.display().to_string();
+        out.push("--ro-bind".to_string());
+        out.push(pack_s.clone());
+        out.push(pack_s);
+    }
+
+    let input_s = staged_input.display().to_string();
+    out.push("--ro-bind".to_string());
+    out.push(input_s.clone());
+    out.push(input_s);
+
+    // If the stage executable itself lives outside the already-bound read-only roots (e.g. an
+    // isolated stage directory without `pack_dir`), bind only that single executable read-only.
+    let exe_already_bound = exe.starts_with(scratch_dir)
+        || exe.starts_with(staged_input)
+        || pack_dir.is_some_and(|p| exe.starts_with(p))
+        || exe.starts_with("/usr")
+        || exe.starts_with("/bin")
+        || exe.starts_with("/lib")
+        || exe.starts_with("/lib64");
+    if !exe_already_bound {
+        let exe_s = exe.display().to_string();
+        out.push("--ro-bind".to_string());
+        out.push(exe_s.clone());
+        out.push(exe_s);
+    }
+
+    out.push("--chdir".to_string());
+    out.push(scratch_s);
+    out.push("--".to_string());
+    out.push(exe.display().to_string());
+    out.extend(args.iter().cloned());
+    out
+}
+
+/// Detect the Linux `bwrap` binary in standard locations (`/usr/bin/bwrap`, `/bin/bwrap`)
+/// or on `PATH`.
+#[cfg(target_os = "linux")]
+fn detect_bwrap_binary() -> Option<PathBuf> {
+    for candidate in ["/usr/bin/bwrap", "/bin/bwrap"] {
+        let p = Path::new(candidate);
+        if is_executable_file(p) {
+            return Some(p.to_path_buf());
+        }
+    }
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_os) {
+            let p = dir.join("bwrap");
+            if is_executable_file(&p) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn is_executable_file(p: &Path) -> bool {
+    fs::metadata(p)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
 fn build_sandboxed_command(
     canonical_exe: &Path,
     args: &[String],
     scratch_dir: &Path,
     staged_input: &Path,
     allowed_root: &Path,
+    env: &BTreeMap<String, String>,
     policy: &StepIsolationPolicy,
 ) -> Result<(Command, bool)> {
     #[cfg(target_os = "macos")]
     {
+        let _ = env;
         let sandbox_exec = Path::new("/usr/bin/sandbox-exec");
         if sandbox_exec.is_file() {
             let profile =
@@ -635,7 +785,26 @@ fn build_sandboxed_command(
             return Ok((cmd, true));
         }
     }
-    let _ = (scratch_dir, staged_input, allowed_root);
+    #[cfg(target_os = "linux")]
+    {
+        let _ = allowed_root;
+        if let Some(bwrap_bin) = detect_bwrap_binary() {
+            let bwrap_args = build_bwrap_args_internal(
+                canonical_exe,
+                args,
+                scratch_dir,
+                staged_input,
+                policy.pack_dir.as_deref(),
+                policy.deny_network,
+                Some(env),
+            );
+            let mut cmd = Command::new(bwrap_bin);
+            cmd.args(bwrap_args);
+            return Ok((cmd, true));
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = (scratch_dir, staged_input, allowed_root, env);
     if !policy.allow_unsandboxed_for_tests {
         return Err(BenchError::Refused(
             "sandbox_unavailable: OS sandbox is required to execute leg-written judge stages (D58/S7)"
@@ -680,5 +849,104 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("stage_escape"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn build_bwrap_args_enforces_default_deny_isolation_and_single_rw_bind() {
+        let scratch = Path::new("/tmp/hx-step-scratch");
+        let staged_input = Path::new("/tmp/hx-step-scratch/input");
+        let pack_dir = Path::new("/opt/packs/toy");
+        let exe = Path::new("/opt/packs/toy/stages/check.py");
+        let args = vec![staged_input.display().to_string(), "--strict".to_string()];
+
+        let bwrap_args = build_bwrap_args(exe, &args, scratch, staged_input, Some(pack_dir));
+
+        // Core isolation flags present.
+        assert!(bwrap_args.iter().any(|a| a == "--unshare-net"));
+        assert!(bwrap_args.iter().any(|a| a == "--unshare-pid"));
+        assert!(bwrap_args.iter().any(|a| a == "--die-with-parent"));
+        assert!(bwrap_args.iter().any(|a| a == "--new-session"));
+        assert!(bwrap_args.iter().any(|a| a == "--clearenv"));
+
+        // Minimal virtual mounts and read-only system roots.
+        assert!(bwrap_args.windows(2).any(|w| w == ["--proc", "/proc"]));
+        assert!(bwrap_args.windows(2).any(|w| w == ["--dev", "/dev"]));
+        assert!(bwrap_args.windows(2).any(|w| w == ["--tmpfs", "/tmp"]));
+        assert!(bwrap_args
+            .windows(3)
+            .any(|w| w == ["--ro-bind", "/usr", "/usr"]));
+        assert!(bwrap_args
+            .windows(3)
+            .any(|w| w == ["--ro-bind", "/bin", "/bin"]));
+        assert!(bwrap_args
+            .windows(3)
+            .any(|w| w == ["--ro-bind", "/lib", "/lib"]));
+
+        // `pack_dir` and `staged_input` are strictly read-only.
+        assert!(bwrap_args
+            .windows(3)
+            .any(|w| w == ["--ro-bind", "/opt/packs/toy", "/opt/packs/toy"]));
+        assert!(bwrap_args.windows(3).any(|w| w
+            == [
+                "--ro-bind",
+                "/tmp/hx-step-scratch/input",
+                "/tmp/hx-step-scratch/input"
+            ]));
+
+        // `--bind` appears EXACTLY ONCE, and ONLY for `scratch_dir`.
+        let bind_positions: Vec<usize> = bwrap_args
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| if a == "--bind" { Some(i) } else { None })
+            .collect();
+        assert_eq!(bind_positions.len(), 1, "only scratch_dir may be writable");
+        let bp = bind_positions[0];
+        assert_eq!(bwrap_args[bp + 1], "/tmp/hx-step-scratch");
+        assert_eq!(bwrap_args[bp + 2], "/tmp/hx-step-scratch");
+
+        // `--ro-bind staged_input` MUST come AFTER `--bind scratch_dir` so input stays read-only.
+        let ro_input_pos = bwrap_args
+            .windows(3)
+            .position(|w| {
+                w == [
+                    "--ro-bind",
+                    "/tmp/hx-step-scratch/input",
+                    "/tmp/hx-step-scratch/input",
+                ]
+            })
+            .expect("staged_input must be --ro-bind");
+        assert!(
+            ro_input_pos > bp,
+            "staged_input --ro-bind must come after scratch_dir --bind"
+        );
+
+        // `--chdir <scratch_dir>` and `-- <exe> <args...>`.
+        assert!(bwrap_args
+            .windows(2)
+            .any(|w| w == ["--chdir", "/tmp/hx-step-scratch"]));
+        let sep_pos = bwrap_args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(bwrap_args[sep_pos + 1], "/opt/packs/toy/stages/check.py");
+        assert_eq!(bwrap_args[sep_pos + 2], "/tmp/hx-step-scratch/input");
+        assert_eq!(bwrap_args[sep_pos + 3], "--strict");
+
+        // Never mounts `$HX_HOME`, ledger, audit vault, or credential paths.
+        let joined = bwrap_args.join(" ");
+        for forbidden in [
+            "HX_HOME",
+            "ledger",
+            "audit",
+            ".ssh",
+            ".claude",
+            ".codex",
+            ".config",
+            "credentials",
+            "/root",
+            "/home",
+        ] {
+            assert!(
+                !joined.contains(forbidden),
+                "bwrap args must never mount forbidden token '{forbidden}': {joined}"
+            );
+        }
     }
 }

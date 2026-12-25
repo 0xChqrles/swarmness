@@ -13,9 +13,10 @@ use hx_bench::strategist_runner::{
 };
 use hx_bench::supervisor::SupervisorLock;
 use hx_core::{
-    prepend_hard_ledger_header, record_charter, record_strategist_notebook, set_strategist_enabled,
-    set_strategist_mode, sha256_hex, stage_or_file_proposal, Ledger, ProposalAction,
-    ProposalRequest, StrategistMode,
+    prepend_hard_ledger_header, record_charter, record_strategist_notebook, set_fleet_config,
+    set_strategist_enabled, set_strategist_mode, sha256_hex, stage_or_file_proposal,
+    upsert_provider_slot, upsert_routing_rule, FleetResourceConfig, Ledger, ProposalAction,
+    ProposalRequest, ProviderSlot, RouteFallback, RoutingRule, StrategistMode,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -600,7 +601,62 @@ provider = "claude"
         }),
     )?;
 
-    // 7. 3-Family Quota Samples (5h & weekly) with reserve-Q telemetry.
+    // 7. Multi-Account Subscription Pools (4 slots), 1 explicit routing rule, fleet dial,
+    //    and per-slot + vendor quota samples (5h & weekly).
+    let slot_specs = [
+        ("claude:1", "claude", "claude-opus-4-6", 85.0, "private"),
+        ("claude:2", "claude", "claude-sonnet-4-6", 60.0, "private"),
+        ("codex:main", "codex", "gpt-5.3-codex", 90.0, "private"),
+        ("agy:main", "agy", "gemini-2.5-pro", 80.0, "open"),
+    ];
+    for (slot_id, vendor, model, share_pct, clearance) in slot_specs {
+        let mut slot = ProviderSlot::new(slot_id, vendor)?;
+        slot.model = Some(model.to_string());
+        slot.share_pct = share_pct;
+        slot.enabled = true;
+        slot.max_concurrent = 1;
+        upsert_provider_slot(&mut ledger, &slot, "owner")?;
+
+        for (subj, val) in [
+            ("overflow", "off"),
+            ("training_switch", "off"),
+            ("clearance", clearance),
+        ] {
+            ledger.append(
+                "attest.recorded",
+                "owner",
+                json!({
+                    "provider": slot_id,
+                    "subject": subj,
+                    "value": val,
+                }),
+            )?;
+        }
+    }
+
+    let initial_rule = RoutingRule {
+        rule_id: "rr-measure".to_string(),
+        goal: Some(goal_id.clone()),
+        question_kind: "measure-design".to_string(),
+        tag: None,
+        preferred_slot: Some("claude:1".to_string()),
+        preferred_family: None,
+        preferred_model: None,
+        fallback: RouteFallback::Auto,
+        enabled: true,
+        note: Some("Prefer primary Opus slot for measurement design".to_string()),
+    };
+    upsert_routing_rule(&mut ledger, &initial_rule, "owner")?;
+
+    set_fleet_config(
+        &mut ledger,
+        &FleetResourceConfig {
+            max_total_legs: 3,
+            auto_balance: true,
+        },
+        "owner",
+    )?;
+
     let q_reset_5h = (now + Duration::hours(2) + Duration::minutes(40)).to_rfc3339();
     let q_reset_7d = (now + Duration::days(4) + Duration::hours(6)).to_rfc3339();
     let quota_samples = [
@@ -610,6 +666,14 @@ provider = "claude"
         ("codex", "weekly", 0.51, &q_reset_7d),
         ("agy", "5h", 0.34, &q_reset_5h),
         ("agy", "weekly", 0.29, &q_reset_7d),
+        ("claude:1", "5h", 0.58, &q_reset_5h),
+        ("claude:1", "weekly", 0.44, &q_reset_7d),
+        ("claude:2", "5h", 0.24, &q_reset_5h),
+        ("claude:2", "weekly", 0.18, &q_reset_7d),
+        ("codex:main", "5h", 0.72, &q_reset_5h),
+        ("codex:main", "weekly", 0.51, &q_reset_7d),
+        ("agy:main", "5h", 0.34, &q_reset_5h),
+        ("agy:main", "weekly", 0.29, &q_reset_7d),
     ];
     for (prov, win, used, resets_at) in quota_samples {
         ledger.append(
@@ -884,9 +948,83 @@ impl StrategistSessionRunner for DemoStrategistRunner {
             }
         }
 
-        // Stage a live method-free proposal when owner asks to propose/stage/queue a new question!
+        // Stage a live routing proposal when owner gives a routing instruction, or a method-free
+        // accounting proposal when owner asks to propose/stage/queue a new question!
         let mut proposals = Vec::new();
-        if lower.contains("propose") || lower.contains("stage") || lower.contains("queue") {
+        let wants_route = lower.contains("route")
+            || lower.contains("use codex")
+            || lower.contains("use claude")
+            || lower.contains("use agy")
+            || lower.contains("use gemini")
+            || lower.contains("use gpt")
+            || lower.contains("for build")
+            || lower.contains("for combine")
+            || lower.contains("for account")
+            || lower.contains("for lift")
+            || lower.contains("for measure-design");
+
+        if wants_route {
+            let question_kind = if lower.contains("measure-design") || lower.contains("measure") {
+                "measure-design"
+            } else if lower.contains("judge-build") || lower.contains("judge") {
+                "judge-build"
+            } else if lower.contains("combine") {
+                "combine"
+            } else if lower.contains("account") {
+                "account"
+            } else if lower.contains("lift") {
+                "lift"
+            } else {
+                "build"
+            };
+            let (pref_slot, pref_family, target_label) = if lower.contains("claude:2") {
+                (Some("claude:2".to_string()), None, "claude:2")
+            } else if lower.contains("claude:1") {
+                (Some("claude:1".to_string()), None, "claude:1")
+            } else if lower.contains("codex:main") {
+                (Some("codex:main".to_string()), None, "codex:main")
+            } else if lower.contains("agy:main") {
+                (Some("agy:main".to_string()), None, "agy:main")
+            } else if lower.contains("codex") {
+                (Some("codex:main".to_string()), None, "codex:main")
+            } else if lower.contains("gpt") {
+                (None, Some("gpt".to_string()), "fam:gpt")
+            } else if lower.contains("claude") {
+                (Some("claude:1".to_string()), None, "claude:1")
+            } else if lower.contains("agy") {
+                (Some("agy:main".to_string()), None, "agy:main")
+            } else if lower.contains("gemini") {
+                (None, Some("gemini".to_string()), "fam:gemini")
+            } else {
+                (Some("codex:main".to_string()), None, "codex:main")
+            };
+            let fallback = if lower.contains("wait") || lower.contains("strict") {
+                RouteFallback::Wait
+            } else {
+                RouteFallback::Auto
+            };
+            let mut req = ProposalRequest::route(
+                &ctx.goal_id,
+                question_kind,
+                pref_slot,
+                pref_family,
+                None,
+                fallback,
+                None,
+            )
+            .with_route_note(format!(
+                "Owner routing request: {question_kind} -> {target_label} [{}]",
+                fallback.as_str()
+            ));
+            if let Some(v) = ctx.snapshot.verdicts.last() {
+                req.sources.push(v.id.clone());
+            }
+            proposals.push(req);
+            reply_lines.push(format!(
+                "Staged routing proposal ({question_kind} -> {target_label} [{}]) in Decisions -> Proposals for your confirmation (unsteered lane exempt per D62).",
+                fallback.as_str()
+            ));
+        } else if lower.contains("propose") || lower.contains("stage") || lower.contains("queue") {
             let unique_tag = ctx.run_id.clone();
             let mut req = ProposalRequest::ask(
                 &ctx.goal_id,
@@ -951,12 +1089,16 @@ pub fn simulate_demo_tick(home: &Path, tick_count: u64) -> TuiResult<String> {
         json!({ "state": "running" }),
     )?;
 
-    // Gently advance 5h quota windows so spring bars visibly glide.
+    // Gently advance 5h quota windows (vendor + per-slot) so spring bars visibly glide.
     let reset_5h = (now + Duration::hours(2) + Duration::minutes(35)).to_rfc3339();
     let updates: BTreeMap<&str, f64> = BTreeMap::from([
         ("claude", (0.58 + phase * 0.03).min(0.84)),
         ("codex", (0.72 + phase * 0.025).min(0.89)),
         ("agy", (0.34 + phase * 0.04).min(0.75)),
+        ("claude:1", (0.58 + phase * 0.03).min(0.84)),
+        ("claude:2", (0.24 + phase * 0.035).min(0.56)),
+        ("codex:main", (0.72 + phase * 0.025).min(0.89)),
+        ("agy:main", (0.34 + phase * 0.04).min(0.75)),
     ]);
     for (prov, used) in updates {
         ledger.append(

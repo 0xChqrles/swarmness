@@ -152,6 +152,91 @@ pub struct WindowPaceResult {
     pub wake_at: Option<DateTime<Utc>>,
 }
 
+/// Alias for [`WindowPaceResult`] used by per-slot share pacing helpers (D65/D66).
+pub type WindowPaceEvaluation = WindowPaceResult;
+
+/// Default window duration (7 days in seconds) used by [`slot_headroom_score`] when
+/// `window_duration_secs` is omitted.
+const DEFAULT_HEADROOM_WINDOW_SECS: f64 = 7.0 * 86_400.0;
+
+/// Maximum relative urgency boost applied to expiring windows in [`slot_headroom_score`].
+/// Keeps final scores strictly inside `[0.0, 2.0]` (specifically `[0.0, 1.5]`) while
+/// prioritizing remaining share ratio first.
+const HEADROOM_URGENCY_WEIGHT: f64 = 0.5;
+
+/// Converts a per-slot quota share percentage in `[0.0, 100.0]` into the equivalent D32
+/// reserve fraction `q = 1.0 - share_pct / 100.0` (D65).
+///
+/// Returns `None` if `share_pct` is non-finite or outside `0.0..=100.0`.
+pub fn reserve_from_share_pct(share_pct: f64) -> Option<f64> {
+    if !share_pct.is_finite() || !(0.0..=100.0).contains(&share_pct) {
+        return None;
+    }
+    Some((1.0 - share_pct / 100.0).clamp(0.0, 1.0))
+}
+
+/// Evaluates D32 window pacing for a subscription slot configured with `share_pct`
+/// (`0.0..=100.0`) and burst allowance `burst_b` (D65/D66).
+///
+/// Uses [`reserve_from_share_pct`] to derive `reserve_q`, and additionally enforces
+/// the hard per-slot cap: returns `allowed = false` whenever `share_pct <= 0.0` or
+/// `sample.used >= share_pct / 100.0` (even when `burst_b > 0.0`).
+pub fn evaluate_window_pace_with_share(
+    sample: &WindowSample,
+    now: DateTime<Utc>,
+    share_pct: f64,
+    burst_b: f64,
+) -> Option<WindowPaceEvaluation> {
+    let reserve_q = reserve_from_share_pct(share_pct)?;
+    let mut res = evaluate_window_pace(sample, now, reserve_q, burst_b)?;
+    let share_cap = (share_pct / 100.0).clamp(0.0, 1.0);
+    res.allowed_limit = res.allowed_limit.min(share_cap);
+
+    if share_pct <= 0.0 || res.used >= share_cap {
+        res.allowed = false;
+        res.wake_at = sample.resets_at;
+    }
+    Some(res)
+}
+
+/// Pure deterministic headroom score in `[0.0, 2.0]` for usage-driven slot routing (D66).
+///
+/// - Returns `0.0` when `share_pct <= 0.0`, inputs are non-finite, or `used_fraction >= share_pct / 100.0`.
+/// - Prioritizes the remaining share ratio `((share - used) / share)` in `(0.0, 1.0]`.
+/// - Applies a gentle multiplicative urgency boost for windows approaching reset so expiring
+///   quota is preferred when remaining share ratios are comparable.
+pub fn slot_headroom_score(
+    used_fraction: f64,
+    share_pct: f64,
+    seconds_until_reset: Option<i64>,
+    window_duration_secs: Option<i64>,
+) -> f64 {
+    if !used_fraction.is_finite() || !share_pct.is_finite() || share_pct <= 0.0 {
+        return 0.0;
+    }
+    let share_frac = (share_pct / 100.0).clamp(0.0, 1.0);
+    let used = used_fraction.max(0.0);
+    if used >= share_frac {
+        return 0.0;
+    }
+    let remaining_ratio = ((share_frac - used) / share_frac).clamp(0.0, 1.0);
+
+    let urgency_boost = match seconds_until_reset {
+        Some(rem) if rem > 0 => {
+            let dur_secs = window_duration_secs
+                .filter(|&d| d > 0)
+                .map(|d| d as f64)
+                .unwrap_or(DEFAULT_HEADROOM_WINDOW_SECS);
+            let frac_remaining = ((rem as f64) / dur_secs).clamp(0.0, 1.0);
+            let elapsed = 1.0 - frac_remaining;
+            HEADROOM_URGENCY_WEIGHT * elapsed
+        }
+        _ => 0.0,
+    };
+
+    (remaining_ratio * (1.0 + urgency_boost)).clamp(0.0, 2.0)
+}
+
 /// Pure D32 pacing calculation for one window (`07-quota.md` §3):
 /// `used(t) <= (1 - q) * (t - s) / (r - s) + b`.
 pub fn evaluate_window_pace(

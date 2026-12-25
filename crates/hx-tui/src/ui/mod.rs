@@ -431,7 +431,7 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 "j/k Leg • h/l Studio Tab • PgUp/Dn Scroll • i Isolated Debrief • q Quit"
             }
             ViewId::System => {
-                "j/k Doctor Grid • L Lease +12h • P Pause/Resume • S STOP • r Refresh • q Quit"
+                "j/k Slot • [/] Cap ±5% • Spc Toggle • +/- Fleet • L Lease • P Pause • S STOP • q Quit"
             }
         },
         InputMode::ProposalRejectReason { .. } => {
@@ -638,7 +638,7 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
             Style::default().fg(SEM_VIOLET).add_modifier(Modifier::BOLD),
         )),
         Line::from("  Feed: h/l Filter • j/k Select • d Jump to 1-on-1 Leg Debrief"),
-        Line::from("  Proposals: a Accept • x Reject (reason) │ Approvals: a/x"),
+        Line::from("  Proposals: a Accept (ask/pin/route) • x Reject │ Approvals: a/x"),
         Line::from("  Blind A/B: 1/← Left • 2/→ Right • = Tie • s Skip (0 lineage)"),
         Line::from(""),
         Line::from(Span::styled(
@@ -647,9 +647,10 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
                 .fg(SEM_EMERALD)
                 .add_modifier(Modifier::BOLD),
         )),
-        Line::from("  Strategist: i Talk • m propose/file • e On/Off • R Reset NB"),
+        Line::from("  Strategist: i Talk (ask/route) • m Mode • e On/Off • R Reset NB"),
         Line::from("  Legs/Debrief: h/l Tab • i Isolated Chat (running refused)"),
-        Line::from("  System: L Lease +12h • P Pause/Resume • S STOP Modal"),
+        Line::from("  System: j/k Slot • [/] Cap ±5% • Spc On/Off • +/- Fleet"),
+        Line::from("  Controls: L Lease +12h • P Pause • S STOP • J/K Doctor"),
         Line::from(""),
         Line::from(Span::styled(
             " Pure judge • Embargoes honored • No unattended live calls",

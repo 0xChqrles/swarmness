@@ -21,6 +21,7 @@ use crate::privacy::{
     compute_derived_class, compute_vendor_clearance, effective_class_of_record, DispatchGate,
     PrivacyClass, RecordClass, VendorClearance,
 };
+use crate::routing::{upsert_routing_rule, validate_routing_rule, RouteFallback, RoutingRule};
 
 /// Maximum strategist-filed questions allowed in any rolling 24-hour window in `file` mode (D61).
 pub const FILE_MODE_MAX_PER_24H: usize = 4;
@@ -2217,7 +2218,7 @@ fn notebook_record_holds_number(ledger: &Ledger, rec_id: &str, number: f64) -> R
 // Proposals, capped `file` mode & unsteered lane protection (M6-06, M6-07)
 // ---------------------------------------------------------------------------
 
-/// Control action a strategist may request (`12-strategist-and-owner-loop.md` §5.1, D61).
+/// Control action a strategist may request (`12-strategist-and-owner-loop.md` §5.1, D61, D67).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProposalAction {
@@ -2225,7 +2226,13 @@ pub enum ProposalAction {
     Pin,
     Drop,
     Reopen,
+    /// Task-type routing proposal (`docs/spec/13-account-pools-and-routing.md` §3, D67).
+    /// Always staged for explicit owner confirmation (`hx proposal accept`), never silently applied.
+    Route,
 }
+
+/// Alias for [`ProposalAction`] used by M7 routing proposal callers (D67).
+pub type ProposalKind = ProposalAction;
 
 impl ProposalAction {
     pub fn as_str(self) -> &'static str {
@@ -2234,6 +2241,7 @@ impl ProposalAction {
             Self::Pin => "pin",
             Self::Drop => "drop",
             Self::Reopen => "reopen",
+            Self::Route => "route",
         }
     }
 
@@ -2243,11 +2251,32 @@ impl ProposalAction {
             "pin" => Ok(Self::Pin),
             "drop" => Ok(Self::Drop),
             "reopen" => Ok(Self::Reopen),
+            "route" => Ok(Self::Route),
             other => Err(HxCoreError::Epistemic(format!(
-                "invalid proposal action '{other}': expected 'ask', 'pin', 'drop', or 'reopen'"
+                "invalid proposal action '{other}': expected 'ask', 'pin', 'drop', 'reopen', or 'route'"
             ))),
         }
     }
+}
+
+/// Structured routing payload carried inside a [`ProposalRequest`] with `action == ProposalAction::Route` (D67).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteProposalSpec {
+    pub question_kind: String,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub preferred_slot: Option<String>,
+    #[serde(default)]
+    pub preferred_family: Option<String>,
+    #[serde(default)]
+    pub preferred_model: Option<String>,
+    #[serde(default)]
+    pub fallback: RouteFallback,
+    #[serde(default)]
+    pub rule_id: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 /// Request emitted by the strategist to propose or file a strategic control action (D61, D62).
@@ -2346,6 +2375,104 @@ impl ProposalRequest {
             now_ts: None,
         }
     }
+
+    /// Constructs a `route` proposal request (`ProposalAction::Route`, D67).
+    ///
+    /// Always staged for explicit owner confirmation (`hx proposal accept`), never silently
+    /// applied in `file` mode, and never constrains the D62 unsteered exploratory lane.
+    pub fn route(
+        goal_id: impl Into<String>,
+        question_kind: impl Into<String>,
+        preferred_slot: Option<String>,
+        preferred_family: Option<String>,
+        preferred_model: Option<String>,
+        fallback: RouteFallback,
+        tag: Option<String>,
+    ) -> Self {
+        let question_kind = question_kind.into();
+        let spec = RouteProposalSpec {
+            question_kind: question_kind.clone(),
+            tag: tag.clone(),
+            preferred_slot,
+            preferred_family,
+            preferred_model,
+            fallback,
+            rule_id: None,
+            note: None,
+        };
+        let encoded = serde_json::to_string(&spec).expect("RouteProposalSpec serialization");
+        Self {
+            goal_id: goal_id.into(),
+            run_id: None,
+            action: ProposalAction::Route,
+            target_question: None,
+            kind: Some(question_kind),
+            statement: Some(encoded),
+            pool: tag,
+            price: None,
+            target: None,
+            sources: Vec::new(),
+            closure: None,
+            base: None,
+            card_allowance: None,
+            method: None,
+            instructions: None,
+            target_unsteered: false,
+            now_ts: None,
+        }
+    }
+
+    /// Attaches an optional human rationale note to a `route` proposal request.
+    pub fn with_route_note(mut self, note: impl Into<String>) -> Self {
+        if let Ok(mut spec) = self.parse_route_spec() {
+            spec.note = Some(note.into());
+            self.statement =
+                Some(serde_json::to_string(&spec).expect("RouteProposalSpec serialization"));
+        }
+        self
+    }
+
+    /// Attaches an explicit `rule_id` to a `route` proposal request.
+    pub fn with_route_rule_id(mut self, rule_id: impl Into<String>) -> Self {
+        if let Ok(mut spec) = self.parse_route_spec() {
+            spec.rule_id = Some(rule_id.into());
+            self.statement =
+                Some(serde_json::to_string(&spec).expect("RouteProposalSpec serialization"));
+        }
+        self
+    }
+
+    /// Extracts and parses the [`RouteProposalSpec`] carried by a `route` proposal request.
+    pub fn parse_route_spec(&self) -> Result<RouteProposalSpec> {
+        if self.action != ProposalAction::Route {
+            return Err(HxCoreError::Epistemic(format!(
+                "parse_route_spec called on non-route proposal action '{}'",
+                self.action.as_str()
+            )));
+        }
+        let raw = self
+            .statement
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                HxCoreError::Epistemic(
+                    "route proposal requires encoded RouteProposalSpec payload".to_string(),
+                )
+            })?;
+        let mut spec: RouteProposalSpec = serde_json::from_str(raw).map_err(|e| {
+            HxCoreError::Epistemic(format!("invalid route proposal specification JSON: {e}"))
+        })?;
+        if spec.question_kind.trim().is_empty() {
+            if let Some(ref k) = self.kind {
+                spec.question_kind = k.trim().to_string();
+            }
+        }
+        if spec.tag.is_none() {
+            spec.tag = self.pool.clone();
+        }
+        Ok(spec)
+    }
 }
 
 /// Outcome of [`stage_or_file_proposal`].
@@ -2362,7 +2489,11 @@ pub enum ProposalOutcome {
 pub struct AcceptedProposal {
     pub proposal_id: String,
     pub action: ProposalAction,
+    /// Created/modified question ID, or persisted `rule_id` for `ProposalAction::Route`.
     pub question_id: String,
+    /// Populated with the persisted `rule_id` when `action == ProposalAction::Route` (D67).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
     pub event_seq: u64,
 }
 
@@ -2494,6 +2625,44 @@ pub fn stage_or_file_proposal(
             }
             (p, None, None)
         }
+        ProposalAction::Route => {
+            let spec = req.parse_route_spec()?;
+            for src in &req.sources {
+                let s = src.trim();
+                if !s.is_empty() {
+                    verify_visible_notebook_record(ledger, s, 1, None)?;
+                }
+            }
+            let preview_rule = RoutingRule {
+                rule_id: spec
+                    .rule_id
+                    .clone()
+                    .unwrap_or_else(|| "rr_preview".to_string()),
+                goal: Some(req.goal_id.clone()),
+                question_kind: spec.question_kind.clone(),
+                tag: spec.tag.clone(),
+                preferred_slot: spec.preferred_slot.clone(),
+                preferred_family: spec.preferred_family.clone(),
+                preferred_model: spec.preferred_model.clone(),
+                fallback: spec.fallback,
+                enabled: true,
+                note: spec.note.clone(),
+            };
+            validate_routing_rule(&preview_rule)?;
+            let p = json!({
+                "goal": req.goal_id,
+                "question_kind": spec.question_kind,
+                "tag": spec.tag,
+                "preferred_slot": spec.preferred_slot,
+                "preferred_family": spec.preferred_family,
+                "preferred_model": spec.preferred_model,
+                "fallback": spec.fallback.as_str(),
+                "rule_id": spec.rule_id,
+                "note": spec.note,
+                "sources": req.sources,
+            });
+            (p, None, None)
+        }
     };
 
     // 4. Mode dispatch: `file` mode files `ask` directly up to caps; `pin`/`drop`/`reopen` ALWAYS stage.
@@ -2604,7 +2773,7 @@ pub fn accept_proposal(
         )));
     }
 
-    let question_id = match action {
+    let (question_id, accepted_rule_id) = match action {
         ProposalAction::Ask => {
             let kind = prop
                 .payload
@@ -2717,7 +2886,7 @@ pub fn accept_proposal(
                 obj.insert("base".to_string(), json!(b));
             }
             ledger.append("question.created", by, q_data)?;
-            q_id
+            (q_id, None)
         }
         ProposalAction::Pin => {
             let tq = prop
@@ -2741,7 +2910,7 @@ pub fn accept_proposal(
                 )));
             }
             ledger.append("question.changed", by, json!({"id": tq, "pinned": true}))?;
-            tq
+            (tq, None)
         }
         ProposalAction::Drop => {
             let tq = prop
@@ -2769,7 +2938,7 @@ pub fn accept_proposal(
                 by,
                 json!({"id": tq, "state": "closed", "reason": "owner"}),
             )?;
-            tq
+            (tq, None)
         }
         ProposalAction::Reopen => {
             let tq = prop
@@ -2797,28 +2966,95 @@ pub fn accept_proposal(
                 by,
                 json!({"id": tq, "state": "open", "reason": format!("reopened via proposal {proposal_id}")}),
             )?;
-            tq
+            (tq, None)
+        }
+        ProposalAction::Route => {
+            let question_kind = prop
+                .payload
+                .get("question_kind")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    HxCoreError::Epistemic(format!(
+                        "route proposal '{proposal_id}' missing 'question_kind' in payload"
+                    ))
+                })?
+                .to_string();
+            let fallback_str = prop
+                .payload
+                .get("fallback")
+                .and_then(Value::as_str)
+                .unwrap_or("auto");
+            let fallback = RouteFallback::parse(fallback_str)?;
+            let rule_id = match prop
+                .payload
+                .get("rule_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(explicit) => explicit.to_string(),
+                None => ledger.next_id("rr")?,
+            };
+            let rule = RoutingRule {
+                rule_id: rule_id.clone(),
+                goal: Some(prop.goal.clone()),
+                question_kind,
+                tag: prop
+                    .payload
+                    .get("tag")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                preferred_slot: prop
+                    .payload
+                    .get("preferred_slot")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                preferred_family: prop
+                    .payload
+                    .get("preferred_family")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                preferred_model: prop
+                    .payload
+                    .get("preferred_model")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                fallback,
+                enabled: true,
+                note: prop
+                    .payload
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+                    .or_else(|| Some(format!("accepted from proposal {proposal_id}"))),
+            };
+            upsert_routing_rule(ledger, &rule, by)?;
+            (rule_id.clone(), Some(rule_id))
         }
     };
 
-    let ev = ledger.append(
-        "proposal.changed",
-        by,
-        json!({
-            "id": proposal_id,
-            "goal": prop.goal,
-            "action": prop.action,
-            "state": "accepted",
-            "payload": prop.payload,
-            "question": question_id,
-            "by_owner": true,
-        }),
-    )?;
+    let mut prop_event = json!({
+        "id": proposal_id,
+        "goal": prop.goal,
+        "action": prop.action,
+        "state": "accepted",
+        "payload": prop.payload,
+        "question": question_id,
+        "by_owner": true,
+    });
+    if let Some(ref rid) = accepted_rule_id {
+        prop_event
+            .as_object_mut()
+            .unwrap()
+            .insert("rule_id".to_string(), json!(rid));
+    }
+    let ev = ledger.append("proposal.changed", by, prop_event)?;
 
     Ok(AcceptedProposal {
         proposal_id: proposal_id.to_string(),
         action,
         question_id,
+        rule_id: accepted_rule_id,
         event_seq: ev.seq,
     })
 }

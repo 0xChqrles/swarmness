@@ -1170,3 +1170,248 @@ fn uninitialized_and_zero_goal_guards_composer_chords_and_scrolling() {
         "strategist_scroll must clamp to max"
     );
 }
+
+#[test]
+fn multi_slot_pools_and_routing_rules_render_cleanly_at_80x24_and_140x40() {
+    let demo = DemoWorkspace::create().expect("seed demo workspace");
+    let mut app = App::new(demo.home.clone(), true);
+    for _ in 0..45 {
+        app.tick(1.0 / 30.0);
+    }
+
+    assert_eq!(app.snapshot.slots.len(), 4);
+    assert_eq!(app.snapshot.routing_rules.len(), 1);
+    assert_eq!(app.snapshot.fleet_config.max_total_legs, 3);
+
+    for &(w, h) in &[(80, 24), (140, 40)] {
+        // [1] Cockpit Quota Pacing renders all 4 slots + AUTO-BALANCE + FLEET: 1/3
+        app.switch_view(ViewId::Cockpit);
+        let cockpit = render_to_string(&mut app, w, h);
+        for slot_id in ["claude:1", "claude:2", "codex:main", "agy:main"] {
+            assert!(
+                cockpit.contains(slot_id),
+                "Cockpit missing slot '{slot_id}' at {w}x{h}:\n{cockpit}"
+            );
+        }
+        assert!(
+            cockpit.contains("AUTO-BALANCE"),
+            "Cockpit missing AUTO-BALANCE footer at {w}x{h}:\n{cockpit}"
+        );
+        assert!(
+            cockpit.contains("FLEET: 1/3"),
+            "Cockpit missing FLEET: 1/3 at {w}x{h}:\n{cockpit}"
+        );
+
+        // [6] System Subscription Pools & Smart Routing renders all 4 slots + default badge + rule
+        app.switch_view(ViewId::System);
+        let system = render_to_string(&mut app, w, h);
+        assert!(
+            system.contains("SUBSCRIPTION POOLS"),
+            "System missing SUBSCRIPTION POOLS at {w}x{h}:\n{system}"
+        );
+        assert!(
+            system.contains("FLEET 1/3"),
+            "System missing FLEET 1/3 pill at {w}x{h}:\n{system}"
+        );
+        for slot_id in ["claude:1", "claude:2", "codex:main", "agy:main"] {
+            assert!(
+                system.contains(slot_id),
+                "System missing slot '{slot_id}' at {w}x{h}:\n{system}"
+            );
+        }
+        assert!(
+            system.contains("SMART ROUTING"),
+            "System missing SMART ROUTING card at {w}x{h}:\n{system}"
+        );
+        assert!(
+            system.contains("Usage Auto-Balance (default)"),
+            "System missing Usage Auto-Balance (default) badge at {w}x{h}:\n{system}"
+        );
+        assert!(
+            system.contains("measure-design") && system.contains("claude:1"),
+            "System missing seeded measure-design -> claude:1 rule at {w}x{h}:\n{system}"
+        );
+
+        // Help Overlay fits unclipped at 80x24 and 140x40
+        app.input_mode = InputMode::HelpOverlay;
+        let help = render_to_string(&mut app, w, h);
+        assert!(help.contains("[/] Cap"), "Help missing [/] Cap at {w}x{h}");
+        assert!(
+            help.contains("+/- Fleet"),
+            "Help missing +/- Fleet at {w}x{h}"
+        );
+        app.input_mode = InputMode::Normal;
+    }
+}
+
+#[test]
+fn interactive_slot_slider_toggle_fleet_dial_and_lock_guard_persist_to_ledger() {
+    let demo = DemoWorkspace::create().expect("seed demo workspace");
+    let mut app = App::new(demo.home.clone(), true);
+    app.switch_view(ViewId::System);
+
+    // Render to register clickable SlotRow hitboxes; slots are sorted alphabetically:
+    // 0: agy:main (80%), 1: claude:1 (85%), 2: claude:2 (60%), 3: codex:main (90%).
+    let _ = render_to_string(&mut app, 140, 40);
+    let claude2_idx = app
+        .snapshot
+        .slots
+        .iter()
+        .position(|s| s.slot.slot_id == "claude:2")
+        .expect("claude:2 present");
+    let claude2_rect = app
+        .hitboxes
+        .iter()
+        .find_map(|(r, t)| (*t == hx_tui::app::ClickTarget::SlotRow(claude2_idx)).then_some(*r))
+        .expect("SlotRow hitbox registered for claude:2");
+
+    // Click claude:2 row via mouse!
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: claude2_rect.x + 2,
+        row: claude2_rect.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(app.slot_idx, claude2_idx);
+    assert!((app.snapshot.slots[claude2_idx].slot.share_pct - 60.0).abs() < 1e-6);
+
+    // Dial share_pct up (+5% -> 65%) with `]` and down twice (-10% -> 55%) with `[`.
+    app.handle_key(key(KeyCode::Char(']')));
+    assert!((app.snapshot.slots[claude2_idx].slot.share_pct - 65.0).abs() < 1e-6);
+    assert!(app.anim.toasts.iter().any(|t| t.title == "Slot Quota Cap"));
+
+    app.handle_key(key(KeyCode::Char('[')));
+    app.handle_key(key(KeyCode::Char('[')));
+    assert!((app.snapshot.slots[claude2_idx].slot.share_pct - 55.0).abs() < 1e-6);
+
+    // Advance spring animation so spring target tracks 0.55 cleanly.
+    for _ in 0..60 {
+        app.tick(1.0 / 30.0);
+    }
+    let spring_val = app.anim.spring_value("slot_share:claude:2", 0.0);
+    assert!(
+        (spring_val - 0.55).abs() < 1e-2,
+        "slot_share spring must converge to 0.55, got {spring_val}"
+    );
+
+    // Toggle claude:2 disabled via Space (must NOT trigger demo tick while in System!).
+    let ticks_before = app.demo_tick_count;
+    app.handle_key(key(KeyCode::Char(' ')));
+    assert_eq!(app.demo_tick_count, ticks_before);
+    assert!(!app.snapshot.slots[claude2_idx].slot.enabled);
+    let sys_frame = render_to_string(&mut app, 140, 40);
+    assert!(sys_frame.contains("OFF"), "disabled slot shows OFF pill");
+
+    // Dial fleet max_total_legs up (+1 -> 4), up (+1 -> 5), down (-1 -> 4) via `+`/`-`.
+    assert_eq!(app.snapshot.fleet_config.max_total_legs, 3);
+    app.handle_key(key(KeyCode::Char('+')));
+    assert_eq!(app.snapshot.fleet_config.max_total_legs, 4);
+    app.handle_key(key(KeyCode::Char('+')));
+    assert_eq!(app.snapshot.fleet_config.max_total_legs, 5);
+    app.handle_key(key(KeyCode::Char('-')));
+    assert_eq!(app.snapshot.fleet_config.max_total_legs, 4);
+
+    // Also verify Command Palette `fleet_up` works!
+    app.handle_key(ctrl('p'));
+    type_str(&mut app, "fleet_up");
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.snapshot.fleet_config.max_total_legs, 5);
+
+    // Verify persistence across refresh and fresh App reload (read-only Ledger::open_read_only!).
+    app.refresh();
+    let fresh = App::new(demo.home.clone(), true);
+    let fresh_c2 = fresh
+        .snapshot
+        .slots
+        .iter()
+        .find(|s| s.slot.slot_id == "claude:2")
+        .expect("claude:2 persisted");
+    assert!((fresh_c2.slot.share_pct - 55.0).abs() < 1e-6);
+    assert!(!fresh_c2.slot.enabled);
+    assert_eq!(fresh.snapshot.fleet_config.max_total_legs, 5);
+
+    // Verify SupervisorLock guards all 3 new actions while a live supervisor holds the lock.
+    let _sup_lock =
+        hx_bench::supervisor::SupervisorLock::acquire(&demo.home).expect("acquire lock");
+    assert!(hx_tui::actions::action_set_slot_share_pct(&demo.home, "claude:2", 70.0).is_err());
+    assert!(hx_tui::actions::action_toggle_slot_enabled(&demo.home, "claude:2", true).is_err());
+    assert!(hx_tui::actions::action_set_fleet_max_legs(&demo.home, 6).is_err());
+}
+
+#[test]
+fn strategist_route_proposal_accept_creates_live_routing_rule_in_system() {
+    let demo = DemoWorkspace::create().expect("seed demo workspace");
+    let mut app = App::new(demo.home.clone(), true);
+
+    assert_eq!(app.snapshot.routing_rules.len(), 1);
+    let initial_props = app.snapshot.waiting_proposals.len();
+
+    // 1. Go to [4] Strategist and issue a routing instruction.
+    app.switch_view(ViewId::Strategist);
+    app.handle_key(key(KeyCode::Char('i')));
+    assert!(matches!(
+        app.input_mode,
+        InputMode::StrategistCompose { .. }
+    ));
+    type_str(&mut app, "Route build tasks to use codex");
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(app.input_mode, InputMode::Normal);
+    assert_eq!(app.snapshot.waiting_proposals.len(), initial_props + 1);
+
+    // 2. Switch to [3] Decisions -> Proposals and select the newly staged `route` proposal.
+    app.switch_view(ViewId::Decisions);
+    app.decision_tab = DecisionTab::Proposals;
+    let route_idx = app
+        .snapshot
+        .waiting_proposals
+        .iter()
+        .position(|p| p.action == "route")
+        .expect("route proposal staged in waiting_proposals");
+    app.proposal_idx = route_idx;
+
+    let dec_frame = render_to_string(&mut app, 140, 40);
+    assert!(
+        dec_frame.contains("ROUTE"),
+        "Decisions must render ROUTE badge:\n{dec_frame}"
+    );
+    assert!(
+        dec_frame.contains("build -> codex:main [auto]"),
+        "Decisions must render route target summary:\n{dec_frame}"
+    );
+
+    // 3. Press `a` to accept the route proposal -> creates live RoutingRule immediately!
+    app.handle_key(key(KeyCode::Char('a')));
+    assert_eq!(app.snapshot.waiting_proposals.len(), initial_props);
+    assert_eq!(app.snapshot.routing_rules.len(), 2);
+    assert!(
+        app.snapshot.routing_rules.iter().any(|r| {
+            r.question_kind == "build" && r.preferred_slot.as_deref() == Some("codex:main")
+        }),
+        "new build -> codex:main routing rule must be loaded in snapshot"
+    );
+
+    // 4. Switch to [6] System, let toasts fade & springs settle, and verify the new routing rule
+    //    renders cleanly at both 80x24 and 140x40!
+    app.switch_view(ViewId::System);
+    for _ in 0..160 {
+        app.tick(1.0 / 30.0);
+    }
+    let sys_140 = render_to_string(&mut app, 140, 40);
+    assert!(
+        sys_140.contains("build -> codex:main [auto]"),
+        "System 140x40 must show accepted routing rule:\n{sys_140}"
+    );
+    let sys_80 = render_to_string(&mut app, 80, 24);
+    assert!(
+        sys_80.contains("build→codex:main") || sys_80.contains("build -> codex:main"),
+        "System 80x24 must show accepted routing rule:\n{sys_80}"
+    );
+
+    // 5. Verify ledger persistence directly via read-only Ledger::open_read_only.
+    let ledger = Ledger::open_read_only(&demo.home).expect("open read-only");
+    let rules = hx_core::list_routing_rules(&ledger).expect("list routing rules");
+    assert_eq!(rules.len(), 2);
+    assert!(rules
+        .iter()
+        .any(|r| r.question_kind == "build" && r.preferred_slot.as_deref() == Some("codex:main")));
+}

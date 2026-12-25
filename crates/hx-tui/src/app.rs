@@ -12,8 +12,9 @@ use ratatui::layout::Rect;
 use crate::actions::{
     action_accept_proposal, action_approve_pending, action_decline_pending,
     action_extend_lease_12h, action_record_blind_rating, action_reject_proposal,
-    action_reset_strategist_notebook, action_run_leg_debrief, action_strategist_talk,
-    action_toggle_pause, action_toggle_stop, action_toggle_strategist_enabled,
+    action_reset_strategist_notebook, action_run_leg_debrief, action_set_fleet_max_legs,
+    action_set_slot_share_pct, action_strategist_talk, action_toggle_pause,
+    action_toggle_slot_enabled, action_toggle_stop, action_toggle_strategist_enabled,
     action_toggle_strategist_mode,
 };
 use crate::anim::{AnimState, ToastKind};
@@ -256,6 +257,7 @@ pub enum ClickTarget {
     DebriefSubTab(DebriefTab),
     CockpitDecisionCard,
     CockpitFeedRow(usize),
+    SlotRow(usize),
 }
 
 /// One entry in the fuzzy Command Palette (`Ctrl+P` or `:`).
@@ -338,6 +340,16 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         hint: "R",
     },
     PaletteCommand {
+        id: "fleet_up",
+        label: "Increase fleet max legs (+1)",
+        hint: "+",
+    },
+    PaletteCommand {
+        id: "fleet_down",
+        label: "Decrease fleet max legs (-1)",
+        hint: "-",
+    },
+    PaletteCommand {
         id: "demo_tick",
         label: "Simulate live telemetry tick (demo mode)",
         hint: "Space",
@@ -383,7 +395,9 @@ pub struct App {
     pub debrief_scroll: u16,
     pub debrief_max_scroll: u16,
     pub legs_roster_rect: Option<Rect>,
+    pub slot_idx: usize,
     pub doctor_scroll: usize,
+    pub system_doctor_rect: Option<Rect>,
 
     // Demo simulation counter & mouse hitboxes (populated during render)
     pub demo_tick_count: u64,
@@ -419,7 +433,9 @@ impl App {
             debrief_scroll: 0,
             debrief_max_scroll: 0,
             legs_roster_rect: None,
+            slot_idx: 0,
             doctor_scroll: 0,
+            system_doctor_rect: None,
             demo_tick_count: 0,
             hitboxes: Vec::new(),
         };
@@ -492,6 +508,17 @@ impl App {
             }
         }
 
+        for st in &self.snapshot.slots {
+            self.anim.set_spring_target(
+                format!("slot_used:{}", st.slot.slot_id),
+                st.used_fraction.clamp(0.0, 1.0),
+            );
+            self.anim.set_spring_target(
+                format!("slot_share:{}", st.slot.slot_id),
+                (st.slot.share_pct / 100.0).clamp(0.0, 1.0),
+            );
+        }
+
         if let Some(ref hdr) = self.snapshot.hard_header {
             let ratio = if hdr.strategist_share_limit > 0.0 {
                 (hdr.strategist_share_used / hdr.strategist_share_limit).clamp(0.0, 1.0)
@@ -544,6 +571,13 @@ impl App {
             self.leg_idx = 0;
         } else {
             self.leg_idx = self.leg_idx.min(leg_len - 1);
+        }
+
+        let slot_len = self.snapshot.slots.len();
+        if slot_len == 0 {
+            self.slot_idx = 0;
+        } else {
+            self.slot_idx = self.slot_idx.min(slot_len - 1);
         }
 
         let doc_len = self.snapshot.doctor_rows.len();
@@ -887,7 +921,7 @@ impl App {
                 );
                 return;
             }
-            KeyCode::Char(' ') if self.demo_mode && !is_repeat => {
+            KeyCode::Char(' ') if self.demo_mode && self.view != ViewId::System && !is_repeat => {
                 self.execute_demo_tick();
                 return;
             }
@@ -1286,16 +1320,48 @@ impl App {
     }
 
     fn handle_system_key(&mut self, key: KeyEvent, is_repeat: bool) {
-        let len = self.snapshot.doctor_rows.len();
+        let slot_len = self.snapshot.slots.len();
+        let doc_len = self.snapshot.doctor_rows.len();
         match key.code {
-            KeyCode::Char('j') | KeyCode::Down if len > 0 => {
-                self.doctor_scroll = (self.doctor_scroll + 1).min(len - 1);
+            KeyCode::Char('j') | KeyCode::Down if slot_len > 0 => {
+                self.slot_idx = (self.slot_idx + 1).min(slot_len - 1);
             }
             KeyCode::Char('k') | KeyCode::Up => {
+                self.slot_idx = self.slot_idx.saturating_sub(1);
+            }
+            KeyCode::Char('[') if !is_repeat => {
+                if self.guard_initialized() {
+                    self.execute_adjust_selected_slot_share(-5.0);
+                }
+            }
+            KeyCode::Char(']') if !is_repeat => {
+                if self.guard_initialized() {
+                    self.execute_adjust_selected_slot_share(5.0);
+                }
+            }
+            KeyCode::Char(' ') if !is_repeat => {
+                if self.guard_initialized() {
+                    self.execute_toggle_selected_slot_enabled();
+                }
+            }
+            KeyCode::Char('+') | KeyCode::Char('=') if !is_repeat => {
+                if self.guard_initialized() {
+                    self.execute_adjust_fleet_max_legs(1);
+                }
+            }
+            KeyCode::Char('-') | KeyCode::Char('_') if !is_repeat => {
+                if self.guard_initialized() {
+                    self.execute_adjust_fleet_max_legs(-1);
+                }
+            }
+            KeyCode::Char('J') if doc_len > 0 => {
+                self.doctor_scroll = (self.doctor_scroll + 1).min(doc_len - 1);
+            }
+            KeyCode::Char('K') => {
                 self.doctor_scroll = self.doctor_scroll.saturating_sub(1);
             }
-            KeyCode::PageDown if len > 0 => {
-                self.doctor_scroll = (self.doctor_scroll + 8).min(len - 1);
+            KeyCode::PageDown if doc_len > 0 => {
+                self.doctor_scroll = (self.doctor_scroll + 8).min(doc_len - 1);
             }
             KeyCode::PageUp => {
                 self.doctor_scroll = self.doctor_scroll.saturating_sub(8);
@@ -1303,8 +1369,8 @@ impl App {
             KeyCode::Home => {
                 self.doctor_scroll = 0;
             }
-            KeyCode::End if len > 0 => {
-                self.doctor_scroll = len - 1;
+            KeyCode::End if doc_len > 0 => {
+                self.doctor_scroll = doc_len - 1;
             }
             KeyCode::Char('L') if !is_repeat => {
                 if !self.guard_initialized() {
@@ -1397,6 +1463,7 @@ impl App {
                 }
                 ClickTarget::CockpitDecisionCard => self.switch_view(ViewId::Decisions),
                 ClickTarget::CockpitFeedRow(i) => self.cockpit_feed_idx = i,
+                ClickTarget::SlotRow(i) => self.slot_idx = i,
             }
         }
     }
@@ -1490,11 +1557,26 @@ impl App {
                 }
             }
             ViewId::System => {
-                let len = self.snapshot.doctor_rows.len();
-                if dir > 0 && len > 0 {
-                    self.doctor_scroll = (self.doctor_scroll + 1).min(len - 1);
-                } else if dir < 0 {
-                    self.doctor_scroll = self.doctor_scroll.saturating_sub(1);
+                let over_doctor = self.system_doctor_rect.is_some_and(|r| {
+                    col >= r.x
+                        && col < r.x.saturating_add(r.width)
+                        && row >= r.y
+                        && row < r.y.saturating_add(r.height)
+                });
+                if over_doctor {
+                    let len = self.snapshot.doctor_rows.len();
+                    if dir > 0 && len > 0 {
+                        self.doctor_scroll = (self.doctor_scroll + 1).min(len - 1);
+                    } else if dir < 0 {
+                        self.doctor_scroll = self.doctor_scroll.saturating_sub(1);
+                    }
+                } else {
+                    let len = self.snapshot.slots.len();
+                    if dir > 0 && len > 0 {
+                        self.slot_idx = (self.slot_idx + 1).min(len - 1);
+                    } else if dir < 0 {
+                        self.slot_idx = self.slot_idx.saturating_sub(1);
+                    }
                 }
             }
         }
@@ -1547,6 +1629,16 @@ impl App {
                     self.execute_reset_strategist_notebook();
                 }
             }
+            "fleet_up" => {
+                if self.guard_initialized() {
+                    self.execute_adjust_fleet_max_legs(1);
+                }
+            }
+            "fleet_down" => {
+                if self.guard_initialized() {
+                    self.execute_adjust_fleet_max_legs(-1);
+                }
+            }
             "demo_tick" if self.demo_mode => {
                 if self.guard_initialized() {
                     self.execute_demo_tick();
@@ -1574,6 +1666,7 @@ impl App {
             Ok(msg) => {
                 self.refresh();
                 self.anim.trigger_flash("proposals");
+                self.anim.trigger_flash("pools");
                 self.anim
                     .push_toast(ToastKind::Success, "Proposal Accepted", msg);
             }
@@ -1815,6 +1908,77 @@ impl App {
                 self.anim.trigger_flash("debrief_guard");
                 self.anim
                     .push_toast(ToastKind::Danger, "Debrief Refused", err.to_string());
+            }
+        }
+    }
+
+    pub fn execute_adjust_selected_slot_share(&mut self, delta: f64) {
+        let Some(st) = self.snapshot.slots.get(self.slot_idx).cloned() else {
+            self.anim.push_toast(
+                ToastKind::Warning,
+                "No Slot Selected",
+                "No provider slots available",
+            );
+            return;
+        };
+        let next_pct = (st.slot.share_pct + delta).clamp(0.0, 100.0);
+        match action_set_slot_share_pct(&self.home, &st.slot.slot_id, next_pct) {
+            Ok(msg) => {
+                self.refresh();
+                self.anim.trigger_flash("pools");
+                self.anim
+                    .push_toast(ToastKind::Decision, "Slot Quota Cap", msg);
+            }
+            Err(err) => {
+                self.anim
+                    .push_toast(ToastKind::Danger, "Slot Update Failed", err.to_string());
+            }
+        }
+    }
+
+    pub fn execute_toggle_selected_slot_enabled(&mut self) {
+        let Some(st) = self.snapshot.slots.get(self.slot_idx).cloned() else {
+            self.anim.push_toast(
+                ToastKind::Warning,
+                "No Slot Selected",
+                "No provider slots available",
+            );
+            return;
+        };
+        let next_enabled = !st.slot.enabled;
+        match action_toggle_slot_enabled(&self.home, &st.slot.slot_id, next_enabled) {
+            Ok(msg) => {
+                self.refresh();
+                self.anim.trigger_flash("pools");
+                self.anim.push_toast(
+                    if next_enabled {
+                        ToastKind::Success
+                    } else {
+                        ToastKind::Warning
+                    },
+                    "Slot Pool Updated",
+                    msg,
+                );
+            }
+            Err(err) => {
+                self.anim
+                    .push_toast(ToastKind::Danger, "Slot Toggle Failed", err.to_string());
+            }
+        }
+    }
+
+    pub fn execute_adjust_fleet_max_legs(&mut self, delta: i32) {
+        let cur = self.snapshot.fleet_config.max_total_legs as i32;
+        let next = (cur + delta).clamp(1, 16) as u32;
+        match action_set_fleet_max_legs(&self.home, next) {
+            Ok(msg) => {
+                self.refresh();
+                self.anim.trigger_flash("pools");
+                self.anim.push_toast(ToastKind::Decision, "Fleet Dial", msg);
+            }
+            Err(err) => {
+                self.anim
+                    .push_toast(ToastKind::Danger, "Fleet Dial Failed", err.to_string());
             }
         }
     }

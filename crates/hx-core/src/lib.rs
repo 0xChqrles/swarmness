@@ -11,6 +11,7 @@ pub mod ledger;
 pub mod pack;
 pub mod privacy;
 pub mod reopen;
+pub mod routing;
 pub mod strategist;
 
 pub use brief::{
@@ -73,6 +74,18 @@ pub use privacy::{
 pub use reopen::{
     check_and_file_reopens, reopen_context_for_question, DEFAULT_REOPEN_CARD_ALLOWANCE,
 };
+pub use routing::{
+    compute_slot_clearance, default_provider_slots, list_configured_provider_slots,
+    list_effective_provider_slots, list_provider_slots, list_routing_rules, load_fleet_config,
+    remove_provider_slot, remove_routing_rule, select_slot_for_task, set_fleet_config,
+    set_slot_enabled, set_slot_share_pct, slot_overflow_attested_off, upsert_provider_slot,
+    upsert_routing_rule, validate_identifier, validate_provider_slot, validate_routing_rule,
+    FleetResourceConfig, ProviderSlot, RouteDecision, RouteDecisionMode, RouteFallback,
+    RouteTaskRequest, RoutingRule, SlotRuntimeState, SlotScoreBreakdown,
+    DEFAULT_FLEET_MAX_TOTAL_LEGS, DEFAULT_SLOT_MAX_CONCURRENT, DEFAULT_SLOT_SHARE_PCT,
+    DEFAULT_WINDOW_DURATION_SECS, FLEET_CONFIG_STATE_KEY, MAX_RESET_URGENCY_BOOST,
+    ROUTING_RULE_STATE_PREFIX, SLOT_STATE_PREFIX, VALID_ROUTING_QUESTION_KINDS,
+};
 pub use strategist::{
     accept_proposal, build_hard_ledger_header, build_team_feed, effective_strategist_mode,
     export_filtered_ledger_for_strategist, is_question_unsteered, is_strategist_enabled,
@@ -81,11 +94,11 @@ pub use strategist::{
     set_strategist_enabled, set_strategist_mode, stage_or_file_proposal,
     strip_forged_header_blocks, validate_strategist_notebook,
     validate_strategist_notebook_with_clearance, AcceptedProposal, FeedItem, HardLedgerHeader,
-    ProposalAction, ProposalOutcome, ProposalRecord, ProposalRequest, SnapshotBase, SnapshotClaim,
-    SnapshotLegOutcome, SnapshotNotebook, SnapshotObservation, SnapshotProposal, SnapshotQuestion,
-    SnapshotRelation, SnapshotVerdict, StrategistLedgerSnapshot, TeamFeed,
-    DEFAULT_STRATEGIST_CARD_ALLOWANCE, FILE_MODE_MAX_OPEN_QUEUE, FILE_MODE_MAX_PER_24H,
-    HARD_HEADER_BEGIN, HARD_HEADER_END,
+    ProposalAction, ProposalKind, ProposalOutcome, ProposalRecord, ProposalRequest,
+    RouteProposalSpec, SnapshotBase, SnapshotClaim, SnapshotLegOutcome, SnapshotNotebook,
+    SnapshotObservation, SnapshotProposal, SnapshotQuestion, SnapshotRelation, SnapshotVerdict,
+    StrategistLedgerSnapshot, TeamFeed, DEFAULT_STRATEGIST_CARD_ALLOWANCE,
+    FILE_MODE_MAX_OPEN_QUEUE, FILE_MODE_MAX_PER_24H, HARD_HEADER_BEGIN, HARD_HEADER_END,
 };
 
 /// Returns the crate version string.
