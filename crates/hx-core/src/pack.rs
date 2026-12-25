@@ -1,0 +1,1130 @@
+//! Pack loader, strict validator, D57 `judge_lock`, editable path matcher,
+//! and pack conformance runner (`docs/spec/03-pack-interface.md`, M0-05, M0-12).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+pub use crate::canonical::compute_artifact_hash;
+use crate::canonical::{is_executable_metadata, sha256_hex, to_canonical_json};
+use crate::error::{HxCoreError, Result};
+
+/// Reserved root entries in a leg's clone (`docs/spec/01-architecture.md` §7.2).
+pub const RESERVED_ROOT_NAMES: &[&str] = &["ask", "brief.md", "result.json", "outbox", "inbox"];
+
+/// Allowed values for `<step>.needs` (`docs/spec/03-pack-interface.md` §3).
+const ALLOWED_NEEDS: &[&str] = &["none", "toolchain", "any_gpu", "evaluator"];
+
+/// Allowed values for `run.needs` (`docs/spec/03-pack-interface.md` §2.4 rule 3).
+const ALLOWED_RUN_NEEDS: &[&str] = &["evaluator", "none"];
+
+fn default_score_direction() -> String {
+    "higher".to_string()
+}
+
+fn default_clock() -> String {
+    "real".to_string()
+}
+
+fn default_judge_kind() -> String {
+    "program".to_string()
+}
+
+/// Top-level `pack.toml` schema (`docs/spec/03-pack-interface.md` §2.2 & §12.1).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PackManifest {
+    pub editable: Vec<String>,
+    pub pack: PackMeta,
+    pub build: StepConfig,
+    pub check: StepConfig,
+    pub run: StepConfig,
+    pub official: OfficialConfig,
+    pub protocol: ProtocolConfig,
+    pub verdict: VerdictConfig,
+    #[serde(default)]
+    pub counters: Option<CountersConfig>,
+    #[serde(default)]
+    pub blind_spot: Vec<BlindSpot>,
+    pub export: ExportConfig,
+    #[serde(default)]
+    pub judge: Option<JudgeConfig>,
+}
+
+/// `[pack]` table.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PackMeta {
+    pub name: String,
+    #[serde(default = "default_score_direction")]
+    pub score_direction: String,
+    #[serde(default)]
+    pub unit: Option<String>,
+    pub source: String,
+    pub contract: String,
+    pub rules: String,
+    #[serde(default)]
+    pub subsystems: Vec<String>,
+}
+
+/// `[build]`, `[check]`, and `[run]` tables.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct StepConfig {
+    pub cmd: String,
+    pub needs: String,
+    #[serde(default)]
+    pub timeout_s: Option<u64>,
+}
+
+/// `[official]` table.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct OfficialConfig {
+    pub cmd: String,
+    pub max_in_flight: u32,
+    #[serde(default)]
+    pub min_seconds_between_calls: Option<u64>,
+}
+
+/// `[protocol]` table.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ProtocolConfig {
+    pub version: u64,
+    pub rounds: u32,
+    pub lead_in: u32,
+    #[serde(deserialize_with = "de_f64_or_int")]
+    pub start_age_s: f64,
+    #[serde(deserialize_with = "de_f64_or_int")]
+    pub age_tolerance_s: f64,
+    #[serde(default, deserialize_with = "de_opt_f64_or_int")]
+    pub start_temp_max_c: Option<f64>,
+    #[serde(default, deserialize_with = "de_opt_f64_or_int")]
+    pub gate_timeout_s: Option<f64>,
+    #[serde(default = "default_clock")]
+    pub clock: String,
+}
+
+/// `[verdict]` table.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct VerdictConfig {
+    #[serde(deserialize_with = "de_f64_or_int")]
+    pub smallest_gain: f64,
+    #[serde(deserialize_with = "de_f64_or_int")]
+    pub planned_job_error: f64,
+}
+
+fn de_f64_or_int<'de, D>(deserializer: D) -> std::result::Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Visitor;
+    impl serde::de::Visitor<'_> for Visitor {
+        type Value = f64;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a float or integer")
+        }
+        fn visit_f64<E>(self, v: f64) -> std::result::Result<f64, E> {
+            Ok(v)
+        }
+        fn visit_i64<E>(self, v: i64) -> std::result::Result<f64, E> {
+            Ok(v as f64)
+        }
+        fn visit_u64<E>(self, v: u64) -> std::result::Result<f64, E> {
+            Ok(v as f64)
+        }
+    }
+    deserializer.deserialize_any(Visitor)
+}
+
+fn de_opt_f64_or_int<'de, D>(deserializer: D) -> std::result::Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptVisitor;
+    impl<'de> serde::de::Visitor<'de> for OptVisitor {
+        type Value = Option<f64>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional float or integer")
+        }
+        fn visit_none<E>(self) -> std::result::Result<Option<f64>, E> {
+            Ok(None)
+        }
+        fn visit_some<D2>(self, d: D2) -> std::result::Result<Option<f64>, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            de_f64_or_int(d).map(Some)
+        }
+        fn visit_f64<E>(self, v: f64) -> std::result::Result<Option<f64>, E> {
+            Ok(Some(v))
+        }
+        fn visit_i64<E>(self, v: i64) -> std::result::Result<Option<f64>, E> {
+            Ok(Some(v as f64))
+        }
+        fn visit_u64<E>(self, v: u64) -> std::result::Result<Option<f64>, E> {
+            Ok(Some(v as f64))
+        }
+    }
+    deserializer.deserialize_option(OptVisitor)
+}
+
+/// `[counters]` table.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CountersConfig {
+    #[serde(default)]
+    pub standing: Vec<String>,
+}
+
+/// `[[blind_spot]]` entry.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct BlindSpot {
+    pub id: String,
+    pub text: String,
+}
+
+/// `[export]` table.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ExportConfig {
+    pub allow: Vec<String>,
+    #[serde(default)]
+    pub notes_template: Option<String>,
+}
+
+/// `[judge]` table (D57 / M0-12).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct JudgeConfig {
+    #[serde(default = "default_judge_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub lock: Option<String>,
+    #[serde(default)]
+    pub editable: Vec<String>,
+}
+
+/// A validated pack loaded from disk.
+#[derive(Debug, Clone)]
+pub struct Pack {
+    pub dir: PathBuf,
+    pub manifest: PackManifest,
+    pub judge_kind: String,
+    pub judge_lock: String,
+    pub pack_hash: String,
+    pub build_path: PathBuf,
+    pub check_path: PathBuf,
+    pub run_path: PathBuf,
+    pub official_path: PathBuf,
+    pub source_dir: PathBuf,
+}
+
+impl Pack {
+    /// Loads and strictly validates a pack from `pack_dir`.
+    ///
+    /// Computes the D57 `judge_lock` hash over:
+    /// 1. the verdict rule source file(s) (`verdict_rule_paths`, or workspace `hx-judge/src/*.rs`),
+    /// 2. the canonical JSON of `[protocol]` and `[verdict]`,
+    /// 3. the bytes of the pack's `check` and `run` executables.
+    pub fn load(pack_dir: &Path, verdict_rule_paths: Option<&[PathBuf]>) -> Result<Self> {
+        let pack_toml_path = pack_dir.join("pack.toml");
+        let raw_toml = fs::read_to_string(&pack_toml_path)
+            .map_err(|e| HxCoreError::io_path(&pack_toml_path, e))?;
+
+        let manifest: PackManifest = toml::from_str(&raw_toml)?;
+
+        validate_manifest(&manifest)?;
+
+        // D57 / M0-12: accept kind = "program" (or absent -> "program"), refuse any other kind.
+        let judge_kind = manifest
+            .judge
+            .as_ref()
+            .map(|j| j.kind.clone())
+            .unwrap_or_else(|| "program".to_string());
+        if judge_kind != "program" {
+            return Err(HxCoreError::PackValidation(format!(
+                "unsupported judge kind '{judge_kind}': M0 accepts only 'program' (D57)"
+            )));
+        }
+
+        // Validate executables exist, are regular files, and are executable (0o111).
+        let build_path = resolve_executable(pack_dir, "build", &manifest.build.cmd)?;
+        let check_path = resolve_executable(pack_dir, "check", &manifest.check.cmd)?;
+        let run_path = resolve_executable(pack_dir, "run", &manifest.run.cmd)?;
+        let official_path = resolve_executable(pack_dir, "official", &manifest.official.cmd)?;
+
+        // Validate source tree root does not contain reserved names (01-architecture.md §7.2).
+        let source_dir =
+            resolve_relative_pack_path(pack_dir, "pack.source", &manifest.pack.source)?;
+        if source_dir.exists() {
+            if !source_dir.is_dir() {
+                return Err(HxCoreError::PackValidation(format!(
+                    "pack.source is not a directory: {}",
+                    source_dir.display()
+                )));
+            }
+            for entry in
+                fs::read_dir(&source_dir).map_err(|e| HxCoreError::io_path(&source_dir, e))?
+            {
+                let entry = entry.map_err(|e| HxCoreError::io_path(&source_dir, e))?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if RESERVED_ROOT_NAMES.contains(&name.as_str()) {
+                    return Err(HxCoreError::PackValidation(format!(
+                        "source tree root contains reserved name '{name}'"
+                    )));
+                }
+            }
+        }
+
+        let judge_lock = compute_judge_lock(
+            &manifest.protocol,
+            &manifest.verdict,
+            &check_path,
+            &run_path,
+            verdict_rule_paths,
+        )?;
+
+        let pack_hash = compute_pack_hash(
+            raw_toml.as_bytes(),
+            &build_path,
+            &check_path,
+            &run_path,
+            &official_path,
+        )?;
+
+        Ok(Self {
+            dir: pack_dir.to_path_buf(),
+            manifest,
+            judge_kind,
+            judge_lock,
+            pack_hash,
+            build_path,
+            check_path,
+            run_path,
+            official_path,
+            source_dir,
+        })
+    }
+
+    /// Returns every path in `changed_paths` that is NOT permitted by `editable`
+    /// or that violates path-safety / reserved-root-name rules.
+    ///
+    /// An empty return vector means every changed path is allowed.
+    pub fn check_editable_paths(&self, changed_paths: &[String]) -> Vec<String> {
+        find_disallowed_paths(changed_paths, &self.manifest.editable)
+    }
+
+    /// Returns every path in `paths` that is NOT permitted by `export.allow`
+    /// or that violates path-safety / reserved-root-name rules.
+    pub fn check_export_paths(&self, paths: &[String]) -> Vec<String> {
+        find_disallowed_paths(paths, &self.manifest.export.allow)
+    }
+
+    /// Validates rule 5 of `03-pack-interface.md` §2.4:
+    /// `protocol.version` must change if any field of `[protocol]` changed since the last load.
+    pub fn validate_protocol_change(&self, previous: &ProtocolConfig) -> Result<()> {
+        if &self.manifest.protocol != previous && self.manifest.protocol.version == previous.version
+        {
+            return Err(HxCoreError::PackValidation(format!(
+                "protocol fields changed without raising protocol.version (still {})",
+                self.manifest.protocol.version
+            )));
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if `id` is listed in `[[blind_spot]]`.
+    pub fn has_blind_spot(&self, id: &str) -> bool {
+        self.manifest.blind_spot.iter().any(|b| b.id == id)
+    }
+}
+
+fn validate_manifest(m: &PackManifest) -> Result<()> {
+    // pack.name: [a-z0-9-]+
+    if m.pack.name.is_empty()
+        || !m
+            .pack
+            .name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(HxCoreError::PackValidation(format!(
+            "invalid pack.name '{}': must match [a-z0-9-]+",
+            m.pack.name
+        )));
+    }
+
+    if !matches!(m.pack.score_direction.as_str(), "higher" | "lower") {
+        return Err(HxCoreError::PackValidation(format!(
+            "invalid pack.score_direction '{}': expected 'higher' or 'lower'",
+            m.pack.score_direction
+        )));
+    }
+
+    validate_relative_path_str("pack.source", &m.pack.source)?;
+    validate_relative_path_str("pack.contract", &m.pack.contract)?;
+    validate_relative_path_str("pack.rules", &m.pack.rules)?;
+
+    // editable patterns
+    if m.editable.is_empty() {
+        return Err(HxCoreError::PackValidation(
+            "editable list must not be empty".to_string(),
+        ));
+    }
+    for pat in &m.editable {
+        validate_glob_pattern("editable", pat)?;
+    }
+
+    // export.allow patterns
+    if m.export.allow.is_empty() {
+        return Err(HxCoreError::PackValidation(
+            "export.allow must not be empty".to_string(),
+        ));
+    }
+    for pat in &m.export.allow {
+        validate_glob_pattern("export.allow", pat)?;
+    }
+
+    // step needs
+    validate_step("build", &m.build, ALLOWED_NEEDS)?;
+    validate_step("check", &m.check, ALLOWED_NEEDS)?;
+    validate_step("run", &m.run, ALLOWED_RUN_NEEDS)?;
+
+    if m.official.cmd.trim().is_empty() {
+        return Err(HxCoreError::PackValidation(
+            "official.cmd must not be empty".to_string(),
+        ));
+    }
+
+    // protocol
+    if m.protocol.version == 0 {
+        return Err(HxCoreError::PackValidation(
+            "protocol.version must be >= 1".to_string(),
+        ));
+    }
+    if m.protocol.rounds == 0 {
+        return Err(HxCoreError::PackValidation(
+            "protocol.rounds must be >= 1".to_string(),
+        ));
+    }
+    if !m.protocol.start_age_s.is_finite() || m.protocol.start_age_s < 0.0 {
+        return Err(HxCoreError::PackValidation(
+            "protocol.start_age_s must be finite and >= 0".to_string(),
+        ));
+    }
+    if !m.protocol.age_tolerance_s.is_finite() || m.protocol.age_tolerance_s < 0.0 {
+        return Err(HxCoreError::PackValidation(
+            "protocol.age_tolerance_s must be finite and >= 0".to_string(),
+        ));
+    }
+    if let Some(temp) = m.protocol.start_temp_max_c {
+        if !temp.is_finite() {
+            return Err(HxCoreError::PackValidation(
+                "protocol.start_temp_max_c must be finite".to_string(),
+            ));
+        }
+        match m.protocol.gate_timeout_s {
+            Some(g) if g.is_finite() && g > 0.0 => {}
+            _ => {
+                return Err(HxCoreError::PackValidation(
+                    "protocol.gate_timeout_s (> 0) is required when start_temp_max_c is set"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    if !matches!(m.protocol.clock.as_str(), "real" | "virtual") {
+        return Err(HxCoreError::PackValidation(format!(
+            "invalid protocol.clock '{}': expected 'real' or 'virtual'",
+            m.protocol.clock
+        )));
+    }
+
+    // verdict
+    if !m.verdict.smallest_gain.is_finite() || m.verdict.smallest_gain < 0.0 {
+        return Err(HxCoreError::PackValidation(
+            "verdict.smallest_gain must be finite and >= 0".to_string(),
+        ));
+    }
+    if !m.verdict.planned_job_error.is_finite() || m.verdict.planned_job_error < 0.0 {
+        return Err(HxCoreError::PackValidation(
+            "verdict.planned_job_error must be finite and >= 0".to_string(),
+        ));
+    }
+
+    // blind_spot ids unique & non-empty
+    let mut seen_spots = std::collections::BTreeSet::new();
+    for spot in &m.blind_spot {
+        if spot.id.trim().is_empty() || spot.text.trim().is_empty() {
+            return Err(HxCoreError::PackValidation(
+                "blind_spot entries require non-empty id and text".to_string(),
+            ));
+        }
+        if !seen_spots.insert(spot.id.as_str()) {
+            return Err(HxCoreError::PackValidation(format!(
+                "duplicate blind_spot id '{}'",
+                spot.id
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_step(name: &str, step: &StepConfig, allowed_needs: &[&str]) -> Result<()> {
+    if step.cmd.trim().is_empty() {
+        return Err(HxCoreError::PackValidation(format!(
+            "{name}.cmd must not be empty"
+        )));
+    }
+    if !allowed_needs.contains(&step.needs.as_str()) {
+        return Err(HxCoreError::PackValidation(format!(
+            "invalid {name}.needs '{}': allowed values are {}",
+            step.needs,
+            allowed_needs.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+fn validate_relative_path_str(field: &str, p: &str) -> Result<()> {
+    if p.trim().is_empty() {
+        return Err(HxCoreError::PackValidation(format!(
+            "{field} must not be empty"
+        )));
+    }
+    if p.contains('\0') {
+        return Err(HxCoreError::PackValidation(format!(
+            "{field} contains NUL byte"
+        )));
+    }
+    let path = Path::new(p);
+    if path.is_absolute() {
+        return Err(HxCoreError::PackValidation(format!(
+            "{field} must be a relative path: '{p}'"
+        )));
+    }
+    for comp in path.components() {
+        if matches!(
+            comp,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return Err(HxCoreError::PackValidation(format!(
+                "{field} must not contain '..' or root prefix: '{p}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_relative_pack_path(pack_dir: &Path, field: &str, rel: &str) -> Result<PathBuf> {
+    validate_relative_path_str(field, rel)?;
+    Ok(pack_dir.join(rel))
+}
+
+fn resolve_executable(pack_dir: &Path, step_name: &str, cmd: &str) -> Result<PathBuf> {
+    let field = format!("{step_name}.cmd");
+    let path = resolve_relative_pack_path(pack_dir, &field, cmd)?;
+    let meta = fs::metadata(&path).map_err(|_| {
+        HxCoreError::PackValidation(format!(
+            "{step_name} executable not found: {}",
+            path.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(HxCoreError::PackValidation(format!(
+            "{step_name} executable is not a regular file: {}",
+            path.display()
+        )));
+    }
+    if !is_executable_metadata(&meta) {
+        return Err(HxCoreError::PackValidation(format!(
+            "{step_name} file is not executable (missing 0o111 permission): {}",
+            path.display()
+        )));
+    }
+    Ok(path)
+}
+
+fn validate_glob_pattern(field: &str, pat: &str) -> Result<()> {
+    let trimmed = pat.trim();
+    if trimmed.is_empty() {
+        return Err(HxCoreError::PackValidation(format!(
+            "{field} contains an empty pattern"
+        )));
+    }
+    if trimmed.starts_with('/') || trimmed.contains('\0') || trimmed.contains('\\') {
+        return Err(HxCoreError::PackValidation(format!(
+            "{field} pattern '{pat}' must be a relative forward-slash pattern"
+        )));
+    }
+    for seg in trimmed.split('/') {
+        if seg == ".." {
+            return Err(HxCoreError::PackValidation(format!(
+                "{field} pattern '{pat}' must not contain '..'"
+            )));
+        }
+    }
+    for reserved in RESERVED_ROOT_NAMES {
+        if glob_matches(trimmed, reserved) || glob_matches(trimmed, &format!("{reserved}/probe")) {
+            return Err(HxCoreError::PackValidation(format!(
+                "{field} pattern '{pat}' matches reserved root name '{reserved}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Computes the deterministic D57 `judge_lock` SHA-256 hash (`04-measuring-service.md` §17.4).
+pub fn compute_judge_lock(
+    protocol: &ProtocolConfig,
+    verdict: &VerdictConfig,
+    check_path: &Path,
+    run_path: &Path,
+    verdict_rule_paths: Option<&[PathBuf]>,
+) -> Result<String> {
+    let rule_hashes = hash_verdict_rule_sources(verdict_rule_paths)?;
+
+    let check_bytes = fs::read(check_path).map_err(|e| HxCoreError::io_path(check_path, e))?;
+    let run_bytes = fs::read(run_path).map_err(|e| HxCoreError::io_path(run_path, e))?;
+
+    let protocol_val = serde_json::to_value(protocol)?;
+    let verdict_val = serde_json::to_value(verdict)?;
+
+    let lock_object = json!({
+        "v": 1,
+        "judge_kind": "program",
+        "verdict_rule_hashes": rule_hashes,
+        "protocol": protocol_val,
+        "verdict": verdict_val,
+        "check_sha256": sha256_hex(&check_bytes),
+        "run_sha256": sha256_hex(&run_bytes),
+    });
+
+    let canonical = to_canonical_json(&lock_object)?;
+    Ok(sha256_hex(canonical.as_bytes()))
+}
+
+fn hash_verdict_rule_sources(explicit: Option<&[PathBuf]>) -> Result<Vec<String>> {
+    if let Some(paths) = explicit {
+        if paths.is_empty() {
+            return Err(HxCoreError::PackValidation(
+                "verdict_rule_paths must not be empty when explicitly provided".to_string(),
+            ));
+        }
+        let mut items: Vec<(String, Vec<u8>)> = Vec::with_capacity(paths.len());
+        for path in paths {
+            let bytes = fs::read(path).map_err(|e| HxCoreError::io_path(path, e))?;
+            let key = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            items.push((key, bytes));
+        }
+        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        return Ok(items.into_iter().map(|(_, b)| sha256_hex(&b)).collect());
+    }
+
+    // Default: hash all `.rs` source files in `crates/hx-judge/src/` sorted by relative path.
+    let judge_src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../hx-judge/src");
+    if judge_src_dir.is_dir() {
+        let mut files: Vec<PathBuf> = Vec::new();
+        collect_rs_files(&judge_src_dir, &mut files)?;
+        files.sort();
+        if !files.is_empty() {
+            let mut hashes = Vec::with_capacity(files.len());
+            for f in files {
+                let bytes = fs::read(&f).map_err(|e| HxCoreError::io_path(&f, e))?;
+                hashes.push(sha256_hex(&bytes));
+            }
+            return Ok(hashes);
+        }
+    }
+
+    // Fallback when running outside a source checkout: bind to `hx-judge` crate version.
+    Ok(vec![sha256_hex(hx_judge::crate_version().as_bytes())])
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in fs::read_dir(dir).map_err(|e| HxCoreError::io_path(dir, e))? {
+        let entry = entry.map_err(|e| HxCoreError::io_path(dir, e))?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rs_files(&path, out)?;
+        } else if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn compute_pack_hash(
+    pack_toml_bytes: &[u8],
+    build_path: &Path,
+    check_path: &Path,
+    run_path: &Path,
+    official_path: &Path,
+) -> Result<String> {
+    let payload = json!({
+        "v": 1,
+        "pack_toml": sha256_hex(pack_toml_bytes),
+        "build": sha256_hex(&fs::read(build_path).map_err(|e| HxCoreError::io_path(build_path, e))?),
+        "check": sha256_hex(&fs::read(check_path).map_err(|e| HxCoreError::io_path(check_path, e))?),
+        "run": sha256_hex(&fs::read(run_path).map_err(|e| HxCoreError::io_path(run_path, e))?),
+        "official": sha256_hex(&fs::read(official_path).map_err(|e| HxCoreError::io_path(official_path, e))?),
+    });
+    Ok(sha256_hex(to_canonical_json(&payload)?.as_bytes()))
+}
+
+/// Checks `paths` against an allow-list of glob patterns and path-safety rules.
+/// Returns the disallowed paths in their original order.
+pub fn find_disallowed_paths(paths: &[String], patterns: &[String]) -> Vec<String> {
+    let mut disallowed = Vec::new();
+    for raw in paths {
+        if !is_path_allowed(raw, patterns) {
+            disallowed.push(raw.clone());
+        }
+    }
+    disallowed
+}
+
+fn is_path_allowed(raw: &str, patterns: &[String]) -> bool {
+    if raw.is_empty() || raw.starts_with('/') || raw.contains('\0') || raw.contains('\\') {
+        return false;
+    }
+    let normalized = raw.strip_prefix("./").unwrap_or(raw);
+    if normalized.is_empty() {
+        return false;
+    }
+    let segments: Vec<&str> = normalized.split('/').collect();
+    if segments
+        .iter()
+        .any(|s| s.is_empty() || *s == "." || *s == "..")
+    {
+        return false;
+    }
+    if let Some(first) = segments.first() {
+        if RESERVED_ROOT_NAMES.contains(first) {
+            return false;
+        }
+    }
+    patterns.iter().any(|pat| glob_matches(pat, normalized))
+}
+
+/// Matches a relative forward-slash path against a glob pattern where:
+/// - `**` as a path segment matches zero or more path segments;
+/// - `*` matches zero or more characters within a single segment;
+/// - `?` matches any single character within a single segment.
+pub fn glob_matches(pattern: &str, path: &str) -> bool {
+    let pat_segs: Vec<&str> = pattern.split('/').collect();
+    let path_segs: Vec<&str> = path.split('/').collect();
+    match_segments(&pat_segs, &path_segs)
+}
+
+fn match_segments(pat: &[&str], path: &[&str]) -> bool {
+    match (pat.first(), path.first()) {
+        (None, None) => true,
+        (Some(&"**"), _) => {
+            // `**` matches 0 segments OR consumes 1 segment and continues.
+            match_segments(&pat[1..], path) || (!path.is_empty() && match_segments(pat, &path[1..]))
+        }
+        (Some(p), Some(s)) => segment_matches(p, s) && match_segments(&pat[1..], &path[1..]),
+        _ => false,
+    }
+}
+
+fn segment_matches(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+
+    pi == p.len()
+}
+
+/// Status of an individual pack conformance check (`03-pack-interface.md` §9).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckStatus {
+    Pass,
+    Fail,
+    NotRun,
+}
+
+/// Result of one conformance check.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConformanceCheck {
+    pub name: String,
+    pub status: CheckStatus,
+    pub detail: String,
+}
+
+/// Full pack conformance report (`03-pack-interface.md` §9).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConformanceReport {
+    pub pack_dir: PathBuf,
+    pub passed: bool,
+    pub checks: Vec<ConformanceCheck>,
+}
+
+/// Runs the pack conformance checks of `docs/spec/03-pack-interface.md` §9.
+///
+/// Executes pack scripts with an allow-listed environment (no inherited secrets
+/// or API keys) in temporary scratch directories.
+pub fn run_pack_conformance(pack_dir: &Path) -> Result<ConformanceReport> {
+    let mut checks = Vec::new();
+
+    // 1. load
+    let pack = match Pack::load(pack_dir, None) {
+        Ok(p) => {
+            checks.push(ConformanceCheck {
+                name: "load".to_string(),
+                status: CheckStatus::Pass,
+                detail: format!(
+                    "loaded pack '{}' (judge_kind={}, judge_lock={})",
+                    p.manifest.pack.name,
+                    p.judge_kind,
+                    &p.judge_lock[..12]
+                ),
+            });
+            p
+        }
+        Err(e) => {
+            checks.push(ConformanceCheck {
+                name: "load".to_string(),
+                status: CheckStatus::Fail,
+                detail: e.to_string(),
+            });
+            return Ok(ConformanceReport {
+                pack_dir: pack_dir.to_path_buf(),
+                passed: false,
+                checks,
+            });
+        }
+    };
+
+    let pack_hash_before = pack.pack_hash.clone();
+    let scratch_root = create_scratch_dir("hx-pack-conformance")?;
+    let artifact_a = scratch_root.join("artifact-a");
+    let artifact_b = scratch_root.join("artifact-b");
+    fs::create_dir_all(&artifact_a)?;
+    fs::create_dir_all(&artifact_b)?;
+
+    // 2. repeat (build starting source tree twice)
+    let mut built_ok = false;
+    if !pack.source_dir.is_dir() {
+        checks.push(ConformanceCheck {
+            name: "repeat".to_string(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "pack source directory missing: {}",
+                pack.source_dir.display()
+            ),
+        });
+    } else {
+        let b1 = run_step_json(
+            &pack,
+            &pack.build_path,
+            &[
+                pack.source_dir.to_string_lossy().as_ref(),
+                artifact_a.to_string_lossy().as_ref(),
+            ],
+            &scratch_root.join("scratch-b1"),
+            &BTreeMap::new(),
+        );
+        let b2 = run_step_json(
+            &pack,
+            &pack.build_path,
+            &[
+                pack.source_dir.to_string_lossy().as_ref(),
+                artifact_b.to_string_lossy().as_ref(),
+            ],
+            &scratch_root.join("scratch-b2"),
+            &BTreeMap::new(),
+        );
+        match (b1, b2) {
+            (Ok((0, j1)), Ok((0, j2)))
+                if j1.get("v").and_then(Value::as_u64) == Some(1)
+                    && j1.get("ok").and_then(Value::as_bool) == Some(true)
+                    && j2.get("v").and_then(Value::as_u64) == Some(1)
+                    && j2.get("ok").and_then(Value::as_bool) == Some(true) =>
+            {
+                let h1 = compute_artifact_hash(&artifact_a)?;
+                let h2 = compute_artifact_hash(&artifact_b)?;
+                built_ok = true;
+                if h1 == h2 {
+                    checks.push(ConformanceCheck {
+                        name: "repeat".to_string(),
+                        status: CheckStatus::Pass,
+                        detail: format!("reproducible artifact hash {}", &h1[..12]),
+                    });
+                } else {
+                    checks.push(ConformanceCheck {
+                        name: "repeat".to_string(),
+                        status: CheckStatus::Fail,
+                        detail: format!("build hashes differ: {} vs {}", &h1[..12], &h2[..12]),
+                    });
+                }
+            }
+            (r1, r2) => {
+                checks.push(ConformanceCheck {
+                    name: "repeat".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: format!("build failed: b1={r1:?}, b2={r2:?}"),
+                });
+            }
+        }
+    }
+
+    // 3. exact
+    if built_ok {
+        match run_step_json(
+            &pack,
+            &pack.check_path,
+            &[artifact_a.to_string_lossy().as_ref()],
+            &scratch_root.join("scratch-check"),
+            &BTreeMap::new(),
+        ) {
+            Ok((0, val))
+                if val.get("v").and_then(Value::as_u64) == Some(1)
+                    && val.get("exact").and_then(Value::as_bool) == Some(true) =>
+            {
+                checks.push(ConformanceCheck {
+                    name: "exact".to_string(),
+                    status: CheckStatus::Pass,
+                    detail: "starting tree passed check".to_string(),
+                });
+            }
+            other => {
+                checks.push(ConformanceCheck {
+                    name: "exact".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: format!("check failed on starting tree: {other:?}"),
+                });
+            }
+        }
+    } else {
+        checks.push(ConformanceCheck {
+            name: "exact".to_string(),
+            status: CheckStatus::NotRun,
+            detail: "skipped because build failed".to_string(),
+        });
+    }
+
+    // 4. trial
+    if built_ok {
+        let mut extra_env = BTreeMap::new();
+        extra_env.insert("HX_JOB_ID".to_string(), "j0".to_string());
+        extra_env.insert("HX_TRIAL_INDEX".to_string(), "0".to_string());
+        extra_env.insert(
+            "HX_START_AGE_S".to_string(),
+            pack.manifest.protocol.start_age_s.to_string(),
+        );
+        match run_step_json(
+            &pack,
+            &pack.run_path,
+            &[artifact_a.to_string_lossy().as_ref()],
+            &scratch_root.join("scratch-run"),
+            &extra_env,
+        ) {
+            Ok((0, val))
+                if val.get("v").and_then(Value::as_u64) == Some(1)
+                    && val.get("ok").and_then(Value::as_bool) == Some(true)
+                    && val.get("score").and_then(Value::as_f64).is_some()
+                    && val.get("process_age_s").and_then(Value::as_f64).is_some()
+                    && val.get("setup_s").and_then(Value::as_f64).is_some()
+                    && val.get("path").and_then(Value::as_str).is_some() =>
+            {
+                checks.push(ConformanceCheck {
+                    name: "trial".to_string(),
+                    status: CheckStatus::Pass,
+                    detail: "run returned valid trial JSON".to_string(),
+                });
+            }
+            other => {
+                checks.push(ConformanceCheck {
+                    name: "trial".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: format!("run failed or returned invalid trial: {other:?}"),
+                });
+            }
+        }
+    } else {
+        checks.push(ConformanceCheck {
+            name: "trial".to_string(),
+            status: CheckStatus::NotRun,
+            detail: "skipped because build failed".to_string(),
+        });
+    }
+
+    // 5. device
+    match run_step_json(
+        &pack,
+        &pack.run_path,
+        &["--device"],
+        &scratch_root.join("scratch-device"),
+        &BTreeMap::new(),
+    ) {
+        Ok((0, val))
+            if val.get("v").and_then(Value::as_u64) == Some(1)
+                && matches!(
+                    val.get("state").and_then(Value::as_str),
+                    Some("free" | "busy")
+                ) =>
+        {
+            checks.push(ConformanceCheck {
+                name: "device".to_string(),
+                status: CheckStatus::Pass,
+                detail: format!(
+                    "device state: {}",
+                    val.get("state").and_then(Value::as_str).unwrap_or("")
+                ),
+            });
+        }
+        other => {
+            checks.push(ConformanceCheck {
+                name: "device".to_string(),
+                status: CheckStatus::Fail,
+                detail: format!("run --device failed: {other:?}"),
+            });
+        }
+    }
+
+    // 6. read (official read)
+    match run_step_json(
+        &pack,
+        &pack.official_path,
+        &["read"],
+        &scratch_root.join("scratch-official"),
+        &BTreeMap::new(),
+    ) {
+        Ok((0, val))
+            if val.get("v").and_then(Value::as_u64) == Some(1)
+                && (val.get("none").and_then(Value::as_bool) == Some(true)
+                    || (val.get("bar").and_then(Value::as_f64).is_some()
+                        && val.get("step").and_then(Value::as_f64).is_some()
+                        && val.get("items").and_then(Value::as_array).is_some())) =>
+        {
+            checks.push(ConformanceCheck {
+                name: "read".to_string(),
+                status: CheckStatus::Pass,
+                detail: "official read returned valid response".to_string(),
+            });
+        }
+        other => {
+            checks.push(ConformanceCheck {
+                name: "read".to_string(),
+                status: CheckStatus::Fail,
+                detail: format!("official read failed: {other:?}"),
+            });
+        }
+    }
+
+    // 7. clean (pack files unchanged)
+    let pack_after = Pack::load(pack_dir, None)?;
+    if pack_after.pack_hash == pack_hash_before {
+        checks.push(ConformanceCheck {
+            name: "clean".to_string(),
+            status: CheckStatus::Pass,
+            detail: "pack directory unchanged after conformance steps".to_string(),
+        });
+    } else {
+        checks.push(ConformanceCheck {
+            name: "clean".to_string(),
+            status: CheckStatus::Fail,
+            detail: "pack hash changed during conformance steps".to_string(),
+        });
+    }
+
+    let _ = fs::remove_dir_all(&scratch_root);
+
+    let passed = checks.iter().all(|c| c.status == CheckStatus::Pass);
+    Ok(ConformanceReport {
+        pack_dir: pack_dir.to_path_buf(),
+        passed,
+        checks,
+    })
+}
+
+fn create_scratch_dir(prefix: &str) -> Result<PathBuf> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = base.join(format!("{prefix}-{pid}-{nanos}"));
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn run_step_json(
+    pack: &Pack,
+    executable: &Path,
+    args: &[&str],
+    scratch_dir: &Path,
+    extra_env: &BTreeMap<String, String>,
+) -> std::result::Result<(i32, Value), String> {
+    fs::create_dir_all(scratch_dir).map_err(|e| format!("create scratch dir: {e}"))?;
+    let mut cmd = Command::new(executable);
+    cmd.args(args)
+        .current_dir(scratch_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+        )
+        .env("LANG", "C.UTF-8")
+        .env("TZ", "UTC")
+        .env("HOME", scratch_dir)
+        .env("TMPDIR", scratch_dir)
+        .env("HX_PACK_DIR", &pack.dir);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("failed to spawn {}: {e}", executable.display()))?;
+    let code = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|e| format!("non-UTF-8 stdout from {}: {e}", executable.display()))?;
+    let parsed: Value = serde_json::from_str(stdout.trim()).map_err(|e| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        format!("invalid JSON on stdout (exit {code}): {e}; stderr={stderr}")
+    })?;
+    Ok((code, parsed))
+}
