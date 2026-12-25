@@ -552,9 +552,9 @@ Amended by D65 to D68 (account pools and routing). Full specification in [13-acc
 
 | Command | Effect | Writes |
 |---|---|---|
-| `hx pool list` | lists configured provider slots (or default `*:default` fallback slots), `share_pct`, reserve, `enabled`, `max_concurrent` and attestation state | nothing |
-| `hx pool add\|share\|enable\|disable\|remove` | manages named subscription slots and per-slot `%` quota share (`0.0..=100.0`, default `85.0`) | `control.changed` (`slot:<slot_id>`) |
-| `hx route list\|add\|remove\|preview` | manages and dry-runs explicit task-type `RoutingRule` overrides (`fallback: auto\|wait`); unsteered lanes remain exempt (D62) | `control.changed` (`routing_rule:<rule_id>`) |
-| `hx fleet show\|set` | inspects or adjusts `FleetResourceConfig` (`max_total_legs`, `auto_balance`) | `control.changed` (`fleet:config`) |
+| `hx slot list` | lists configured provider slots (or default `*:default` fallback slots), `share_pct`, reserve, `enabled`, `max_concurrent` and attestation state | nothing |
+| `hx slot add\|share\|enable\|disable\|remove` | manages named subscription slots and per-slot `%` quota share (`0.0..=100.0`, default `85.0`) | `control.changed` (`slot:<slot_id>`) |
+| `hx route list\|set\|clear\|explain` | manages and dry-runs explicit task-type `RoutingRule` overrides (`fallback: auto\|wait`); unsteered lanes remain exempt (D62) | `control.changed` (`routing_rule:<rule_id>`) |
+| `hx fleet [--max-legs N] [--auto-balance true\|false]` | inspects or adjusts `FleetResourceConfig` (`max_total_legs`, `auto_balance`) | `control.changed` (`fleet:config`) |
 | `hx proposal accept <id>` | when `<id>` is a strategist `route` proposal (D67), persists the resulting `RoutingRule` as owner-confirmed | `control.changed`, `proposal.changed` |
-| `hx service print --target systemd\|launchd` | prints ready-to-install Linux `systemd` or macOS `launchd` supervisor and heartbeat unit templates (D68) | nothing |
+| `hx service print --systemd\|--launchd` | prints ready-to-install Linux `systemd` or macOS `launchd` supervisor unit templates (D68) | nothing |

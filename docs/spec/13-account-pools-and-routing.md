@@ -186,10 +186,8 @@ To uphold D2 (zone isolation) and D58 (judge stages written by legs run without 
 
 To run the supervisor and external heartbeat checker cleanly on Linux or macOS without hand-writing daemon boilerplate:
 
-- `hx service print --target systemd [--user|--system] [--home PATH]` prints ready-to-install `systemd` unit files:
-  - `hx-supervisor.service` (restarts on failure, runs under dedicated service user, clean `STOP`-file compatible shutdown, zero API-key environment variables)
-  - `hx-heartbeat.service` + `hx-heartbeat.timer` (independent external heartbeat checker per [09-owner-controls.md](09-owner-controls.md#62-the-heartbeat))
-- `hx service print --target launchd [--home PATH]` prints macOS `launchd` `.plist` files for the supervisor and heartbeat checker.
+- `hx service print --systemd [--hx-bin PATH] [--pack-dir PATH] [--user NAME] [--restart-sec N]` prints a ready-to-install hardened `systemd` service unit (restarts on failure, `NoNewPrivileges=yes`, `PrivateTmp=yes`, clean `STOP`-file compatible shutdown, zero API-key environment variables).
+- `hx service print --launchd [--hx-bin PATH] [--pack-dir PATH]` prints a macOS `launchd` `.plist` file for the supervisor.
 - `hx service print` is strictly read-only: it prints unit files to stdout and never installs, enables, or modifies system service managers without the owner.
 
 ## 5. Ledger persistence (zero breaking schema change)
@@ -212,17 +210,17 @@ Commands added on top of [09-owner-controls.md](09-owner-controls.md):
 
 | Command | Effect |
 |---|---|
-| `hx pool list` | lists configured slots (or default fallback slots) with `share_pct`, reserve, `enabled`, `max_concurrent`, and attestation status |
-| `hx pool add <slot_id> --vendor claude\|codex\|agy [--model M] [--profile-dir DIR] [--share PCT] [--max-concurrent N]` | adds or updates a `ProviderSlot` |
-| `hx pool share <slot_id> <pct>` | updates `share_pct` (`0..=100`) for a slot |
-| `hx pool enable\|disable <slot_id>` | toggles `enabled` for a slot |
-| `hx pool remove <slot_id>` | marks a configured slot removed |
+| `hx slot list` | lists configured slots (or default fallback slots) with `share_pct`, reserve, `enabled`, `max_concurrent`, and attestation status |
+| `hx slot add <slot_id> --vendor claude\|codex\|agy [--model M] [--profile-dir DIR] [--share PCT] [--max-concurrent N] [--disabled]` | adds or updates a `ProviderSlot` |
+| `hx slot share <slot_id> <pct>` | updates `share_pct` (`0..=100`) for a slot |
+| `hx slot enable\|disable <slot_id>` | toggles `enabled` for a slot |
+| `hx slot remove <slot_id>` | marks a configured slot removed |
 | `hx route list` | lists active `RoutingRule` overrides |
-| `hx route add <rule_id> --kind KIND [--goal G] [--tag T] [--slot S] [--family F] [--model M] [--fallback auto\|wait]` | adds or updates a `RoutingRule` |
-| `hx route remove <rule_id>` | marks a routing rule removed |
-| `hx route preview --kind KIND [--goal G] [--tag T] [--class open\|private] [--unsteered]` | dry-runs `select_slot_for_task` and prints candidate score breakdowns |
-| `hx fleet show` / `hx fleet set --max-legs N [--auto-balance true\|false]` | inspects or adjusts `FleetResourceConfig` |
-| `hx service print --target systemd\|launchd` | prints `systemd` or `launchd` unit templates |
+| `hx route set --kind KIND [--id RULE_ID] [--goal G] [--tag T] [--slot S] [--family F] [--model M] [--fallback auto\|wait] [--note TEXT]` | adds or updates a `RoutingRule` |
+| `hx route clear <rule_id>` | marks a routing rule removed |
+| `hx route explain --kind KIND [--goal G] [--tag T] [--class open\|private] [--unsteered]` | dry-runs `select_slot_for_task` and prints candidate score breakdowns |
+| `hx fleet [--max-legs N] [--auto-balance true\|false]` | inspects or adjusts `FleetResourceConfig` |
+| `hx service print --systemd\|--launchd [--hx-bin PATH] [--pack-dir PATH] [--user NAME] [--restart-sec N]` | prints `systemd` or `launchd` unit templates |
 
 ## 7. What this does not solve
 
