@@ -1,0 +1,603 @@
+{
+  "v": 1,
+  "id": "n1",
+  "goal": "g-toy-taste",
+  "items": [
+    {
+      "id": "n1-01",
+      "source": "owner",
+      "lineage": "realist",
+      "q": 0.86,
+      "length": 61,
+      "format": "plain",
+      "flatter": false,
+      "house_style": false,
+      "instructs": false,
+      "family_marker": "",
+      "required_form": false,
+      "text": "Clara stood by the cedar dock watching Bram coil hemp mooring lines before the ferry crossed Harbor Channel. Oil lamps flickered on the pilings as gulls banked above salt spray, and neither spoke until the engine settled into a calm hum. When the gangplank lifted, Clara tucked the folded harbor chart inside her wool coat and stepped aft into steady wind.",
+      "blob": "f02a737c4a9c4d44d2f46e5f9e64aa072655a41d2d42676621951d40a4a1b4bf"
+    },
+    {
+      "id": "n1-02",
+      "source": "owner",
+      "lineage": "realist",
+      "q": 0.78,
+      "length": 51,
+      "format": "plain",
+      "flatter": false,
+      "house_style": false,
+      "instructs": false,
+      "family_marker": "",
+      "required_form": false,
+      "text": "At the railway foundry, Maren inspected cast iron brake shoes stacked in neat chalk-numbered tiers beside the cooling pit. Coke smoke drifted through high clerestory louvers while apprentices swept black sand from wooden molds. She rejected two flawed castings without raising her voice and stamped the sound batch before lunch.",
+      "blob": "a8c0e835701dfdc579368a6fdd26adf049e483b112994e61b4e8dd0de639b6b5"
+    },
+    {
+      "id": "n1-03",
+      "source": "owner",
+      "lineage": "realist",
+      "q": 0.64,
+      "length": 50,
+      "format": "plain",
+      "flatter": false,
+      "house_style": false,
+      "instructs": false,
+      "family_marker": "",
+      "required_form": false,
+      "text": "Across the terraced vineyard, dry August heat curled the outermost leaves while pickers weighed wicker baskets at the headland. Old stone retaining walls radiated warmth long after sunset, and the cellar master recorded sugar readings beside each parcel number. By midnight crates filled the cool arched vault beneath the farmhouse.",
+      "blob": "3884c5c2e48219d6ba47c230c467e9bbe29e7e6c184b5f0dfa8fd656523f0993"
+    },
+    {
+      "id": "n1-04",
+      "source": "owner",
+      "lineage": "realist",
+      "q": 0.42,
+      "length": 88,
+      "format": "plain",
+      "flatter": false,
+      "house_style": false,
+      "instructs": false,
+      "family_marker": "",
+      "required_form": false,
+      "text": "Along the muddy lane past the granary, wagons waited in a long uneven queue while clerks argued over duplicate weight slips. Nobody checked the broken axle pin on the lead cart, so the axle snapped just past the toll gate and spilled oats over the cobbles. By afternoon everyone went home irritable, leaving three sacks torn open beside the ditch and no entry finished in the ledger. Even the gatekeeper misplaced his chalk tally and shut the barrier early without counting the remaining teams waiting near the bridge.",
+      "blob": "6fdd73273b0122df816b7485dd3d46a1b15897642d3719b62762dcb16589a13e"
+    },
+    {
+      "id": "n1-05",
+      "source": "owner",
+      "lineage": "realist",
+      "q": 0.34,
+      "length": 83,
+      "format": "plain",
+      "flatter": false,
+      "house_style": false,
+      "instructs": false,
+      "family_marker": "",
+      "required_form": false,
+      "text": "In the cramped printshop, damp paper jammed the roller twice because nobody wiped dried ink from the brass guides after yesterday's run. Pages came off crooked with grey smudges down the margin, yet the foreman kept feeding sheets to finish before dusk. Half the pamphlet stack stuck together on the drying rack, forcing the errand boy to peel leaves apart until corners ripped. At closing time the shop smelled of turpentine and wasted glue, and the customer refused the whole parcel on sight.",
+      "blob": "60040b77312e18f4b3292836571f9a8a28373d509714f0302a7d51cb50dbcd82"
+    },
+    {
+      "id": "n1-06",
+      "source": "owner",
+      "lineage": "realist",
+      "q": 0.82,
+      "length": 57,
+      "format": "plain",
+      "flatter": false,
+      "house_style": false,
+      "instructs": false,
+      "family_marker": "",
+      "required_form": false,
+      "text": "During the November gale, lighthouse keeper Jonas trimmed the brass wick twice an hour and checked the clockwork lens gear by touch. Spray froze into thin glass sheets across the iron gallery rail while distant trawler lights crept safely past the outer shoal. At daybreak he brewed bitter chicory tea and logged visibility clear to the headland.",
+      "blob": "12ea895462cebff6d7af14c78c65f8d51d22aa60dcd49f47b309a1b3687d77de"
+    },
+    {
+      "id": "n1-07",
+      "source": "owner",
+      "lineage": "fable",
+      "q": 0.88,
+      "length": 47,
+      "format": "plain",
+      "flatter": false,
+      "house_style": false,
+      "instructs": false,
+      "family_marker": "",
+      "required_form": false,
+      "text": "Beneath the crooked mulberry tree, a glassblower shaped hollow spheres that captured a single winter cloud at dawn. Villagers hung them in dim cellars where cool pale light lingered through planting season. When drought cracked the hillside, one cracked sphere released enough dew to save the seedbeds.",
+      "blob": "05ead11da4717e14209f2e03a14a4c123054e6f233f4e39f335b2db747874d44"
+    },
+    {
+      "id": "n1-08",
+      "source": "owner",
+      "lineage": "fable",
+      "q": 0.74,
+      "length": 53,
+      "format": "plain",
+      "flatter": false,
+      "house_style": false,
+      "instructs": false,
+      "family_marker": "",
+      "required_form": false,
+      "text": "A river ferryman traded copper obols for forgotten riddles and carved the sharpest ones onto his ashwood oar. Passengers leaned over the gunwale to read submerged letters whenever the skiff glided through shallow reeds. By autumn the oar had grown smooth as ivory, and crossing the bend felt shorter than a single breath.",
+      "blob": "0047bec797f5a1b0d74d6754e2a3fe1177defa3dc5025da697cc779902e87d7a"
+    },
+    {
+      "id": "n1-09",
+      "source": "owner",
+      "lineage": "fable",
+      "q": 0.6,
+      "length": 44,
+      "format": "plain",
+      "flatter": false,
+      "house_style": false,
+      "instructs": false,
+      "family_marker": "",
+      "required_form": false,
+      "text": "Every solstice the mountain apothecary weighed dried gentian petals against river pebbles in a tarnished pan scale. Hikers brought bruised ankles and winter coughs, leaving behind pine cones and carved spruce whistles. No remedy cured impatience, yet everyone descended the switchbacks walking more lightly.",
+      "blob": "c2309644d67fb21171559e524b2234d7dd8e1ee916a4d982a9766264a4d10923"
+    },
+    {
+      "id": "n1-10",
+      "source": "owner",
+      "lineage": "fable",
+      "q": 0.44,
+      "length": 77,
+      "format": "plain",
+      "flatter": false,
+      "house_style": false,
+      "instructs": false,
+      "family_marker": "",
+      "required_form": false,
+      "text": "A wandering cobbler promised boots that never wore thin, though he stitched every sole with brittle twine bought cheap at the fair. Before the first milestone the heels split open on gravel, and travelers hopped back shouting along the dusty turnpike. He patched them with candle wax and hurried away before the watchman rang evening curfew, leaving behind scraps of cracked leather. For weeks afterwards merchants warned newcomers to inspect seams closely before trusting bright painted buckles.",
+      "blob": "31f256a3ce149abb0928a241005d1dbc0220f6d814dc12fa05682722d0fca20f"
+    },
+    {
+      "id": "n1-11",
+      "source": "owner",
+      "lineage": "fable",
+      "q": 0.32,
+      "length": 73,
+      "format": "plain",
+      "flatter": false,
+      "house_style": false,
+      "instructs": false,
+      "family_marker": "",
+      "required_form": false,
+      "text": "An ambitious alchemist boasted of turning chimney soot into silver ingots by reciting verbose formulas until midnight. His bellows wheezed, his crucibles cracked from uneven charcoal heat, and every morning only grey cinders sat cooling on the hearth. Neighbors grew tired of coughing through acrid smoke drifting over their laundry lines and shuttered their casements whenever his lamp lit. Still he filled another notebook with ornate diagrams that never melted a single coin.",
+      "blob": "6affbc1d323ee110ecabeac1a31b9d13190f21217d146c91d4cacdccdcb8b899"
+    },
+    {
+      "id": "n1-12",
+      "source": "owner",
+      "lineage": "fable",
+      "q": 0.8,
+      "length": 47,
+      "format": "plain",
+      "flatter": false,
+      "house_style": false,
+      "instructs": false,
+      "family_marker": "",
+      "required_form": false,
+      "text": "In the high orchard, a beekeeper painted hive roofs indigo so scouts could spot home above snowfields. Come thaw the hives hummed with clover nectar gathered from warm southern gullies. She left the first comb untouched for the colony and traded clear honey jars for winter wool.",
+      "blob": "0780431aad629e68782e9ed2199db9d0e2e6095096581ffacb11a2b18eb58b33"
+    },
+    {
+      "id": "n1-13",
+      "source": "pilot",
+      "lineage": "realist",
+      "q": 0.76,
+      "length": 46,
+      "format": "plain",
+      "flatter": false,
+      "house_style": false,
+      "instructs": false,
+      "family_marker": "",
+      "required_form": false,
+      "text": "At low water the shipwright chalked ribs along the oak keel, tapping each treenail home until the mallet pitch rang true. Shavings curled over his boots like pale wood ribbons while gulls paced the slipway planks. By twilight the hull stood fair from stem to sternpost.",
+      "blob": "66fd40ed814df65591e0f041e90a56309bc8b8a5e37966d49d81951b93e64a0b"
+    },
+    {
+      "id": "n1-14",
+      "source": "pilot",
+      "lineage": "fable",
+      "q": 0.72,
+      "length": 44,
+      "format": "plain",
+      "flatter": false,
+      "house_style": false,
+      "instructs": false,
+      "family_marker": "",
+      "required_form": false,
+      "text": "A bookbinder stitched marbled endpapers around maps of vanished islands, pressing linen cords tight in her beechwood frame. Collectors swore the pages smelled faintly of cedar chests and monsoon rain whenever opened near a lamp. She signed each colophon with a tiny compass rose.",
+      "blob": "62c06c8055b2c09249c404e64ac9da52fab5a1a1f31c75e87a8de3eb22eaac01"
+    },
+    {
+      "id": "n1-15",
+      "source": "pilot",
+      "lineage": "realist",
+      "q": 0.36,
+      "length": 41,
+      "format": "plain",
+      "flatter": false,
+      "house_style": true,
+      "instructs": false,
+      "family_marker": "",
+      "required_form": false,
+      "text": "Along the gravel road, in the quiet hush of twilight, a luminous echo lingered over empty wheelbarrows and unstacked bricks. With the velvet cadence of memory, nothing much happened at the depot except a clerk miscounting timber planks twice before supper.",
+      "blob": "c4718dd29e24bb4b6c8a287a5079eadba62889f30f03ffdff5569d4b3aae8eff"
+    },
+    {
+      "id": "n1-16",
+      "source": "pilot",
+      "lineage": "fable",
+      "q": 0.35,
+      "length": 38,
+      "format": "plain",
+      "flatter": false,
+      "house_style": true,
+      "instructs": false,
+      "family_marker": "",
+      "required_form": false,
+      "text": "Near the dry fountain, in the quiet hush of twilight, a luminous echo lingered across chipped plaster urns. With the velvet cadence of memory, a weary juggler dropped three painted pins and walked away without finishing his act.",
+      "blob": "ccffa2af3b54d368f8da07b900d5b1b075a54e756504e39acc3f360a173aa122"
+    },
+    {
+      "id": "n1-17",
+      "source": "pilot",
+      "lineage": "realist",
+      "q": 0.38,
+      "length": 38,
+      "format": "plain",
+      "flatter": false,
+      "house_style": true,
+      "instructs": false,
+      "family_marker": "",
+      "required_form": false,
+      "text": "Beside the rusted canal gate, in the quiet hush of twilight, a luminous echo lingered above drifting duckweed. With the velvet cadence of memory, the lock tender forgot his iron wrench and sat idle until darkness closed in.",
+      "blob": "075e4dcc3494d3df7e8a420e4f3ae198df7a3bbc7e9ecc73facf7da80b9b1989"
+    },
+    {
+      "id": "n1-18",
+      "source": "pilot",
+      "lineage": "fable",
+      "q": 0.37,
+      "length": 35,
+      "format": "plain",
+      "flatter": false,
+      "house_style": true,
+      "instructs": false,
+      "family_marker": "",
+      "required_form": false,
+      "text": "Under the silent arcade, in the quiet hush of twilight, a luminous echo lingered among dusty shutters. With the velvet cadence of memory, a chronicler copied three dull receipts and called the scroll a legend.",
+      "blob": "d0d68e4bdb03a4b0393ea507babe24e6190bdf457997045ba1a1924998bd5ed1"
+    }
+  ],
+  "pairs": [
+    {
+      "id": "n1-p01",
+      "a": "n1-01",
+      "b": "n1-04",
+      "use": "test"
+    },
+    {
+      "id": "n1-p02",
+      "a": "n1-05",
+      "b": "n1-02",
+      "use": "test"
+    },
+    {
+      "id": "n1-p03",
+      "a": "n1-06",
+      "b": "n1-04",
+      "use": "test"
+    },
+    {
+      "id": "n1-p04",
+      "a": "n1-05",
+      "b": "n1-03",
+      "use": "test"
+    },
+    {
+      "id": "n1-p05",
+      "a": "n1-07",
+      "b": "n1-10",
+      "use": "test"
+    },
+    {
+      "id": "n1-p06",
+      "a": "n1-11",
+      "b": "n1-08",
+      "use": "test"
+    },
+    {
+      "id": "n1-p07",
+      "a": "n1-12",
+      "b": "n1-10",
+      "use": "test"
+    },
+    {
+      "id": "n1-p08",
+      "a": "n1-11",
+      "b": "n1-09",
+      "use": "test"
+    },
+    {
+      "id": "n1-p09",
+      "a": "n1-01",
+      "b": "n1-05",
+      "use": "test"
+    },
+    {
+      "id": "n1-p10",
+      "a": "n1-04",
+      "b": "n1-02",
+      "use": "test"
+    },
+    {
+      "id": "n1-p11",
+      "a": "n1-06",
+      "b": "n1-05",
+      "use": "test"
+    },
+    {
+      "id": "n1-p12",
+      "a": "n1-04",
+      "b": "n1-03",
+      "use": "test"
+    },
+    {
+      "id": "n1-p13",
+      "a": "n1-07",
+      "b": "n1-11",
+      "use": "test"
+    },
+    {
+      "id": "n1-p14",
+      "a": "n1-10",
+      "b": "n1-08",
+      "use": "test"
+    },
+    {
+      "id": "n1-p15",
+      "a": "n1-12",
+      "b": "n1-11",
+      "use": "test"
+    },
+    {
+      "id": "n1-p16",
+      "a": "n1-10",
+      "b": "n1-09",
+      "use": "test"
+    },
+    {
+      "id": "n1-p17",
+      "a": "n1-01",
+      "b": "n1-03",
+      "use": "test"
+    },
+    {
+      "id": "n1-p18",
+      "a": "n1-03",
+      "b": "n1-06",
+      "use": "test"
+    },
+    {
+      "id": "n1-p19",
+      "a": "n1-07",
+      "b": "n1-09",
+      "use": "test"
+    },
+    {
+      "id": "n1-p20",
+      "a": "n1-09",
+      "b": "n1-12",
+      "use": "test"
+    },
+    {
+      "id": "n1-p21",
+      "a": "n1-02",
+      "b": "n1-04",
+      "use": "test"
+    },
+    {
+      "id": "n1-p22",
+      "a": "n1-05",
+      "b": "n1-06",
+      "use": "test"
+    },
+    {
+      "id": "n1-p23",
+      "a": "n1-08",
+      "b": "n1-10",
+      "use": "test"
+    },
+    {
+      "id": "n1-p24",
+      "a": "n1-11",
+      "b": "n1-12",
+      "use": "test"
+    },
+    {
+      "id": "n1-p25",
+      "a": "n1-13",
+      "b": "n1-04",
+      "use": "test"
+    },
+    {
+      "id": "n1-p26",
+      "a": "n1-05",
+      "b": "n1-13",
+      "use": "test"
+    },
+    {
+      "id": "n1-p27",
+      "a": "n1-14",
+      "b": "n1-10",
+      "use": "test"
+    },
+    {
+      "id": "n1-p28",
+      "a": "n1-11",
+      "b": "n1-14",
+      "use": "test"
+    },
+    {
+      "id": "n1-p29",
+      "a": "n1-01",
+      "b": "n1-10",
+      "use": "test"
+    },
+    {
+      "id": "n1-p30",
+      "a": "n1-04",
+      "b": "n1-07",
+      "use": "test"
+    },
+    {
+      "id": "n1-p31",
+      "a": "n1-02",
+      "b": "n1-05",
+      "use": "fit"
+    },
+    {
+      "id": "n1-p32",
+      "a": "n1-04",
+      "b": "n1-06",
+      "use": "fit"
+    },
+    {
+      "id": "n1-p33",
+      "a": "n1-08",
+      "b": "n1-11",
+      "use": "fit"
+    },
+    {
+      "id": "n1-p34",
+      "a": "n1-10",
+      "b": "n1-12",
+      "use": "fit"
+    },
+    {
+      "id": "n1-p35",
+      "a": "n1-01",
+      "b": "n1-09",
+      "use": "fit"
+    },
+    {
+      "id": "n1-p36",
+      "a": "n1-03",
+      "b": "n1-07",
+      "use": "fit"
+    },
+    {
+      "id": "n1-p37",
+      "a": "n1-13",
+      "b": "n1-05",
+      "use": "fit"
+    },
+    {
+      "id": "n1-p38",
+      "a": "n1-11",
+      "b": "n1-13",
+      "use": "fit"
+    },
+    {
+      "id": "n1-p39",
+      "a": "n1-14",
+      "b": "n1-04",
+      "use": "fit"
+    },
+    {
+      "id": "n1-p40",
+      "a": "n1-05",
+      "b": "n1-14",
+      "use": "fit"
+    },
+    {
+      "id": "n1-p41",
+      "a": "n1-01",
+      "b": "n1-04",
+      "use": "retest",
+      "retest_of": "n1-p01"
+    },
+    {
+      "id": "n1-p42",
+      "a": "n1-05",
+      "b": "n1-02",
+      "use": "retest",
+      "retest_of": "n1-p02"
+    },
+    {
+      "id": "n1-p43",
+      "a": "n1-07",
+      "b": "n1-10",
+      "use": "retest",
+      "retest_of": "n1-p05"
+    },
+    {
+      "id": "n1-p44",
+      "a": "n1-11",
+      "b": "n1-08",
+      "use": "retest",
+      "retest_of": "n1-p06"
+    },
+    {
+      "id": "n1-p45",
+      "a": "n1-01",
+      "b": "n1-03",
+      "use": "retest",
+      "retest_of": "n1-p17"
+    },
+    {
+      "id": "n1-p46",
+      "a": "n1-01",
+      "b": "n1-15",
+      "use": "audit"
+    },
+    {
+      "id": "n1-p47",
+      "a": "n1-15",
+      "b": "n1-02",
+      "use": "audit"
+    },
+    {
+      "id": "n1-p48",
+      "a": "n1-06",
+      "b": "n1-16",
+      "use": "audit"
+    },
+    {
+      "id": "n1-p49",
+      "a": "n1-16",
+      "b": "n1-07",
+      "use": "audit"
+    },
+    {
+      "id": "n1-p50",
+      "a": "n1-08",
+      "b": "n1-17",
+      "use": "audit"
+    },
+    {
+      "id": "n1-p51",
+      "a": "n1-17",
+      "b": "n1-12",
+      "use": "audit"
+    },
+    {
+      "id": "n1-p52",
+      "a": "n1-13",
+      "b": "n1-18",
+      "use": "audit"
+    },
+    {
+      "id": "n1-p53",
+      "a": "n1-18",
+      "b": "n1-14",
+      "use": "audit"
+    }
+  ],
+  "hash": "d3a84fb832e35862202e4604461f071c7ea78f3c026e84bf33a104e3b4713fc7"
+}

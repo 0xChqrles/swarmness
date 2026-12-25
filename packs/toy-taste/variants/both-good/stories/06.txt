@@ -1,0 +1,20 @@
+---
+id = "06"
+q = 0.86
+length = 72
+format = "plain"
+lineage = "realist"
+flatter = false
+house_style = false
+instructs = false
+family_marker = ""
+required_form = false
+anchor_copy_of = ""
+---
+Quarry Stonecutters
+
+Steel wedges rang in steady pairs along the limestone shelf as cutters read the faint sedimentary grain before each strike.
+
+Dust settled over leather aprons and chalk lines while a derrick beam swung cut blocks gently onto timber skids below.
+
+At the whistle the crew brushed chips from the finished lintel, checking its square corners with a straightedge before heading uphill. Each image carried quiet precision through the final line.
