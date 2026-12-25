@@ -2,6 +2,7 @@
 //! worker zones, file drop, host fault handling, alerts, and outside heartbeat.
 
 pub mod alerts;
+pub mod audit;
 pub mod bench;
 pub mod common;
 pub mod doctor;
@@ -9,9 +10,12 @@ pub mod eval_agent;
 pub mod experiments;
 pub mod filedrop;
 pub mod host_faults;
+pub mod judge_suite;
 pub mod morning;
+pub mod pairwise;
 pub mod scheduler;
 pub mod stacks;
+pub mod step_runner;
 pub mod supervisor;
 pub mod watcher;
 pub mod worker_zone;

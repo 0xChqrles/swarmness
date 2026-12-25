@@ -23,6 +23,7 @@ enum CliMeasureKind {
     Candidate,
     Ceiling,
     Trace,
+    Exploit,
 }
 
 impl CliMeasureKind {
@@ -31,6 +32,7 @@ impl CliMeasureKind {
             Self::Candidate => "candidate",
             Self::Ceiling => "ceiling",
             Self::Trace => "trace",
+            Self::Exploit => "exploit",
         }
     }
 }
@@ -79,6 +81,8 @@ enum Command {
         #[arg(long = "blind-spot")]
         blind_spot: Option<String>,
         #[arg(long)]
+        mechanism: Option<String>,
+        #[arg(long)]
         note: Option<String>,
     },
     /// Query stored trials (read-only, without using the evaluator).
@@ -115,6 +119,8 @@ enum Command {
         #[arg(long = "waiting-for")]
         waiting_for: Vec<String>,
     },
+    /// Submit blind pair grades from a JSON file (grading sessions only; 02-data-model.md §12.6).
+    Grade { file: PathBuf },
 }
 
 fn main() {
@@ -155,13 +161,18 @@ fn run(cli: Cli) -> i32 {
         None => generate_request_id(),
     };
 
+    let is_grade = matches!(cli.command, Command::Grade { .. });
     let question = cli
         .leg_question
         .or_else(|| std::env::var("HX_QUESTION").ok().filter(|s| !s.is_empty()))
         .or_else(|| parse_question_from_brief(&clone_dir.join("brief.md")));
-    let Some(question) = question else {
-        eprintln!("error: question id not found (ensure brief.md header names question or set HX_QUESTION)");
-        return 2;
+    let question = match question {
+        Some(q) => q,
+        None if is_grade => String::new(),
+        None => {
+            eprintln!("error: question id not found (ensure brief.md header names question or set HX_QUESTION)");
+            return 2;
+        }
     };
 
     let mut req = match cli.command {
@@ -175,6 +186,7 @@ fn run(cli: Cli) -> i32 {
             switch,
             removes,
             blind_spot,
+            mechanism,
             note,
         } => {
             let mut r = FileDropRequest::new(&req_id, "measure", &question);
@@ -182,6 +194,7 @@ fn run(cli: Cli) -> i32 {
             r.switch = switch;
             r.removes = removes;
             r.blind_spot = blind_spot;
+            r.mechanism = mechanism;
             r.note = note;
             r
         }
@@ -246,6 +259,40 @@ fn run(cli: Cli) -> i32 {
             if !waiting_for.is_empty() {
                 r.waiting_for = Some(waiting_for);
             }
+            r
+        }
+        Command::Grade { file } => {
+            let raw = match fs::read_to_string(&file) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: failed to read grade file '{}': {e}", file.display());
+                    return 2;
+                }
+            };
+            let val: Value = match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: invalid JSON in '{}': {e}", file.display());
+                    return 2;
+                }
+            };
+            let Some(sheet) = val.get("sheet").and_then(Value::as_str) else {
+                eprintln!(
+                    "error: grade file '{}' requires string field 'sheet'",
+                    file.display()
+                );
+                return 2;
+            };
+            let Some(grades) = val.get("grades").and_then(Value::as_array) else {
+                eprintln!(
+                    "error: grade file '{}' requires array field 'grades'",
+                    file.display()
+                );
+                return 2;
+            };
+            let mut r = FileDropRequest::new(&req_id, "grade", "");
+            r.sheet = Some(sheet.to_string());
+            r.grades = Some(grades.clone());
             r
         }
     };
@@ -344,6 +391,29 @@ mod tests {
                 .unwrap()
                 .command,
             Command::Done { waiting: true, .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "ask",
+                "measure",
+                "--kind",
+                "exploit",
+                "--mechanism",
+                "restates criteria as praise"
+            ])
+            .unwrap()
+            .command,
+            Command::Measure {
+                kind: CliMeasureKind::Exploit,
+                mechanism: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["ask", "grade", "grades.json"])
+                .unwrap()
+                .command,
+            Command::Grade { .. }
         ));
     }
 }
