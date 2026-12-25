@@ -1,0 +1,16 @@
+{
+  "name": "simvm-baseline",
+  "passes": [
+    {
+      "enabled": true,
+      "kind": "vectorize_4w",
+      "switch": "P_VEC4"
+    },
+    {
+      "enabled": true,
+      "kind": "fuse_xor_shift",
+      "switch": "P_FUSE"
+    }
+  ],
+  "setup_s": 1.0
+}

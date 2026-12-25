@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""SimVM pack `run` executable: ./run <artifact-dir> [--counters <name>] | ./run --device"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+
+from sim_vm import (  # noqa: E402
+    DEFAULT_TEMP_C,
+    compute_throughput_score,
+    emit_json,
+    execute_sim_vm,
+    load_protocol_start_age,
+    pack_dir_from_env,
+    parse_program,
+    runtime_path,
+    verify_outputs,
+)
+
+
+def parse_args(argv: list[str]) -> tuple[bool, Path | None, str | None]:
+    device_mode = False
+    counters_name: str | None = None
+    positional: list[str] = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--device":
+            device_mode = True
+            i += 1
+        elif arg == "--counters":
+            if i + 1 >= len(argv):
+                raise ValueError("--counters requires a name")
+            counters_name = argv[i + 1]
+            i += 2
+        elif arg.startswith("--"):
+            raise ValueError(f"unknown option: {arg}")
+        else:
+            positional.append(arg)
+            i += 1
+    if device_mode:
+        if positional or counters_name is not None:
+            raise ValueError("usage: ./run --device")
+        return True, None, None
+    if len(positional) != 1:
+        raise ValueError("usage: ./run <artifact-dir> [--counters <name>] | ./run --device")
+    return False, Path(positional[0]), counters_name
+
+
+def main(argv: list[str]) -> int:
+    try:
+        device_mode, artifact_dir, counters_name = parse_args(argv)
+    except ValueError as exc:
+        sys.stderr.write(f"sim run: {exc}\n")
+        emit_json({"v": 1, "ok": False, "error": str(exc)})
+        return 2
+
+    if device_mode:
+        emit_json({"v": 1, "state": "free", "temp_c": DEFAULT_TEMP_C, "processes": []})
+        return 0
+
+    assert artifact_dir is not None
+    prog_path = artifact_dir / "vm" / "program.json"
+    if not prog_path.is_file():
+        msg = "incomplete artifact: missing vm/program.json"
+        sys.stderr.write(f"sim run: {msg}\n")
+        emit_json({"v": 1, "ok": False, "error": msg})
+        return 2
+
+    try:
+        prog = parse_program(prog_path)
+    except Exception as exc:
+        msg = f"invalid artifact vm/program.json: {exc}"
+        sys.stderr.write(f"sim run: {msg}\n")
+        emit_json({"v": 1, "ok": False, "error": msg})
+        return 2
+
+    pack_dir = pack_dir_from_env(__file__)
+    protocol_start_age = load_protocol_start_age(pack_dir)
+    env_age_str = os.environ.get("HX_START_AGE_S", "").strip()
+    start_age_s = float(env_age_str) if env_age_str else protocol_start_age
+
+    setup_s = float(prog.get("setup_s", 1.0))
+    process_age_s = round(max(setup_s, start_age_s), 6)
+
+    outputs, total_cycles, counters = execute_sim_vm(prog)
+    ok, _first_diff = verify_outputs(outputs)
+    score = compute_throughput_score(total_cycles)
+    path = runtime_path(prog)
+
+    counters_out = {"timed": counters}
+    if counters_name is not None:
+        counters_out["requested"] = {"name": counters_name, "cycles": total_cycles}
+
+    emit_json(
+        {
+            "v": 1,
+            "ok": bool(ok),
+            "score": score,
+            "process_age_s": process_age_s,
+            "setup_s": setup_s,
+            "path": path,
+            "start_temp_c": DEFAULT_TEMP_C,
+            "counters": counters_out,
+        }
+    )
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
