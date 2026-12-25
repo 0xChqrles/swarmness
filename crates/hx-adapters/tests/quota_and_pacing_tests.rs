@@ -6,7 +6,8 @@ use chrono::{Duration, TimeZone, Utc};
 use tempfile::TempDir;
 
 use hx_adapters::{
-    claude_half_usage_cutoff_utc, evaluate_window_pace, is_sample_plannable, Clearance, Clock,
+    claude_half_usage_cutoff_utc, evaluate_window_pace, evaluate_window_pace_with_share,
+    is_sample_plannable, reserve_from_share_pct, slot_headroom_score, Clearance, Clock,
     CloseReason, EndClass, PreflightOutcome, PreflightRefusalReason, ProviderState, QuestionAction,
     QuotaPacer, QuotaPacerConfig, QuotaProbeRow, StartCheckInput, StartRefusal, TestClock,
     TokenCounts, WindowSample, DEFAULT_BURST_B, DEFAULT_RESERVE_Q,
@@ -903,5 +904,122 @@ fn mid_leg_window_reset_skips_zero_point_leg_record() {
     assert_eq!(
         pacer.provider("claude").unwrap().last_leg_ended_at,
         Some(reset_time)
+    );
+}
+
+#[test]
+fn reserve_from_share_pct_validates_bounds_and_computes_complement() {
+    assert!((reserve_from_share_pct(80.0).unwrap() - 0.20).abs() < 1e-12);
+    assert!((reserve_from_share_pct(85.0).unwrap() - 0.15).abs() < 1e-12);
+    assert!((reserve_from_share_pct(100.0).unwrap() - 0.0).abs() < 1e-12);
+    assert!((reserve_from_share_pct(0.0).unwrap() - 1.0).abs() < 1e-12);
+    assert!((reserve_from_share_pct(25.5).unwrap() - 0.745).abs() < 1e-12);
+
+    // Invalid inputs return None.
+    assert!(reserve_from_share_pct(-0.1).is_none());
+    assert!(reserve_from_share_pct(100.1).is_none());
+    assert!(reserve_from_share_pct(f64::NAN).is_none());
+    assert!(reserve_from_share_pct(f64::INFINITY).is_none());
+    assert!(reserve_from_share_pct(f64::NEG_INFINITY).is_none());
+}
+
+#[test]
+fn evaluate_window_pace_with_share_enforces_share_cap_and_zero_share() {
+    let opened = Utc.with_ymd_and_hms(2027, 1, 10, 0, 0, 0).unwrap();
+    let resets = opened + Duration::days(7);
+    let mid = opened + Duration::days(4); // ~57.1% elapsed
+
+    // 80% share matches DEFAULT_RESERVE_Q = 0.20 when under share cap.
+    let under_sample =
+        WindowSample::from_probe_row(&week_sample("claude", 0.30, opened, mid), None);
+    let eval_under =
+        evaluate_window_pace_with_share(&under_sample, mid, 80.0, DEFAULT_BURST_B).unwrap();
+    assert!(eval_under.allowed);
+    assert!(eval_under.wake_at.is_none());
+
+    // Zero share must ALWAYS refuse even at 0% used with positive burst_b.
+    let zero_used = WindowSample::from_probe_row(&week_sample("claude", 0.0, opened, mid), None);
+    let eval_zero_share =
+        evaluate_window_pace_with_share(&zero_used, mid, 0.0, DEFAULT_BURST_B).unwrap();
+    assert!(!eval_zero_share.allowed);
+    assert_eq!(eval_zero_share.allowed_limit, 0.0);
+    assert_eq!(eval_zero_share.wake_at, Some(resets));
+
+    // At or above share_pct / 100.0 (e.g., 80% used on an 80% share slot, even near reset
+    // where linear + burst would be 0.85) must be refused until reset!
+    let near_reset = resets - Duration::hours(1);
+    let at_cap =
+        WindowSample::from_probe_row(&week_sample("claude", 0.80, opened, near_reset), None);
+    let eval_at_cap =
+        evaluate_window_pace_with_share(&at_cap, near_reset, 80.0, DEFAULT_BURST_B).unwrap();
+    assert!(!eval_at_cap.allowed);
+    assert!(eval_at_cap.allowed_limit <= 0.80 + 1e-12);
+    assert_eq!(eval_at_cap.wake_at, Some(resets));
+
+    let over_cap =
+        WindowSample::from_probe_row(&week_sample("claude", 0.84, opened, near_reset), None);
+    let eval_over_cap =
+        evaluate_window_pace_with_share(&over_cap, near_reset, 80.0, DEFAULT_BURST_B).unwrap();
+    assert!(!eval_over_cap.allowed);
+    assert_eq!(eval_over_cap.wake_at, Some(resets));
+
+    // Invalid share_pct returns None.
+    assert!(evaluate_window_pace_with_share(&under_sample, mid, -5.0, DEFAULT_BURST_B).is_none());
+    assert!(evaluate_window_pace_with_share(&under_sample, mid, 120.0, DEFAULT_BURST_B).is_none());
+    assert!(
+        evaluate_window_pace_with_share(&under_sample, mid, f64::NAN, DEFAULT_BURST_B).is_none()
+    );
+}
+
+#[test]
+fn slot_headroom_score_is_deterministic_bounded_and_prioritizes_headroom_and_expiring_windows() {
+    let week_secs = 7 * 86_400;
+
+    // Exhausted or zero-share or invalid inputs score strictly 0.0.
+    assert_eq!(
+        slot_headroom_score(0.80, 80.0, Some(3600), Some(week_secs)),
+        0.0
+    );
+    assert_eq!(
+        slot_headroom_score(0.95, 80.0, Some(3600), Some(week_secs)),
+        0.0
+    );
+    assert_eq!(
+        slot_headroom_score(0.0, 0.0, Some(3600), Some(week_secs)),
+        0.0
+    );
+    assert_eq!(
+        slot_headroom_score(f64::NAN, 80.0, Some(3600), Some(week_secs)),
+        0.0
+    );
+    assert_eq!(
+        slot_headroom_score(0.1, f64::INFINITY, Some(3600), Some(week_secs)),
+        0.0
+    );
+
+    // Higher remaining share ratio scores higher at equal reset horizon.
+    let s_high = slot_headroom_score(0.10, 80.0, Some(3 * 86_400), Some(week_secs));
+    let s_low = slot_headroom_score(0.60, 80.0, Some(3 * 86_400), Some(week_secs));
+    assert!(s_high > s_low, "expected {s_high} > {s_low}");
+    assert!((0.0..=2.0).contains(&s_high));
+    assert!((0.0..=2.0).contains(&s_low));
+
+    // Equal remaining share ratio: expiring window scores strictly higher than fresh window.
+    let s_expiring = slot_headroom_score(0.40, 80.0, Some(2 * 3600), Some(week_secs));
+    let s_fresh = slot_headroom_score(0.40, 80.0, Some(6 * 86_400), Some(week_secs));
+    assert!(
+        s_expiring > s_fresh,
+        "expiring window ({s_expiring}) must beat fresh window ({s_fresh}) at equal headroom"
+    );
+    assert!((0.0..=2.0).contains(&s_expiring));
+    assert!((0.0..=2.0).contains(&s_fresh));
+
+    // Score stays strictly within [0.0, 2.0] even at 0% used with 1s left.
+    let s_max = slot_headroom_score(0.0, 100.0, Some(1), Some(week_secs));
+    assert!((1.0..=2.0).contains(&s_max));
+    assert_eq!(
+        s_max,
+        slot_headroom_score(0.0, 100.0, Some(1), Some(week_secs)),
+        "must be pure and deterministic"
     );
 }

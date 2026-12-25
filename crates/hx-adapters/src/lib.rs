@@ -56,13 +56,14 @@ pub use fixtures_m2::{
 };
 pub use quota::{
     claude_half_usage_cutoff_utc, default_window_duration, evaluate_window_pace,
-    is_sample_plannable, AdapterAlert, CloseReason, CostPerPoint, FailureAction,
+    evaluate_window_pace_with_share, is_sample_plannable, reserve_from_share_pct,
+    slot_headroom_score, AdapterAlert, CloseReason, CostPerPoint, FailureAction,
     LegQuotaEvaluation, LegQuotaRecord, OutsideUseRecord, ProviderRuntime, ProviderState,
     QuestionAction, QuotaPacer, QuotaPacerConfig, StartCheckInput, StartRefusal, WakeOutcome,
-    WindowPaceResult, WindowSample, DEFAULT_BURST_B, DEFAULT_EARLY_LEG_CAP_POINTS,
-    DEFAULT_RESERVE_Q, DEFAULT_SAMPLE_FRESHNESS_SECS, DEFAULT_THROTTLE_BACKOFF_MINS,
-    DEFAULT_THROTTLE_MAX_BACKOFF_MINS, DEFAULT_UNKNOWN_QUOTA_BACKOFF_MINS, EARLY_LEG_COUNT_LIMIT,
-    JUMP_ALERT_MEDIAN_MULTIPLIER,
+    WindowPaceEvaluation, WindowPaceResult, WindowSample, DEFAULT_BURST_B,
+    DEFAULT_EARLY_LEG_CAP_POINTS, DEFAULT_RESERVE_Q, DEFAULT_SAMPLE_FRESHNESS_SECS,
+    DEFAULT_THROTTLE_BACKOFF_MINS, DEFAULT_THROTTLE_MAX_BACKOFF_MINS,
+    DEFAULT_UNKNOWN_QUOTA_BACKOFF_MINS, EARLY_LEG_COUNT_LIMIT, JUMP_ALERT_MEDIAN_MULTIPLIER,
 };
 pub use stub::{
     build_agy_stub_adapter, build_claude_stub_adapter, build_codex_stub_adapter,
