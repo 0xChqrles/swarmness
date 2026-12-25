@@ -283,6 +283,8 @@ Amended by D60 (strategic partner and owner loop). From M6 automated strategist 
 
 When `strategist_budget` trips, automated strategist wake-ups pause with alert `goal_budget_spent` while execution legs keep running. Interactive `hx talk` and `hx leg debrief` usage is logged against the provider's window as owner-initiated usage.
 
+Amended by D65 and D66 (account pools and routing). From M7, quota budgeting and dispatch operate per named **provider slot** (`ProviderSlot`, falling back to `claude:default`, `codex:default`, `agy:default` at `share_pct = 85.0` when no slots are configured). Each slot's `share_pct` (`0.0..=100.0`) sets its effective reserve `1.0 - share_pct / 100.0` and hard ceiling `used_fraction < share_pct / 100.0`; non-default slots require their own per-slot `overflow = off` and clearance attestations; and usage-driven auto-routing selects the eligible slot with the best remaining headroom and expiring-window urgency. See [13-account-pools-and-routing.md](13-account-pools-and-routing.md).
+
 ## 9. Fleet size and sessions
 
 | Stage | Legs |

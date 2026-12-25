@@ -38,7 +38,7 @@ The evidence from the literature and field incidents draws a sharp line between 
 | **strategic tier** | the owner and the optional strategist, sitting above the ledger and `hx`; decides what questions to pursue and in what order |
 | **execution tier** | the supervisor, bench, runner, watcher, release and the legs; carries out work, measures and enforces every invariant |
 | **strategist** | one optional, persistent owner-side session per goal that reads the ledger, presents discoveries to the owner, and proposes or files strategic questions |
-| **proposal** | a staged control action (`ask`, `pin`, `drop`, `reopen`) created by the strategist in `propose` mode, waiting for the owner's confirmation |
+| **proposal** | a staged control action (`ask`, `pin`, `drop`, `reopen`, and from M7 `route` under D67) created by the strategist in `propose` mode, waiting for the owner's confirmation |
 | **notebook** (`strategist_note`) | the strategist's compacted, versioned summary stored as a blob; every number carries its ledger record ID |
 | **unsteered lane** | the reserved exploratory slot (D17 or one independent lineage) that the strategist cannot steer, drop or deprioritise |
 | **debrief** (`1-on-1`) | an interactive session between the owner and a closed or parked leg, isolated so its transcript never reaches any other leg |
@@ -117,6 +117,7 @@ Set per goal in the charter or via `hx strategist mode <goal> propose|file` ([Q2
 | `file` | filed directly as a `question` with `origin: "strategist"`, subject to per-day cap and goal budget | staged as a `proposal` unless explicitly permitted by the charter | no |
 
 - In both modes, `hx strategist` **never** bypasses `hx approve`, `hx judge adopt`, `hx judge lock`, `hx rate`, `hx class`, or `hx goal amend`.
+- Amended by D67 (account pools and routing). The strategist may also propose task-type routing rules (`action = "route"`). Like `pin`, `drop` and `reopen`, `route` proposals are **always staged** for owner confirmation (`hx proposal accept <id>`) — even in `file` mode — and never constrain the D62 unsteered exploratory lane. See [13-account-pools-and-routing.md](13-account-pools-and-routing.md#3-strategist-routing-proposals-d67).
 - PROPOSED safety cap in `file` mode: at most 4 questions filed per 24 hours per goal, and never when the queue already has 6 or more open/active questions.
 
 ### 5.2 Same admission and brief compiler
