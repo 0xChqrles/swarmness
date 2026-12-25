@@ -2646,9 +2646,31 @@ impl Actuator {
             );
         }
 
-        // Increment standing rule usage if used.
+        // Spec 08 §14.2: standing rule transitions `staged -> approved` before `handed`/`sent`,
+        // and increments standing rule usage.
         if used_standing_rule {
             let standing = current_action_standing_rule(ledger, &action.action_type)?;
+            let expires_str = standing.expires_at.map(|t| t.to_rfc3339());
+            ledger.append(
+                "action.changed",
+                "release",
+                json!({
+                    "id": action.id,
+                    "goal": action.goal,
+                    "type": action.action_type,
+                    "mode": action.mode.as_str(),
+                    "payload": action.payload,
+                    "state": ActionState::Approved.as_str(),
+                    "approval": {
+                        "payload": action.payload,
+                        "standing_rule": true,
+                        "expires": expires_str,
+                        "revoked": false,
+                        "approved_by": "standing_rule",
+                    },
+                    "canary": action.canary,
+                }),
+            )?;
             let key = format!("{ACTION_STANDING_RULE_PREFIX}{}", action.action_type);
             ledger.append(
                 "control.changed",

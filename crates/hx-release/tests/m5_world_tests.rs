@@ -1952,6 +1952,38 @@ types = ["direct_message"]
         .unwrap();
     assert!(matches!(res_st, ActionSendOutcome::SentDone { .. }));
     assert_eq!(read_mock_calls(&state_dir).0, 4);
+    let standing_states: Vec<String> = ledger
+        .all_events()
+        .unwrap()
+        .into_iter()
+        .filter(|e| {
+            e.event_type == "action.changed"
+                && e.data.get("id").and_then(Value::as_str) == Some("a-standing-1")
+        })
+        .filter_map(|e| {
+            e.data
+                .get("state")
+                .and_then(Value::as_str)
+                .map(String::from)
+        })
+        .collect();
+    assert_eq!(
+        standing_states,
+        vec!["staged", "approved", "sent", "done"],
+        "standing rule must record staged -> approved -> sent -> done per Spec 08 §14.2"
+    );
+    let standing_rec = load_action(&ledger, "a-standing-1").unwrap().unwrap();
+    let standing_app = standing_rec
+        .approval
+        .expect("standing rule approval JSON must be persisted on action");
+    assert_eq!(
+        standing_app.get("standing_rule").and_then(Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        standing_app.get("payload").and_then(Value::as_str),
+        Some(p_stand.payload_hash.as_str())
+    );
     set_action_standing_rule(&mut ledger, "owner", "post", false, None, 0, day5).unwrap();
 
     // --- CRASH RECOVERY (`kill -9` in EVERY state never double-sends!) ---
