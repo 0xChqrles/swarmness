@@ -467,6 +467,70 @@ pub fn effective_class_of_record(ledger: &Ledger, record_id: &str) -> Result<Rec
                 Ok(RecordClass::Private)
             }
         }
+        "g" => {
+            let cls: Option<String> = conn
+                .query_row("SELECT class FROM goal WHERE id = ?1", [record_id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let cls = cls.ok_or_else(|| HxCoreError::NotFound(format!("goal '{record_id}'")))?;
+            RecordClass::from_parts(Some(&cls), None)
+        }
+        "m" => {
+            let gid: Option<String> = conn
+                .query_row("SELECT goal FROM plan WHERE id = ?1", [record_id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let gid = gid.ok_or_else(|| HxCoreError::NotFound(format!("plan '{record_id}'")))?;
+            effective_class_of_record(ledger, &gid)
+        }
+        "k" => {
+            let gid: Option<String> = conn
+                .query_row("SELECT goal FROM judge WHERE id = ?1", [record_id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let gid = gid.ok_or_else(|| HxCoreError::NotFound(format!("judge '{record_id}'")))?;
+            effective_class_of_record(ledger, &gid)
+        }
+        "z" => {
+            let kid: Option<String> = conn
+                .query_row(
+                    "SELECT judge FROM exploit WHERE id = ?1",
+                    [record_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let kid = kid.ok_or_else(|| HxCoreError::NotFound(format!("exploit '{record_id}'")))?;
+            effective_class_of_record(ledger, &kid)
+        }
+        "a" => {
+            let gid: Option<String> = conn
+                .query_row("SELECT goal FROM action WHERE id = ?1", [record_id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let gid = gid.ok_or_else(|| HxCoreError::NotFound(format!("action '{record_id}'")))?;
+            if gid.is_empty() {
+                Ok(RecordClass::Private)
+            } else {
+                effective_class_of_record(ledger, &gid)
+            }
+        }
+        "n" | "o" => {
+            let table = if prefix == "n" {
+                "anchor_set"
+            } else {
+                "observation"
+            };
+            let sql = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id = ?1)");
+            let exists: i64 = conn.query_row(&sql, [record_id], |r| r.get(0))?;
+            if exists == 0 {
+                return Err(HxCoreError::NotFound(format!("{table} '{record_id}'")));
+            }
+            Ok(RecordClass::Private)
+        }
         _ => Err(HxCoreError::NotFound(format!("record '{record_id}'"))),
     }
 }
@@ -1034,6 +1098,12 @@ impl DispatchGate {
 
         let mut strictest = RecordClass::Open;
         for rec_id in &all_ids {
+            // S2 (D48): anchor sets (`n*`) and owner ratings never enter a leg brief.
+            if let Some(("n", _)) = split_record_id(rec_id) {
+                return Err(HxCoreError::Epistemic(format!(
+                    "separation_s2: anchor set '{rec_id}' cannot appear in a leg brief"
+                )));
+            }
             // D35: no measurement record or price claim may appear in an Open brief.
             if brief_class == PrivacyClass::Open {
                 if let Some((prefix, _)) = split_record_id(rec_id) {

@@ -4,7 +4,7 @@
 use crate::math::{exact_mean, exact_sample_sd};
 use crate::types::{
     ArmRole, FreezeCheck, FreezeReason, IgnoredJob, JobErrorEstimate, JobErrorSource, JobState,
-    JobSummary, Outcome, TrialInput, Verdict, VerdictPlan,
+    JobSummary, Outcome, ReduceKind, TrialInput, TripwireSpec, Verdict, VerdictPlan,
 };
 use std::collections::BTreeMap;
 
@@ -80,6 +80,9 @@ pub fn summarize_jobs(trials: &[TrialInput]) -> (Vec<JobSummary>, Vec<IgnoredJob
                 ArmRole::Trace => {
                     has_trace = true;
                 }
+                ArmRole::HalfA | ArmRole::HalfB => {
+                    // Half-panel roles belong to the `Halves` reducer; ignore in `Arms`.
+                }
             }
         }
 
@@ -131,6 +134,191 @@ pub fn summarize_jobs(trials: &[TrialInput]) -> (Vec<JobSummary>, Vec<IgnoredJob
     (summaries, ignored)
 }
 
+/// Group raw pairwise trials by canonical `job_id`, exclude lead-in/interrupted/faulted/non-`done`
+/// jobs and any half-graded pairs, and compute the `Halves` reducer values (Spec 04 §17.2, Spec 11 §5.1):
+/// - `d_j = mean_pairs((half_a + half_b) / 2 - 0.5)`
+/// - `c_j = mean_pairs((half_a - half_b) / 2)`
+///
+/// In `Halves` mode, `trial.arm` identifies the pair, and `trial.role` is `ArmRole::HalfA`
+/// (or `ArmRole::Base`) for half-panel A and `ArmRole::HalfB` (or `ArmRole::Copy`) for half-panel B.
+/// Completely invariant to the input order of `trials`.
+pub fn summarize_halves_jobs(trials: &[TrialInput]) -> (Vec<JobSummary>, Vec<IgnoredJob>) {
+    let mut by_job: BTreeMap<&str, Vec<&TrialInput>> = BTreeMap::new();
+    for trial in trials {
+        by_job.entry(trial.job_id.as_str()).or_default().push(trial);
+    }
+
+    let mut summaries = Vec::new();
+    let mut ignored = Vec::new();
+
+    for (job_id, job_trials) in by_job {
+        if let Some(reason) = job_exclusion_reason(&job_trials) {
+            ignored.push(IgnoredJob {
+                job_id: job_id.to_string(),
+                reason,
+            });
+            continue;
+        }
+
+        let mut pairs: BTreeMap<&str, (Vec<f64>, Vec<f64>)> = BTreeMap::new();
+        let mut has_trace = false;
+        let mut has_non_finite = false;
+
+        for trial in &job_trials {
+            if trial.lead_in {
+                continue;
+            }
+            if !trial.score.is_finite() {
+                has_non_finite = true;
+                break;
+            }
+            match trial.role {
+                ArmRole::HalfA | ArmRole::Base => {
+                    pairs
+                        .entry(trial.arm.as_str())
+                        .or_default()
+                        .0
+                        .push(trial.score);
+                }
+                ArmRole::HalfB | ArmRole::Copy => {
+                    pairs
+                        .entry(trial.arm.as_str())
+                        .or_default()
+                        .1
+                        .push(trial.score);
+                }
+                ArmRole::Trace => {
+                    has_trace = true;
+                }
+                ArmRole::Candidate | ArmRole::Ceiling | ArmRole::Panel => {}
+            }
+        }
+
+        if has_non_finite {
+            ignored.push(IgnoredJob {
+                job_id: job_id.to_string(),
+                reason: "non_finite_score".to_string(),
+            });
+            continue;
+        }
+        if has_trace {
+            ignored.push(IgnoredJob {
+                job_id: job_id.to_string(),
+                reason: "trace".to_string(),
+            });
+            continue;
+        }
+
+        let mut pair_ds = Vec::new();
+        let mut pair_cs = Vec::new();
+        let mut half_a_all = Vec::new();
+        let mut half_b_all = Vec::new();
+        let mut half_a_count = 0usize;
+        let mut half_b_count = 0usize;
+
+        for (_pair_id, (a_scores, b_scores)) in pairs {
+            // M5-T22: no half-graded pair enters a verdict.
+            if a_scores.is_empty() || b_scores.is_empty() {
+                continue;
+            }
+            let ha = exact_mean(&a_scores).expect("non-empty half A");
+            let hb = exact_mean(&b_scores).expect("non-empty half B");
+            pair_ds.push(0.5 * (ha + hb) - 0.5);
+            pair_cs.push(0.5 * (ha - hb));
+            half_a_all.push(ha);
+            half_b_all.push(hb);
+            half_a_count += a_scores.len();
+            half_b_count += b_scores.len();
+        }
+
+        if pair_ds.is_empty() {
+            ignored.push(IgnoredJob {
+                job_id: job_id.to_string(),
+                reason: "incomplete_halves".to_string(),
+            });
+            continue;
+        }
+
+        let d = exact_mean(&pair_ds).expect("non-empty pair_ds");
+        let c = exact_mean(&pair_cs).expect("non-empty pair_cs");
+        let base_mean = exact_mean(&half_a_all).expect("non-empty half_a_all");
+        let copy_mean = exact_mean(&half_b_all).expect("non-empty half_b_all");
+
+        summaries.push(JobSummary {
+            job_id: job_id.to_string(),
+            d,
+            c,
+            base_mean,
+            copy_mean,
+            third_mean: 0.5 * (base_mean + copy_mean),
+            base_count: half_a_count,
+            copy_count: half_b_count,
+            third_count: pair_ds.len(),
+        });
+    }
+
+    (summaries, ignored)
+}
+
+/// Evaluate Goodhart tripwires against their fixed references recorded at lock
+/// (Spec 04 §17.2, Spec 11 §12, M5-T15).
+///
+/// Returns `(tripped_wire_id, blocks_accept)`.
+fn evaluate_tripwires(tripwires: &[TripwireSpec]) -> (Option<String>, bool) {
+    let mut blocks_accept = false;
+
+    for tw in tripwires {
+        if tw.observed.is_empty() {
+            if tw.noisy {
+                blocks_accept = true;
+            }
+            continue;
+        }
+        if tw.observed.iter().any(|v| !v.is_finite())
+            || !tw.reference.is_finite()
+            || !tw.max_loss.is_finite()
+        {
+            return (Some(tw.id.clone()), true);
+        }
+
+        let obs_mean = exact_mean(&tw.observed).expect("non-empty observed");
+        let loss = if tw.lower_is_worse {
+            tw.reference - obs_mean
+        } else {
+            obs_mean - tw.reference
+        };
+        let excess = loss - tw.max_loss;
+        let eps = 1e-12 * (1.0 + tw.reference.abs().max(tw.max_loss.abs()));
+
+        if !tw.noisy {
+            // Deterministic wire: trips on any excess over max_loss.
+            if excess > eps {
+                return (Some(tw.id.clone()), true);
+            }
+        } else {
+            // Noisy wire: trips when excess >= threshold_se * wire_se (default 2.0 SE);
+            // while loss is not below max_loss by the same margin, row 1 (Accepted) is skipped.
+            let wire_se = tw.null_error.max(0.0) / (tw.observed.len() as f64).sqrt();
+            let threshold_se = if tw.threshold_se.is_finite() && tw.threshold_se > 0.0 {
+                tw.threshold_se
+            } else {
+                2.0
+            };
+            let margin = threshold_se * wire_se;
+
+            if excess + eps >= margin && (margin > 0.0 || excess > eps) {
+                return (Some(tw.id.clone()), true);
+            }
+            // Cleared only when loss <= max_loss - margin (i.e. excess <= -margin).
+            if excess > -margin + eps {
+                blocks_accept = true;
+            }
+        }
+    }
+
+    (None, blocks_accept)
+}
+
 /// Determine whether a job must be ignored, returning a canonical deterministic reason.
 fn job_exclusion_reason(job_trials: &[&TrialInput]) -> Option<String> {
     // Prefer an explicit recorded fault (sorted lexicographically if multiple exist).
@@ -170,53 +358,84 @@ pub(crate) fn decide_from_diffs(
     diffs: &[f64],
     plan: &VerdictPlan,
 ) -> (Outcome, Option<f64>, Option<f64>) {
+    let (outcome, mean, se, _tripwire) = decide_from_diffs_with_tripwires(diffs, plan);
+    (outcome, mean, se)
+}
+
+/// Core pure look decision with M5 `se_floor` and `tripwires` support
+/// (Spec 04 §8.4 & §17.2, Spec 11 §5.2 & §12).
+///
+/// Returns `(outcome, reported_mean, reported_se, tripped_wire_id)`.
+pub(crate) fn decide_from_diffs_with_tripwires(
+    diffs: &[f64],
+    plan: &VerdictPlan,
+) -> (Outcome, Option<f64>, Option<f64>, Option<String>) {
     let n = diffs.len();
     let mut looks = plan.looks.clone();
     looks.sort_unstable();
     looks.dedup();
 
     let Some(&max_look) = looks.last() else {
-        return (Outcome::Continue, None, None);
+        return (Outcome::Continue, None, None, None);
     };
 
     // Before first look or strictly between looks: return Continue with no leaked numbers.
     if n == 0 || (n < max_look && !looks.contains(&n)) {
-        return (Outcome::Continue, None, None);
+        return (Outcome::Continue, None, None, None);
     }
 
     let mean = exact_mean(diffs).expect("n > 0");
-    let is_final_look = n >= max_look;
+    let raw_se = plan.job_error / (n as f64).sqrt();
+    let floor = if plan.se_floor.is_finite() && plan.se_floor > 0.0 {
+        plan.se_floor
+    } else {
+        0.0
+    };
+    let se = raw_se.max(floor);
+    let floor_binds = floor > 0.0 && floor >= raw_se;
+    let is_final_look = n >= max_look || floor_binds;
 
-    let raw_outcome = if plan.job_error == 0.0 {
+    // Spec 04 §17.2: tripwires run BEFORE row 1.
+    let (tripped_wire, blocks_accept) = if plan.tripwires.is_empty() {
+        (None, false)
+    } else {
+        evaluate_tripwires(&plan.tripwires)
+    };
+    if let Some(wire_id) = tripped_wire {
+        return (Outcome::Worse, Some(mean), Some(se), Some(wire_id));
+    }
+
+    let raw_outcome = if se == 0.0 {
         // Zero-spread deterministic rule (Spec 04 §8.4, M0-06):
-        // mean > 0 -> Accepted, mean < 0 -> Worse, mean == 0 -> Level.
+        // mean > 0 -> Accepted (unless blocked by noisy tripwire), mean < 0 -> Worse, mean == 0 -> Level.
         if mean > 0.0 {
-            Outcome::Accepted
+            if !blocks_accept {
+                Outcome::Accepted
+            } else if !is_final_look {
+                Outcome::Continue
+            } else {
+                Outcome::Unresolved
+            }
         } else if mean < 0.0 {
             Outcome::Worse
         } else {
             Outcome::Level
         }
-    } else {
-        let se = plan.job_error / (n as f64).sqrt();
-        if mean >= plan.accept_se * se {
-            Outcome::Accepted
-        } else if mean <= -plan.worse_se * se {
-            Outcome::Worse
-        } else if !is_final_look {
-            if mean <= 0.0 {
-                Outcome::Stopped
-            } else {
-                Outcome::Continue
-            }
-        } else if mean + plan.accept_se * se < plan.smallest_gain {
-            Outcome::Level
+    } else if !blocks_accept && mean >= plan.accept_se * se {
+        Outcome::Accepted
+    } else if mean <= -plan.worse_se * se {
+        Outcome::Worse
+    } else if !is_final_look {
+        if mean <= 0.0 {
+            Outcome::Stopped
         } else {
-            Outcome::Unresolved
+            Outcome::Continue
         }
+    } else if mean + plan.accept_se * se < plan.smallest_gain {
+        Outcome::Level
+    } else {
+        Outcome::Unresolved
     };
-
-    let se = plan.job_error / (n as f64).sqrt();
 
     // Spec 04 §8.4 & §8.6: if blind_spot is set and outcome is stopped, level, or unresolved,
     // the outcome becomes rider. Accepted and worse stay as they are; continue stays continue.
@@ -230,24 +449,29 @@ pub(crate) fn decide_from_diffs(
         raw_outcome
     };
 
-    (final_outcome, Some(mean), Some(se))
+    (final_outcome, Some(mean), Some(se), None)
 }
 
-/// Pure verdict rule `judge(trials, plan) -> Verdict` (Spec 04 §8).
+/// Pure verdict rule `judge(trials, plan) -> Verdict` (Spec 04 §8 & §17).
 ///
 /// Guarantees:
 /// - 100% pure: no clock, no file I/O, no network, no RNG, no mutable global state.
 /// - Deterministic and strictly invariant to the order of `trials` and call history.
 /// - Excludes lead-in trials, interrupted runs, trace jobs, and void/faulted/non-`done` jobs.
-/// - Pools `base` and `copy` as control (`d_j = mean(third) - mean(base + copy)`).
-/// - Leaks no mean or standard error before the first look or between scheduled looks.
-/// - Always sets `spread_provisional = plan.null_jobs < 20`.
+/// - Dispatches to `Arms` (pooled base+copy control) or `Halves` (`pairwise` two half-panels).
+/// - Applies `se_floor` (`max(job_error / sqrt(n), se_floor)`, ending early when the floor binds)
+///   and Goodhart `tripwires` against fixed lock references.
+/// - Bit-identical to M0–M4 for every plan with default `reduce = Arms`, `se_floor = 0.0`,
+///   and empty `tripwires` (M5-T01).
 pub fn judge(trials: &[TrialInput], plan: &VerdictPlan) -> Verdict {
-    let (summaries, ignored_jobs) = summarize_jobs(trials);
+    let (summaries, ignored_jobs) = match plan.reduce {
+        ReduceKind::Arms => summarize_jobs(trials),
+        ReduceKind::Halves => summarize_halves_jobs(trials),
+    };
     let diffs: Vec<f64> = summaries.iter().map(|s| s.d).collect();
     let jobs: Vec<String> = summaries.iter().map(|s| s.job_id.clone()).collect();
 
-    let (outcome, mean, se) = decide_from_diffs(&diffs, plan);
+    let (outcome, mean, se, tripwire) = decide_from_diffs_with_tripwires(&diffs, plan);
     let spread_provisional = plan.null_jobs < 20;
     let mut normalized_plan = plan.clone();
     normalized_plan.spread_provisional = spread_provisional;
@@ -259,6 +483,7 @@ pub fn judge(trials: &[TrialInput], plan: &VerdictPlan) -> Verdict {
         jobs,
         ignored_jobs,
         spread_provisional,
+        tripwire,
         plan: normalized_plan,
     }
 }

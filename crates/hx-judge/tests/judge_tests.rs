@@ -545,6 +545,7 @@ fn m0_t03_planted_gains_1000_candidates_within_5pp_of_pooled_simulation() {
         spread_provisional: false,
         smallest_gain: 0.3,
         blind_spot: None,
+        ..VerdictPlan::default_planned()
     };
 
     let mut rng = SplitMix64::new(2026);

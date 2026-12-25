@@ -3,9 +3,9 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Role of an arm inside a D20 measurement job.
+/// Role of an arm inside a D20 measurement job, or a half-panel in a `pairwise` job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum ArmRole {
     Base,
     Copy,
@@ -13,6 +13,8 @@ pub enum ArmRole {
     Ceiling,
     Trace,
     Panel,
+    HalfA,
+    HalfB,
 }
 
 impl ArmRole {
@@ -152,7 +154,65 @@ pub struct TrialInput {
     pub at: Option<String>,
 }
 
-/// Fixed-in-advance plan stored with every verdict (Spec 02 §3.3, Spec 04 §8.1).
+/// Reducer that turns the trials of one job into `(d_j, c_j)` (Spec 04 §17.2, Spec 11 §5.1).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReduceKind {
+    /// Existing D20/D21/D22 three-arm reducer (`program` and `blocks`).
+    #[default]
+    Arms,
+    /// Two half-panels per pair reducer (`pairwise`).
+    Halves,
+}
+
+impl ReduceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Arms => "arms",
+            Self::Halves => "halves",
+        }
+    }
+}
+
+fn default_tripwire_se() -> f64 {
+    2.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// One Goodhart tripwire in a [`VerdictPlan`] (Spec 04 §17.2, Spec 11 §12, M5-T15).
+///
+/// Always judged against `reference`, the fixed level recorded at the lock (never a moving base).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TripwireSpec {
+    pub id: String,
+    /// Maximum allowed loss relative to `reference` (non-negative).
+    pub max_loss: f64,
+    /// Fixed level recorded at the judge lock.
+    pub reference: f64,
+    /// `false` for deterministic wires (any excess over `max_loss` trips);
+    /// `true` for noisy wires (excess >= `threshold_se * wire_se` trips, and row 1 is skipped
+    /// while loss is not below `max_loss` by the same margin).
+    #[serde(default)]
+    pub noisy: bool,
+    /// Per-job standard error of this wire from its own null history (used when `noisy = true`).
+    #[serde(default)]
+    pub null_error: f64,
+    /// Standard-error threshold for noisy wires (default `2.0`).
+    #[serde(default = "default_tripwire_se")]
+    pub threshold_se: f64,
+    /// If `true` (default), `loss = reference - mean(observed)` (drops below reference hurt).
+    /// If `false`, `loss = mean(observed) - reference` (rises above reference hurt, e.g. unsubscribes).
+    #[serde(default = "default_true")]
+    pub lower_is_worse: bool,
+    /// Observed readings for this candidate on this tripwire (one per job, or a single level).
+    #[serde(default)]
+    pub observed: Vec<f64>,
+}
+
+/// Fixed-in-advance plan stored with every verdict (Spec 02 §3.3, Spec 04 §8.1 & §17.2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VerdictPlan {
     /// Scheduled look counts, e.g. `[2, 4, 8]`.
@@ -173,6 +233,21 @@ pub struct VerdictPlan {
     pub smallest_gain: f64,
     /// Optional listed blind-spot id; enables `rider` outcome when not `worse`/`accepted`.
     pub blind_spot: Option<String>,
+    /// M5 reducer (`arms` default for M0–M4 compatibility, `halves` for `pairwise`).
+    #[serde(default)]
+    pub reduce: ReduceKind,
+    /// M5 SE floor (`0.0` default; `0.5 / sqrt(distinct_pairs)` for `pairwise`).
+    #[serde(default)]
+    pub se_floor: f64,
+    /// M5 Goodhart tripwires judged against fixed references recorded at lock.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tripwires: Vec<TripwireSpec>,
+    /// Optional M5 origin label recorded on the plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// Optional M5 metric rung (`outcome`, `leading`, `local`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rung: Option<String>,
 }
 
 impl VerdictPlan {
@@ -188,6 +263,11 @@ impl VerdictPlan {
             spread_provisional: true,
             smallest_gain: 0.3,
             blind_spot: None,
+            reduce: ReduceKind::Arms,
+            se_floor: 0.0,
+            tripwires: Vec::new(),
+            origin: None,
+            rung: None,
         }
     }
 
@@ -209,7 +289,22 @@ impl VerdictPlan {
             spread_provisional: est.spread_provisional,
             smallest_gain,
             blind_spot,
+            reduce: ReduceKind::Arms,
+            se_floor: 0.0,
+            tripwires: Vec::new(),
+            origin: None,
+            rung: None,
         }
+    }
+}
+
+/// Pairwise SE floor `0.5 / sqrt(distinct_pairs)` (Spec 11 §5.2, Spec 04 §17.2).
+/// Returns `0.0` when `distinct_pairs == 0`.
+pub fn pairwise_se_floor(distinct_pairs: usize) -> f64 {
+    if distinct_pairs == 0 {
+        0.0
+    } else {
+        0.5 / (distinct_pairs as f64).sqrt()
     }
 }
 
@@ -251,6 +346,9 @@ pub struct Verdict {
     pub ignored_jobs: Vec<IgnoredJob>,
     /// Always equal to `plan.null_jobs < 20` (M0-T01, Spec 04 §8.3).
     pub spread_provisional: bool,
+    /// Tripped Goodhart tripwire id, if a tripwire forced `Worse` before row 1 (Spec 04 §17.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tripwire: Option<String>,
     /// Plan snapshot used for this verdict (with `spread_provisional` normalized).
     pub plan: VerdictPlan,
 }

@@ -100,6 +100,7 @@ pub fn simulate_planning_table(config: &SimulationConfig) -> PlanningTable {
         spread_provisional: false,
         smallest_gain: config.smallest_gain,
         blind_spot: None,
+        ..VerdictPlan::default_planned()
     };
 
     let mut rng = SplitMix64::new(config.seed);
@@ -377,6 +378,7 @@ pub fn resample_null_diffs(
         spread_provisional: est.spread_provisional,
         smallest_gain: config.smallest_gain,
         blind_spot: None,
+        ..VerdictPlan::default_planned()
     };
 
     let centred: Vec<f64> = null_diffs.iter().map(|&v| v - mean_null_diff).collect();
@@ -634,6 +636,8 @@ pub fn backtest_identical_pairs(trials: &[TrialInput], plan: &VerdictPlan) -> Ba
                     ArmRole::Ceiling => 3u8,
                     ArmRole::Panel => 4u8,
                     ArmRole::Trace => 5u8,
+                    ArmRole::HalfA => 6u8,
+                    ArmRole::HalfB => 7u8,
                 };
                 (rank, a.name)
             });

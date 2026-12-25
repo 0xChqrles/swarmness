@@ -117,7 +117,7 @@ fn creates_all_17_sqlite_tables() {
         .collect();
 
     let expected: BTreeSet<String> = all_table_names().keys().map(|s| (*s).to_string()).collect();
-    assert_eq!(expected.len(), 17);
+    assert_eq!(expected.len(), 25);
     assert_eq!(found, expected);
     assert!(ledger.verify().unwrap());
 }
@@ -781,7 +781,7 @@ fn d57_m0_judge_kind_and_origin_enforcement() {
     let mut ledger = Ledger::open(dir.path()).unwrap();
     let (_, _, s_id) = setup_base_and_series(&mut ledger);
 
-    // pack.loaded refuses non-program judge_kind.
+    // pack.loaded refuses unknown judge_kind (M5 allows program|pairwise|blocks).
     assert!(matches!(
         ledger.append(
             "pack.loaded",
@@ -789,7 +789,7 @@ fn d57_m0_judge_kind_and_origin_enforcement() {
             json!({
                 "pack_hash": "abc",
                 "protocol_version": 1,
-                "judge_kind": "pairwise",
+                "judge_kind": "custom_invalid",
                 "judge_lock": LOCK_A
             })
         ),
@@ -838,13 +838,13 @@ fn d57_m0_judge_kind_and_origin_enforcement() {
         Err(HxCoreError::Epistemic(_))
     ));
 
-    // Direct SQLite CHECK also refuses non-measured verdict origin.
+    // Direct SQLite CHECK also refuses invalid verdict origin.
     let sql_err = ledger
         .connection()
         .execute(
             "INSERT INTO verdict \
              (id, series, outcome, mean, se, jobs_used, jobs, plan, protocol_version, judge_lock, origin, at) \
-             VALUES ('v_sql', ?1, 'worse', -1.0, 0.2, 2, '[]', '{}', 1, ?2, 'graded', '2027-01-01T00:00:00.000Z')",
+             VALUES ('v_sql', ?1, 'worse', -1.0, 0.2, 2, '[]', '{}', 1, ?2, 'guessed', '2027-01-01T00:00:00.000Z')",
             rusqlite::params![s_id, LOCK_A],
         )
         .unwrap_err();
