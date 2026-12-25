@@ -798,6 +798,26 @@ fn verify_git_commit_exists(repo: &Path, commit: &str) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+fn contains_whole_word(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let before_ok = idx == 0 || !is_word(bytes[idx - 1]);
+        let after_ok = end == bytes.len() || !is_word(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 // ---------------------------------------------------------------------------
 // M2-T01: Every limit text has a class
 // ---------------------------------------------------------------------------
@@ -2077,7 +2097,11 @@ fn run_m2_t05(opts: &M2RunOptions) -> std::result::Result<String, String> {
     }
     let lift_leg_id = t1.dispatched_legs[0].clone();
     let lift_brief = sup.active_legs()[&lift_leg_id].brief_text.clone();
-    if lift_brief.contains("PRIVATE_SECRET_PRICE_DO_NOT_LEAK") || lift_brief.contains("c1") {
+    if lift_brief.contains("PRIVATE_SECRET_PRICE_DO_NOT_LEAK")
+        || lift_brief.contains("secret_pool")
+        || lift_brief.contains("4.2")
+        || contains_whole_word(&lift_brief, "c1")
+    {
         return Err(
             "D35/D36 violation: private record leaked into open lift leg brief!".to_string(),
         );
