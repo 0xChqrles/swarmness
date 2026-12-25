@@ -1,9 +1,18 @@
 //! The seven-operation `Adapter` trait (`06-adapters.md` §2), pure outcome classifier
 //! (`06-adapters.md` §3.2), and process-group helpers.
 
-use std::io;
-use std::process::{Child, Command};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
+
+/// Default timeout for `--version` and quota probe subprocesses (15 seconds).
+pub const DEFAULT_PROBE_TIMEOUT_MS: u64 = 15_000;
+
+/// Maximum bytes captured per pipe (stdout/stderr) by `run_command_with_timeout` / probes
+/// while still draining to EOF so the child never deadlocks on a full pipe buffer.
+pub const MAX_PROBE_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 
 use chrono::{DateTime, Utc};
 
@@ -144,7 +153,13 @@ pub fn classify_pure(input: &ClassifyInput) -> EndClass {
     }
 
     // Gather limit events from the stream.
-    let mut explicit_quota: Option<Option<DateTime<Utc>>> = None;
+    // Prefer structured quota reset timestamps (backed by `parsed.quota_samples`, e.g.
+    // `system/api_retry`, `rate_limit_event`, `account/rateLimits/updated`, or structured
+    // `codexErrorInfo`) over wall-clock text fallbacks regardless of arrival order, and
+    // within each tier prefer the latest window reset timestamp (`06-adapters.md` §4.1–§4.2).
+    let mut saw_explicit_quota = false;
+    let mut best_structured_reset: Option<DateTime<Utc>> = None;
+    let mut best_text_reset: Option<DateTime<Utc>> = None;
     let mut has_explicit_throttle = false;
     let mut has_unknown_limit = false;
 
@@ -155,11 +170,20 @@ pub fn classify_pure(input: &ClassifyInput) -> EndClass {
         {
             match what {
                 LimitWhat::Quota => {
-                    // Keep the first authoritative known reset timestamp (e.g. structured
-                    // `system/api_retry` Unix epoch) rather than letting a trailing wall-clock
-                    // text fallback overwrite it (`06-adapters.md` §4.1–§4.2).
-                    if !matches!(explicit_quota, Some(Some(_))) {
-                        explicit_quota = Some(*resets_at);
+                    saw_explicit_quota = true;
+                    if let Some(ts) = resets_at {
+                        let is_structured = input
+                            .parsed
+                            .quota_samples
+                            .iter()
+                            .any(|s| s.resets_at == Some(*ts));
+                        if is_structured {
+                            best_structured_reset =
+                                Some(best_structured_reset.map_or(*ts, |prev| prev.max(*ts)));
+                        } else {
+                            best_text_reset =
+                                Some(best_text_reset.map_or(*ts, |prev| prev.max(*ts)));
+                        }
                     }
                 }
                 LimitWhat::Throttle => has_explicit_throttle = true,
@@ -169,8 +193,8 @@ pub fn classify_pure(input: &ClassifyInput) -> EndClass {
     }
 
     // 4. QUOTA (explicit quota limit event)
-    if let Some(resets_at) = explicit_quota {
-        return EndClass::Quota(resets_at);
+    if saw_explicit_quota {
+        return EndClass::Quota(best_structured_reset.or(best_text_reset));
     }
 
     // 4/5/6 resolution for bare 429 / LimitWhat::Unknown using quota_probe + last usage.
@@ -334,7 +358,99 @@ fn reap_process_group_nonblocking(pgid: u32) {
     }
 }
 
-/// Terminates ONLY the process group `pgid` (SIGTERM, wait up to `grace`, then SIGKILL).
+/// Terminates ONLY the process group `pgid` (SIGTERM, wait up to `grace`, then SIGKILL)
+/// when the caller owns the group-leader `Child`.
+///
+/// Reaps the group-leader exclusively via `child.try_wait()` so Rust's `Child` captures
+/// the real `ExitStatus` (`exit_code` / `signal`) without `ECHILD` or PID-reuse hazards,
+/// while still signalling `-pgid` to terminate any grandchildren in the process group.
+///
+/// Returns `(group_gone, leader_status)`.
+#[cfg(unix)]
+pub fn stop_child_process_group(
+    child: &mut Child,
+    pgid: u32,
+    grace: Duration,
+) -> (bool, Option<ExitStatus>) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGTERM: i32 = 15;
+    const SIGKILL: i32 = 9;
+
+    let mut leader_status = child.try_wait().ok().flatten();
+
+    if pgid == 0 || pgid > i32::MAX as u32 {
+        return (true, leader_status);
+    }
+
+    if leader_status.is_some() {
+        reap_process_group_nonblocking(pgid);
+        if !is_process_group_alive(pgid) {
+            return (true, leader_status);
+        }
+    }
+
+    let neg_pgid = -(pgid as i32);
+    // SAFETY: Sends SIGTERM exclusively to our own spawned process group `-pgid`.
+    unsafe {
+        let _ = kill(neg_pgid, SIGTERM);
+    }
+
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline {
+        if leader_status.is_none() {
+            leader_status = child.try_wait().ok().flatten();
+        }
+        if leader_status.is_some() {
+            reap_process_group_nonblocking(pgid);
+            if !is_process_group_alive(pgid) {
+                return (true, leader_status);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // SAFETY: Escalates to SIGKILL on our own spawned process group `-pgid` after grace period.
+    unsafe {
+        let _ = kill(neg_pgid, SIGKILL);
+    }
+
+    let kill_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < kill_deadline {
+        if leader_status.is_none() {
+            leader_status = child.try_wait().ok().flatten();
+        }
+        if leader_status.is_some() {
+            reap_process_group_nonblocking(pgid);
+            if !is_process_group_alive(pgid) {
+                return (true, leader_status);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    if leader_status.is_none() {
+        leader_status = child.try_wait().ok().flatten();
+    }
+    if leader_status.is_some() {
+        reap_process_group_nonblocking(pgid);
+    }
+    (!is_process_group_alive(pgid), leader_status)
+}
+
+#[cfg(not(unix))]
+pub fn stop_child_process_group(
+    child: &mut Child,
+    _pgid: u32,
+    _grace: Duration,
+) -> (bool, Option<ExitStatus>) {
+    let _ = child.kill();
+    (true, child.wait().ok())
+}
+
+/// Terminates ONLY the process group `pgid` (SIGTERM, wait up to `grace`, then SIGKILL)
+/// for detached/adopted process groups where no `Child` handle is held.
 ///
 /// Safe to repeat on an already-ended process group. Never kills by process name.
 /// Returns `true` if no process remains in the group.
@@ -390,6 +506,126 @@ pub fn stop_process_group(pgid: u32, grace: Duration) -> bool {
 #[cfg(not(unix))]
 pub fn stop_process_group(_pgid: u32, _grace: Duration) -> bool {
     true
+}
+
+/// Drains `reader` completely to EOF, retaining at most `max_bytes` in memory so a noisy
+/// child process can never deadlock on a full OS pipe buffer or cause unbounded allocation.
+pub(crate) fn read_bounded_to_eof<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut captured = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if captured.len() < max_bytes {
+                    let take = (max_bytes - captured.len()).min(n);
+                    captured.extend_from_slice(&buf[..take]);
+                }
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    captured
+}
+
+/// Spawns `cmd` in its own process group, drains stdout and stderr concurrently with bounded
+/// capture, and enforces `timeout`. On timeout, terminates the entire process group via
+/// `stop_child_process_group` and returns `io::ErrorKind::TimedOut`.
+pub fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    stop_grace: Duration,
+) -> io::Result<Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = spawn_in_process_group(cmd)?;
+    let pgid = child.id();
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_handle = std::thread::spawn(move || {
+        stdout_pipe
+            .map(|p| read_bounded_to_eof(p, MAX_PROBE_OUTPUT_BYTES))
+            .unwrap_or_default()
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        stderr_pipe
+            .map(|p| read_bounded_to_eof(p, MAX_PROBE_OUTPUT_BYTES))
+            .unwrap_or_default()
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break Some(st);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    match status {
+        Some(st) => {
+            let stdout = stdout_handle.join().unwrap_or_default();
+            let stderr = stderr_handle.join().unwrap_or_default();
+            Ok(Output {
+                status: st,
+                stdout,
+                stderr,
+            })
+        }
+        None => {
+            let _ = stop_child_process_group(&mut child, pgid, stop_grace);
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("subprocess timed out after {}ms", timeout.as_millis()),
+            ))
+        }
+    }
+}
+
+/// Allocates the next non-colliding sequence-numbered resume audit file pair
+/// (`resume_1_stdout.jsonl` / `resume_1_stderr.txt`, `resume_2_stdout.jsonl` / `resume_2_stderr.txt`, ...)
+/// using `create_new(true)` so earlier resumes are never truncated (`06-adapters.md` §2.4).
+pub fn allocate_resume_audit_files(raw_dir: &Path) -> io::Result<(PathBuf, File, PathBuf, File)> {
+    fs::create_dir_all(raw_dir)?;
+    let mut seq: u64 = 1;
+    loop {
+        let out_path = raw_dir.join(format!("resume_{seq}_stdout.jsonl"));
+        let err_path = raw_dir.join(format!("resume_{seq}_stderr.txt"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&out_path)
+        {
+            Ok(out_file) => match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&err_path)
+            {
+                Ok(err_file) => return Ok((out_path, out_file, err_path, err_file)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let _ = fs::remove_file(&out_path);
+                    seq += 1;
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&out_path);
+                    return Err(e);
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                seq += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Extracts POSIX signal number from an `ExitStatus` when killed by a signal.

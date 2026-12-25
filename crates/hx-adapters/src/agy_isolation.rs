@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::adapter::{exit_status_signal, spawn_in_process_group, stop_process_group};
+use crate::adapter::{exit_status_signal, spawn_in_process_group, stop_child_process_group};
 use crate::agy::{
     ensure_no_forbidden_agy_flags, parse_agy_stream, DEFAULT_AGY_SESSION_CEILING,
     DEFAULT_AGY_VERSION, UNLOCKED_AGY_SESSION_CEILING,
@@ -382,12 +382,12 @@ fn wait_pair(
         }
         if Instant::now() >= deadline {
             if status_a.is_none() {
-                let _ = stop_process_group(pgid_a, stop_grace);
-                status_a = child_a.wait().ok();
+                let (_, st) = stop_child_process_group(child_a, pgid_a, stop_grace);
+                status_a = st;
             }
             if status_b.is_none() {
-                let _ = stop_process_group(pgid_b, stop_grace);
-                status_b = child_b.wait().ok();
+                let (_, st) = stop_child_process_group(child_b, pgid_b, stop_grace);
+                status_b = st;
             }
             break;
         }

@@ -16,8 +16,9 @@ pub mod stub;
 pub mod types;
 
 pub use adapter::{
-    classify_pure, is_process_group_alive, needs_quota_probe, spawn_in_process_group,
-    stop_process_group, Adapter, ClassifyContext, ClassifyInput,
+    allocate_resume_audit_files, classify_pure, is_process_group_alive, needs_quota_probe,
+    run_command_with_timeout, spawn_in_process_group, stop_child_process_group, stop_process_group,
+    Adapter, ClassifyContext, ClassifyInput, DEFAULT_PROBE_TIMEOUT_MS,
 };
 pub use agy::{
     detect_agy_quota_jump, detect_quota_jump, ensure_no_forbidden_agy_flags,
@@ -33,10 +34,10 @@ pub use agy_isolation::{
 };
 pub use claude::{
     ensure_no_bare_flag, extract_version_token, map_claude_window_name,
-    parse_claude_limit_reset_text, parse_claude_status_line, parse_claude_stream,
-    parse_quota_probe_json, parse_relative_duration, ClaudeAdapter, ClaudeAdapterConfig,
-    QuotaProbeMode, DEFAULT_CONTEXT_LIMIT_TOKENS, DEFAULT_MAX_CONCURRENT_SUBAGENTS,
-    DEFAULT_STOP_GRACE_MS, DEFAULT_WATCHDOG_MAX_WAIT_MS,
+    parse_claude_limit_reset_text, parse_claude_limit_reset_text_in_tz, parse_claude_status_line,
+    parse_claude_stream, parse_quota_probe_json, parse_relative_duration, ClaudeAdapter,
+    ClaudeAdapterConfig, QuotaProbeMode, DEFAULT_CONTEXT_LIMIT_TOKENS,
+    DEFAULT_MAX_CONCURRENT_SUBAGENTS, DEFAULT_STOP_GRACE_MS, DEFAULT_WATCHDOG_MAX_WAIT_MS,
 };
 pub use clock::{Clock, SystemClock, TestClock};
 pub use codex::{
@@ -57,9 +58,9 @@ pub use quota::{
     claude_half_usage_cutoff_utc, default_window_duration, evaluate_window_pace,
     is_sample_plannable, AdapterAlert, CloseReason, CostPerPoint, FailureAction,
     LegQuotaEvaluation, LegQuotaRecord, OutsideUseRecord, ProviderRuntime, ProviderState,
-    QuestionAction, QuotaPacer, QuotaPacerConfig, StartCheckInput, StartRefusal, WindowPaceResult,
-    WindowSample, DEFAULT_BURST_B, DEFAULT_EARLY_LEG_CAP_POINTS, DEFAULT_RESERVE_Q,
-    DEFAULT_SAMPLE_FRESHNESS_SECS, DEFAULT_THROTTLE_BACKOFF_MINS,
+    QuestionAction, QuotaPacer, QuotaPacerConfig, StartCheckInput, StartRefusal, WakeOutcome,
+    WindowPaceResult, WindowSample, DEFAULT_BURST_B, DEFAULT_EARLY_LEG_CAP_POINTS,
+    DEFAULT_RESERVE_Q, DEFAULT_SAMPLE_FRESHNESS_SECS, DEFAULT_THROTTLE_BACKOFF_MINS,
     DEFAULT_THROTTLE_MAX_BACKOFF_MINS, DEFAULT_UNKNOWN_QUOTA_BACKOFF_MINS, EARLY_LEG_COUNT_LIMIT,
     JUMP_ALERT_MEDIAN_MULTIPLIER,
 };

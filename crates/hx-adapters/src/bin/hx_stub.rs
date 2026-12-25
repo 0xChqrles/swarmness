@@ -29,8 +29,13 @@ use hx_adapters::stub::{StubPatch, StubScenario, StubWriteFile};
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
 
-    // Enforce D30 even in the stub tool: `--bare` is strictly forbidden.
-    if args
+    // Enforce D30 even in the stub tool: `--bare` is strictly forbidden as a CLI flag
+    // (before any `--` end-of-options separator).
+    let flag_slice = match args.iter().position(|a| a == "--") {
+        Some(pos) => &args[..pos],
+        None => &args[..],
+    };
+    if flag_slice
         .iter()
         .any(|a| a == "--bare" || a.starts_with("--bare="))
     {
@@ -126,6 +131,13 @@ fn main() {
             }
             "--verbose" | "--json" | "--no-server" | "--dangerously-skip-permissions" => {
                 idx += 1;
+            }
+            "--" => {
+                idx += 1;
+                if idx < args.len() && captured_prompt.is_none() {
+                    captured_prompt = Some(args[idx].clone());
+                }
+                break;
             }
             other => {
                 if !other.starts_with('-') && captured_prompt.is_none() {

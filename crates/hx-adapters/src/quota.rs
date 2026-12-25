@@ -97,9 +97,10 @@ impl WindowSample {
     pub fn from_probe_row(row: &QuotaProbeRow, leg: Option<String>) -> Self {
         let dur = row
             .window_duration_secs
-            .map(Duration::seconds)
+            .filter(|&s| s > 0)
+            .and_then(Duration::try_seconds)
             .unwrap_or_else(|| default_window_duration(&row.window));
-        let opened_at = row.resets_at.map(|r| r - dur);
+        let opened_at = row.resets_at.and_then(|r| r.checked_sub_signed(dur));
         Self {
             provider: row.provider.clone(),
             window: row.window.clone(),
@@ -160,6 +161,9 @@ pub fn evaluate_window_pace(
     burst_b: f64,
 ) -> Option<WindowPaceResult> {
     let used = sample.used?;
+    if !used.is_finite() || used < 0.0 || !reserve_q.is_finite() || !burst_b.is_finite() {
+        return None;
+    }
 
     // Rule 5 (`07-quota.md` §3): A window with no reset time and nothing used has not opened yet
     // and constrains nothing.
@@ -177,12 +181,18 @@ pub fn evaluate_window_pace(
         return None;
     };
 
+    // Reject expired samples (`now >= resets_at`) so a stale sample from a just-expired window
+    // can never clamp `elapsed_fraction` to `1.0` or produce a `wake_at` in the past.
+    if now >= resets_at {
+        return None;
+    }
+
     let dur = sample
         .opened_at
         .map(|s| resets_at - s)
         .unwrap_or_else(|| default_window_duration(&sample.window));
     let dur_secs = dur.num_seconds() as f64;
-    if dur_secs <= 0.0 {
+    if !dur_secs.is_finite() || dur_secs <= 0.0 {
         return None;
     }
     let opened_at = resets_at - dur;
@@ -191,6 +201,9 @@ pub fn evaluate_window_pace(
 
     let slope = 1.0 - reserve_q;
     let allowed_limit = slope * elapsed_fraction + burst_b;
+    if !allowed_limit.is_finite() {
+        return None;
+    }
     // Small epsilon guards IEEE-754 rounding on exact boundary comparisons (e.g. 0.29).
     let allowed = used <= allowed_limit + 1e-12;
 
@@ -200,11 +213,12 @@ pub fn evaluate_window_pace(
         Some(resets_at)
     } else {
         let req_fraction = ((used - burst_b) / slope).max(0.0);
-        if req_fraction >= 1.0 {
+        if !req_fraction.is_finite() || req_fraction >= 1.0 {
             Some(resets_at)
         } else {
             let wake_ms = (req_fraction * dur_secs * 1000.0).ceil() as i64;
-            Some(opened_at + Duration::milliseconds(wake_ms))
+            let candidate = opened_at + Duration::milliseconds(wake_ms);
+            Some(candidate.min(resets_at))
         }
     };
 
@@ -358,6 +372,18 @@ pub struct FailureAction {
     pub alert: Option<AdapterAlert>,
 }
 
+/// Full outcome returned by `QuotaPacer::try_wake_with_outcome()`, preserving state-change
+/// ledger events and alerts (such as the 3rd-wait `quota_unknown_persistent` alert).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WakeOutcome {
+    pub provider: String,
+    pub previous_state: ProviderState,
+    pub state: ProviderState,
+    pub state_changed: bool,
+    pub provider_event: Option<Value>,
+    pub alert: Option<AdapterAlert>,
+}
+
 /// Per-provider tracked state inside `QuotaPacer`.
 #[derive(Debug, Clone)]
 pub struct ProviderRuntime {
@@ -369,6 +395,10 @@ pub struct ProviderRuntime {
     pub unknown_quota_streak: u32,
     pub throttle_streak: u32,
     pub last_throttle_at: Option<DateTime<Utc>>,
+    /// Timestamp of the last session-limit recovery or initial clean-day anchor, tracked
+    /// separately from `last_throttle_at` so recovery never triggers false throttle escalation
+    /// and day-0 does not jump `1 -> 2` before a 24h clean window.
+    pub last_session_recovery_at: Option<DateTime<Utc>>,
     pub recent_throttle_events: Vec<DateTime<Utc>>,
     pub last_leg_ended_at: Option<DateTime<Utc>>,
     pub consecutive_auth_probe_failures: u32,
@@ -391,6 +421,7 @@ impl ProviderRuntime {
             unknown_quota_streak: 0,
             throttle_streak: 0,
             last_throttle_at: None,
+            last_session_recovery_at: None,
             recent_throttle_events: Vec::new(),
             last_leg_ended_at: None,
             consecutive_auth_probe_failures: 0,
@@ -712,9 +743,14 @@ impl QuotaPacer {
         }
 
         if let Some((over_win, wake_at)) = worst_over {
+            let clamped_wake = if wake_at <= now {
+                now + Duration::minutes(DEFAULT_THROTTLE_BACKOFF_MINS)
+            } else {
+                wake_at
+            };
             if let Some(rt) = self.providers.get_mut(provider) {
                 rt.state = ProviderState::Paced {
-                    until: wake_at,
+                    until: clamped_wake,
                     window: over_win.clone(),
                 };
             }
@@ -831,7 +867,25 @@ impl QuotaPacer {
         tokens: TokenCounts,
         observed_at: DateTime<Utc>,
     ) -> LegQuotaEvaluation {
-        let points = ((used_after - used_before).max(0.0)) * 100.0;
+        // When a quota window resets mid-leg (`used_after < used_before`) or either reading is
+        // non-finite, the delta is unmeasurable; skip recording a spurious 0-point leg into
+        // `leg_records` so medians and early-leg counts are never skewed downward.
+        if !used_before.is_finite() || !used_after.is_finite() || used_after < used_before {
+            if let Some(rt) = self.providers.get_mut(provider) {
+                rt.last_leg_ended_at = Some(observed_at);
+            }
+            return LegQuotaEvaluation {
+                points: 0.0,
+                usable_for_planning: false,
+                early_leg_cap_applied: false,
+                over_early_cap: false,
+                jump_alert: false,
+                median_points: self.median_points_for_kind(provider, kind),
+                alert: None,
+            };
+        }
+
+        let points = (used_after - used_before) * 100.0;
         let usable_for_planning = is_sample_plannable(provider, observed_at);
 
         let existing_plannable_count = self.plannable_leg_count(provider, kind);
@@ -979,7 +1033,8 @@ impl QuotaPacer {
         let burst_triggered = {
             let rt = self.providers.get_mut(provider)?;
             let cutoff = now - Duration::seconds(THROTTLE_BURST_WINDOW_SECS);
-            rt.recent_throttle_events.retain(|t| *t >= cutoff);
+            rt.recent_throttle_events
+                .retain(|t| *t >= cutoff && *t <= now);
             rt.recent_throttle_events.push(now);
             rt.recent_throttle_events.len() >= 3
         };
@@ -1035,14 +1090,27 @@ impl QuotaPacer {
         probe_on_unknown_quota: Option<&[QuotaProbeRow]>,
         now: DateTime<Utc>,
     ) -> FailureAction {
+        self.apply_end_class_inner(provider, end_class, probe_on_unknown_quota, now, true)
+    }
+
+    fn apply_end_class_inner(
+        &mut self,
+        provider: &str,
+        end_class: &EndClass,
+        probe_on_unknown_quota: Option<&[QuotaProbeRow]>,
+        now: DateTime<Utc>,
+        update_last_leg_ended_at: bool,
+    ) -> FailureAction {
         let prev_state = self
             .providers
             .get(provider)
             .map(|r| r.state.clone())
             .unwrap_or(ProviderState::Open);
 
-        if let Some(rt) = self.providers.get_mut(provider) {
-            rt.last_leg_ended_at = Some(now);
+        if update_last_leg_ended_at {
+            if let Some(rt) = self.providers.get_mut(provider) {
+                rt.last_leg_ended_at = Some(now);
+            }
         }
 
         let mut alert: Option<AdapterAlert> = None;
@@ -1071,9 +1139,16 @@ impl QuotaPacer {
                     })
                 });
 
-                if let Some(resets_at) = resolved_reset {
+                // Only accept `resets_at + jitter` when it lies strictly in the future; if the
+                // vendor reports a stale reset timestamp (`resets_at + jitter <= now`), fall back
+                // to unknown-quota backoff so the provider never enters an infinite hot probe loop.
+                let future_until = resolved_reset.and_then(|resets_at| {
                     let jitter = self.deterministic_reset_jitter(provider, resets_at);
                     let until = resets_at + jitter;
+                    (until > now).then_some(until)
+                });
+
+                if let Some(until) = future_until {
                     if let Some(rt) = self.providers.get_mut(provider) {
                         rt.unknown_quota_streak = 0;
                         rt.state = ProviderState::Closed {
@@ -1126,8 +1201,10 @@ impl QuotaPacer {
 
             EndClass::Throttle => {
                 let streak = if let Some(rt) = self.providers.get_mut(provider) {
+                    // Guard against backward clock jumps (`elapsed < 0` must not escalate).
                     let within_hour = rt.last_throttle_at.is_some_and(|last| {
-                        (now - last).num_seconds() <= THROTTLE_ESCALATION_WINDOW_SECS
+                        let elapsed = (now - last).num_seconds();
+                        (0..=THROTTLE_ESCALATION_WINDOW_SECS).contains(&elapsed)
                     });
                     if within_hour {
                         rt.throttle_streak += 1;
@@ -1258,28 +1335,45 @@ impl QuotaPacer {
         }
     }
 
-    /// Attempts to wake a `Closed` or `Paced` provider once `now >= until`.
+    /// Attempts to wake a `Closed` or `Paced` provider once `now >= until`, returning the full
+    /// `WakeOutcome` including any state-change event and alerts (e.g. `quota_unknown_persistent`
+    /// at the 3rd unknown-quota wait).
     ///
     /// Per `07-quota.md` §6: "Waking always starts with a probe."
-    /// - If `now < until`, stays in current state.
-    /// - If probe shows a window still exhausted (`used >= 0.995` or unknown on `CloseReason::Quota`),
-    ///   re-closes (with reset+jitter if known, or doubled unknown-quota wait).
-    /// - Otherwise re-evaluates pacing: transitions to `Open` if on pace, `Paced` if over pace.
-    pub fn try_wake(
+    /// - Never clobbers `last_leg_ended_at` on wake probes.
+    /// - Always clamps re-closed `until >= now + backoff` to prevent hot probe spin loops when
+    ///   `resets_at + jitter <= now` or `check_pace` returns `QuotaUnknown`.
+    pub fn try_wake_with_outcome(
         &mut self,
         provider: &str,
         fresh_samples: &[QuotaProbeRow],
         now: DateTime<Utc>,
-    ) -> Option<ProviderState> {
+    ) -> Option<WakeOutcome> {
         let current_state = self.providers.get(provider)?.state.clone();
         let (until, close_reason) = match &current_state {
             ProviderState::Closed { until, reason } => (*until, Some(*reason)),
             ProviderState::Paced { until, .. } => (*until, None),
-            _ => return Some(current_state),
+            _ => {
+                return Some(WakeOutcome {
+                    provider: provider.to_string(),
+                    previous_state: current_state.clone(),
+                    state: current_state,
+                    state_changed: false,
+                    provider_event: None,
+                    alert: None,
+                });
+            }
         };
 
         if now < until {
-            return Some(current_state);
+            return Some(WakeOutcome {
+                provider: provider.to_string(),
+                previous_state: current_state.clone(),
+                state: current_state,
+                state_changed: false,
+                provider_event: None,
+                alert: None,
+            });
         }
 
         // Record all fresh probe samples first.
@@ -1293,46 +1387,123 @@ impl QuotaPacer {
                 .is_some_and(|u| u >= EXHAUSTED_USED_THRESHOLD)
         });
         if let Some(exhausted) = still_exhausted {
-            let _ = self.handle_end_class(
+            let action = self.apply_end_class_inner(
                 provider,
                 &EndClass::Quota(exhausted.resets_at),
                 Some(fresh_samples),
                 now,
+                false,
             );
-            return self.providers.get(provider).map(|rt| rt.state.clone());
+            return Some(WakeOutcome {
+                provider: provider.to_string(),
+                previous_state: current_state,
+                state: action.provider_state,
+                state_changed: action.state_changed,
+                provider_event: action.provider_event,
+                alert: action.alert,
+            });
         }
 
         if close_reason == Some(CloseReason::Quota)
             && (fresh_samples.is_empty() || fresh_samples.iter().any(|r| r.used_fraction.is_none()))
         {
-            // Still unknown after probe -> double the unknown-quota wait (30 -> 60 -> 120m).
-            let _ =
-                self.handle_end_class(provider, &EndClass::Quota(None), Some(fresh_samples), now);
-            return self.providers.get(provider).map(|rt| rt.state.clone());
+            // Still unknown after probe -> double the unknown-quota wait (30 -> 60 -> 120m)
+            // and propagate the 3rd-wait `quota_unknown_persistent` alert.
+            let action = self.apply_end_class_inner(
+                provider,
+                &EndClass::Quota(None),
+                Some(fresh_samples),
+                now,
+                false,
+            );
+            return Some(WakeOutcome {
+                provider: provider.to_string(),
+                previous_state: current_state,
+                state: action.provider_state,
+                state_changed: action.state_changed,
+                provider_event: action.provider_event,
+                alert: action.alert,
+            });
         }
 
         // Temporarily mark open and run pacing check across all windows.
         if let Some(rt) = self.providers.get_mut(provider) {
-            rt.unknown_quota_streak = 0;
             rt.state = ProviderState::Open;
         }
         match self.check_pace(provider, now) {
-            Ok(_) => Some(ProviderState::Open),
+            Ok(_) => {
+                if let Some(rt) = self.providers.get_mut(provider) {
+                    rt.unknown_quota_streak = 0;
+                }
+                let rt = self.providers.get(provider)?;
+                let state_changed = rt.state != current_state;
+                let provider_event = state_changed.then(|| rt.to_provider_changed_event());
+                Some(WakeOutcome {
+                    provider: provider.to_string(),
+                    previous_state: current_state,
+                    state: rt.state.clone(),
+                    state_changed,
+                    provider_event,
+                    alert: None,
+                })
+            }
             Err(StartRefusal::OverPace(_)) => {
-                self.providers.get(provider).map(|rt| rt.state.clone())
+                if let Some(rt) = self.providers.get_mut(provider) {
+                    rt.unknown_quota_streak = 0;
+                }
+                let rt = self.providers.get(provider)?;
+                let state_changed = rt.state != current_state;
+                let provider_event = state_changed.then(|| rt.to_provider_changed_event());
+                Some(WakeOutcome {
+                    provider: provider.to_string(),
+                    previous_state: current_state,
+                    state: rt.state.clone(),
+                    state_changed,
+                    provider_event,
+                    alert: None,
+                })
             }
             Err(_) => {
-                // Missing expected window sample -> stay closed briefly until probed again.
+                // Missing expected window sample, stale sample, or expired `resets_at <= now`:
+                // re-close with strictly future backoff (`until >= now + backoff`) instead of
+                // restoring an expired `until <= now` that would hot-spin probes.
                 if let Some(rt) = self.providers.get_mut(provider) {
-                    rt.state = current_state;
+                    rt.state = current_state.clone();
                 }
-                self.providers.get(provider).map(|rt| rt.state.clone())
+                let action =
+                    self.apply_end_class_inner(provider, &EndClass::Quota(None), None, now, false);
+                Some(WakeOutcome {
+                    provider: provider.to_string(),
+                    previous_state: current_state,
+                    state: action.provider_state,
+                    state_changed: action.state_changed,
+                    provider_event: action.provider_event,
+                    alert: action.alert,
+                })
             }
         }
     }
 
+    /// Attempts to wake a `Closed` or `Paced` provider once `now >= until`.
+    ///
+    /// Backward-compatible wrapper around `try_wake_with_outcome()` returning the resulting
+    /// `ProviderState`. Callers needing alerts/events should call `try_wake_with_outcome()`.
+    pub fn try_wake(
+        &mut self,
+        provider: &str,
+        fresh_samples: &[QuotaProbeRow],
+        now: DateTime<Utc>,
+    ) -> Option<ProviderState> {
+        self.try_wake_with_outcome(provider, fresh_samples, now)
+            .map(|o| o.state)
+    }
+
     /// Raises `session_limit` by 1 (up to `session_ceiling`) if no throttle occurred in 24 hours
     /// (`07-quota.md` §6).
+    ///
+    /// Tracks `last_session_recovery_at` separately from `last_throttle_at` so day-0 anchors
+    /// without prematurely bumping `1 -> 2`, and a throttle shortly after recovery does not
+    /// falsely escalate `throttle_streak`.
     pub fn maybe_recover_session_limit(
         &mut self,
         provider: &str,
@@ -1342,13 +1513,23 @@ impl QuotaPacer {
         if rt.session_limit >= rt.session_ceiling {
             return Some(rt.session_limit);
         }
-        let clean_day = match rt.last_throttle_at {
-            None => true,
-            Some(last) => (now - last).num_seconds() >= THROTTLE_RECOVERY_SECS,
+        let baseline = match (rt.last_throttle_at, rt.last_session_recovery_at) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
         };
-        if clean_day {
-            rt.session_limit = (rt.session_limit + 1).min(rt.session_ceiling);
-            rt.last_throttle_at = Some(now); // step at most once per day
+        match baseline {
+            None => {
+                // Anchor day-0 clean period start; require a full 24h clean window before bumping.
+                rt.last_session_recovery_at = Some(now);
+            }
+            Some(anchor) => {
+                if (now - anchor).num_seconds() >= THROTTLE_RECOVERY_SECS {
+                    rt.session_limit = (rt.session_limit + 1).min(rt.session_ceiling);
+                    rt.last_session_recovery_at = Some(now);
+                }
+            }
         }
         Some(rt.session_limit)
     }
