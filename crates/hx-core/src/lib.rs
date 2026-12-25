@@ -7,12 +7,16 @@ pub mod fixtures;
 pub mod import;
 pub mod ledger;
 pub mod pack;
+pub mod privacy;
+pub mod reopen;
 
 pub use brief::{
-    compile_brief, validate_brief_citations, validate_result_json, AccountRow, BoardEntry,
-    BriefMode, BriefRequest, CompiledBrief, HandoffContext, LegResult, PrivacyClass, ReopenContext,
-    ResultCard, ACCOUNT_TEMPLATE, BUILD_TEMPLATE, DEFAULT_CEILING_MINUTES,
-    DEFAULT_COMPACT_MAX_FACTS, MAX_CARDS_PER_LEG, MAX_FACT_LINES, MAX_SUMMARY_CHARS,
+    compile_brief, normalized_brief_hash_without_leg, validate_brief_citations,
+    validate_result_json, verify_blind_pair_briefs, AccountRow, BoardEntry, BriefMode,
+    BriefRequest, CombineContext, CombinePieceSpec, CompiledBrief, HandoffContext, LegResult,
+    LiftContext, ReopenContext, ResultCard, ACCOUNT_TEMPLATE, BUILD_TEMPLATE, COMBINE_TEMPLATE,
+    DEFAULT_CEILING_MINUTES, DEFAULT_COMPACT_MAX_FACTS, DEFAULT_LIFT_CEILING_MINUTES,
+    LIFT_TEMPLATE, MAX_CARDS_PER_LEG, MAX_FACT_LINES, MAX_SUMMARY_CHARS,
 };
 pub use canonical::{
     build_artifact_manifest, compute_artifact_hash, sha256_hex, to_canonical_json,
@@ -34,6 +38,18 @@ pub use pack::{
     CheckStatus, ConformanceCheck, ConformanceReport, CountersConfig, ExportConfig, JudgeConfig,
     OfficialConfig, Pack, PackManifest, PackMeta, ProtocolConfig, StepConfig, VerdictConfig,
     RESERVED_ROOT_NAMES,
+};
+pub use privacy::{
+    change_record_class, compute_all_vendor_clearances, compute_derived_class,
+    compute_vendor_clearance, effective_class_of_record, family_for_provider,
+    is_claim_visible_to_leg, lift_embargo_on_question_closed, lift_embargo_on_verdict,
+    provider_for_family, run_m2_t03a_random_dispatch_schedules, strictest_class,
+    strictest_record_class, ClassChangeResult, DispatchGate, FilteredFacts, FilteredRuns,
+    M2T03aReport, PrivacyClass, RecordClass, RunsFilter, VendorClearance, VisibleClaim,
+    VisibleTrial,
+};
+pub use reopen::{
+    check_and_file_reopens, reopen_context_for_question, DEFAULT_REOPEN_CARD_ALLOWANCE,
 };
 
 /// Returns the crate version string.
