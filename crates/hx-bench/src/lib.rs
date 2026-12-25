@@ -1,9 +1,14 @@
-//! Measuring service: clean builds, pinning, queue, lock, crash recovery, evaluator agent, and doctor.
+//! Measuring service: clean builds, pinning, queue, lock, crash recovery, evaluator agent, doctor,
+//! worker zones, file drop, host fault handling, alerts, and outside heartbeat.
 
+pub mod alerts;
 pub mod bench;
 pub mod common;
 pub mod doctor;
 pub mod eval_agent;
+pub mod filedrop;
+pub mod host_faults;
+pub mod worker_zone;
 
 /// Returns the crate version string.
 pub fn crate_version() -> &'static str {
