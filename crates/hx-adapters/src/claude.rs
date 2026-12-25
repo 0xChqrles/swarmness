@@ -745,6 +745,10 @@ impl Adapter for ClaudeAdapter {
         Ok(())
     }
 
+    fn try_wait(&self, handle: &mut SessionHandle) -> Result<bool> {
+        self.wait_for_exit(handle, Duration::ZERO)
+    }
+
     fn classify(&self, handle: &SessionHandle, ctx: &ClassifyContext) -> Result<EndClass> {
         let cfg = self.config_snapshot();
         let parsed = self.events(handle)?;

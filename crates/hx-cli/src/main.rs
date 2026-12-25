@@ -1,27 +1,37 @@
-//! `hx` CLI binary (`docs/spec/09-owner-controls.md`, M0).
+//! `hx` CLI binary (`docs/spec/09-owner-controls.md`, M0 + M1).
 //!
 //! Exit codes:
 //! - 0: success / all tests passed / no blocking doctor item is `no` or `unknown`
 //! - 1: refused / failed / `not run` (in `hx test`) / blocking doctor item failed or unknown
 //! - 2: wrong command line arguments
+//! - 3: no answer from supervisor in time (or second supervisor instance)
 
 mod m0_tests;
+mod m1_tests;
 
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use clap::{Parser, Subcommand};
 use hx_bench::bench::{BenchService, MeasureRequest, MeasureSeriesResult};
-use hx_bench::common::BuildUse;
+use hx_bench::common::{BenchError, BuildUse};
 use hx_bench::doctor::{
     format_doctor_report, load_attest_store_from_ledger, record_attest_to_ledger,
     record_doctor_report_to_ledger, run_doctor, AttestSubject, DoctorConfig, Provider,
 };
 use hx_bench::eval_agent::EvalAgent;
-use hx_core::{run_pack_conformance, CheckStatus, Ledger};
+use hx_bench::morning::{
+    build_morning_view, format_duration_short, format_status_one_screen, parse_duration_str,
+    read_status_view, write_morning_view_file,
+};
+use hx_bench::supervisor::{send_owner_command, OwnerCommand, SupervisorLock};
+use hx_core::{import_notes, run_pack_conformance, CheckStatus, Ledger};
 use m0_tests::{find_hx_eval_binary, run_m0_suite, M0RunOptions, TestStatus};
+use m1_tests::{find_sibling_binary, run_m1_suite, M1RunOptions};
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
+use std::time::Duration as StdDuration;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -30,6 +40,8 @@ enum CliError {
     BadArgs(String),
     #[error("{0}")]
     Failed(String),
+    #[error("{0}")]
+    SupervisorTimeout(String),
 }
 
 impl CliError {
@@ -37,7 +49,18 @@ impl CliError {
         match self {
             Self::BadArgs(_) => 2,
             Self::Failed(_) => 1,
+            Self::SupervisorTimeout(_) => 3,
         }
+    }
+}
+
+fn map_control_err(err: BenchError) -> CliError {
+    match err {
+        BenchError::EvaluatorUnavailable(msg) => CliError::SupervisorTimeout(msg),
+        BenchError::SupervisorAlreadyRunning => {
+            CliError::SupervisorTimeout("another supervisor holds supervisor.lockfile".to_string())
+        }
+        other => CliError::Failed(other.to_string()),
     }
 }
 
@@ -144,6 +167,94 @@ enum SubCommand {
         note: Option<String>,
     },
 
+    /// Read-only one-screen status from the ledger alone (works with supervisor down).
+    Status {
+        /// Generate and print the private Markdown morning view with record IDs.
+        #[arg(long)]
+        morning: bool,
+    },
+
+    /// Set, clear, or inspect the owner lease allowing legs to start.
+    Lease {
+        /// Duration (e.g. 24h, 12h, 30m) or `off`; omit to print remaining time.
+        duration: Option<String>,
+    },
+
+    /// Stop dispatching new legs (globally or for one provider); running legs continue.
+    Pause {
+        /// Optional provider to pause: claude, codex, or agy.
+        #[arg(long)]
+        provider: Option<String>,
+    },
+
+    /// Resume dispatching legs (clears pause, drain, and STOP file unless --provider is given).
+    Resume {
+        /// Optional provider to resume: claude, codex, or agy.
+        #[arg(long)]
+        provider: Option<String>,
+    },
+
+    /// Stop dispatching new legs and finish current running legs and queued jobs.
+    Drain,
+
+    /// Write STOP file and end all running leg process groups cleanly within 30 seconds.
+    Stop,
+
+    /// File a new owner question (passes duplicate and closure admission checks).
+    Ask {
+        /// Question kind: account, build, lift, or combine.
+        #[arg(long)]
+        kind: String,
+        /// Optional pool or subsystem name.
+        #[arg(long)]
+        pool: Option<String>,
+        /// Optional numeric target.
+        #[arg(long)]
+        target: Option<f64>,
+        /// Confidentiality class: open or private (default: private).
+        #[arg(long, default_value = "private")]
+        class: String,
+        /// Question statement text.
+        #[arg(required = true, num_args = 1..)]
+        text: Vec<String>,
+    },
+
+    /// Pin a question ahead of the ranking (or unpin with --off).
+    Pin {
+        /// Question id (e.g. q1).
+        question: String,
+        /// Return the question to normal ranking.
+        #[arg(long)]
+        off: bool,
+    },
+
+    /// Close a question as dropped by the owner (writes NO closure claim).
+    Drop {
+        /// Question id (e.g. q1).
+        question: String,
+        /// Reason for dropping.
+        #[arg(long)]
+        reason: String,
+    },
+
+    /// Reopen a closed/blocked question or file a build question reopening a closure claim.
+    Reopen {
+        /// Question id or closure claim id.
+        target: String,
+        /// Reason for reopening.
+        #[arg(long)]
+        reason: String,
+    },
+
+    /// Import historical notes into `read` claims (never `measured`).
+    Import {
+        /// Path to historical notes file (JSONL, TOML, or structured Markdown).
+        notes_file: PathBuf,
+        /// Validate and report counts without modifying the ledger.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+    },
+
     /// Run pack conformance checks or milestone acceptance tests.
     Test {
         #[command(subcommand)]
@@ -168,6 +279,17 @@ enum TestCommand {
         /// Path to fixtures directory for M0-T10 backtest.
         #[arg(long)]
         fixtures: Option<PathBuf>,
+        /// Explicit path to toy pack directory (defaults to ./packs/toy).
+        #[arg(long = "toy-pack")]
+        toy_pack: Option<PathBuf>,
+    },
+    /// Run M1 acceptance tests (M1-T01a..u, M1-T02a/b, M1-T03a/b/c, M1-T04a/b, M1-T05).
+    M1 {
+        /// Optional test id or prefix (e.g. M1-T01, M1-T01a, M1-T02, M1-T03, M1-T04, M1-T05).
+        test_id: Option<String>,
+        /// Path to a recorded >=12h real night ledger directory for M1-T05.
+        #[arg(long = "night-ledger")]
+        night_ledger: Option<PathBuf>,
         /// Explicit path to toy pack directory (defaults to ./packs/toy).
         #[arg(long = "toy-pack")]
         toy_pack: Option<PathBuf>,
@@ -706,6 +828,289 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
             }
         }
 
+        SubCommand::Status { morning } => {
+            let now = Utc::now();
+            if morning {
+                let mv =
+                    build_morning_view(&home, now).map_err(|e| CliError::Failed(e.to_string()))?;
+                let _ = write_morning_view_file(&home, &mv);
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&mv)
+                            .map_err(|e| CliError::Failed(e.to_string()))?
+                    );
+                } else {
+                    print!("{}", mv.markdown);
+                }
+            } else {
+                let view =
+                    read_status_view(&home, now).map_err(|e| CliError::Failed(e.to_string()))?;
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&view)
+                            .map_err(|e| CliError::Failed(e.to_string()))?
+                    );
+                } else {
+                    print!("{}", format_status_one_screen(&view));
+                }
+            }
+            Ok(0)
+        }
+
+        SubCommand::Lease { ref duration } => {
+            let now = Utc::now();
+            match duration {
+                None => {
+                    let view = read_status_view(&home, now)
+                        .map_err(|e| CliError::Failed(e.to_string()))?;
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "until": view.controls.lease_expires_at,
+                                "remaining_secs": view.controls.lease_remaining_secs,
+                            }))
+                            .map_err(|e| CliError::Failed(e.to_string()))?
+                        );
+                    } else {
+                        match (
+                            view.controls.lease_expires_at,
+                            view.controls.lease_remaining_secs,
+                        ) {
+                            (Some(until), Some(rem)) if rem > 0 => {
+                                println!(
+                                    "lease active: {} remaining (until {until})",
+                                    format_duration_short(Duration::seconds(rem))
+                                );
+                            }
+                            (Some(until), Some(_)) => {
+                                println!("lease expired (ended at {until})");
+                            }
+                            _ => println!("no active lease"),
+                        }
+                    }
+                    Ok(0)
+                }
+                Some(arg) if arg.eq_ignore_ascii_case("off") => {
+                    let resp = send_owner_command(
+                        &home,
+                        OwnerCommand::Lease {
+                            duration_secs: None,
+                            off: true,
+                        },
+                        now,
+                        StdDuration::from_secs(15),
+                    )
+                    .map_err(map_control_err)?;
+                    print_control_response(&resp, json_mode)?;
+                    Ok(if resp.ok { 0 } else { 1 })
+                }
+                Some(arg) => {
+                    let dur = parse_duration_str(arg).ok_or_else(|| {
+                        CliError::BadArgs(format!(
+                            "cannot parse lease duration '{arg}': expected e.g. 24h, 12h, 30m, or off"
+                        ))
+                    })?;
+                    let resp = send_owner_command(
+                        &home,
+                        OwnerCommand::Lease {
+                            duration_secs: Some(dur.num_seconds()),
+                            off: false,
+                        },
+                        now,
+                        StdDuration::from_secs(15),
+                    )
+                    .map_err(map_control_err)?;
+                    print_control_response(&resp, json_mode)?;
+                    Ok(if resp.ok { 0 } else { 1 })
+                }
+            }
+        }
+
+        SubCommand::Pause { ref provider } => {
+            if let Some(ref p) = provider {
+                Provider::from_str(p).map_err(|e| CliError::BadArgs(e.to_string()))?;
+            }
+            let resp = send_owner_command(
+                &home,
+                OwnerCommand::Pause {
+                    provider: provider.clone(),
+                },
+                Utc::now(),
+                StdDuration::from_secs(15),
+            )
+            .map_err(map_control_err)?;
+            print_control_response(&resp, json_mode)?;
+            Ok(if resp.ok { 0 } else { 1 })
+        }
+
+        SubCommand::Resume { ref provider } => {
+            if let Some(ref p) = provider {
+                Provider::from_str(p).map_err(|e| CliError::BadArgs(e.to_string()))?;
+            }
+            let resp = send_owner_command(
+                &home,
+                OwnerCommand::Resume {
+                    provider: provider.clone(),
+                },
+                Utc::now(),
+                StdDuration::from_secs(15),
+            )
+            .map_err(map_control_err)?;
+            print_control_response(&resp, json_mode)?;
+            Ok(if resp.ok { 0 } else { 1 })
+        }
+
+        SubCommand::Drain => {
+            let resp = send_owner_command(
+                &home,
+                OwnerCommand::Drain,
+                Utc::now(),
+                StdDuration::from_secs(15),
+            )
+            .map_err(map_control_err)?;
+            print_control_response(&resp, json_mode)?;
+            Ok(if resp.ok { 0 } else { 1 })
+        }
+
+        SubCommand::Stop => {
+            let resp = send_owner_command(
+                &home,
+                OwnerCommand::Stop,
+                Utc::now(),
+                StdDuration::from_secs(30),
+            )
+            .map_err(map_control_err)?;
+            print_control_response(&resp, json_mode)?;
+            Ok(if resp.ok { 0 } else { 1 })
+        }
+
+        SubCommand::Ask {
+            ref kind,
+            ref pool,
+            target,
+            ref class,
+            ref text,
+        } => {
+            if !matches!(kind.as_str(), "account" | "build" | "lift" | "combine") {
+                return Err(CliError::BadArgs(format!(
+                    "invalid --kind '{kind}': expected account, build, lift, or combine"
+                )));
+            }
+            if !matches!(class.as_str(), "open" | "private") {
+                return Err(CliError::BadArgs(format!(
+                    "invalid --class '{class}': expected open or private"
+                )));
+            }
+            let statement = text.join(" ");
+            let resp = send_owner_command(
+                &home,
+                OwnerCommand::Ask {
+                    kind: kind.clone(),
+                    statement,
+                    pool: pool.clone(),
+                    target,
+                    class: class.clone(),
+                    reopen_closure: None,
+                },
+                Utc::now(),
+                StdDuration::from_secs(15),
+            )
+            .map_err(map_control_err)?;
+            print_control_response(&resp, json_mode)?;
+            Ok(if resp.ok { 0 } else { 1 })
+        }
+
+        SubCommand::Pin { ref question, off } => {
+            let resp = send_owner_command(
+                &home,
+                OwnerCommand::Pin {
+                    question_id: question.clone(),
+                    off,
+                },
+                Utc::now(),
+                StdDuration::from_secs(15),
+            )
+            .map_err(map_control_err)?;
+            print_control_response(&resp, json_mode)?;
+            Ok(if resp.ok { 0 } else { 1 })
+        }
+
+        SubCommand::Drop {
+            ref question,
+            ref reason,
+        } => {
+            let resp = send_owner_command(
+                &home,
+                OwnerCommand::Drop {
+                    question_id: question.clone(),
+                    reason: reason.clone(),
+                },
+                Utc::now(),
+                StdDuration::from_secs(15),
+            )
+            .map_err(map_control_err)?;
+            print_control_response(&resp, json_mode)?;
+            Ok(if resp.ok { 0 } else { 1 })
+        }
+
+        SubCommand::Reopen {
+            ref target,
+            ref reason,
+        } => {
+            let resp = send_owner_command(
+                &home,
+                OwnerCommand::Reopen {
+                    target_id: target.clone(),
+                    reason: reason.clone(),
+                },
+                Utc::now(),
+                StdDuration::from_secs(15),
+            )
+            .map_err(map_control_err)?;
+            print_control_response(&resp, json_mode)?;
+            Ok(if resp.ok { 0 } else { 1 })
+        }
+
+        SubCommand::Import {
+            ref notes_file,
+            dry_run,
+        } => {
+            let notes_text = fs::read_to_string(notes_file).map_err(|e| {
+                CliError::Failed(format!("failed to read {}: {e}", notes_file.display()))
+            })?;
+            let _lock = if dry_run {
+                None
+            } else {
+                Some(SupervisorLock::acquire(&home).map_err(map_control_err)?)
+            };
+            let mut ledger = Ledger::open(&home).map_err(|e| CliError::Failed(e.to_string()))?;
+            let report = import_notes(&mut ledger, &notes_text, dry_run)
+                .map_err(|e| CliError::Failed(e.to_string()))?;
+
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report)
+                        .map_err(|e| CliError::Failed(e.to_string()))?
+                );
+            } else {
+                println!(
+                    "import{}: kept={} downgraded={} dropped={}",
+                    if dry_run { " (dry-run)" } else { "" },
+                    report.kept,
+                    report.downgraded,
+                    report.dropped
+                );
+                for d in &report.dropped_records {
+                    println!("  dropped line {}: {}", d.line, d.reason);
+                }
+            }
+            Ok(0)
+        }
+
         SubCommand::Test { ref target } => match target {
             TestCommand::Pack { directory } => {
                 let report =
@@ -763,8 +1168,55 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
                 let all_pass = results.iter().all(|r| r.status == TestStatus::Pass);
                 Ok(if all_pass { 0 } else { 1 })
             }
+            TestCommand::M1 {
+                test_id,
+                night_ledger,
+                toy_pack,
+            } => {
+                let toy_pack_raw = match toy_pack {
+                    Some(p) => p.clone(),
+                    None => resolve_pack(&cli, &home)?,
+                };
+                let toy_pack_dir = std::fs::canonicalize(&toy_pack_raw).unwrap_or(toy_pack_raw);
+                let opts = M1RunOptions {
+                    toy_pack_dir,
+                    night_ledger_dir: night_ledger.clone(),
+                    hx_eval_bin: find_hx_eval_binary(),
+                    hx_stub_bin: find_sibling_binary("hx-stub", "HX_STUB_BIN"),
+                    hx_ask_bin: find_sibling_binary("hx-ask", "HX_ASK_BIN"),
+                };
+                let results = run_m1_suite(test_id.as_deref(), &opts).map_err(CliError::BadArgs)?;
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&results)
+                            .map_err(|e| CliError::Failed(e.to_string()))?
+                    );
+                } else {
+                    for r in &results {
+                        println!("{} {:<7} {}", r.id, r.status.as_str(), r.reason);
+                    }
+                }
+                let all_pass = results.iter().all(|r| r.status == TestStatus::Pass);
+                Ok(if all_pass { 0 } else { 1 })
+            }
         },
     }
+}
+
+fn print_control_response(
+    resp: &hx_bench::supervisor::ControlResponse,
+    json_mode: bool,
+) -> Result<(), CliError> {
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(resp).map_err(|e| CliError::Failed(e.to_string()))?
+        );
+    } else {
+        println!("{}", resp.message);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -812,6 +1264,72 @@ mod tests {
             SubCommand::Test {
                 target: TestCommand::M0 { .. }
             }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "test", "m1", "M1-T01"])
+                .unwrap()
+                .command,
+            SubCommand::Test {
+                target: TestCommand::M1 { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "status", "--morning"])
+                .unwrap()
+                .command,
+            SubCommand::Status { morning: true }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "lease", "24h"]).unwrap().command,
+            SubCommand::Lease { .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "pause", "--provider", "claude"])
+                .unwrap()
+                .command,
+            SubCommand::Pause { .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "resume"]).unwrap().command,
+            SubCommand::Resume { .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "drain"]).unwrap().command,
+            SubCommand::Drain
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "stop"]).unwrap().command,
+            SubCommand::Stop
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "ask", "--kind", "build", "--pool", "alpha", "Try X"])
+                .unwrap()
+                .command,
+            SubCommand::Ask { .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "pin", "q1", "--off"])
+                .unwrap()
+                .command,
+            SubCommand::Pin { off: true, .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "drop", "q1", "--reason", "done"])
+                .unwrap()
+                .command,
+            SubCommand::Drop { .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "reopen", "c1", "--reason", "new fact"])
+                .unwrap()
+                .command,
+            SubCommand::Reopen { .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "import", "notes.md", "--dry-run"])
+                .unwrap()
+                .command,
+            SubCommand::Import { dry_run: true, .. }
         ));
     }
 }

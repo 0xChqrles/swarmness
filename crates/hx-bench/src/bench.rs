@@ -75,6 +75,10 @@ pub struct ArtifactRecord {
 pub struct SeriesRecord {
     pub id: String,
     pub use_kind: BuildUse,
+    #[serde(default)]
+    pub question: Option<String>,
+    #[serde(default)]
+    pub leg: Option<String>,
     pub base_commit: String,
     pub base_artifact: String,
     pub base_expected_path: Option<String>,
@@ -557,6 +561,8 @@ impl BenchService {
         let series = SeriesRecord {
             id: series_id.clone(),
             use_kind: req.use_kind,
+            question: req.question.clone(),
+            leg: req.leg.clone(),
             base_commit: req.base_commit.clone(),
             base_artifact: req.base_artifact.clone(),
             base_expected_path: req.base_expected_path.clone(),
@@ -1496,6 +1502,12 @@ impl BenchService {
                 "judge_lock": self.core_pack.judge_lock,
             });
             if let Some(obj) = s_ev.as_object_mut() {
+                if let Some(ref q) = series.question {
+                    obj.insert("question".to_string(), serde_json::json!(q));
+                }
+                if let Some(ref l) = series.leg {
+                    obj.insert("leg".to_string(), serde_json::json!(l));
+                }
                 if let Some(ref sw) = series.switch {
                     obj.insert("switch".to_string(), serde_json::json!(sw));
                 }
@@ -1568,6 +1580,59 @@ impl BenchService {
             self.ensure_series_and_job_in_ledger(job_id, series_art.as_deref())?;
         }
         Ok(())
+    }
+
+    /// Checks D21 null freeze state immediately and returns whether acceptances are frozen.
+    pub fn check_null_freeze_now(&mut self, evaluator_id: &str) -> Result<bool> {
+        self.update_null_freeze_state(evaluator_id)?;
+        let frozen = self
+            .ledger
+            .get_state(&format!("freeze:{evaluator_id}"))?
+            .and_then(|v| v.get("frozen").and_then(|b| b.as_bool()))
+            .unwrap_or(false);
+        Ok(frozen)
+    }
+
+    /// Best-effort cancel of any running evaluator jobs during `hx stop` (`01-architecture.md` §9).
+    /// Returns the list of cancelled job IDs; never blocks if evaluator is unreachable.
+    pub fn cancel_running_jobs_for_stop(&mut self, eval_agent: &EvalAgent) -> Result<Vec<String>> {
+        let running_ids: Vec<String> = self
+            .state
+            .jobs
+            .values()
+            .filter(|j| j.state == JobState::Running)
+            .map(|j| j.id.clone())
+            .collect();
+        let mut cancelled = Vec::new();
+        for job_id in running_ids {
+            let _ = eval_agent.cancel(&job_id);
+            if let Ok(mut collected) = eval_agent.collect(&job_id) {
+                for t in &mut collected.trials {
+                    t.interrupted = true;
+                }
+                collected.fault = Some(VoidReason::MissingTrial);
+                let _ = self.apply_collected_result(&job_id, collected, eval_agent);
+            } else {
+                // Evaluator unreachable or already gone; return job to Ready so next start reconciles.
+                if let Some(job) = self.state.jobs.get_mut(&job_id) {
+                    job.state = JobState::Ready;
+                }
+                if self.ledger_has_job(&job_id)? {
+                    let _ = self.ledger.append(
+                        "job.changed",
+                        "bench",
+                        serde_json::json!({
+                            "id": job_id,
+                            "state": "ready",
+                            "reason": "owner_stop",
+                        }),
+                    );
+                }
+            }
+            cancelled.push(job_id);
+        }
+        self.persist()?;
+        Ok(cancelled)
     }
 
     fn update_null_freeze_state(&mut self, evaluator_id: &str) -> Result<()> {

@@ -52,6 +52,12 @@ pub trait Adapter: Send + Sync {
     /// `reason` on `handle.stopped_by_harness`. Safe to repeat.
     fn stop(&self, handle: &mut SessionHandle, reason: StopReason) -> Result<()>;
 
+    /// Non-blocking check whether the session process has exited, reaping it and updating
+    /// `handle.exit_code` / `handle.signal` when tracked. Returns `Ok(true)` when exited.
+    fn try_wait(&self, handle: &mut SessionHandle) -> Result<bool> {
+        Ok(!is_process_group_alive(handle.pgid))
+    }
+
     /// Classifies how a finished session ended into one of the ten `EndClass` variants.
     fn classify(&self, handle: &SessionHandle, ctx: &ClassifyContext) -> Result<EndClass>;
 }
@@ -305,6 +311,29 @@ pub fn is_process_group_alive(_pgid: u32) -> bool {
     false
 }
 
+/// Reaps any exited child processes in process group `pgid` belonging to the current process
+/// so zombies do not keep `kill(-pgid, 0)` returning alive.
+#[cfg(unix)]
+fn reap_process_group_nonblocking(pgid: u32) {
+    extern "C" {
+        fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    }
+    const WNOHANG: i32 = 1;
+    if pgid == 0 || pgid > i32::MAX as u32 {
+        return;
+    }
+    let neg_pgid = -(pgid as i32);
+    let mut status: i32 = 0;
+    loop {
+        // SAFETY: Non-blocking POSIX `waitpid(-pgid, &mut status, WNOHANG)` reaps exited children
+        // of this process in group `pgid` only.
+        let rc = unsafe { waitpid(neg_pgid, &mut status, WNOHANG) };
+        if rc <= 0 {
+            break;
+        }
+    }
+}
+
 /// Terminates ONLY the process group `pgid` (SIGTERM, wait up to `grace`, then SIGKILL).
 ///
 /// Safe to repeat on an already-ended process group. Never kills by process name.
@@ -320,6 +349,7 @@ pub fn stop_process_group(pgid: u32, grace: Duration) -> bool {
     if pgid == 0 || pgid > i32::MAX as u32 {
         return true;
     }
+    reap_process_group_nonblocking(pgid);
     if !is_process_group_alive(pgid) {
         return true;
     }
@@ -332,6 +362,7 @@ pub fn stop_process_group(pgid: u32, grace: Duration) -> bool {
 
     let deadline = Instant::now() + grace;
     while Instant::now() < deadline {
+        reap_process_group_nonblocking(pgid);
         if !is_process_group_alive(pgid) {
             return true;
         }
@@ -345,12 +376,14 @@ pub fn stop_process_group(pgid: u32, grace: Duration) -> bool {
 
     let kill_deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < kill_deadline {
+        reap_process_group_nonblocking(pgid);
         if !is_process_group_alive(pgid) {
             return true;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
 
+    reap_process_group_nonblocking(pgid);
     !is_process_group_alive(pgid)
 }
 
