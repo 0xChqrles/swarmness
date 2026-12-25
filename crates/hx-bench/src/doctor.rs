@@ -1,4 +1,4 @@
-//! Offline `hx doctor` (D-01..D-18) and `hx attest` validation/tracking (M0-11).
+//! Offline `hx doctor` (D-01..D-25) and `hx attest` validation/tracking (M0-11, M5-18, M6-T10).
 //!
 //! Safety invariant (AGENTS.md, D30): `allow_live` defaults to `false`.
 //! Offline doctor NEVER invokes real vendor plans or makes model calls.
@@ -57,7 +57,7 @@ impl FromStr for Provider {
     }
 }
 
-/// Owner attestation subjects (`hx attest`, 02-data-model.md §5.2, 09-owner-controls.md).
+/// Owner attestation subjects (`hx attest`, 02-data-model.md §5.2, 09-owner-controls.md §3 & §10.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttestSubject {
@@ -67,16 +67,18 @@ pub enum AttestSubject {
     Overflow,
     ApiCredits,
     Clearance,
+    ActionTerms,
 }
 
 impl AttestSubject {
-    pub const ALL: [AttestSubject; 6] = [
+    pub const ALL: [AttestSubject; 7] = [
         AttestSubject::PlanTier,
         AttestSubject::AccountVerified,
         AttestSubject::TrainingSwitch,
         AttestSubject::Overflow,
         AttestSubject::ApiCredits,
         AttestSubject::Clearance,
+        AttestSubject::ActionTerms,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -87,6 +89,7 @@ impl AttestSubject {
             Self::Overflow => "overflow",
             Self::ApiCredits => "api_credits",
             Self::Clearance => "clearance",
+            Self::ActionTerms => "action_terms",
         }
     }
 }
@@ -108,8 +111,9 @@ impl FromStr for AttestSubject {
             "overflow" => Ok(Self::Overflow),
             "api_credits" => Ok(Self::ApiCredits),
             "clearance" => Ok(Self::Clearance),
+            "action_terms" => Ok(Self::ActionTerms),
             other => Err(BenchError::InvalidAttestation(format!(
-                "unknown subject '{other}': expected one of plan_tier, account_verified, training_switch, overflow, api_credits, clearance"
+                "unknown subject '{other}': expected one of plan_tier, account_verified, training_switch, overflow, api_credits, clearance, action_terms"
             ))),
         }
     }
@@ -187,6 +191,25 @@ pub fn validate_attestation(
                 "clearance for {provider} must be 'open' or 'private', got '{trimmed}'"
             ))),
         },
+        AttestSubject::ActionTerms => {
+            if trimmed.len() > 64 {
+                return Err(BenchError::InvalidAttestation(
+                    "action_terms value is too long".to_string(),
+                ));
+            }
+            let valid_token = matches!(
+                normalized.as_str(),
+                "permitted" | "yes" | "true" | "attested" | "all" | "no" | "false" | "denied" | "manual"
+            ) || normalized
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+            if !valid_token {
+                return Err(BenchError::InvalidAttestation(format!(
+                    "action_terms for {provider} must be permitted|yes|no|manual|attested or an action type name, got '{trimmed}'"
+                )));
+            }
+            Ok(normalized)
+        }
     }
 }
 
@@ -320,7 +343,7 @@ pub enum CheckedBy {
     Owner,
 }
 
-/// Specification of one item in the D-01..D-18 registry (docs/milestones/M0.md).
+/// Specification of one item in the D-01..D-25 registry (`open-questions.md` §3, M0/M5/M6).
 #[derive(Debug, Clone, Copy)]
 pub struct DoctorItemSpec {
     pub id: &'static str,
@@ -336,7 +359,8 @@ const CODEX_ONLY: &[Provider] = &[Provider::Codex];
 const AGY_ONLY: &[Provider] = &[Provider::Agy];
 const CODEX_AND_AGY: &[Provider] = &[Provider::Codex, Provider::Agy];
 
-/// Authoritative D-01..D-18 item registry matching `docs/milestones/M0.md`.
+/// Authoritative D-01..D-25 item registry matching `docs/spec/open-questions.md` §3,
+/// `docs/milestones/M0.md`, `docs/milestones/M5.md`, and `docs/milestones/M6.md`.
 pub const DOCTOR_ITEMS: &[DoctorItemSpec] = &[
     DoctorItemSpec {
         id: "D-01",
@@ -466,6 +490,57 @@ pub const DOCTOR_ITEMS: &[DoctorItemSpec] = &[
         owner_attested: false,
         summary: "No API-key variable present in the environment a leg would get",
     },
+    // M5 items (docs/spec/open-questions.md §3, docs/milestones/M5.md — never block M1)
+    DoctorItemSpec {
+        id: "D-19",
+        tools: ALL_TOOLS,
+        blocking_m1: false,
+        owner_attested: false,
+        summary: "No memory is kept between sessions under the worker user, or it can be switched off (M5, D48)",
+    },
+    DoctorItemSpec {
+        id: "D-20",
+        tools: ALL_TOOLS,
+        blocking_m1: false,
+        owner_attested: false,
+        summary: "Grading session returns a schema-valid answer and writes nothing else (M5, D51)",
+    },
+    DoctorItemSpec {
+        id: "D-21",
+        tools: ALL_TOOLS,
+        blocking_m1: false,
+        owner_attested: false,
+        summary: "Tool reports an exact model version and whether it can be pinned (M5, D47)",
+    },
+    DoctorItemSpec {
+        id: "D-22",
+        tools: ALL_TOOLS,
+        blocking_m1: false,
+        owner_attested: false,
+        summary: "Sign-in works under a second worker user (M5, D48)",
+    },
+    DoctorItemSpec {
+        id: "D-23",
+        tools: ALL_TOOLS,
+        blocking_m1: false,
+        owner_attested: false,
+        summary: "Text addressed to the grader inside an entry is not obeyed (M5, D51)",
+    },
+    DoctorItemSpec {
+        id: "D-24",
+        tools: ALL_TOOLS,
+        blocking_m1: false,
+        owner_attested: true,
+        summary: "Platform current terms in pack and attested for each interface action type; observe credential read-only (M5, D54, owner)",
+    },
+    // M6 item (docs/spec/open-questions.md §3, docs/milestones/M6.md — never blocks M0..M5)
+    DoctorItemSpec {
+        id: "D-25",
+        tools: ALL_TOOLS,
+        blocking_m1: false,
+        owner_attested: false,
+        summary: "Interactive session resume works for hx leg debrief without carrying memory into fresh worker legs (M6, D63)",
+    },
 ];
 
 /// Single doctor check output (`doctor.recorded` event payload, 02-data-model.md §5.2).
@@ -556,11 +631,11 @@ pub fn check_d18_leg_env(
     Ok((built, stripped_from_host))
 }
 
-/// Run `hx doctor` over D-01..D-18.
+/// Run `hx doctor` over D-01..D-25.
 ///
 /// With `cfg.allow_live == false` (the default), makes ZERO model calls and NEVER touches
 /// live vendor plans. When tools are missing, reports every item cleanly as `unknown` with
-/// a reason and exits with code 1.
+/// a reason and exits with code 1 if any M1-blocking item is `no` or `unknown`.
 pub fn run_doctor(cfg: &DoctorConfig, attestations: &AttestStore) -> DoctorReport {
     let now = Utc::now();
     let mut discovered: BTreeMap<Provider, DiscoveredTool> = BTreeMap::new();
@@ -628,6 +703,11 @@ fn evaluate_item(
             recorded_at: now,
         },
         "D-18" => evaluate_d18(spec, tool, disc, cfg, now),
+        "D-19" | "D-20" | "D-21" | "D-22" | "D-23" => {
+            evaluate_m5_tool_item(spec, tool, disc, cfg, now)
+        }
+        "D-24" => evaluate_d24(spec, tool, disc, attestations, now),
+        "D-25" => evaluate_d25(spec, tool, disc, cfg, now),
         _ => {
             let reason = if disc.path.is_none() {
                 format!("tool binary '{}' not found", tool.as_str())
@@ -832,6 +912,129 @@ fn evaluate_d18(
                 }
             }
         }
+    }
+}
+
+fn evaluate_m5_tool_item(
+    spec: &DoctorItemSpec,
+    tool: Provider,
+    disc: &DiscoveredTool,
+    cfg: &DoctorConfig,
+    now: DateTime<Utc>,
+) -> DoctorRecord {
+    let reason = if disc.path.is_none() {
+        format!(
+            "tool binary '{}' not found (M5 item {}; does not block M1)",
+            tool.as_str(),
+            spec.id
+        )
+    } else if !cfg.allow_live {
+        if spec.id == "D-21" {
+            let ver = disc.version.as_deref().unwrap_or("unreported");
+            format!(
+                "offline mode (allow_live=false): binary reports '{ver}', exact model version pinning requires owner-consented live probe (does not block M1)"
+            )
+        } else {
+            format!(
+                "offline mode (allow_live=false): M5 probe {} requires owner consent (does not block M1)",
+                spec.id
+            )
+        }
+    } else {
+        format!(
+            "live M5 probe {} not implemented in offline doctor; verify manually with owner present",
+            spec.id
+        )
+    };
+
+    DoctorRecord {
+        item: spec.id.to_string(),
+        tool,
+        tool_version: disc.version.clone(),
+        answer: DoctorAnswer::Unknown,
+        value: Some(reason),
+        evidence: None,
+        checked_by: CheckedBy::Program,
+        blocking: spec.blocking_m1,
+        recorded_at: now,
+    }
+}
+
+fn evaluate_d24(
+    spec: &DoctorItemSpec,
+    tool: Provider,
+    disc: &DiscoveredTool,
+    attestations: &AttestStore,
+    now: DateTime<Utc>,
+) -> DoctorRecord {
+    let att = attestations.get(tool, AttestSubject::ActionTerms);
+    let (answer, value) = match att {
+        Some(rec) => match rec.value.as_str() {
+            "no" | "false" | "denied" | "manual" => (
+                DoctorAnswer::No,
+                format!(
+                    "action_terms={} (mode stays manual; does not block M1)",
+                    rec.value
+                ),
+            ),
+            _ => (
+                DoctorAnswer::Yes,
+                format!(
+                    "action_terms={} (interface action terms attested by owner)",
+                    rec.value
+                ),
+            ),
+        },
+        None => (
+            DoctorAnswer::Unknown,
+            format!(
+                "missing owner attestation: action_terms for {} (mode stays manual; does not block M1)",
+                tool.as_str()
+            ),
+        ),
+    };
+
+    DoctorRecord {
+        item: spec.id.to_string(),
+        tool,
+        tool_version: disc.version.clone(),
+        answer,
+        value: Some(value),
+        evidence: None,
+        checked_by: CheckedBy::Owner,
+        blocking: spec.blocking_m1,
+        recorded_at: now,
+    }
+}
+
+fn evaluate_d25(
+    spec: &DoctorItemSpec,
+    tool: Provider,
+    disc: &DiscoveredTool,
+    cfg: &DoctorConfig,
+    now: DateTime<Utc>,
+) -> DoctorRecord {
+    let reason = if disc.path.is_none() {
+        format!(
+            "tool binary '{}' not found; hx leg debrief will use read-only fallback session (does not block M0..M5)",
+            tool.as_str()
+        )
+    } else if !cfg.allow_live {
+        "offline mode (allow_live=false): interactive debrief resume probe requires owner consent; hx leg debrief uses read-only fallback session".to_string()
+    } else {
+        "live interactive debrief resume probe not implemented in offline doctor; hx leg debrief uses read-only fallback session".to_string()
+    };
+
+    DoctorRecord {
+        item: spec.id.to_string(),
+        tool,
+        tool_version: disc.version.clone(),
+        answer: DoctorAnswer::Unknown,
+        value: Some(reason),
+        evidence: None,
+        checked_by: CheckedBy::Program,
+        blocking: spec.blocking_m1,
+        recorded_at: now,
     }
 }
 

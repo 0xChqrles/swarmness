@@ -13,18 +13,22 @@ use std::str::FromStr;
 use std::os::unix::fs::PermissionsExt;
 
 #[test]
-fn doctor_registry_covers_d01_through_d18() {
-    assert_eq!(DOCTOR_ITEMS.len(), 18);
-    for idx in 1..=18 {
+fn doctor_registry_covers_d01_through_d25() {
+    assert_eq!(DOCTOR_ITEMS.len(), 25);
+    for idx in 1..=25 {
         let expected_id = format!("D-{idx:02}");
         assert_eq!(DOCTOR_ITEMS[idx - 1].id, expected_id);
     }
-    // D-14 does not block M1; all others do.
+    // D-14 (M2) and D-19..D-25 (M5/M6) do not block M1; D-01..D-13 and D-15..D-18 do.
     for item in DOCTOR_ITEMS {
-        if item.id == "D-14" {
-            assert!(!item.blocking_m1);
+        let non_blocking = matches!(
+            item.id,
+            "D-14" | "D-19" | "D-20" | "D-21" | "D-22" | "D-23" | "D-24" | "D-25"
+        );
+        if non_blocking {
+            assert!(!item.blocking_m1, "{} must not block M1", item.id);
         } else {
-            assert!(item.blocking_m1);
+            assert!(item.blocking_m1, "{} must block M1", item.id);
         }
     }
 }
@@ -62,9 +66,9 @@ fn m0_11_offline_missing_tools_reports_all_unknown_exit_1_zero_model_calls() {
     assert_eq!(report.exit_code, 1);
     assert!(report.tool_versions.values().all(Option::is_none));
 
-    // Every item D-01..D-18 appears and reports `unknown` with a non-empty reason.
+    // Every item D-01..D-25 appears and reports `unknown` with a non-empty reason.
     let seen_items: BTreeSet<&str> = report.records.iter().map(|r| r.item.as_str()).collect();
-    assert_eq!(seen_items.len(), 18);
+    assert_eq!(seen_items.len(), 25);
     for rec in &report.records {
         assert_eq!(
             rec.answer,

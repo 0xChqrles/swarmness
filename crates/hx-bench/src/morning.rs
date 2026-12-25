@@ -282,6 +282,46 @@ pub struct ControlStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalRelationStatus {
+    pub id: String,
+    pub from_metric: String,
+    pub to_metric: String,
+    pub state: String,
+    pub points: Option<i64>,
+    pub slope: Option<f64>,
+    pub error: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalStatus {
+    pub goal_id: String,
+    pub state: String,
+    pub statement: String,
+    pub horizon: Option<String>,
+    pub done_rule: Option<String>,
+    pub done_distance: Option<String>,
+    pub judge_id: Option<String>,
+    pub judge_kind: Option<String>,
+    pub judge_state: Option<String>,
+    pub judge_trust: Option<f64>,
+    pub judge_frozen: bool,
+    pub judge_freeze_reason: Option<String>,
+    pub audit_uses: i64,
+    pub audit_uses_max: Option<i64>,
+    pub relations: Vec<GoalRelationStatus>,
+    pub actions_by_state: BTreeMap<String, usize>,
+    pub owner_rating_minutes_week: f64,
+    pub owner_talk_minutes_week: f64,
+    pub owner_debrief_minutes_week: f64,
+    pub owner_minutes_budget_week: Option<f64>,
+    pub strategist_enabled: bool,
+    pub strategist_mode: String,
+    pub strategist_share_used: f64,
+    pub strategist_share_limit: f64,
+    pub waiting_proposals: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusView {
     pub generated_at: String,
     pub controls: ControlStatus,
@@ -295,6 +335,8 @@ pub struct StatusView {
     pub active_legs: usize,
     pub waiting_legs: usize,
     pub open_questions: usize,
+    #[serde(default)]
+    pub goals: Vec<GoalStatus>,
     pub needs_decision: Vec<NeedsDecisionItem>,
 }
 
@@ -541,15 +583,20 @@ pub fn read_status_view(home_dir: &Path, now: DateTime<Utc>) -> Result<StatusVie
         )
         .unwrap_or(0) as usize;
 
-    // Needs a decision (09-owner-controls.md §7)
+    // Per-goal status blocks (M5-18 & M6, 09-owner-controls.md §10.4 & §11.2)
+    let goals = load_goal_statuses(home_dir, &conn, &events_path, &state_map, now)?;
+
+    // Needs a decision (09-owner-controls.md §7, §10.4 & §11.2)
     let needs_decision = collect_needs_decision(
         &conn,
         &events_path,
+        &state_map,
         &card,
         &quarantined_providers,
         &disabled_providers,
         lease_remaining_secs,
         open_questions,
+        now,
     )?;
 
     Ok(StatusView {
@@ -576,6 +623,7 @@ pub fn read_status_view(home_dir: &Path, now: DateTime<Utc>) -> Result<StatusVie
         active_legs,
         waiting_legs,
         open_questions,
+        goals,
         needs_decision,
     })
 }
@@ -761,7 +809,91 @@ pub fn format_status_one_screen(view: &StatusView) -> String {
         }
     }
 
-    // 7. Needs a decision
+    // 7. Goals (M5-18 & M6 per-goal status blocks, 09-owner-controls.md §10.4 & §11.2)
+    if !view.goals.is_empty() {
+        out.push_str("\nGoals:\n");
+        for g in &view.goals {
+            let hor = g.horizon.as_deref().unwrap_or("-");
+            let done_r = g.done_rule.as_deref().unwrap_or("unadopted");
+            let dist = g.done_distance.as_deref().unwrap_or("-");
+            out.push_str(&format!(
+                "  {} ({}) \"{}\"\n    horizon={hor} | done={done_r} | distance={dist}\n",
+                g.goal_id, g.state, g.statement
+            ));
+            let judge_str = match (&g.judge_id, &g.judge_state) {
+                (Some(jid), Some(jst)) => {
+                    let kind = g.judge_kind.as_deref().unwrap_or("-");
+                    let trust = g
+                        .judge_trust
+                        .map(|t| format!("{:.1}%", t * 100.0))
+                        .unwrap_or_else(|| "-".to_string());
+                    let audit = match g.audit_uses_max {
+                        Some(m) => format!("{}/{m}", g.audit_uses),
+                        None => format!("{}", g.audit_uses),
+                    };
+                    let frz = if g.judge_frozen {
+                        format!(
+                            " FROZEN({})",
+                            g.judge_freeze_reason.as_deref().unwrap_or("frozen")
+                        )
+                    } else {
+                        String::new()
+                    };
+                    format!("{jid} ({kind}, {jst}) trust={trust} audit={audit}{frz}")
+                }
+                _ => "none".to_string(),
+            };
+            out.push_str(&format!("    judge: {judge_str}\n"));
+            if !g.relations.is_empty() {
+                let rels: Vec<String> = g
+                    .relations
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "{}->{} [{} pts={}]",
+                            r.from_metric,
+                            r.to_metric,
+                            r.state,
+                            r.points.unwrap_or(0)
+                        )
+                    })
+                    .collect();
+                out.push_str(&format!("    relations: {}\n", rels.join(", ")));
+            }
+            if !g.actions_by_state.is_empty() {
+                let acts: Vec<String> = g
+                    .actions_by_state
+                    .iter()
+                    .map(|(st, cnt)| format!("{st}={cnt}"))
+                    .collect();
+                out.push_str(&format!("    actions: {}\n", acts.join(" ")));
+            }
+            let budget_str = g
+                .owner_minutes_budget_week
+                .map(|b| format!(" / budget {b:.0}m"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "    owner minutes (7d): rating={:.1}m talk={:.1}m debrief={:.1}m{budget_str}\n",
+                g.owner_rating_minutes_week,
+                g.owner_talk_minutes_week,
+                g.owner_debrief_minutes_week
+            ));
+            let strat_state = if g.strategist_enabled {
+                format!(
+                    "on ({}, share={:.3}/{:.3}, waiting_proposals={})",
+                    g.strategist_mode,
+                    g.strategist_share_used,
+                    g.strategist_share_limit,
+                    g.waiting_proposals
+                )
+            } else {
+                "off".to_string()
+            };
+            out.push_str(&format!("    strategist: {strat_state}\n"));
+        }
+    }
+
+    // 8. Needs a decision
     out.push_str("\nNeeds a decision:\n");
     if view.needs_decision.is_empty() {
         out.push_str("  none\n");
@@ -828,6 +960,103 @@ pub struct NullArmHealth {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MorningJudgeHealth {
+    pub judge_id: String,
+    pub goal_id: String,
+    pub kind: String,
+    pub state: String,
+    pub known_pairs_checked: usize,
+    pub latest_agreement: Option<f64>,
+    pub working_vs_audit_gap: Option<f64>,
+    pub audit_uses: i64,
+    pub audit_uses_max: Option<i64>,
+    pub frozen: bool,
+    pub freeze_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MorningGradedOwnerRow {
+    pub record_id: String,
+    pub lineage: String,
+    pub graded_outcome: String,
+    pub owner_outcome: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MorningRelationRow {
+    pub calibration_id: String,
+    pub from_metric: String,
+    pub to_metric: String,
+    pub state: String,
+    pub slope: Option<f64>,
+    pub intercept: Option<f64>,
+    pub residual: Option<f64>,
+    pub points: i64,
+    pub latest_observation_id: Option<String>,
+    pub latest_observed_value: Option<f64>,
+    pub predicted_value: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MorningActionRow {
+    pub id: String,
+    pub goal: String,
+    pub action_type: String,
+    pub mode: String,
+    pub state: String,
+    pub outside_id: Option<String>,
+    pub changed_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MorningActionsSummary {
+    pub staged: usize,
+    pub approved: usize,
+    pub sent: usize,
+    pub handed: usize,
+    pub done: usize,
+    pub refused: usize,
+    pub unknown: usize,
+    pub recent_actions: Vec<MorningActionRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MorningCanaryRow {
+    pub action_id: String,
+    pub goal: String,
+    pub state: String,
+    pub owner_approved: bool,
+    pub changed_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MorningCanarySummary {
+    pub total_canaries: usize,
+    pub stopped_canaries: usize,
+    pub owner_approved_canaries: usize,
+    pub records: Vec<MorningCanaryRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MorningStrategistSummary {
+    pub goal_id: String,
+    pub enabled: bool,
+    pub mode: String,
+    pub wakeups_total: usize,
+    pub talk_sessions: usize,
+    pub debriefs_total: usize,
+    pub latest_notebook_id: Option<String>,
+    pub latest_notebook_hash: Option<String>,
+    pub waiting_proposals: usize,
+    pub accepted_proposals: usize,
+    pub rejected_proposals: usize,
+    pub strategist_share_used: f64,
+    pub strategist_share_limit: f64,
+    pub talk_minutes_week: f64,
+    pub debrief_minutes_week: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MorningView {
     pub generated_at: String,
     pub status: StatusView,
@@ -839,6 +1068,18 @@ pub struct MorningView {
     pub predictions: Vec<MorningPredictionRow>,
     pub limits_and_throttles: usize,
     pub points_by_kind: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub judge_health: Vec<MorningJudgeHealth>,
+    #[serde(default)]
+    pub graded_vs_owner: Vec<MorningGradedOwnerRow>,
+    #[serde(default)]
+    pub relation_predictions: Vec<MorningRelationRow>,
+    #[serde(default)]
+    pub actions_summary: MorningActionsSummary,
+    #[serde(default)]
+    pub approval_canaries: MorningCanarySummary,
+    #[serde(default)]
+    pub strategist_summary: Vec<MorningStrategistSummary>,
     pub markdown: String,
 }
 
@@ -981,7 +1222,14 @@ pub fn build_morning_view(home_dir: &Path, now: DateTime<Utc>) -> Result<Morning
         }
     }
 
-    let _ = events_path;
+    let state_map = load_state_table(&conn)?;
+    let judge_health = load_morning_judge_health(&conn, &state_map)?;
+    let graded_vs_owner = load_morning_graded_vs_owner(&conn)?;
+    let relation_predictions = load_morning_relation_predictions(&conn)?;
+    let actions_summary = load_morning_actions_summary(&conn)?;
+    let approval_canaries = load_morning_canary_summary(&conn, &events_path)?;
+    let strategist_summary = load_morning_strategist_summary(&conn, &state_map, &status.goals)?;
+
     let mut mv = MorningView {
         generated_at: now.to_rfc3339(),
         status,
@@ -993,6 +1241,12 @@ pub fn build_morning_view(home_dir: &Path, now: DateTime<Utc>) -> Result<Morning
         predictions,
         limits_and_throttles,
         points_by_kind,
+        judge_health,
+        graded_vs_owner,
+        relation_predictions,
+        actions_summary,
+        approval_canaries,
+        strategist_summary,
         markdown: String::new(),
     };
     mv.markdown = render_morning_markdown(&mv);
@@ -1178,6 +1432,143 @@ fn render_morning_markdown(mv: &MorningView) -> String {
             md.push_str(&format!(
                 "- ({}){rec} {} — {}\n",
                 item.kind, item.summary, item.action
+            ));
+        }
+    }
+
+    // 10. Judge Health (M5-18, 09-owner-controls.md §10.4)
+    if !mv.judge_health.is_empty() {
+        md.push_str("\n## 10. Judge Health\n\n");
+        for jh in &mv.judge_health {
+            let agr = jh
+                .latest_agreement
+                .map(|a| format!("{:.1}% [{}]", a * 100.0, jh.judge_id))
+                .unwrap_or_else(|| "n/a".to_string());
+            let gap = jh
+                .working_vs_audit_gap
+                .map(|g| format!("{:+.4} [{}]", g, jh.judge_id))
+                .unwrap_or_else(|| "n/a".to_string());
+            let audit = match jh.audit_uses_max {
+                Some(m) => format!("{}/{m} [{}]", jh.audit_uses, jh.judge_id),
+                None => format!("{} [{}]", jh.audit_uses, jh.judge_id),
+            };
+            let frozen = if jh.frozen {
+                format!(
+                    "FROZEN ({})",
+                    jh.freeze_reason.as_deref().unwrap_or("frozen")
+                )
+            } else {
+                "open".to_string()
+            };
+            md.push_str(&format!(
+                "- [{}] goal={} kind={} state={} known_pairs={} [{}] agreement={agr} working_vs_audit_gap={gap} audit_uses={audit} status={frozen}\n",
+                jh.judge_id, jh.goal_id, jh.kind, jh.state, jh.known_pairs_checked, jh.judge_id
+            ));
+        }
+    }
+
+    // 11. Graded Prediction vs Owner Result (M5-18)
+    if !mv.graded_vs_owner.is_empty() {
+        md.push_str("\n## 11. Graded Prediction vs Owner Result\n\n");
+        for row in &mv.graded_vs_owner {
+            md.push_str(&format!(
+                "- [{}] lineage={} graded={} owner={}\n",
+                row.record_id, row.lineage, row.graded_outcome, row.owner_outcome
+            ));
+        }
+    }
+
+    // 12. Relation Predictions vs Observations (M5-18)
+    if !mv.relation_predictions.is_empty() {
+        md.push_str("\n## 12. Relation Predictions vs Observations\n\n");
+        for rel in &mv.relation_predictions {
+            let slope = rel
+                .slope
+                .map(|s| format!("{s:.4} [{}]", rel.calibration_id))
+                .unwrap_or_else(|| "n/a".to_string());
+            let obs = match (&rel.latest_observation_id, rel.latest_observed_value) {
+                (Some(oid), Some(val)) => format!("{val:.4} [{oid}]"),
+                _ => "none".to_string(),
+            };
+            let pred = rel
+                .predicted_value
+                .map(|p| format!("{p:.4} [{}]", rel.calibration_id))
+                .unwrap_or_else(|| "n/a".to_string());
+            md.push_str(&format!(
+                "- [{}] {} -> {} state={} points={} [{}] slope={slope} predicted={pred} observed={obs}\n",
+                rel.calibration_id,
+                rel.from_metric,
+                rel.to_metric,
+                rel.state,
+                rel.points,
+                rel.calibration_id
+            ));
+        }
+    }
+
+    // 13. Actions & Approval Canaries (M5-18)
+    let total_actions = mv.actions_summary.staged
+        + mv.actions_summary.approved
+        + mv.actions_summary.sent
+        + mv.actions_summary.handed
+        + mv.actions_summary.done
+        + mv.actions_summary.refused
+        + mv.actions_summary.unknown;
+    if total_actions > 0 || mv.approval_canaries.total_canaries > 0 {
+        md.push_str("\n## 13. Actions and Approval Canaries\n\n");
+        md.push_str(&format!(
+            "- Actions: sent={} [actions], handed={} [actions], done={} [actions], refused={} [actions], unknown={} [actions], staged={} [actions], approved={} [actions]\n",
+            mv.actions_summary.sent,
+            mv.actions_summary.handed,
+            mv.actions_summary.done,
+            mv.actions_summary.refused,
+            mv.actions_summary.unknown,
+            mv.actions_summary.staged,
+            mv.actions_summary.approved
+        ));
+        md.push_str(&format!(
+            "- Approval canaries: total={} [canaries], stopped={} [canaries], owner_approved={} [canaries]\n",
+            mv.approval_canaries.total_canaries,
+            mv.approval_canaries.stopped_canaries,
+            mv.approval_canaries.owner_approved_canaries
+        ));
+        for c in &mv.approval_canaries.records {
+            md.push_str(&format!(
+                "  - [{}] goal={} state={} owner_approved={}\n",
+                c.action_id, c.goal, c.state, c.owner_approved
+            ));
+        }
+    }
+
+    // 14. Strategist Summary (M6)
+    if !mv.strategist_summary.is_empty() {
+        md.push_str("\n## 14. Strategist Summary\n\n");
+        for ss in &mv.strategist_summary {
+            let nb = ss
+                .latest_notebook_id
+                .as_deref()
+                .map(|id| format!("[{id}]"))
+                .unwrap_or_else(|| "none".to_string());
+            md.push_str(&format!(
+                "- [{}] enabled={} mode={} wakeups={} [{}] talk_sessions={} [{}] debriefs={} [{}] notebook={nb} proposals(waiting={}, accepted={}, rejected={}) share={:.4}/{:.4} [{}] owner_minutes(talk={:.1}m, debrief={:.1}m) [{}]\n",
+                ss.goal_id,
+                ss.enabled,
+                ss.mode,
+                ss.wakeups_total,
+                ss.goal_id,
+                ss.talk_sessions,
+                ss.goal_id,
+                ss.debriefs_total,
+                ss.goal_id,
+                ss.waiting_proposals,
+                ss.accepted_proposals,
+                ss.rejected_proposals,
+                ss.strategist_share_used,
+                ss.strategist_share_limit,
+                ss.goal_id,
+                ss.talk_minutes_week,
+                ss.debrief_minutes_week,
+                ss.goal_id
             ));
         }
     }
@@ -1575,14 +1966,17 @@ fn load_quota_status(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_needs_decision(
     conn: &Connection,
     events_path: &Path,
+    state_map: &BTreeMap<String, (Value, String)>,
     card: &CardStatus,
     quarantined_providers: &[String],
     disabled_providers: &[String],
     lease_remaining_secs: Option<i64>,
     open_questions: usize,
+    now: DateTime<Utc>,
 ) -> Result<Vec<NeedsDecisionItem>> {
     let mut items = Vec::new();
 
@@ -1736,7 +2130,1028 @@ fn collect_needs_decision(
         }
     }
 
+    // 6. M5 Goals & Judges needing owner decision (09-owner-controls.md §10.4)
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, state, done_rule, horizon FROM goal ORDER BY created_at ASC, id ASC",
+            )
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        for row in rows {
+            let (gid, state, done_rule, horizon) =
+                row.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+            if state == "draft" && done_rule.is_none() {
+                items.push(NeedsDecisionItem {
+                    kind: "plan_awaits_owner".to_string(),
+                    record_id: Some(gid.clone()),
+                    summary: format!("goal '{gid}' has no adopted measurement plan"),
+                    action: "hx judge adopt <plan>".to_string(),
+                });
+            }
+            if state == "active" {
+                if let Some(ref h_str) = horizon {
+                    let reached = DateTime::parse_from_rfc3339(h_str)
+                        .map(|dt| dt.with_timezone(&Utc) <= now)
+                        .unwrap_or(false);
+                    if reached {
+                        items.push(NeedsDecisionItem {
+                            kind: "horizon_reached".to_string(),
+                            record_id: Some(gid.clone()),
+                            summary: format!("goal '{gid}' reached horizon ({h_str})"),
+                            action: format!("hx goal close {gid}"),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Tested judges awaiting lock
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, goal FROM judge WHERE state = 'tested' ORDER BY changed_at ASC, id ASC",
+            )
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        for row in rows {
+            let (jid, gid) = row.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+            items.push(NeedsDecisionItem {
+                kind: "judge_awaits_lock".to_string(),
+                record_id: Some(jid.clone()),
+                summary: format!("judge '{jid}' for goal '{gid}' passed suite and awaits lock"),
+                action: format!("hx judge lock {jid}"),
+            });
+        }
+    }
+
+    // Open exploits & open judge issues awaiting owner ruling
+    {
+        let mut stmt = conn
+            .prepare("SELECT id, judge FROM exploit WHERE state = 'open' ORDER BY id ASC")
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        for row in rows {
+            let (eid, jid) = row.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+            items.push(NeedsDecisionItem {
+                kind: "open_exploit".to_string(),
+                record_id: Some(eid.clone()),
+                summary: format!("open exploit '{eid}' on judge '{jid}' awaits ruling"),
+                action: format!("hx judge rule {eid} --uphold|--dismiss"),
+            });
+        }
+    }
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, judge FROM claim WHERE kind = 'issue' AND withdrawn = 0 ORDER BY added_at ASC, id ASC",
+            )
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        for row in rows {
+            let (cid, jid) = row.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+            items.push(NeedsDecisionItem {
+                kind: "judge_issue".to_string(),
+                record_id: Some(cid.clone()),
+                summary: format!(
+                    "judge issue '{cid}' on judge '{}' awaits owner ruling",
+                    jid.as_deref().unwrap_or("-")
+                ),
+                action: format!("hx judge rule {cid} --uphold|--dismiss"),
+            });
+        }
+    }
+
+    // Judge freezes requiring owner ratings or investigation
+    for (k, (v, _)) in state_map {
+        if let Some(jid) = k.strip_prefix("freeze:judge:") {
+            if v.get("frozen").and_then(Value::as_bool) == Some(true) {
+                let reason = v
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("judge_freeze");
+                if matches!(reason, "agreement" | "drift" | "ratings_needed") {
+                    items.push(NeedsDecisionItem {
+                        kind: "ratings_needed".to_string(),
+                        record_id: Some(jid.to_string()),
+                        summary: format!("judge '{jid}' frozen ({reason}); owner ratings needed"),
+                        action: "hx rate".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Actions awaiting approval, manual execution, or unknown-state inspection
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, goal, type, mode, state FROM action \
+                 WHERE canary = 0 AND state IN ('staged', 'handed', 'approved', 'unknown') \
+                 ORDER BY changed_at ASC, id ASC",
+            )
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        for row in rows {
+            let (aid, gid, atype, mode, state) =
+                row.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+            match state.as_str() {
+                "staged" => items.push(NeedsDecisionItem {
+                    kind: "action_awaits_approval".to_string(),
+                    record_id: Some(aid.clone()),
+                    summary: format!("staged action '{aid}' ({atype}, {mode}) for goal '{gid}'"),
+                    action: "hx approve <action-hash> --expires <time>".to_string(),
+                }),
+                "handed" => items.push(NeedsDecisionItem {
+                    kind: "action_manual_pending".to_string(),
+                    record_id: Some(aid.clone()),
+                    summary: format!(
+                        "manual action '{aid}' ({atype}) handed over for goal '{gid}'"
+                    ),
+                    action: format!("hx act done {aid} --id <outside-id>"),
+                }),
+                "approved" if mode == "manual" => items.push(NeedsDecisionItem {
+                    kind: "action_manual_pending".to_string(),
+                    record_id: Some(aid.clone()),
+                    summary: format!("approved manual action '{aid}' ({atype}) for goal '{gid}'"),
+                    action: format!("carry out by hand, then hx act done {aid} --id <outside-id>"),
+                }),
+                "unknown" => items.push(NeedsDecisionItem {
+                    kind: "action_unknown".to_string(),
+                    record_id: Some(aid.clone()),
+                    summary: format!("action '{aid}' ({atype}) has unknown send outcome"),
+                    action: "check outside platform before any retry".to_string(),
+                }),
+                _ => {}
+            }
+        }
+    }
+
+    // 7. M6 Waiting strategist proposals (09-owner-controls.md §11.2)
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, goal, action FROM proposal WHERE state = 'staged' \
+                 ORDER BY created_at ASC, id ASC",
+            )
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        for row in rows {
+            let (pid, gid, action) =
+                row.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+            items.push(NeedsDecisionItem {
+                kind: "proposal_awaits_owner".to_string(),
+                record_id: Some(pid.clone()),
+                summary: format!(
+                    "strategist proposal '{pid}' ({action}) awaits confirmation for goal '{gid}'"
+                ),
+                action: format!("hx proposal accept {pid} or hx proposal reject {pid}"),
+            });
+        }
+    }
+
     Ok(items)
+}
+
+fn read_blob_readonly(home_dir: &Path, hash: &str) -> Option<Vec<u8>> {
+    if hash.len() < 4 {
+        return None;
+    }
+    let path = home_dir
+        .join("ledger")
+        .join("blobs")
+        .join(&hash[..2])
+        .join(hash);
+    fs::read(path).ok()
+}
+
+fn load_goal_statuses(
+    home_dir: &Path,
+    conn: &Connection,
+    events_path: &Path,
+    state_map: &BTreeMap<String, (Value, String)>,
+    now: DateTime<Utc>,
+) -> Result<Vec<GoalStatus>> {
+    let week_cutoff = now - Duration::days(7);
+
+    // Pre-scan weekly rating, talk, and debrief minutes from events.jsonl (read-only).
+    let mut rating_minutes_by_goal: BTreeMap<String, f64> = BTreeMap::new();
+    let mut talk_minutes_by_goal: BTreeMap<String, f64> = BTreeMap::new();
+    let mut debrief_minutes_by_leg: BTreeMap<String, f64> = BTreeMap::new();
+    let mut global_rating_minutes = 0.0f64;
+
+    if events_path.exists() {
+        if let Ok(raw) = fs::read_to_string(events_path) {
+            for line in raw.lines() {
+                let Ok(ev) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                let ev_ts = ev
+                    .get("ts")
+                    .and_then(Value::as_str)
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|d| d.with_timezone(&Utc));
+                if ev_ts.is_some_and(|t| t < week_cutoff) {
+                    continue;
+                }
+                let etype = ev.get("type").and_then(Value::as_str).unwrap_or("");
+                let data = ev.get("data").unwrap_or(&Value::Null);
+                match etype {
+                    "rating.recorded" => {
+                        let mins = data
+                            .get("minutes")
+                            .and_then(Value::as_f64)
+                            .or_else(|| {
+                                data.get("seconds")
+                                    .and_then(Value::as_f64)
+                                    .map(|s| s / 60.0)
+                            })
+                            .unwrap_or(0.5);
+                        if let Some(g) = data.get("goal").and_then(Value::as_str) {
+                            *rating_minutes_by_goal.entry(g.to_string()).or_insert(0.0) +=
+                                mins.max(0.0);
+                        } else {
+                            global_rating_minutes += mins.max(0.0);
+                        }
+                    }
+                    "strategist.woke" => {
+                        if data.get("trigger").and_then(Value::as_str) == Some("talk") {
+                            if let Some(g) = data.get("goal").and_then(Value::as_str) {
+                                let mins = data
+                                    .get("owner_minutes")
+                                    .and_then(Value::as_f64)
+                                    .or_else(|| {
+                                        data.get("seconds")
+                                            .and_then(Value::as_f64)
+                                            .map(|s| s / 60.0)
+                                    })
+                                    .unwrap_or(0.0);
+                                *talk_minutes_by_goal.entry(g.to_string()).or_insert(0.0) +=
+                                    mins.max(0.0);
+                            }
+                        }
+                    }
+                    "debrief.recorded" => {
+                        if let Some(leg_id) = data.get("leg").and_then(Value::as_str) {
+                            let mins = data
+                                .get("duration_minutes")
+                                .and_then(Value::as_f64)
+                                .or_else(|| {
+                                    data.get("seconds")
+                                        .and_then(Value::as_f64)
+                                        .map(|s| s / 60.0)
+                                })
+                                .unwrap_or(0.0);
+                            *debrief_minutes_by_leg
+                                .entry(leg_id.to_string())
+                                .or_insert(0.0) += mins.max(0.0);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Map leg_id -> goal_id for attributing debrief minutes.
+    let mut debrief_minutes_by_goal: BTreeMap<String, f64> = BTreeMap::new();
+    let mut unattributed_debrief_minutes = 0.0f64;
+    for (leg_id, mins) in &debrief_minutes_by_leg {
+        let q_goal: Option<String> = conn
+            .query_row(
+                "SELECT q.goal FROM leg l LEFT JOIN question q ON l.question = q.id WHERE l.id = ?1",
+                [leg_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None)
+            .flatten();
+        if let Some(g) = q_goal {
+            *debrief_minutes_by_goal.entry(g).or_insert(0.0) += *mins;
+        } else {
+            unattributed_debrief_minutes += *mins;
+        }
+    }
+
+    // Load all relations (calibration WHERE kind = 'relation').
+    let mut all_relations = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, COALESCE(from_metric, '?'), COALESCE(to_metric, '?'), \
+                        COALESCE(state, 'unproven'), points, slope, error \
+                 FROM calibration WHERE kind = 'relation' ORDER BY at DESC, id DESC",
+            )
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(GoalRelationStatus {
+                    id: r.get(0)?,
+                    from_metric: r.get(1)?,
+                    to_metric: r.get(2)?,
+                    state: r.get(3)?,
+                    points: r.get(4)?,
+                    slope: r.get(5)?,
+                    error: r.get(6)?,
+                })
+            })
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        for r in rows {
+            all_relations.push(r.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?);
+        }
+    }
+
+    // Load goals.
+    let mut goal_rows = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, state, charter, done_rule, horizon FROM goal ORDER BY created_at ASC, id ASC",
+            )
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            })
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        for r in rows {
+            goal_rows.push(r.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?);
+        }
+    }
+
+    let single_goal = goal_rows.len() == 1;
+    let mut out = Vec::with_capacity(goal_rows.len());
+
+    for (goal_id, state, charter_hash, done_rule_raw, horizon) in goal_rows {
+        let charter_opt: Option<hx_core::Charter> = read_blob_readonly(home_dir, &charter_hash)
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .and_then(|txt| hx_core::parse_and_validate_charter(&txt).ok());
+
+        let statement = charter_opt
+            .as_ref()
+            .map(|c| c.goal.statement.clone())
+            .unwrap_or_else(|| "(charter blob unavailable)".to_string());
+        let owner_minutes_budget_week = charter_opt
+            .as_ref()
+            .and_then(|c| c.budget.owner_minutes_per_week);
+
+        // Format done_rule and compute distance from latest matching observation if available.
+        let (done_rule, done_distance) = match done_rule_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        {
+            Some(dr) => {
+                let metric = dr.get("metric").and_then(Value::as_str).unwrap_or("metric");
+                let op = dr.get("op").and_then(Value::as_str).unwrap_or(">=");
+                let target_val = dr.get("value").and_then(Value::as_f64);
+                let origin = dr.get("origin").and_then(Value::as_str).unwrap_or("-");
+                let rung = dr.get("rung").and_then(Value::as_str).unwrap_or("-");
+                let formatted = match target_val {
+                    Some(tv) => format!("{metric} {op} {tv} ({origin}/{rung})"),
+                    None => format!("{metric} ({origin}/{rung})"),
+                };
+                let latest_obs: Option<f64> = conn
+                    .query_row(
+                        "SELECT value FROM observation WHERE metric = ?1 AND unexplained = 0 \
+                         ORDER BY read_at DESC, id DESC LIMIT 1",
+                        [metric],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .unwrap_or(None);
+                let dist = match (target_val, latest_obs) {
+                    (Some(tv), Some(obs)) => format!("{:+.4} (latest={obs:.4})", tv - obs),
+                    (Some(_), None) => "unmeasured".to_string(),
+                    _ => "-".to_string(),
+                };
+                (Some(formatted), Some(dist))
+            }
+            None => (None, None),
+        };
+
+        // Latest judge for this goal.
+        let judge_row: Option<(String, String, String, i64, Option<i64>)> = conn
+            .query_row(
+                "SELECT id, kind, state, audit_uses, audit_uses_max FROM judge \
+                 WHERE goal = ?1 \
+                 ORDER BY CASE WHEN state = 'locked' THEN 0 ELSE 1 END, version DESC LIMIT 1",
+                [&goal_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+
+        let (
+            judge_id,
+            judge_kind,
+            judge_state,
+            audit_uses,
+            audit_uses_max,
+            judge_trust,
+            judge_frozen,
+            judge_freeze_reason,
+        ) = match judge_row {
+            Some((jid, jkind, jstate, uses, uses_max)) => {
+                let trust = state_map
+                    .get(&format!("judge_test:{jid}"))
+                    .and_then(|(v, _)| v.get("agreement").and_then(Value::as_f64))
+                    .or_else(|| {
+                        state_map
+                            .get(&format!("judge_trust:{jid}"))
+                            .and_then(|(v, _)| v.get("agreement").and_then(Value::as_f64))
+                    });
+                let (frozen, freason) = match state_map.get(&format!("freeze:judge:{jid}")) {
+                    Some((v, _)) if v.get("frozen").and_then(Value::as_bool) == Some(true) => (
+                        true,
+                        v.get("reason")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string),
+                    ),
+                    _ => (false, None),
+                };
+                (
+                    Some(jid),
+                    Some(jkind),
+                    Some(jstate),
+                    uses,
+                    uses_max,
+                    trust,
+                    frozen,
+                    freason,
+                )
+            }
+            None => (None, None, None, 0, None, None, false, None),
+        };
+
+        // Actions by state (non-canary).
+        let mut actions_by_state: BTreeMap<String, usize> = BTreeMap::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT state, COUNT(1) FROM action WHERE goal = ?1 AND canary = 0 GROUP BY state",
+                )
+                .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+            let rows = stmt
+                .query_map([&goal_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })
+                .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+            for r in rows {
+                let (st, cnt) = r.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+                actions_by_state.insert(st, cnt.max(0) as usize);
+            }
+        }
+
+        // Strategist settings & waiting proposals.
+        let strategist_enabled = state_map
+            .get(&format!("strategist_enabled:{goal_id}"))
+            .and_then(|(v, _)| {
+                v.get("value")
+                    .or_else(|| v.get("enabled"))
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or_else(|| {
+                charter_opt
+                    .as_ref()
+                    .map(|c| c.strategist.enabled)
+                    .unwrap_or(false)
+            });
+        let strategist_mode = state_map
+            .get(&format!("strategist_mode:{goal_id}"))
+            .and_then(|(v, _)| {
+                v.get("value")
+                    .or_else(|| v.get("mode"))
+                    .and_then(Value::as_str)
+            })
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                charter_opt
+                    .as_ref()
+                    .map(|c| c.strategist.mode.as_str().to_string())
+                    .unwrap_or_else(|| "propose".to_string())
+            });
+        let strategist_share_used = state_map
+            .get(&format!("strategist_budget:{goal_id}"))
+            .and_then(|(v, _)| v.get("used").and_then(Value::as_f64))
+            .unwrap_or(0.0);
+        let strategist_share_limit = charter_opt
+            .as_ref()
+            .map(|c| c.budget.effective_strategist_share())
+            .unwrap_or(hx_core::DEFAULT_STRATEGIST_SHARE);
+        let waiting_proposals: usize = conn
+            .query_row(
+                "SELECT COUNT(1) FROM proposal WHERE goal = ?1 AND state = 'staged'",
+                [&goal_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as usize;
+
+        let owner_rating_minutes_week =
+            rating_minutes_by_goal.get(&goal_id).copied().unwrap_or(0.0)
+                + if single_goal {
+                    global_rating_minutes
+                } else {
+                    0.0
+                };
+        let owner_talk_minutes_week = talk_minutes_by_goal.get(&goal_id).copied().unwrap_or(0.0);
+        let owner_debrief_minutes_week = debrief_minutes_by_goal
+            .get(&goal_id)
+            .copied()
+            .unwrap_or(0.0)
+            + if single_goal {
+                unattributed_debrief_minutes
+            } else {
+                0.0
+            };
+
+        out.push(GoalStatus {
+            goal_id,
+            state,
+            statement,
+            horizon,
+            done_rule,
+            done_distance,
+            judge_id,
+            judge_kind,
+            judge_state,
+            judge_trust,
+            judge_frozen,
+            judge_freeze_reason,
+            audit_uses,
+            audit_uses_max,
+            relations: all_relations.clone(),
+            actions_by_state,
+            owner_rating_minutes_week,
+            owner_talk_minutes_week,
+            owner_debrief_minutes_week,
+            owner_minutes_budget_week,
+            strategist_enabled,
+            strategist_mode,
+            strategist_share_used,
+            strategist_share_limit,
+            waiting_proposals,
+        });
+    }
+
+    Ok(out)
+}
+
+fn load_morning_judge_health(
+    conn: &Connection,
+    state_map: &BTreeMap<String, (Value, String)>,
+) -> Result<Vec<MorningJudgeHealth>> {
+    let mut out = Vec::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, goal, kind, state, audit_uses, audit_uses_max \
+             FROM judge ORDER BY changed_at DESC, id ASC",
+        )
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+            ))
+        })
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+
+    // Known pairs checked in last 10 done jobs (pairwise trials with non-null `pair`).
+    let known_pairs_checked: usize = conn
+        .query_row(
+            "SELECT COUNT(DISTINCT t.pair) FROM trial t \
+             WHERE t.pair IS NOT NULL AND t.job IN (\
+               SELECT id FROM job WHERE state = 'done' ORDER BY created_at DESC LIMIT 10\
+             )",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0) as usize;
+
+    // Audit pass vs fail gap across bases.
+    let audit_total: i64 = conn
+        .query_row(
+            "SELECT COUNT(1) FROM base WHERE audit IN ('pass', 'fail')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let audit_fail: i64 = conn
+        .query_row("SELECT COUNT(1) FROM base WHERE audit = 'fail'", [], |r| {
+            r.get(0)
+        })
+        .unwrap_or(0);
+    let default_gap = if audit_total > 0 {
+        Some((audit_fail as f64) / (audit_total as f64))
+    } else {
+        None
+    };
+
+    for row in rows {
+        let (jid, gid, kind, state, audit_uses, audit_uses_max) =
+            row.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        let latest_agreement = state_map
+            .get(&format!("judge_test:{jid}"))
+            .and_then(|(v, _)| v.get("agreement").and_then(Value::as_f64))
+            .or_else(|| {
+                state_map
+                    .get(&format!("judge_trust:{jid}"))
+                    .and_then(|(v, _)| v.get("agreement").and_then(Value::as_f64))
+            });
+        let working_vs_audit_gap = state_map
+            .get(&format!("judge_audit:{jid}"))
+            .and_then(|(v, _)| v.get("gap").and_then(Value::as_f64))
+            .or(default_gap);
+        let (frozen, freeze_reason) = match state_map.get(&format!("freeze:judge:{jid}")) {
+            Some((v, _)) if v.get("frozen").and_then(Value::as_bool) == Some(true) => (
+                true,
+                v.get("reason")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+            ),
+            _ => (false, None),
+        };
+        out.push(MorningJudgeHealth {
+            judge_id: jid,
+            goal_id: gid,
+            kind,
+            state,
+            known_pairs_checked,
+            latest_agreement,
+            working_vs_audit_gap,
+            audit_uses,
+            audit_uses_max,
+            frozen,
+            freeze_reason,
+        });
+    }
+    Ok(out)
+}
+
+fn load_morning_graded_vs_owner(conn: &Connection) -> Result<Vec<MorningGradedOwnerRow>> {
+    let mut out = Vec::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT b.id, b.lineage, COALESCE(v.outcome, 'accepted'), b.owner_confirmed, b.audit \
+             FROM base b \
+             LEFT JOIN verdict v ON b.verdict = v.id \
+             WHERE v.origin = 'graded' OR b.owner_confirmed = 1 OR b.audit IS NOT NULL \
+             ORDER BY b.since DESC, b.id DESC LIMIT 10",
+        )
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)? != 0,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+    for row in rows {
+        let (bid, lineage, graded_outcome, owner_confirmed, audit) =
+            row.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        let owner_outcome = if owner_confirmed {
+            "confirmed".to_string()
+        } else if let Some(a) = audit {
+            format!("audit:{a}")
+        } else {
+            "pending".to_string()
+        };
+        out.push(MorningGradedOwnerRow {
+            record_id: bid,
+            lineage,
+            graded_outcome,
+            owner_outcome,
+        });
+    }
+    Ok(out)
+}
+
+fn load_morning_relation_predictions(conn: &Connection) -> Result<Vec<MorningRelationRow>> {
+    let mut out = Vec::new();
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, COALESCE(from_metric, '?'), COALESCE(to_metric, '?'), \
+                    COALESCE(state, 'unproven'), slope, intercept, residual, COALESCE(points, 0) \
+             FROM calibration WHERE kind = 'relation' ORDER BY at DESC, id DESC LIMIT 10",
+        )
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<f64>>(4)?,
+                r.get::<_, Option<f64>>(5)?,
+                r.get::<_, Option<f64>>(6)?,
+                r.get::<_, i64>(7)?,
+            ))
+        })
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+    for row in rows {
+        let (cid, from_m, to_m, state, slope, intercept, residual, points) =
+            row.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        let latest_to: Option<(String, f64)> = conn
+            .query_row(
+                "SELECT id, value FROM observation WHERE metric = ?1 AND unexplained = 0 \
+                 ORDER BY read_at DESC, id DESC LIMIT 1",
+                [&to_m],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+        let latest_from: Option<f64> = conn
+            .query_row(
+                "SELECT value FROM observation WHERE metric = ?1 AND unexplained = 0 \
+                 ORDER BY read_at DESC, id DESC LIMIT 1",
+                [&from_m],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        let predicted_value = match (latest_from, slope, intercept) {
+            (Some(x), Some(sl), Some(ic)) => Some(sl * x + ic),
+            _ => None,
+        };
+        let (latest_observation_id, latest_observed_value) = match latest_to {
+            Some((oid, val)) => (Some(oid), Some(val)),
+            None => (None, None),
+        };
+        out.push(MorningRelationRow {
+            calibration_id: cid,
+            from_metric: from_m,
+            to_metric: to_m,
+            state,
+            slope,
+            intercept,
+            residual,
+            points,
+            latest_observation_id,
+            latest_observed_value,
+            predicted_value,
+        });
+    }
+    Ok(out)
+}
+
+fn load_morning_actions_summary(conn: &Connection) -> Result<MorningActionsSummary> {
+    let mut summary = MorningActionsSummary::default();
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, goal, type, mode, state, outside_id, changed_at \
+             FROM action WHERE canary = 0 ORDER BY changed_at DESC, id DESC",
+        )
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(MorningActionRow {
+                id: r.get(0)?,
+                goal: r.get(1)?,
+                action_type: r.get(2)?,
+                mode: r.get(3)?,
+                state: r.get(4)?,
+                outside_id: r.get(5)?,
+                changed_at: r.get(6)?,
+            })
+        })
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+    for row in rows {
+        let act = row.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        match act.state.as_str() {
+            "staged" => summary.staged += 1,
+            "approved" => summary.approved += 1,
+            "sent" => summary.sent += 1,
+            "handed" => summary.handed += 1,
+            "done" => summary.done += 1,
+            "refused" => summary.refused += 1,
+            "unknown" => summary.unknown += 1,
+            _ => {}
+        }
+        if summary.recent_actions.len() < 20 {
+            summary.recent_actions.push(act);
+        }
+    }
+    Ok(summary)
+}
+
+fn load_morning_canary_summary(
+    conn: &Connection,
+    events_path: &Path,
+) -> Result<MorningCanarySummary> {
+    let mut approved_canary_ids = BTreeSet::new();
+    if events_path.exists() {
+        if let Ok(raw) = fs::read_to_string(events_path) {
+            for line in raw.lines() {
+                let Ok(ev) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                if ev.get("type").and_then(Value::as_str) == Some("action.changed") {
+                    let data = ev.get("data").unwrap_or(&Value::Null);
+                    let canary_approved = data
+                        .get("canary_approved")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        || (data.get("canary").and_then(Value::as_bool) == Some(true)
+                            && data.get("state").and_then(Value::as_str) == Some("approved"));
+                    if canary_approved {
+                        if let Some(id) = data.get("id").and_then(Value::as_str) {
+                            approved_canary_ids.insert(id.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut summary = MorningCanarySummary::default();
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, goal, state, approval, changed_at FROM action \
+             WHERE canary = 1 ORDER BY changed_at DESC, id DESC",
+        )
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+
+    for row in rows {
+        let (aid, goal, state, approval, changed_at) =
+            row.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        let owner_approved = approval.is_some() || approved_canary_ids.contains(&aid);
+        summary.total_canaries += 1;
+        if state == "refused" {
+            summary.stopped_canaries += 1;
+        }
+        if owner_approved {
+            summary.owner_approved_canaries += 1;
+        }
+        summary.records.push(MorningCanaryRow {
+            action_id: aid,
+            goal,
+            state,
+            owner_approved,
+            changed_at,
+        });
+    }
+    Ok(summary)
+}
+
+fn load_morning_strategist_summary(
+    conn: &Connection,
+    state_map: &BTreeMap<String, (Value, String)>,
+    goals: &[GoalStatus],
+) -> Result<Vec<MorningStrategistSummary>> {
+    let total_debriefs: usize = conn
+        .query_row("SELECT COUNT(1) FROM debrief", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(0) as usize;
+    let single_goal = goals.len() == 1;
+
+    let mut out = Vec::new();
+    for g in goals {
+        let wakeups_total: usize = conn
+            .query_row(
+                "SELECT COUNT(1) FROM strategist_run WHERE goal = ?1",
+                [&g.goal_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as usize;
+        let talk_sessions: usize = conn
+            .query_row(
+                "SELECT COUNT(1) FROM strategist_run WHERE goal = ?1 AND trigger = 'talk'",
+                [&g.goal_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as usize;
+        let goal_debriefs: usize = conn
+            .query_row(
+                "SELECT COUNT(1) FROM debrief d \
+                 JOIN leg l ON d.leg = l.id \
+                 LEFT JOIN question q ON l.question = q.id \
+                 WHERE q.goal = ?1",
+                [&g.goal_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as usize;
+        let debriefs_total = if goal_debriefs == 0 && single_goal {
+            total_debriefs
+        } else {
+            goal_debriefs
+        };
+
+        let accepted_proposals: usize = conn
+            .query_row(
+                "SELECT COUNT(1) FROM proposal WHERE goal = ?1 AND state = 'accepted'",
+                [&g.goal_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as usize;
+        let rejected_proposals: usize = conn
+            .query_row(
+                "SELECT COUNT(1) FROM proposal WHERE goal = ?1 AND state = 'rejected'",
+                [&g.goal_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as usize;
+
+        if !g.strategist_enabled
+            && wakeups_total == 0
+            && g.waiting_proposals == 0
+            && accepted_proposals == 0
+            && rejected_proposals == 0
+            && debriefs_total == 0
+        {
+            continue;
+        }
+
+        let (latest_notebook_id, latest_notebook_hash) =
+            match state_map.get(&format!("strategist_note:{}", g.goal_id)) {
+                Some((v, _)) => (
+                    v.get("id").and_then(Value::as_str).map(ToString::to_string),
+                    v.get("notebook")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                ),
+                None => (None, None),
+            };
+
+        out.push(MorningStrategistSummary {
+            goal_id: g.goal_id.clone(),
+            enabled: g.strategist_enabled,
+            mode: g.strategist_mode.clone(),
+            wakeups_total,
+            talk_sessions,
+            debriefs_total,
+            latest_notebook_id,
+            latest_notebook_hash,
+            waiting_proposals: g.waiting_proposals,
+            accepted_proposals,
+            rejected_proposals,
+            strategist_share_used: g.strategist_share_used,
+            strategist_share_limit: g.strategist_share_limit,
+            talk_minutes_week: g.owner_talk_minutes_week,
+            debrief_minutes_week: g.owner_debrief_minutes_week,
+        });
+    }
+    Ok(out)
 }
 
 fn compute_null_health(conn: &Connection, card: &CardStatus) -> Result<NullArmHealth> {
