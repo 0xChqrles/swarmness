@@ -1,0 +1,119 @@
+[
+  {
+    "title": "Q20: Does the owner confirm narrowing the non-goal \"manager agents\" for a strategic partner?",
+    "milestone": "M6",
+    "labels": [
+      "milestone:M6",
+      "kind:decision"
+    ],
+    "body": "## The question\n\nThe founding issue lists \"manager agents\" as a non-goal (D1). Decisions D59 to D64 keep the execution tier 100 % free of model managers, and add an optional owner-side strategic partner above the ledger for open-ended goals, off by default and tested in E9. Does the owner confirm this narrowing?\n\n## What it blocks\n\nThe gate of M6, and merging code for D59.\n\n## The default meanwhile\n\nThe specs are written as if yes; the strategist stays off by default.\n\n## Specs to read\n\n- [docs/spec/00-overview.md](docs/spec/00-overview.md) section 4\n- [docs/spec/12-strategist-and-owner-loop.md](docs/spec/12-strategist-and-owner-loop.md) sections 1 and 3\n- [docs/decisions.md](docs/decisions.md)\n\n## Answer\n\nTo be filled in by the owner when closing: the choice, the reason, the date. Keep account names, addresses and other personal details out of this issue. Then update [docs/spec/open-questions.md](docs/spec/open-questions.md) and [docs/decisions.md](docs/decisions.md).\n\n---\n\nDefined in [docs/milestones/M6.md](docs/milestones/M6.md#q20-does-the-owner-confirm-narrowing-the-non-goal-manager-agents-for-a-strategic-partner).\n"
+  },
+  {
+    "title": "Q21: Should the strategist start in `propose` mode or `file` mode?",
+    "milestone": "M6",
+    "labels": [
+      "milestone:M6",
+      "kind:decision"
+    ],
+    "body": "## The question\n\nIn `propose` mode, every question or priority change from the strategist waits for `hx proposal accept`. In `file` mode, it may file `origin: \"strategist\"` questions directly up to a daily cap (4/day), while pins/drops still wait for approval. Which should be the default on the first real open-ended goal?\n\n## What it blocks\n\nNothing in the toy tests; the default configuration of the first real strategist run.\n\n## The default meanwhile\n\n`propose` mode (owner confirms before questions enter the queue).\n\n## Specs to read\n\n- [docs/spec/12-strategist-and-owner-loop.md](docs/spec/12-strategist-and-owner-loop.md) section 5.1\n\n## Answer\n\nTo be filled in by the owner when closing: the choice, the reason, the date. Keep account names, addresses and other personal details out of this issue. Then update [docs/spec/open-questions.md](docs/spec/open-questions.md) and [docs/decisions.md](docs/decisions.md).\n\n---\n\nDefined in [docs/milestones/M6.md](docs/milestones/M6.md#q21-should-the-strategist-start-in-propose-mode-or-file-mode).\n"
+  },
+  {
+    "title": "Q22: Which cleared provider runs the strategist, and on what wake-up cadence?",
+    "milestone": "M6",
+    "labels": [
+      "milestone:M6",
+      "kind:decision"
+    ],
+    "body": "## The question\n\nThe strategist must run on a provider cleared for the goal's class (D64) and counts against `budget.strategist_share`. Which family runs it on a private goal, and which automated wake-ups (daily digest only, or high-signal events too) does the owner want?\n\n## What it blocks\n\nThe first real strategist run; nothing in M6 toy tests.\n\n## The default meanwhile\n\nThe highest-yielding cleared family from E1; daily morning digest plus high-signal events debounced to 30 minutes, capped at `strategist_share = 0.05`.\n\n## Specs to read\n\n- [docs/spec/12-strategist-and-owner-loop.md](docs/spec/12-strategist-and-owner-loop.md) section 4\n- [docs/spec/07-quota.md](docs/spec/07-quota.md)\n\n## Answer\n\nTo be filled in by the owner when closing: the choice, the reason, the date. Keep account names, addresses and other personal details out of this issue. Then update [docs/spec/open-questions.md](docs/spec/open-questions.md) and [docs/decisions.md](docs/decisions.md).\n\n---\n\nDefined in [docs/milestones/M6.md](docs/milestones/M6.md#q22-which-cleared-provider-runs-the-strategist-and-on-what-wake-up-cadence).\n"
+  },
+  {
+    "title": "Q23: Should the strategist ever read debrief transcripts, or ledger records only?",
+    "milestone": "M6",
+    "labels": [
+      "milestone:M6",
+      "kind:decision"
+    ],
+    "body": "## The question\n\nDirect owner 1-on-1 debriefs (`hx leg debrief`) are isolated from all worker legs (D63). Should they also stay invisible to the strategist (so the owner explicitly carries over what matters in `hx talk`), or may the owner opt in to attaching a debrief summary to a goal's notebook?\n\n## What it blocks\n\nNothing in M6-T07 (which requires strict isolation from worker legs).\n\n## The default meanwhile\n\nInvisible to the strategist as well; only ledger records (`result.json`, verdicts, claims, observations) feed the strategist.\n\n## Specs to read\n\n- [docs/spec/12-strategist-and-owner-loop.md](docs/spec/12-strategist-and-owner-loop.md) sections 7.2 and 8.1\n\n## Answer\n\nTo be filled in by the owner when closing: the choice, the reason, the date. Keep account names, addresses and other personal details out of this issue. Then update [docs/spec/open-questions.md](docs/spec/open-questions.md) and [docs/decisions.md](docs/decisions.md).\n\n---\n\nDefined in [docs/milestones/M6.md](docs/milestones/M6.md#q23-should-the-strategist-ever-read-debrief-transcripts-or-ledger-records-only).\n"
+  },
+  {
+    "title": "M6-01: Data model: proposals, strategist runs, notebooks and debriefs",
+    "milestone": "M6",
+    "labels": [
+      "milestone:M6",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nThe events `strategist.woke`, `strategist.noted`, `proposal.changed`, `debrief.recorded`; `question.origin = \"strategist\"`; tables `proposal`, `strategist_run` and `debrief`; rebuild support; `budget.strategist_share` in charters.\n\n## Specs to read\n\n- [docs/spec/12-strategist-and-owner-loop.md](docs/spec/12-strategist-and-owner-loop.md) sections 4, 5 and 9\n- [docs/spec/02-data-model.md](docs/spec/02-data-model.md) section 13\n\n## Tests to pass\n\nM6-T10 (rebuild half), M6-T01\n\n## Depends on\n\nM5-01 (or M2-10 for `program`-only goals)\n\n## Done when\n\n- [ ] Events append and rebuild cleanly; existing M0 to M5 tests pass with zero regression.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M6.md](docs/milestones/M6.md#m6-01-data-model-proposals-strategist-runs-notebooks-and-debriefs).\n"
+  },
+  {
+    "title": "M6-02: The team feed (`hx feed`)",
+    "milestone": "M6",
+    "labels": [
+      "milestone:M6",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nRead-only `hx feed` (plain text and `--json`, `--goal`, `--since`, `--follow`) formatting verdicts, unembargoed cards, `surprises`, base promotions, closures, observations and waiting proposals directly from the view; optional display labels from the charter.\n\n## Specs to read\n\n- [docs/spec/12-strategist-and-owner-loop.md](docs/spec/12-strategist-and-owner-loop.md) section 7.1\n- [docs/spec/09-owner-controls.md](docs/spec/09-owner-controls.md) section 11\n\n## Tests to pass\n\nM6-T08\n\n## Depends on\n\nM6-01, M2-10\n\n## Done when\n\n- [ ] Works with supervisor down; never shows an embargoed card or trial.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M6.md](docs/milestones/M6.md#m6-02-the-team-feed-hx-feed).\n"
+  },
+  {
+    "title": "M6-03: Direct owner 1-on-1 debrief (`hx leg debrief`)",
+    "milestone": "M6",
+    "labels": [
+      "milestone:M6",
+      "kind:task"
+    ],
+    "body": "## What to build\n\n`hx leg debrief <leg>` with `leg_running` refusal, interactive `resume` with `./ask measure`/`./ask done` disabled, read-only fallback session when resume is unsupported, audit-only transcript storage under `$HX_HOME/legs/<id>/debrief/`, and strict one-way isolation from briefs, `facts`, `runs` and clones; doctor item D-25.\n\n## Specs to read\n\n- [docs/spec/12-strategist-and-owner-loop.md](docs/spec/12-strategist-and-owner-loop.md) section 7.2\n- [docs/spec/06-adapters.md](docs/spec/06-adapters.md)\n- [docs/spec/09-owner-controls.md](docs/spec/09-owner-controls.md) section 11\n\n## Tests to pass\n\nM6-T07, M6-T10 (D-25)\n\n## Depends on\n\nM6-01, M2-07\n\n## Done when\n\n- [ ] Canary typed in a debrief never leaks into any worker brief, claim or clone; running leg is refused.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M6.md](docs/milestones/M6.md#m6-03-direct-owner-1-on-1-debrief-hx-leg-debrief).\n"
+  },
+  {
+    "title": "M6-04: Filtered ledger export, secrets wall and clearance checks",
+    "milestone": "M6",
+    "labels": [
+      "milestone:M6",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nThe filtered read-only view exported to strategist sessions (same visibility rules as non-audit readers: no audit, no ratings outside `fit`, no held seed, no exploits, no raw leg streams, no embargoed records); clearance check refusing an un-cleared provider (`class`); web search off for `private` goals; hard program-generated ledger header prepended to every digest.\n\n## Specs to read\n\n- [docs/spec/12-strategist-and-owner-loop.md](docs/spec/12-strategist-and-owner-loop.md) section 8\n- [docs/spec/08-privacy-and-release.md](docs/spec/08-privacy-and-release.md) section 15\n\n## Tests to pass\n\nM6-T09, M6-T04 (digest header)\n\n## Depends on\n\nM6-01, M5-10\n\n## Done when\n\n- [ ] Planted canaries across all restricted stores never reach the strategist's input; Google is refused on a `private` goal while `open`-only.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M6.md](docs/milestones/M6.md#m6-04-filtered-ledger-export-secrets-wall-and-clearance-checks).\n"
+  },
+  {
+    "title": "M6-05: Strategist wake-up runner, notebook validation and `hx talk`",
+    "milestone": "M6",
+    "labels": [
+      "milestone:M6",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nEvent-driven debounced wake-up trigger, `strategist_share` budget check (`goal_budget_spent`), lease and `STOP` guards, `strategist_note` record-ID citation validator, periodic session compaction/reset (`hx strategist reset`), and interactive `hx talk` plus `hx strategist status|enable|disable|mode`.\n\n## Specs to read\n\n- [docs/spec/12-strategist-and-owner-loop.md](docs/spec/12-strategist-and-owner-loop.md) sections 4 and 9\n- [docs/spec/07-quota.md](docs/spec/07-quota.md)\n- [docs/spec/09-owner-controls.md](docs/spec/09-owner-controls.md) section 11\n\n## Tests to pass\n\nM6-T03, M6-T04 (notebook validation), M6-T02\n\n## Depends on\n\nM6-04, M1-13\n\n## Done when\n\n- [ ] Burst of events wakes once; spent `strategist_share` halts automated wake-ups without slowing workers; uncited numbers in a notebook are refused.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M6.md](docs/milestones/M6.md#m6-05-strategist-wake-up-runner-notebook-validation-and-hx-talk).\n"
+  },
+  {
+    "title": "M6-06: Proposals, capped `file` mode and method-free compilation",
+    "milestone": "M6",
+    "labels": [
+      "milestone:M6",
+      "kind:task"
+    ],
+    "body": "## What to build\n\n`hx proposal list|accept|reject`; strategist request validation through standard duplicate/closure/class/stale-price admission; `file` mode daily cap (`strategist_cap`); confirmation that strategist questions have no method field and compile through the existing brief compiler.\n\n## Specs to read\n\n- [docs/spec/12-strategist-and-owner-loop.md](docs/spec/12-strategist-and-owner-loop.md) section 5\n- [docs/spec/05-work-lifecycle.md](docs/spec/05-work-lifecycle.md) section 11\n\n## Tests to pass\n\nM6-T05\n\n## Depends on\n\nM6-05, M2-13\n\n## Done when\n\n- [ ] Every strategist question enters via standard admission and compiles with no method prose and every number cited by record ID.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M6.md](docs/milestones/M6.md#m6-06-proposals-capped-file-mode-and-method-free-compilation).\n"
+  },
+  {
+    "title": "M6-07: The unsteered exploratory lane",
+    "milestone": "M6",
+    "labels": [
+      "milestone:M6",
+      "kind:task"
+    ],
+    "body": "## What to build\n\nMarking and protecting the unsteered slot (D17 lane on `program` goals; one independent lineage on `pairwise`/`blocks` goals) whenever the strategist is active on a fleet of two or more legs; rejecting strategist requests targeting it (`unsteered_lane`); routing its unembargoed outcomes and surprises into the ledger for strategist visibility.\n\n## Specs to read\n\n- [docs/spec/12-strategist-and-owner-loop.md](docs/spec/12-strategist-and-owner-loop.md) section 6\n- [docs/spec/05-work-lifecycle.md](docs/spec/05-work-lifecycle.md) section 11\n\n## Tests to pass\n\nM6-T06\n\n## Depends on\n\nM6-06, M5-12\n\n## Done when\n\n- [ ] Strategist cannot drop, reprioritise or steer the unsteered lane, yet sees its completed verdicts and surprises on the next wake-up.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M6.md](docs/milestones/M6.md#m6-07-the-unsteered-exploratory-lane).\n"
+  },
+  {
+    "title": "M6-08: End-to-end rehearsal and crash test",
+    "milestone": "M6",
+    "labels": [
+      "milestone:M6",
+      "kind:test"
+    ],
+    "body": "## What to build\n\nFull stub rehearsal of section 10 of [docs/spec/12-strategist-and-owner-loop.md](docs/spec/12-strategist-and-owner-loop.md) on `toy-world` (and a `toy` coding run): strategist digest, proposal accept/reject, blind workers, unsteered lane discovery, 1-on-1 debrief, and `kill -9` mid-wake-up recovery; wire `hx test m6` and E9 harness hook.\n\n## Specs to read\n\n- [docs/spec/12-strategist-and-owner-loop.md](docs/spec/12-strategist-and-owner-loop.md) section 10\n- [docs/experiments.md](docs/experiments.md)\n\n## Tests to pass\n\nM6-T10, and full `hx test m6`\n\n## Depends on\n\nM6-02, M6-03, M6-07, M5-17\n\n## Done when\n\n- [ ] `hx test m6` exits 0 on a clean checkout with zero real model calls and zero regression on M0 to M5.\n- [ ] Any spec detail that changed is written back into the spec.\n\n---\n\nDefined in [docs/milestones/M6.md](docs/milestones/M6.md#m6-08-end-to-end-rehearsal-and-crash-test).\n"
+  },
+  {
+    "title": "E9: Does the strategic partner improve open-ended goals?",
+    "milestone": "M6",
+    "labels": [
+      "milestone:M6",
+      "kind:experiment"
+    ],
+    "body": "## Question\n\nOn an open-ended goal with heterogeneous workstreams (taste or world), does running the optional persistent strategist above stateless legs beat the fixed scheduling rules plus the owner alone?\n\n## Arms\n\nThe fixed scheduler + owner (`hx feed`, `hx ask`); the same + the strategist (`propose` or `file` mode, within `strategist_share`, with one unsteered lane kept in both arms).\n\n## Matched control\n\nThe same goal, locked judge version, cleared families, quota budget and owner-minute budget (including `hx talk` minutes in the strategist arm).\n\n## Measure\n\nConfirmed progress toward the done rule (owner-confirmed bases or observed outcome gains) per percent of quota and per owner minute, plus the number of distinct mechanisms discovered (comparing steered vs unsteered lanes).\n\n## Decision rule\n\nKeep the strategist enabled for open-ended goals only if confirmed progress per owner minute and per quota unit is no worse and diversity does not drop below the control; otherwise keep it off by default. OPEN: the exact thresholds and block length, written in the plan before E9 starts.\n\n## When it runs\n\nAfter M6, first on `toy-world` (multi-workstream scenario) and then on a real open-ended goal.\n\n## Specs to read\n\n- [docs/experiments.md](docs/experiments.md), \"Rules for all of them\"\n- [docs/spec/12-strategist-and-owner-loop.md](docs/spec/12-strategist-and-owner-loop.md)\n- [docs/milestones/M6.md](docs/milestones/M6.md)\n\n## Tests\n\nNone of its own; uses M6-08 and M4-01\n\n## Depends on\n\nM6-08, M4-01\n\n## Done when\n\n- [ ] The plan (size and decision rule) is in the ledger, stamped before the first job of the experiment.\n- [ ] The experiment reached its written end, and the result is recorded for every arm with quota and owner minutes used.\n- [ ] The decision is applied, or handed to the owner if it contradicts a numbered decision.\n\n---\n\nDefined in [docs/experiments.md](docs/experiments.md#e9-does-the-strategic-partner-improve-open-ended-goals).\n"
+  }
+]

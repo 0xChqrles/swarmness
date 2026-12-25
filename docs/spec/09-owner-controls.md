@@ -521,3 +521,27 @@ PROPOSED codes, under the rules of section 6.1.
 `hx status` gains one block per goal: the statement, the horizon, the done rule and the distance to it; the judge, its state, its trust and its audit uses; relations with their state; actions by state; the owner's minutes used this week.
 
 The morning view gains: the judge's health (the known pairs of the last ten jobs, agreement on the latest rated pairs, the gap between working part and audit); graded prediction against the owner's result; predictions against observations for each relation; actions sent, handed over and refused; the approval canary's record.
+
+## 11. Strategist, feed and debriefs
+
+Amended by D59 to D64 (strategic partner and owner loop). All command lines below are PROPOSED and built in [M6](../milestones/M6.md).
+
+### 11.1 Commands
+
+| Command | Effect | Writes |
+|---|---|---|
+| `hx feed [--goal ID] [--since TIME] [--follow] [--json]` | chronological read-only stream of leg outcomes, verdicts, unembargoed cards, `surprises`, base promotions, closures and waiting proposals; works with supervisor down | nothing |
+| `hx leg debrief <leg>` | opens a direct interactive 1-on-1 with a `closed`, `waiting` or `lost` leg (resuming its session with `./ask measure`/`done` disabled, or falling back to a read-only interactive session seeded with `brief.md`, diff, `result.json` and verdicts); refuses `running` legs | `debrief.recorded` |
+| `hx talk [<goal>]` | opens an interactive conversation with the goal's persistent strategist, loaded with the latest notebook and unread ledger events since its last wake-up | `strategist.woke`, `strategist.noted`, `proposal.changed` |
+| `hx proposal list [--goal ID]` | lists strategist proposals waiting for owner confirmation | nothing |
+| `hx proposal accept <id>` / `reject <id> [--reason TEXT]` | applies a staged strategist proposal (as owner-confirmed) or rejects it | `proposal.changed` (and target question event on accept) |
+| `hx strategist status [<goal>]` | prints enabled state, mode (`propose`/`file`), provider, `strategist_share` used, last wake-up, notebook hash, and unsteered lane id | nothing |
+| `hx strategist enable|disable <goal>` | switches the optional strategist on or off for one goal | `charter.changed` |
+| `hx strategist mode <goal> propose|file` | sets whether strategist questions stage as proposals or file directly up to the daily cap | `charter.changed` |
+| `hx strategist reset <goal>` | compacts and restarts the strategist's rolling session from its ledger-anchored notebook | `strategist.noted` |
+| `hx test m6` | runs the acceptance tests of [M6](../milestones/M6.md) | nothing in the real ledger |
+
+### 11.2 Alerts and views
+
+- New PROPOSED alert codes: `strategist_digest` (scheduled digest ready), `strategist_discovery` (strategist flagged a high-signal verdict or unsteered-lane surprise), `proposal_awaits_owner` (one or more proposals waiting in `propose` mode).
+- `hx status` adds waiting proposals under "needs a decision" and reports interactive `hx talk` / debrief minutes beside rating minutes.

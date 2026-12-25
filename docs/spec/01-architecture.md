@@ -75,6 +75,8 @@ OPEN: under which user do `check` and `run` execute? Both run code that a leg wr
 
 Amended by D58 (any-goal judges). For judge stages that legs wrote, this is decided: from M5 they run as a step user that can read neither the ledger, nor the audit, nor a credential, because they run in zone H beside the owner's ratings and the held cases. The same user is the natural answer for `check` and `run`; that part stays OPEN until M1. From M5 zone H also holds, closed to the worker user, the judge's lock, the anchors, the ratings, the audit and its held seed. No part is added: what each of the five gains, and may never do, is in [11-goals-and-judges.md](11-goals-and-judges.md#131-the-parts).
 
+Amended by D59 and D63 (strategic partner and owner loop). From M6 an optional owner-side strategist and interactive `hx leg debrief` sessions sit above the ledger as clients of the control channel (`control/outbox/`) and of a filtered read-only ledger snapshot — never as a sixth core part and never with write access to zone W, `events.jsonl` or `secrets/`. The supervisor remains the only writer (D1). Details are in [12-strategist-and-owner-loop.md](12-strategist-and-owner-loop.md#3-two-tier-architecture-d59).
+
 ## 3. The parts
 
 All five are plain programs, and agents can edit none of them. PROPOSED: they are modules of one supervisor process, with the release program as a separate short-lived child process, so that only that child reads the submission credential.
