@@ -1,0 +1,2443 @@
+//! Append-only event log, content-addressed SHA-256 blob store, 17-table SQLite
+//! view, deterministic rebuild, and epistemic rule enforcement
+//! (`docs/spec/02-data-model.md`, M0-02, M0-12, M0-T08).
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::canonical::{is_valid_sha256_hex, sha256_hex, to_canonical_json};
+use crate::error::{HxCoreError, Result};
+
+/// Current SQLite view schema version stored in `meta.schema`.
+pub const SCHEMA_VERSION: &str = "1";
+
+/// Supported event envelope version.
+pub const EVENT_FORMAT_VERSION: u32 = 1;
+
+/// Allowed event writer parts (`docs/spec/02-data-model.md` §5.1).
+pub const ALLOWED_WRITERS: &[&str] = &[
+    "supervisor",
+    "bench",
+    "runner",
+    "watcher",
+    "release",
+    "owner",
+];
+
+/// All known M0–M4 event types (`docs/spec/02-data-model.md` §5.2–5.9, §6).
+pub const KNOWN_EVENT_TYPES: &[&str] = &[
+    // §5.2 Ledger, supervisor and owner
+    "ledger.opened",
+    "ledger.repaired",
+    "supervisor.started",
+    "supervisor.stopped",
+    "clock.jumped",
+    "pack.loaded",
+    "control.changed",
+    "attest.recorded",
+    "class.lowered",
+    "doctor.recorded",
+    "alert.sent",
+    "heartbeat.sent",
+    // §5.3 Questions
+    "question.created",
+    "question.changed",
+    // §5.4 Legs, snapshots and requests
+    "leg.started",
+    "start.refused",
+    "leg.changed",
+    "leg.ended",
+    "snapshot.committed",
+    "request.received",
+    "request.answered",
+    // §5.5 Measuring
+    "artifact.built",
+    "artifact.checked",
+    "series.opened",
+    "job.created",
+    "job.changed",
+    "trial.recorded",
+    "verdict.recorded",
+    "freeze.changed",
+    "base.changed",
+    "piece.changed",
+    "calibration.recorded",
+    // §5.6 Claims
+    "claim.added",
+    "claim.changed",
+    // §5.7 Quota
+    "quota.sampled",
+    "provider.changed",
+    // §5.8 Public side and releases
+    "bar.read",
+    "public.seen",
+    "public.copied",
+    "prediction.recorded",
+    "release.changed",
+    // §5.9 Experiments
+    "experiment.changed",
+    // §6 Blobs
+    "blob.dropped",
+];
+
+/// Full 17-table SQLite schema (`docs/spec/02-data-model.md` §7 + §12.1 M0 D57 fields).
+const SCHEMA_SQL: &str = r#"
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE question (
+  id             TEXT PRIMARY KEY,
+  kind           TEXT NOT NULL CHECK (kind IN ('account','build','lift','combine')),
+  statement      TEXT NOT NULL,
+  pool           TEXT,
+  price          TEXT,
+  target         REAL,
+  class          TEXT NOT NULL CHECK (class IN ('open','private','sealed')),
+  sealed_to      TEXT,
+  card_allowance INTEGER NOT NULL,
+  state          TEXT NOT NULL,
+  origin         TEXT NOT NULL,
+  base           TEXT,
+  sources        TEXT NOT NULL DEFAULT '[]',
+  answer         TEXT,
+  reason         TEXT,
+  failures       INTEGER NOT NULL DEFAULT 0,
+  pinned         INTEGER NOT NULL DEFAULT 0,
+  created_at     TEXT NOT NULL,
+  changed_at     TEXT NOT NULL,
+  CHECK (class <> 'sealed' OR sealed_to IS NOT NULL)
+);
+CREATE INDEX question_state ON question (state, pinned);
+CREATE INDEX question_pool  ON question (pool);
+
+CREATE TABLE leg (
+  id            TEXT PRIMARY KEY,
+  question      TEXT NOT NULL REFERENCES question (id),
+  family        TEXT NOT NULL,
+  provider      TEXT NOT NULL,
+  model         TEXT NOT NULL,
+  tool_version  TEXT NOT NULL,
+  base          TEXT NOT NULL,
+  base_commit   TEXT NOT NULL,
+  brief_hash    TEXT NOT NULL,
+  succeeds      TEXT,
+  session       TEXT,
+  state         TEXT NOT NULL CHECK (state IN ('starting','running','waiting','closed','lost')),
+  end_class     TEXT,
+  started_at    TEXT NOT NULL,
+  ended_at      TEXT,
+  agent_seconds REAL,
+  tokens        TEXT,
+  quota_before  TEXT,
+  quota_after   TEXT,
+  commit_hash   TEXT,
+  result_hash   TEXT,
+  stream_hash   TEXT,
+  raw_hash      TEXT
+);
+CREATE INDEX leg_question ON leg (question);
+CREATE INDEX leg_state    ON leg (state, provider);
+
+CREATE TABLE artifact (
+  hash          TEXT PRIMARY KEY,
+  commit_hash   TEXT NOT NULL,
+  use           TEXT NOT NULL,
+  exact         INTEGER,
+  never_exact   INTEGER NOT NULL DEFAULT 0,
+  toolchain     TEXT NOT NULL,
+  flags         TEXT NOT NULL,
+  checks        TEXT,
+  expected_path TEXT,
+  log_hash      TEXT,
+  built_at      TEXT NOT NULL
+);
+CREATE INDEX artifact_commit ON artifact (commit_hash);
+
+CREATE TABLE base (
+  id          TEXT PRIMARY KEY,
+  commit_hash TEXT NOT NULL,
+  artifact    TEXT NOT NULL REFERENCES artifact (hash),
+  origin      TEXT NOT NULL CHECK (origin IN ('public','ours')),
+  lineage     TEXT NOT NULL,
+  parent      TEXT,
+  pieces      TEXT NOT NULL DEFAULT '[]',
+  verdict     TEXT,
+  class       TEXT NOT NULL,
+  since       TEXT NOT NULL
+);
+
+CREATE TABLE series (
+  id               TEXT PRIMARY KEY,
+  use              TEXT NOT NULL,
+  question         TEXT,
+  leg              TEXT,
+  request          TEXT,
+  base             TEXT NOT NULL REFERENCES base (id),
+  base_artifact    TEXT NOT NULL,
+  artifact         TEXT NOT NULL REFERENCES artifact (hash),
+  evaluator_id     TEXT NOT NULL,
+  protocol_version INTEGER NOT NULL,
+  judge_lock       TEXT NOT NULL CHECK (length(judge_lock) > 0),
+  removes          TEXT,
+  blind_spot       TEXT,
+  opened_at        TEXT NOT NULL
+);
+CREATE INDEX series_artifact ON series (artifact);
+CREATE INDEX series_question ON series (question);
+
+CREATE TABLE job (
+  id               TEXT PRIMARY KEY,
+  series           TEXT NOT NULL REFERENCES series (id),
+  state            TEXT NOT NULL CHECK (state IN
+                     ('queued','building','checking','ready','running','done','refused','void')),
+  priority         INTEGER NOT NULL,
+  commit_hash      TEXT NOT NULL,
+  arms             TEXT,
+  run_order        TEXT,
+  evaluator_id     TEXT NOT NULL,
+  protocol_version INTEGER NOT NULL,
+  created_at       TEXT NOT NULL,
+  started_at       TEXT,
+  ended_at         TEXT,
+  wait_s           REAL,
+  held_s           REAL,
+  foreign_seen     TEXT,
+  fault            TEXT,
+  raw_hash         TEXT
+);
+CREATE INDEX job_queue  ON job (state, priority, created_at);
+CREATE INDEX job_series ON job (series);
+
+CREATE TABLE trial (
+  id             TEXT PRIMARY KEY,
+  job            TEXT NOT NULL REFERENCES job (id),
+  idx            INTEGER NOT NULL,
+  arm            TEXT NOT NULL,
+  role           TEXT NOT NULL,
+  artifact       TEXT NOT NULL,
+  lead_in        INTEGER NOT NULL,
+  interrupted    INTEGER NOT NULL DEFAULT 0,
+  score          REAL,
+  process_age_s  REAL,
+  setup_s        REAL,
+  path           TEXT,
+  start_temp_c   REAL,
+  seconds        REAL,
+  counters       TEXT,
+  telemetry_hash TEXT,
+  started_at     TEXT,
+  UNIQUE (job, idx)
+);
+CREATE INDEX trial_artifact ON trial (artifact);
+
+CREATE TABLE verdict (
+  id                TEXT PRIMARY KEY,
+  series            TEXT NOT NULL REFERENCES series (id),
+  outcome           TEXT NOT NULL CHECK (outcome IN
+                      ('continue','accepted','worse','stopped','level','unresolved','rider')),
+  mean              REAL NOT NULL,
+  se                REAL NOT NULL,
+  jobs_used         INTEGER NOT NULL,
+  jobs              TEXT NOT NULL,
+  plan              TEXT NOT NULL,
+  protocol_version  INTEGER NOT NULL,
+  judge_lock        TEXT NOT NULL CHECK (length(judge_lock) > 0),
+  origin            TEXT NOT NULL CHECK (origin = 'measured'),
+  mechanism_unknown INTEGER NOT NULL DEFAULT 0,
+  at                TEXT NOT NULL,
+  UNIQUE (series, jobs_used)
+);
+
+CREATE TABLE claim (
+  id            TEXT PRIMARY KEY,
+  kind          TEXT NOT NULL CHECK (kind IN ('price','closure','fact','card','note')),
+  statement     TEXT NOT NULL,
+  origin        TEXT NOT NULL CHECK (origin IN ('measured','derived','read','guessed')),
+  written_by    TEXT NOT NULL,
+  leg           TEXT,
+  evidence      TEXT NOT NULL DEFAULT '[]',
+  base          TEXT,
+  scope         TEXT,
+  topics        TEXT NOT NULL DEFAULT '[]',
+  class         TEXT NOT NULL CHECK (class IN ('open','private','sealed')),
+  sealed_to     TEXT,
+  source_line   TEXT,
+  stale         INTEGER NOT NULL DEFAULT 0,
+  embargo       TEXT,
+  reopened_by   TEXT,
+  withdrawn     INTEGER NOT NULL DEFAULT 0,
+  removed       TEXT,
+  value         REAL,
+  se            REAL,
+  jobs          INTEGER,
+  pool          TEXT,
+  form          TEXT,
+  killed_by     TEXT,
+  depends_on    TEXT,
+  verdict       TEXT,
+  mechanism     TEXT,
+  count_behind  TEXT,
+  cheapest_test TEXT,
+  added_at      TEXT NOT NULL,
+  CHECK (origin <> 'measured' OR written_by = 'bench'),
+  CHECK (class <> 'sealed' OR sealed_to IS NOT NULL),
+  CHECK (kind <> 'price'   OR (removed IS NOT NULL AND value IS NOT NULL)),
+  CHECK (kind <> 'closure' OR (form IS NOT NULL AND killed_by IS NOT NULL
+                               AND base IS NOT NULL AND scope IS NOT NULL))
+);
+CREATE INDEX claim_kind ON claim (kind, stale);
+CREATE INDEX claim_pool ON claim (pool);
+
+CREATE TABLE quota_sample (
+  provider    TEXT NOT NULL,
+  win         TEXT NOT NULL,
+  used        REAL NOT NULL CHECK (used >= 0),
+  resets_at   TEXT,
+  source      TEXT NOT NULL,
+  leg         TEXT,
+  plannable   INTEGER NOT NULL DEFAULT 1,
+  observed_at TEXT NOT NULL,
+  seq         INTEGER PRIMARY KEY
+);
+CREATE INDEX quota_latest ON quota_sample (provider, win, observed_at);
+
+CREATE TABLE calibration (
+  id            TEXT PRIMARY KEY,
+  lineage       TEXT NOT NULL,
+  evaluator_id  TEXT NOT NULL,
+  local_mean    REAL NOT NULL,
+  official_mean REAL NOT NULL,
+  offset_value  REAL NOT NULL,
+  error         REAL NOT NULL CHECK (error > 0),
+  trees         TEXT NOT NULL DEFAULT '[]',
+  series        TEXT NOT NULL DEFAULT '[]',
+  conditions    TEXT,
+  at            TEXT NOT NULL
+);
+CREATE INDEX calibration_latest ON calibration (lineage, evaluator_id, at);
+
+CREATE TABLE request (
+  leg         TEXT NOT NULL,
+  id          TEXT NOT NULL,
+  verb        TEXT NOT NULL,
+  body_hash   TEXT NOT NULL,
+  status      TEXT NOT NULL,
+  answer      TEXT NOT NULL,
+  received_at TEXT NOT NULL,
+  answered_at TEXT,
+  PRIMARY KEY (leg, id)
+);
+
+CREATE TABLE state (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  since TEXT NOT NULL
+);
+
+CREATE TABLE public_item (
+  id         TEXT PRIMARY KEY,
+  tree       TEXT NOT NULL,
+  lineage    TEXT,
+  parent     TEXT,
+  first_seen TEXT NOT NULL,
+  scores     TEXT NOT NULL DEFAULT '[]',
+  pieces     TEXT NOT NULL DEFAULT '[]',
+  note_hash  TEXT,
+  first_copy TEXT
+);
+CREATE UNIQUE INDEX public_item_tree ON public_item (tree);
+
+CREATE TABLE piece (
+  id         TEXT PRIMARY KEY,
+  state      TEXT NOT NULL CHECK (state IN ('provisional','confirmed','rider','dropped','released')),
+  question   TEXT,
+  patch_hash TEXT NOT NULL,
+  switch     TEXT NOT NULL,
+  value      REAL,
+  se         REAL,
+  base       TEXT,
+  verdict    TEXT,
+  class      TEXT NOT NULL,
+  sealed_to  TEXT,
+  changed_at TEXT NOT NULL
+);
+
+CREATE TABLE release (
+  id                 TEXT PRIMARY KEY,
+  tree               TEXT NOT NULL,
+  state              TEXT NOT NULL CHECK (state IN
+                       ('staged','approved','sent','accepted','refused','unknown')),
+  chance             REAL,
+  approval           TEXT,
+  export_report_hash TEXT,
+  official_id        TEXT,
+  result             TEXT,
+  changed_at         TEXT NOT NULL
+);
+CREATE INDEX release_tree ON release (tree);
+"#;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// One event line in `ledger/events.jsonl`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EventRecord {
+    pub v: u32,
+    pub seq: u64,
+    pub ts: String,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub by: String,
+    pub data: Value,
+}
+
+/// Details of a torn last line repaired during `open` or `rebuild`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TornLineRepair {
+    pub bytes: usize,
+    pub fragment_blob: String,
+    pub archive_path: PathBuf,
+    pub repair_event_seq: u64,
+}
+
+/// Summary returned by [`Ledger::rebuild`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RebuildReport {
+    pub events_replayed: usize,
+    pub last_seq: u64,
+    pub last_line_hash: String,
+    pub torn_line: Option<TornLineRepair>,
+}
+
+type TaggedEvent = (EventRecord, String);
+
+struct ParsedLog {
+    events: Vec<TaggedEvent>, // (event, sha256 of line without trailing '\n')
+    torn_last_line: Option<(usize, Vec<u8>)>, // (valid_prefix_byte_len, fragment_bytes)
+}
+
+/// The append-only ledger, SHA-256 blob store, and derived 17-table SQLite view.
+pub struct Ledger {
+    home_dir: PathBuf,
+    events_path: PathBuf,
+    blobs_dir: PathBuf,
+    torn_dir: PathBuf,
+    view_path: PathBuf,
+    conn: Connection,
+    last_seq: u64,
+    last_line_hash: String,
+    id_counters: RefCell<HashMap<String, u64>>,
+    last_repair: Option<TornLineRepair>,
+}
+
+impl Ledger {
+    /// Opens (or initializes) the ledger under `home_dir`.
+    ///
+    /// - Detects and archives/truncates a torn last line in `events.jsonl`
+    ///   (appending `ledger.repaired`, never guessing).
+    /// - Rejects corruption earlier in `events.jsonl`.
+    /// - Applies missing tail events to SQLite or rebuilds the view from event 1
+    ///   on any `meta` mismatch or schema version difference.
+    pub fn open(home_dir: &Path) -> Result<Self> {
+        let ledger_dir = home_dir.join("ledger");
+        let events_path = ledger_dir.join("events.jsonl");
+        let blobs_dir = ledger_dir.join("blobs");
+        let torn_dir = ledger_dir.join("torn");
+        let view_path = ledger_dir.join("view.sqlite");
+
+        fs::create_dir_all(&ledger_dir).map_err(|e| HxCoreError::io_path(&ledger_dir, e))?;
+        fs::create_dir_all(&blobs_dir).map_err(|e| HxCoreError::io_path(&blobs_dir, e))?;
+
+        let (events, repair) = scan_and_repair_log(&events_path, &blobs_dir, &torn_dir)?;
+
+        let log_last_seq = events.last().map(|(e, _)| e.seq).unwrap_or(0);
+        let log_last_hash = events.last().map(|(_, h)| h.clone()).unwrap_or_default();
+
+        let (conn, needs_full_rebuild, catchup_from_seq) =
+            inspect_or_create_view(&view_path, &events)?;
+
+        let mut ledger = Self {
+            home_dir: home_dir.to_path_buf(),
+            events_path,
+            blobs_dir,
+            torn_dir,
+            view_path,
+            conn,
+            last_seq: log_last_seq,
+            last_line_hash: log_last_hash,
+            id_counters: RefCell::new(HashMap::new()),
+            last_repair: repair,
+        };
+
+        if needs_full_rebuild {
+            ledger.recreate_view_from_events(&events)?;
+        } else if catchup_from_seq < log_last_seq {
+            for (ev, line_hash) in &events {
+                if ev.seq > catchup_from_seq {
+                    ledger.apply_event_in_tx(ev, line_hash)?;
+                }
+            }
+        }
+
+        ledger.seed_id_counters(&events);
+        Ok(ledger)
+    }
+
+    /// Returns the deployment home directory passed to [`Ledger::open`].
+    pub fn home_dir(&self) -> &Path {
+        &self.home_dir
+    }
+
+    /// Returns the path to `ledger/events.jsonl`.
+    pub fn events_path(&self) -> &Path {
+        &self.events_path
+    }
+
+    /// Returns the path to `ledger/blobs/`.
+    pub fn blobs_dir(&self) -> &Path {
+        &self.blobs_dir
+    }
+
+    /// Returns the path to `ledger/view.sqlite`.
+    pub fn view_path(&self) -> &Path {
+        &self.view_path
+    }
+
+    /// Returns details of any torn last line repaired on the most recent `open` or `rebuild`.
+    pub fn last_repair(&self) -> Option<&TornLineRepair> {
+        self.last_repair.as_ref()
+    }
+
+    /// Borrows the underlying SQLite connection.
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Allocates the next monotonic identifier for `prefix` (e.g. `"j"` -> `"j1"`, `"j2"`, ...).
+    /// Never reuses an identifier within the ledger.
+    pub fn next_id(&self, prefix: &str) -> Result<String> {
+        if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_lowercase()) {
+            return Err(HxCoreError::InvalidEvent {
+                event_type: "next_id".to_string(),
+                message: format!("invalid id prefix '{prefix}': expected lowercase ASCII letters"),
+            });
+        }
+        let mut counters = self.id_counters.borrow_mut();
+        let next = counters.entry(prefix.to_string()).or_insert(0);
+        *next += 1;
+        Ok(format!("{prefix}{}", *next))
+    }
+
+    /// Stores `bytes` in `ledger/blobs/<ab>/<sha256>` atomically and read-only.
+    /// Returns the lowercase hexadecimal SHA-256 digest.
+    pub fn store_blob(&self, bytes: &[u8]) -> Result<String> {
+        store_blob_in_dir(&self.blobs_dir, bytes)
+    }
+
+    /// Reads and integrity-checks a blob by its 64-character lowercase SHA-256 digest.
+    pub fn read_blob(&self, sha256: &str) -> Result<Vec<u8>> {
+        read_blob_from_dir(&self.blobs_dir, sha256)
+    }
+
+    /// Validates, stamps (`v: 1`, monotonic `seq`, harness UTC ISO-8601 `ts`),
+    /// durably appends to `events.jsonl` (`fsync`), and updates the SQLite view.
+    pub fn append(&mut self, event_type: &str, by: &str, data: Value) -> Result<EventRecord> {
+        validate_writer(by)?;
+        validate_event_type(event_type)?;
+        if !data.is_object() {
+            return Err(HxCoreError::InvalidEvent {
+                event_type: event_type.to_string(),
+                message: "event data must be a JSON object".to_string(),
+            });
+        }
+
+        // Validate epistemic and schema rules BEFORE writing to events.jsonl.
+        validate_event_rules(&self.conn, event_type, by, &data)?;
+
+        let record = EventRecord {
+            v: EVENT_FORMAT_VERSION,
+            seq: self.last_seq + 1,
+            ts: now_utc_iso8601_ms(),
+            event_type: event_type.to_string(),
+            by: by.to_string(),
+            data,
+        };
+
+        let line = serde_json::to_string(&record)?;
+        let line_hash = sha256_hex(line.as_bytes());
+
+        // Step 1: Append-first durable write to events.jsonl.
+        append_line_durable(&self.events_path, &line)?;
+
+        // Step 2: Update SQLite view in one transaction.
+        self.apply_event_in_tx(&record, &line_hash)?;
+        self.last_seq = record.seq;
+        self.last_line_hash = line_hash;
+        self.observe_event_ids(&record);
+
+        Ok(record)
+    }
+
+    /// Deletes `view.sqlite` and rebuilds all 17 tables from `events.jsonl` from event 1.
+    /// Detects and repairs a torn last line (recording `ledger.repaired`); rejects earlier corruption.
+    pub fn rebuild(&mut self) -> Result<RebuildReport> {
+        let (events, repair) =
+            scan_and_repair_log(&self.events_path, &self.blobs_dir, &self.torn_dir)?;
+
+        self.recreate_view_from_events(&events)?;
+        self.last_seq = events.last().map(|(e, _)| e.seq).unwrap_or(0);
+        self.last_line_hash = events.last().map(|(_, h)| h.clone()).unwrap_or_default();
+        self.last_repair = repair.clone();
+        self.seed_id_counters(&events);
+
+        Ok(RebuildReport {
+            events_replayed: events.len(),
+            last_seq: self.last_seq,
+            last_line_hash: self.last_line_hash.clone(),
+            torn_line: repair,
+        })
+    }
+
+    /// Checks consistency between `events.jsonl`, `view.sqlite` `meta`, and blobs on disk.
+    /// Returns `Ok(true)` if consistent and intact, `Ok(false)` on any mismatch or torn line.
+    pub fn verify(&self) -> Result<bool> {
+        let parsed = match parse_events_log(&self.events_path) {
+            Ok(p) => p,
+            Err(HxCoreError::Corruption { .. }) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if parsed.torn_last_line.is_some() {
+            return Ok(false);
+        }
+
+        let log_last_seq = parsed.events.last().map(|(e, _)| e.seq).unwrap_or(0);
+        let log_last_hash = parsed.events.last().map(|(_, h)| h.as_str()).unwrap_or("");
+
+        let schema = read_meta(&self.conn, "schema")?;
+        let meta_seq = read_meta(&self.conn, "last_seq")?;
+        let meta_hash = read_meta(&self.conn, "last_line_hash")?;
+
+        if schema.as_deref() != Some(SCHEMA_VERSION) {
+            return Ok(false);
+        }
+        if meta_seq.as_deref() != Some(&log_last_seq.to_string()) {
+            return Ok(false);
+        }
+        if meta_hash.as_deref() != Some(log_last_hash) {
+            return Ok(false);
+        }
+
+        // Verify all referenced 64-char SHA-256 blobs not explicitly dropped via `blob.dropped`.
+        let mut dropped: BTreeSet<String> = BTreeSet::new();
+        let mut referenced: BTreeSet<String> = BTreeSet::new();
+        for (ev, _) in &parsed.events {
+            if ev.event_type == "blob.dropped" {
+                if let Some(h) = ev.data.get("hash").and_then(Value::as_str) {
+                    dropped.insert(h.to_string());
+                }
+            } else {
+                collect_event_blob_hashes(ev, &mut referenced);
+            }
+        }
+        for hash in referenced {
+            if dropped.contains(&hash) {
+                continue;
+            }
+            if read_blob_from_dir(&self.blobs_dir, &hash).is_err() {
+                return Ok(false);
+            }
+        }
+
+        Ok(true)
+    }
+
+    /// Reads a key from the `state` table and parses its JSON value.
+    pub fn get_state(&self, key: &str) -> Result<Option<Value>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM state WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        match raw {
+            Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Returns `true` if `commit_or_artifact` matches any artifact hash OR commit hash
+    /// permanently marked `never_exact = 1` (e.g. built as `ceiling`, M0-T05).
+    pub fn is_never_exact(&self, commit_or_artifact: &str) -> Result<bool> {
+        is_never_exact_in_conn(&self.conn, commit_or_artifact)
+    }
+
+    /// Exports all verdicts sorted by `id` as canonical deterministic JSON
+    /// (including `judge_lock` and `origin` for M0-T08 / D57).
+    pub fn export_verdicts_canonical(&self) -> Result<String> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, series, outcome, mean, se, jobs_used, jobs, plan, \
+             protocol_version, judge_lock, origin, mechanism_unknown, at \
+             FROM verdict ORDER BY id ASC",
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            let jobs_str: String = row.get(6)?;
+            let plan_str: String = row.get(7)?;
+            let mech_unk: i64 = row.get(11)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, f64>(3)?,
+                row.get::<_, f64>(4)?,
+                row.get::<_, i64>(5)?,
+                jobs_str,
+                plan_str,
+                row.get::<_, i64>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, String>(10)?,
+                mech_unk != 0,
+                row.get::<_, String>(12)?,
+            ))
+        })?;
+
+        let mut list = Vec::new();
+        for row in rows {
+            let (
+                id,
+                series,
+                outcome,
+                mean,
+                se,
+                jobs_used,
+                jobs_str,
+                plan_str,
+                protocol_version,
+                judge_lock,
+                origin,
+                mechanism_unknown,
+                at,
+            ) = row?;
+            let jobs_val: Value = serde_json::from_str(&jobs_str)?;
+            let plan_val: Value = serde_json::from_str(&plan_str)?;
+            list.push(json!({
+                "id": id,
+                "series": series,
+                "outcome": outcome,
+                "mean": mean,
+                "se": se,
+                "jobs_used": jobs_used,
+                "jobs": jobs_val,
+                "plan": plan_val,
+                "protocol_version": protocol_version,
+                "judge_lock": judge_lock,
+                "origin": origin,
+                "mechanism_unknown": mechanism_unknown,
+                "at": at,
+            }));
+        }
+
+        to_canonical_json(&Value::Array(list))
+    }
+
+    /// Exports all 17 SQLite tables, each sorted by its primary key, as canonical JSON
+    /// for full byte-for-byte M0-T08 rebuild verification.
+    pub fn export_all_tables_canonical(&self) -> Result<String> {
+        let tables: &[(&str, &str)] = &[
+            ("artifact", "hash"),
+            ("base", "id"),
+            ("calibration", "id"),
+            ("claim", "id"),
+            ("job", "id"),
+            ("leg", "id"),
+            ("meta", "key"),
+            ("piece", "id"),
+            ("public_item", "id"),
+            ("question", "id"),
+            ("quota_sample", "seq"),
+            ("release", "id"),
+            ("request", "leg, id"),
+            ("series", "id"),
+            ("state", "key"),
+            ("trial", "id"),
+            ("verdict", "id"),
+        ];
+
+        let mut root = serde_json::Map::new();
+        for &(table, order_col) in tables {
+            let sql = format!("SELECT * FROM {table} ORDER BY {order_col} ASC");
+            let mut stmt = self.conn.prepare(&sql)?;
+            let col_names: Vec<String> = stmt
+                .column_names()
+                .into_iter()
+                .map(|s| s.to_string())
+                .collect();
+
+            let mut table_rows = Vec::new();
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let mut obj = serde_json::Map::new();
+                for (i, col_name) in col_names.iter().enumerate() {
+                    let val = sqlite_value_to_json(row.get_ref(i)?);
+                    obj.insert(col_name.clone(), val);
+                }
+                table_rows.push(Value::Object(obj));
+            }
+            root.insert(table.to_string(), Value::Array(table_rows));
+        }
+
+        to_canonical_json(&Value::Object(root))
+    }
+
+    /// Returns all event records currently in `events.jsonl` in `seq` order.
+    pub fn all_events(&self) -> Result<Vec<EventRecord>> {
+        let parsed = parse_events_log(&self.events_path)?;
+        if parsed.torn_last_line.is_some() {
+            return Err(HxCoreError::Corruption {
+                line: parsed.events.len() + 1,
+                message: "torn last line present in events.jsonl; run rebuild or reopen ledger"
+                    .to_string(),
+            });
+        }
+        Ok(parsed.events.into_iter().map(|(e, _)| e).collect())
+    }
+
+    fn recreate_view_from_events(&mut self, events: &[(EventRecord, String)]) -> Result<()> {
+        // Close existing connection by replacing it with an in-memory placeholder before removing files.
+        let placeholder = Connection::open_in_memory()?;
+        let old_conn = std::mem::replace(&mut self.conn, placeholder);
+        drop(old_conn);
+
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let candidate = PathBuf::from(format!("{}{suffix}", self.view_path.display()));
+            if candidate.exists() {
+                fs::remove_file(&candidate).map_err(|e| HxCoreError::io_path(&candidate, e))?;
+            }
+        }
+
+        let conn = Connection::open(&self.view_path)?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        set_meta(&conn, "schema", SCHEMA_VERSION)?;
+        set_meta(&conn, "last_seq", "0")?;
+        set_meta(&conn, "last_line_hash", "")?;
+        self.conn = conn;
+
+        for (ev, line_hash) in events {
+            validate_event_rules(&self.conn, &ev.event_type, &ev.by, &ev.data)?;
+            self.apply_event_in_tx(ev, line_hash)?;
+        }
+
+        Ok(())
+    }
+
+    fn apply_event_in_tx(&mut self, ev: &EventRecord, line_hash: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        apply_event(&tx, ev)?;
+        set_meta(&tx, "schema", SCHEMA_VERSION)?;
+        set_meta(&tx, "last_seq", &ev.seq.to_string())?;
+        set_meta(&tx, "last_line_hash", line_hash)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn seed_id_counters(&self, events: &[(EventRecord, String)]) {
+        let mut counters = self.id_counters.borrow_mut();
+        counters.clear();
+        for (ev, _) in events {
+            record_id_from_event(&mut counters, ev);
+        }
+    }
+
+    fn observe_event_ids(&self, ev: &EventRecord) {
+        let mut counters = self.id_counters.borrow_mut();
+        record_id_from_event(&mut counters, ev);
+    }
+}
+
+fn record_id_from_event(counters: &mut HashMap<String, u64>, ev: &EventRecord) {
+    if let Some(id) = ev.data.get("id").and_then(Value::as_str) {
+        if let Some((prefix, num)) = split_prefixed_id(id) {
+            let entry = counters.entry(prefix.to_string()).or_insert(0);
+            if num > *entry {
+                *entry = num;
+            }
+        }
+    }
+}
+
+fn split_prefixed_id(id: &str) -> Option<(&str, u64)> {
+    let split_pos = id.find(|c: char| c.is_ascii_digit())?;
+    if split_pos == 0 {
+        return None;
+    }
+    let prefix = &id[..split_pos];
+    let rest = &id[split_pos..];
+    if !prefix.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    let num: u64 = rest.parse().ok()?;
+    Some((prefix, num))
+}
+
+fn now_utc_iso8601_ms() -> String {
+    Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
+fn validate_writer(by: &str) -> Result<()> {
+    if !ALLOWED_WRITERS.contains(&by) {
+        return Err(HxCoreError::InvalidEvent {
+            event_type: "*".to_string(),
+            message: format!("unknown writer '{by}'"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_event_type(event_type: &str) -> Result<()> {
+    if !KNOWN_EVENT_TYPES.contains(&event_type) {
+        return Err(HxCoreError::InvalidEvent {
+            event_type: event_type.to_string(),
+            message: format!("unknown event type '{event_type}'"),
+        });
+    }
+    Ok(())
+}
+
+fn append_line_durable(path: &Path, line: &str) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| HxCoreError::io_path(path, e))?;
+    file.write_all(line.as_bytes())
+        .map_err(|e| HxCoreError::io_path(path, e))?;
+    file.write_all(b"\n")
+        .map_err(|e| HxCoreError::io_path(path, e))?;
+    file.sync_all().map_err(|e| HxCoreError::io_path(path, e))?;
+    Ok(())
+}
+
+fn store_blob_in_dir(blobs_dir: &Path, bytes: &[u8]) -> Result<String> {
+    let hash = sha256_hex(bytes);
+    let sub_dir = blobs_dir.join(&hash[0..2]);
+    let target = sub_dir.join(&hash);
+
+    if target.exists() {
+        let existing = fs::read(&target).map_err(|e| HxCoreError::io_path(&target, e))?;
+        let existing_hash = sha256_hex(&existing);
+        if existing_hash != hash {
+            return Err(HxCoreError::BlobIntegrity {
+                hash,
+                message: format!("existing blob hashed to {existing_hash}"),
+            });
+        }
+        return Ok(hash);
+    }
+
+    fs::create_dir_all(&sub_dir).map_err(|e| HxCoreError::io_path(&sub_dir, e))?;
+    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = sub_dir.join(format!(".tmp-{}-{}-{n}", &hash[..12], std::process::id()));
+
+    {
+        let mut f = File::create(&tmp_path).map_err(|e| HxCoreError::io_path(&tmp_path, e))?;
+        f.write_all(bytes)
+            .map_err(|e| HxCoreError::io_path(&tmp_path, e))?;
+        f.sync_all()
+            .map_err(|e| HxCoreError::io_path(&tmp_path, e))?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(0o444);
+        fs::set_permissions(&tmp_path, perms).map_err(|e| HxCoreError::io_path(&tmp_path, e))?;
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, &target) {
+        let _ = fs::remove_file(&tmp_path);
+        if target.exists() {
+            let existing = fs::read(&target).map_err(|er| HxCoreError::io_path(&target, er))?;
+            if sha256_hex(&existing) == hash {
+                return Ok(hash);
+            }
+        }
+        return Err(HxCoreError::io_path(&target, e));
+    }
+
+    Ok(hash)
+}
+
+fn read_blob_from_dir(blobs_dir: &Path, sha256: &str) -> Result<Vec<u8>> {
+    if !is_valid_sha256_hex(sha256) {
+        return Err(HxCoreError::BlobIntegrity {
+            hash: sha256.to_string(),
+            message: "blob hash must be 64 lowercase hex characters".to_string(),
+        });
+    }
+    let path = blobs_dir.join(&sha256[0..2]).join(sha256);
+    if !path.exists() {
+        return Err(HxCoreError::BlobNotFound(sha256.to_string()));
+    }
+    let bytes = fs::read(&path).map_err(|e| HxCoreError::io_path(&path, e))?;
+    let actual = sha256_hex(&bytes);
+    if actual != sha256 {
+        return Err(HxCoreError::BlobIntegrity {
+            hash: sha256.to_string(),
+            message: format!("content hash mismatch: expected {sha256}, got {actual}"),
+        });
+    }
+    Ok(bytes)
+}
+
+/// Scans `events.jsonl`, rejecting any corruption earlier in the log and repairing
+/// a torn last line (archiving to `ledger/torn/`, storing as blob, truncating, and
+/// appending `ledger.repaired`).
+fn scan_and_repair_log(
+    events_path: &Path,
+    blobs_dir: &Path,
+    torn_dir: &Path,
+) -> Result<(Vec<TaggedEvent>, Option<TornLineRepair>)> {
+    let mut parsed = parse_events_log(events_path)?;
+
+    let repair = if let Some((valid_prefix_len, fragment_bytes)) = parsed.torn_last_line {
+        fs::create_dir_all(torn_dir).map_err(|e| HxCoreError::io_path(torn_dir, e))?;
+        let ts_safe = Utc::now().format("%Y-%m-%dT%H-%M-%S%.3fZ").to_string();
+        let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let archive_path = torn_dir.join(format!("{ts_safe}-{n}.frag"));
+        fs::write(&archive_path, &fragment_bytes)
+            .map_err(|e| HxCoreError::io_path(&archive_path, e))?;
+
+        let fragment_blob = store_blob_in_dir(blobs_dir, &fragment_bytes)?;
+
+        // Truncate events.jsonl to valid prefix and fsync.
+        {
+            let file = OpenOptions::new()
+                .write(true)
+                .open(events_path)
+                .map_err(|e| HxCoreError::io_path(events_path, e))?;
+            file.set_len(valid_prefix_len as u64)
+                .map_err(|e| HxCoreError::io_path(events_path, e))?;
+            file.sync_all()
+                .map_err(|e| HxCoreError::io_path(events_path, e))?;
+        }
+
+        // Append `ledger.repaired` event.
+        let next_seq = parsed.events.last().map(|(e, _)| e.seq).unwrap_or(0) + 1;
+        let repair_event = EventRecord {
+            v: EVENT_FORMAT_VERSION,
+            seq: next_seq,
+            ts: now_utc_iso8601_ms(),
+            event_type: "ledger.repaired".to_string(),
+            by: "supervisor".to_string(),
+            data: json!({
+                "fragment": fragment_blob,
+                "bytes": fragment_bytes.len(),
+            }),
+        };
+        let line = serde_json::to_string(&repair_event)?;
+        let line_hash = sha256_hex(line.as_bytes());
+        append_line_durable(events_path, &line)?;
+        parsed.events.push((repair_event, line_hash));
+
+        Some(TornLineRepair {
+            bytes: fragment_bytes.len(),
+            fragment_blob,
+            archive_path,
+            repair_event_seq: next_seq,
+        })
+    } else {
+        None
+    };
+
+    Ok((parsed.events, repair))
+}
+
+fn parse_events_log(events_path: &Path) -> Result<ParsedLog> {
+    if !events_path.exists() {
+        return Ok(ParsedLog {
+            events: Vec::new(),
+            torn_last_line: None,
+        });
+    }
+
+    let raw = fs::read(events_path).map_err(|e| HxCoreError::io_path(events_path, e))?;
+    if raw.is_empty() {
+        return Ok(ParsedLog {
+            events: Vec::new(),
+            torn_last_line: None,
+        });
+    }
+
+    // Split raw bytes into (start_offset, line_bytes_without_newline, has_newline).
+    let mut segments: Vec<(usize, &[u8], bool)> = Vec::new();
+    let mut start = 0usize;
+    for (idx, &b) in raw.iter().enumerate() {
+        if b == b'\n' {
+            segments.push((start, &raw[start..idx], true));
+            start = idx + 1;
+        }
+    }
+    if start < raw.len() {
+        segments.push((start, &raw[start..], false));
+    }
+
+    let total = segments.len();
+    let mut events: Vec<TaggedEvent> = Vec::with_capacity(total);
+
+    for (expected_seq, (idx, &(offset, line_bytes, has_newline))) in
+        (1u64..).zip(segments.iter().enumerate())
+    {
+        let line_no = idx + 1;
+        let is_last = idx + 1 == total;
+
+        // A last line without a trailing newline is ALWAYS a torn write.
+        if !has_newline {
+            return Ok(ParsedLog {
+                events,
+                torn_last_line: Some((offset, raw[offset..].to_vec())),
+            });
+        }
+
+        let line_str = match std::str::from_utf8(line_bytes) {
+            Ok(s) => s,
+            Err(e) => {
+                if is_last {
+                    return Ok(ParsedLog {
+                        events,
+                        torn_last_line: Some((offset, raw[offset..].to_vec())),
+                    });
+                }
+                return Err(HxCoreError::Corruption {
+                    line: line_no,
+                    message: format!("invalid UTF-8: {e}"),
+                });
+            }
+        };
+
+        let record: EventRecord = match serde_json::from_str(line_str) {
+            Ok(r) => r,
+            Err(e) => {
+                if is_last {
+                    return Ok(ParsedLog {
+                        events,
+                        torn_last_line: Some((offset, raw[offset..].to_vec())),
+                    });
+                }
+                return Err(HxCoreError::Corruption {
+                    line: line_no,
+                    message: format!("invalid event JSON: {e}"),
+                });
+            }
+        };
+
+        // Envelope invariants apply to every complete JSON line (never silently repaired).
+        if record.v != EVENT_FORMAT_VERSION {
+            return Err(HxCoreError::Corruption {
+                line: line_no,
+                message: format!("unsupported event version {}", record.v),
+            });
+        }
+        if record.seq != expected_seq {
+            return Err(HxCoreError::Corruption {
+                line: line_no,
+                message: format!(
+                    "non-monotonic seq: expected {expected_seq}, found {}",
+                    record.seq
+                ),
+            });
+        }
+        if !ALLOWED_WRITERS.contains(&record.by.as_str()) {
+            return Err(HxCoreError::Corruption {
+                line: line_no,
+                message: format!("unknown writer '{}'", record.by),
+            });
+        }
+        if !KNOWN_EVENT_TYPES.contains(&record.event_type.as_str()) {
+            return Err(HxCoreError::Corruption {
+                line: line_no,
+                message: format!("unknown event type '{}'", record.event_type),
+            });
+        }
+        if !record.data.is_object() {
+            return Err(HxCoreError::Corruption {
+                line: line_no,
+                message: "event data must be a JSON object".to_string(),
+            });
+        }
+
+        let line_hash = sha256_hex(line_bytes);
+        events.push((record, line_hash));
+    }
+
+    Ok(ParsedLog {
+        events,
+        torn_last_line: None,
+    })
+}
+
+fn inspect_or_create_view(
+    view_path: &Path,
+    events: &[(EventRecord, String)],
+) -> Result<(Connection, bool, u64)> {
+    if !view_path.exists() {
+        let conn = Connection::open(view_path)?;
+        conn.execute_batch(SCHEMA_SQL)?;
+        set_meta(&conn, "schema", SCHEMA_VERSION)?;
+        set_meta(&conn, "last_seq", "0")?;
+        set_meta(&conn, "last_line_hash", "")?;
+        return Ok((conn, !events.is_empty(), 0));
+    }
+
+    let conn = match Connection::open(view_path) {
+        Ok(c) => c,
+        Err(_) => {
+            let mem = Connection::open_in_memory()?;
+            return Ok((mem, true, 0));
+        }
+    };
+    let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+
+    let schema = read_meta(&conn, "schema").ok().flatten();
+    let last_seq_str = read_meta(&conn, "last_seq").ok().flatten();
+    let last_hash = read_meta(&conn, "last_line_hash").ok().flatten();
+
+    let (Some(schema), Some(last_seq_str), Some(last_hash)) = (schema, last_seq_str, last_hash)
+    else {
+        return Ok((conn, true, 0));
+    };
+
+    if schema != SCHEMA_VERSION {
+        return Ok((conn, true, 0));
+    }
+
+    let Ok(meta_seq) = last_seq_str.parse::<u64>() else {
+        return Ok((conn, true, 0));
+    };
+
+    let log_last_seq = events.last().map(|(e, _)| e.seq).unwrap_or(0);
+    if meta_seq > log_last_seq {
+        return Ok((conn, true, 0));
+    }
+
+    if meta_seq == 0 {
+        if !last_hash.is_empty() {
+            return Ok((conn, true, 0));
+        }
+        return Ok((conn, false, 0));
+    }
+
+    let idx = (meta_seq - 1) as usize;
+    if events.get(idx).map(|(_, h)| h.as_str()) != Some(last_hash.as_str()) {
+        return Ok((conn, true, 0));
+    }
+
+    Ok((conn, false, meta_seq))
+}
+
+fn read_meta(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+        .optional()?)
+}
+
+fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+fn is_never_exact_in_conn(conn: &Connection, commit_or_artifact: &str) -> Result<bool> {
+    let exists: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM artifact WHERE (hash = ?1 OR commit_hash = ?1) AND never_exact = 1)",
+        [commit_or_artifact],
+        |row| row.get(0),
+    )?;
+    Ok(exists != 0)
+}
+
+/// Enforces epistemic rules, D57 M0 constraints, and required event fields in Rust.
+fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Value) -> Result<()> {
+    match event_type {
+        "pack.loaded" => {
+            let kind = req_str(data, "judge_kind", event_type)?;
+            if kind != "program" {
+                return Err(HxCoreError::Epistemic(format!(
+                    "pack.loaded judge_kind '{kind}' refused: M0 accepts only 'program' (D57)"
+                )));
+            }
+            let lock = req_str(data, "judge_lock", event_type)?;
+            if lock.trim().is_empty() {
+                return Err(HxCoreError::Epistemic(
+                    "pack.loaded requires non-empty judge_lock (D57)".to_string(),
+                ));
+            }
+        }
+        "series.opened" => {
+            let lock = req_str(data, "judge_lock", event_type)?;
+            if lock.trim().is_empty() {
+                return Err(HxCoreError::Epistemic(
+                    "series.opened requires non-empty judge_lock (D57)".to_string(),
+                ));
+            }
+            let use_kind = req_str(data, "use", event_type)?;
+            let artifact = req_str(data, "artifact", event_type)?;
+            if use_kind == "candidate" {
+                if is_never_exact_in_conn(conn, artifact)? {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "marked_ceiling: artifact '{artifact}' is permanently marked non-exact"
+                    )));
+                }
+                let commit_opt: Option<String> = conn
+                    .query_row(
+                        "SELECT commit_hash FROM artifact WHERE hash = ?1",
+                        [artifact],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(commit) = commit_opt {
+                    if is_never_exact_in_conn(conn, &commit)? {
+                        return Err(HxCoreError::Epistemic(format!(
+                            "marked_ceiling: commit '{commit}' is permanently marked non-exact"
+                        )));
+                    }
+                }
+            }
+        }
+        "verdict.recorded" => {
+            if by != "bench" {
+                return Err(HxCoreError::Epistemic(format!(
+                    "only 'bench' may record verdicts, got '{by}'"
+                )));
+            }
+            let origin = req_str(data, "origin", event_type)?;
+            if origin != "measured" {
+                return Err(HxCoreError::Epistemic(format!(
+                    "verdict origin '{origin}' refused: M0 requires origin 'measured' (D57)"
+                )));
+            }
+            let lock = req_str(data, "judge_lock", event_type)?;
+            if lock.trim().is_empty() {
+                return Err(HxCoreError::Epistemic(
+                    "verdict.recorded requires non-empty judge_lock (D57)".to_string(),
+                ));
+            }
+            let series_id = req_str(data, "series", event_type)?;
+            let series_lock: Option<String> = conn
+                .query_row(
+                    "SELECT judge_lock FROM series WHERE id = ?1",
+                    [series_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(s_lock) = series_lock {
+                if s_lock != lock {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "verdict judge_lock '{lock}' does not match series '{series_id}' judge_lock '{s_lock}'"
+                    )));
+                }
+            }
+        }
+        "base.changed" => {
+            let artifact = req_str(data, "artifact", event_type)?;
+            let commit = req_str(data, "commit", event_type)?;
+            if is_never_exact_in_conn(conn, artifact)? || is_never_exact_in_conn(conn, commit)? {
+                return Err(HxCoreError::Epistemic(
+                    "marked_ceiling: cannot promote non-exact commit or artifact to base"
+                        .to_string(),
+                ));
+            }
+        }
+        "release.changed" => {
+            let tree = req_str(data, "tree", event_type)?;
+            if is_never_exact_in_conn(conn, tree)? {
+                return Err(HxCoreError::Epistemic(format!(
+                    "marked_ceiling: cannot release non-exact commit or artifact '{tree}'"
+                )));
+            }
+        }
+        "claim.added" => {
+            let kind = req_str(data, "kind", event_type)?;
+            let origin = req_str(data, "origin", event_type)?;
+            let class = req_str(data, "class", event_type)?;
+
+            if !matches!(origin, "measured" | "derived" | "read" | "guessed") {
+                return Err(HxCoreError::Epistemic(format!(
+                    "invalid claim origin '{origin}'"
+                )));
+            }
+            if origin == "measured" && by != "bench" {
+                return Err(HxCoreError::Epistemic(format!(
+                    "only 'bench' may write origin='measured' claims, got by='{by}' (D8)"
+                )));
+            }
+            if class == "sealed" && opt_nonempty_str(data, "sealed_to").is_none() {
+                return Err(HxCoreError::Epistemic(
+                    "sealed claim requires sealed_to".to_string(),
+                ));
+            }
+            if kind == "price"
+                && (opt_nonempty_str(data, "removed").is_none()
+                    || data.get("value").and_then(Value::as_f64).is_none())
+            {
+                return Err(HxCoreError::Epistemic(
+                    "price claim requires 'removed' and numeric 'value'".to_string(),
+                ));
+            }
+            if kind == "closure" {
+                let form = opt_nonempty_str(data, "form");
+                let base = opt_nonempty_str(data, "base");
+                let scope = opt_nonempty_str(data, "scope");
+                let killed_by = opt_nonempty_str(data, "reason")
+                    .or_else(|| opt_nonempty_str(data, "killed_by"));
+
+                if form.is_none() || base.is_none() || scope.is_none() || killed_by.is_none() {
+                    return Err(HxCoreError::Epistemic(
+                        "closure_incomplete: closure requires non-empty form, base, reason/killed_by, and scope (D9)"
+                            .to_string(),
+                    ));
+                }
+
+                // D9: verdict must be 'level' or 'worse' (never 'stopped', 'unresolved', etc.).
+                match opt_nonempty_str(data, "verdict") {
+                    Some(verdict_id) => {
+                        let outcome: Option<String> = conn
+                            .query_row(
+                                "SELECT outcome FROM verdict WHERE id = ?1",
+                                [verdict_id],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        match outcome.as_deref() {
+                            Some("level" | "worse") => {}
+                            Some(other) => {
+                                return Err(HxCoreError::Epistemic(format!(
+                                    "closure refused: verdict '{verdict_id}' has outcome '{other}', only 'level' or 'worse' may close (D9)"
+                                )));
+                            }
+                            None => {
+                                return Err(HxCoreError::Epistemic(format!(
+                                    "closure refused: verdict '{verdict_id}' not found (D9)"
+                                )));
+                            }
+                        }
+                    }
+                    None => {
+                        // Allow a closure without verdict only if killed_by cites an existing measured claim (spec 02 §5.6).
+                        let reason_id = killed_by.unwrap();
+                        let measured_claim_exists: i64 = conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM claim WHERE id = ?1 AND origin = 'measured')",
+                            [reason_id],
+                            |r| r.get(0),
+                        )?;
+                        if measured_claim_exists == 0 {
+                            return Err(HxCoreError::Epistemic(
+                                "closure refused: requires a 'level' or 'worse' verdict (or a measured claim id as reason) (D9)"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        "claim.changed" if data.get("origin").is_some() => {
+            return Err(HxCoreError::Epistemic(
+                "claim origin cannot be changed or upgraded (D8)".to_string(),
+            ));
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
+/// Pure projection of one `EventRecord` into the SQLite view inside an active transaction.
+fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
+    let d = &ev.data;
+    let t = ev.event_type.as_str();
+    let ts = ev.ts.as_str();
+
+    match t {
+        "ledger.opened" => {
+            upsert_state(conn, "ledger", d, ts)?;
+        }
+        "ledger.repaired" => {
+            upsert_state(conn, "ledger:last_repair", d, ts)?;
+        }
+        "supervisor.started" | "supervisor.stopped" => {
+            let mut val = d.clone();
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "state".to_string(),
+                    Value::String(if t == "supervisor.started" {
+                        "running".to_string()
+                    } else {
+                        "stopped".to_string()
+                    }),
+                );
+            }
+            upsert_state(conn, "supervisor", &val, ts)?;
+        }
+        "pack.loaded" => {
+            upsert_state(conn, "pack", d, ts)?;
+        }
+        "control.changed" => {
+            let control = req_str(d, "control", t)?;
+            let key = match opt_nonempty_str(d, "provider") {
+                Some(prov) => format!("{control}:{prov}"),
+                None => control.to_string(),
+            };
+            upsert_state(conn, &key, d, ts)?;
+        }
+        "attest.recorded" => {
+            let provider = req_str(d, "provider", t)?;
+            let subject = req_str(d, "subject", t)?;
+            upsert_state(conn, &format!("attest:{provider}:{subject}"), d, ts)?;
+        }
+        "doctor.recorded" => {
+            let item = req_str(d, "item", t)?;
+            let tool = req_str(d, "tool", t)?;
+            upsert_state(conn, &format!("doctor:{item}:{tool}"), d, ts)?;
+        }
+        "freeze.changed" => {
+            let eval_id = req_str(d, "evaluator_id", t)?;
+            upsert_state(conn, &format!("freeze:{eval_id}"), d, ts)?;
+        }
+        "bar.read" => {
+            upsert_state(conn, "bar", d, ts)?;
+        }
+        "provider.changed" => {
+            let provider = req_str(d, "provider", t)?;
+            upsert_state(conn, &format!("provider:{provider}"), d, ts)?;
+        }
+        "class.lowered" => {
+            let record_id = req_str(d, "record", t)?;
+            let to_class = req_str(d, "to", t)?;
+            let cleared_sealed = to_class != "sealed";
+            if cleared_sealed {
+                conn.execute(
+                    "UPDATE question SET class = ?1, sealed_to = NULL, changed_at = ?2 WHERE id = ?3",
+                    params![to_class, ts, record_id],
+                )?;
+                conn.execute(
+                    "UPDATE claim SET class = ?1, sealed_to = NULL WHERE id = ?2",
+                    params![to_class, record_id],
+                )?;
+                conn.execute(
+                    "UPDATE piece SET class = ?1, sealed_to = NULL, changed_at = ?2 WHERE id = ?3",
+                    params![to_class, ts, record_id],
+                )?;
+                conn.execute(
+                    "UPDATE base SET class = ?1 WHERE id = ?2",
+                    params![to_class, record_id],
+                )?;
+            }
+        }
+        "question.created" => {
+            let id = req_str(d, "id", t)?;
+            let kind = req_str(d, "kind", t)?;
+            let statement = req_str(d, "statement", t)?;
+            let class = req_str(d, "class", t)?;
+            let origin = req_str(d, "origin", t)?;
+            let card_allowance = req_i64(d, "card_allowance", t)?;
+            let state = opt_str(d, "state").unwrap_or("open");
+            let sources = json_field_or(d, "sources", "[]")?;
+
+            conn.execute(
+                "INSERT INTO question \
+                 (id, kind, statement, pool, price, target, class, sealed_to, card_allowance, \
+                  state, origin, base, sources, created_at, changed_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                params![
+                    id,
+                    kind,
+                    statement,
+                    opt_str(d, "pool"),
+                    opt_str(d, "price"),
+                    opt_f64(d, "target"),
+                    class,
+                    opt_str(d, "sealed_to"),
+                    card_allowance,
+                    state,
+                    origin,
+                    opt_str(d, "base"),
+                    sources,
+                    ts,
+                    ts,
+                ],
+            )?;
+        }
+        "question.changed" => {
+            let id = req_str(d, "id", t)?;
+            let pinned = d.get("pinned").and_then(Value::as_bool).map(i64::from);
+            conn.execute(
+                "UPDATE question SET \
+                 state = COALESCE(?2, state), \
+                 answer = COALESCE(?3, answer), \
+                 reason = COALESCE(?4, reason), \
+                 pinned = COALESCE(?5, pinned), \
+                 price = COALESCE(?6, price), \
+                 target = COALESCE(?7, target), \
+                 failures = COALESCE(?8, failures), \
+                 changed_at = ?9 \
+                 WHERE id = ?1",
+                params![
+                    id,
+                    opt_str(d, "state"),
+                    opt_str(d, "answer"),
+                    opt_str(d, "reason"),
+                    pinned,
+                    opt_str(d, "price"),
+                    opt_f64(d, "target"),
+                    opt_i64(d, "failures"),
+                    ts,
+                ],
+            )?;
+        }
+        "leg.started" => {
+            let id = req_str(d, "id", t)?;
+            let question = req_str(d, "question", t)?;
+            let family = req_str(d, "family", t)?;
+            let provider = req_str(d, "provider", t)?;
+            let model = req_str(d, "model", t)?;
+            let tool_version = req_str(d, "tool_version", t)?;
+            let base = req_str(d, "base", t)?;
+            let base_commit = req_str(d, "commit", t)?;
+            let brief_hash = req_str(d, "brief", t)?;
+            let quota_before = opt_json_str(d, "quota_before")?;
+            let state = opt_str(d, "state").unwrap_or("starting");
+
+            conn.execute(
+                "INSERT INTO leg \
+                 (id, question, family, provider, model, tool_version, base, base_commit, \
+                  brief_hash, succeeds, session, state, started_at, quota_before) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                params![
+                    id,
+                    question,
+                    family,
+                    provider,
+                    model,
+                    tool_version,
+                    base,
+                    base_commit,
+                    brief_hash,
+                    opt_str(d, "succeeds"),
+                    opt_str(d, "session"),
+                    state,
+                    ts,
+                    quota_before,
+                ],
+            )?;
+        }
+        "leg.changed" => {
+            let id = req_str(d, "id", t)?;
+            let state = req_str(d, "state", t)?;
+            conn.execute(
+                "UPDATE leg SET state = ?2, session = COALESCE(?3, session) WHERE id = ?1",
+                params![id, state, opt_str(d, "session")],
+            )?;
+        }
+        "leg.ended" => {
+            let id = req_str(d, "id", t)?;
+            let state = req_str(d, "state", t)?;
+            let end_class = req_str(d, "end_class", t)?;
+            conn.execute(
+                "UPDATE leg SET \
+                 state = ?2, end_class = ?3, ended_at = ?4, \
+                 agent_seconds = COALESCE(?5, agent_seconds), \
+                 tokens = COALESCE(?6, tokens), \
+                 quota_after = COALESCE(?7, quota_after), \
+                 commit_hash = COALESCE(?8, commit_hash), \
+                 result_hash = COALESCE(?9, result_hash), \
+                 stream_hash = COALESCE(?10, stream_hash), \
+                 raw_hash = COALESCE(?11, raw_hash) \
+                 WHERE id = ?1",
+                params![
+                    id,
+                    state,
+                    end_class,
+                    ts,
+                    opt_f64(d, "agent_seconds"),
+                    opt_json_str(d, "tokens")?,
+                    opt_json_str(d, "quota_after")?,
+                    opt_str(d, "commit"),
+                    opt_str(d, "result"),
+                    opt_str(d, "stream"),
+                    opt_str(d, "raw"),
+                ],
+            )?;
+        }
+        "snapshot.committed" => {
+            let leg = req_str(d, "leg", t)?;
+            let commit = req_str(d, "commit", t)?;
+            conn.execute(
+                "UPDATE leg SET commit_hash = ?2 WHERE id = ?1",
+                params![leg, commit],
+            )?;
+        }
+        "request.received" => {
+            let leg = req_str(d, "leg", t)?;
+            let req_id = req_str(d, "request", t)?;
+            let verb = req_str(d, "verb", t)?;
+            let body = d.get("body").unwrap_or(&Value::Null);
+            let body_hash = sha256_hex(to_canonical_json(body)?.as_bytes());
+            conn.execute(
+                "INSERT INTO request (leg, id, verb, body_hash, status, answer, received_at) \
+                 VALUES (?1, ?2, ?3, ?4, 'received', '{}', ?5) \
+                 ON CONFLICT(leg, id) DO NOTHING",
+                params![leg, req_id, verb, body_hash, ts],
+            )?;
+        }
+        "request.answered" => {
+            let leg = req_str(d, "leg", t)?;
+            let req_id = req_str(d, "request", t)?;
+            let status = req_str(d, "status", t)?;
+            let answer = d.get("answer").unwrap_or(&Value::Null);
+            let answer_json = to_canonical_json(answer)?;
+            conn.execute(
+                "UPDATE request SET status = ?3, answer = ?4, answered_at = ?5 \
+                 WHERE leg = ?1 AND id = ?2",
+                params![leg, req_id, status, answer_json, ts],
+            )?;
+        }
+        "artifact.built" => {
+            let hash = req_str(d, "hash", t)?;
+            let commit = req_str(d, "commit", t)?;
+            let use_kind = req_str(d, "use", t)?;
+            let toolchain = req_str(d, "toolchain", t)?;
+            let flags = req_str(d, "flags", t)?;
+
+            let sticky = use_kind == "ceiling"
+                || is_never_exact_in_conn(conn, commit)?
+                || is_never_exact_in_conn(conn, hash)?;
+            let never_exact_int = i64::from(sticky);
+
+            conn.execute(
+                "INSERT INTO artifact \
+                 (hash, commit_hash, use, never_exact, toolchain, flags, expected_path, log_hash, built_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) \
+                 ON CONFLICT(hash) DO UPDATE SET \
+                   never_exact = MAX(artifact.never_exact, excluded.never_exact), \
+                   expected_path = COALESCE(excluded.expected_path, artifact.expected_path), \
+                   log_hash = COALESCE(excluded.log_hash, artifact.log_hash)",
+                params![
+                    hash,
+                    commit,
+                    use_kind,
+                    never_exact_int,
+                    toolchain,
+                    flags,
+                    opt_str(d, "expected_path"),
+                    opt_str(d, "log"),
+                    ts,
+                ],
+            )?;
+
+            // Propagate stickiness across every artifact sharing this commit hash.
+            if sticky {
+                conn.execute(
+                    "UPDATE artifact SET never_exact = 1 WHERE commit_hash = ?1",
+                    [commit],
+                )?;
+            }
+        }
+        "artifact.checked" => {
+            let hash = req_str(d, "hash", t)?;
+            let exact = req_bool(d, "exact", t)?;
+            let checks = opt_json_str(d, "checks")?;
+            // Note: never_exact is intentionally NEVER modified here.
+            conn.execute(
+                "UPDATE artifact SET exact = ?2, checks = COALESCE(?3, checks), \
+                 log_hash = COALESCE(?4, log_hash) WHERE hash = ?1",
+                params![hash, i64::from(exact), checks, opt_str(d, "log")],
+            )?;
+        }
+        "base.changed" => {
+            let id = req_str(d, "id", t)?;
+            let commit = req_str(d, "commit", t)?;
+            let artifact = req_str(d, "artifact", t)?;
+            let origin = req_str(d, "origin", t)?;
+            let lineage = req_str(d, "lineage", t)?;
+            let class = req_str(d, "class", t)?;
+            let pieces = json_field_or(d, "pieces", "[]")?;
+
+            conn.execute(
+                "INSERT INTO base \
+                 (id, commit_hash, artifact, origin, lineage, parent, pieces, verdict, class, since) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![
+                    id,
+                    commit,
+                    artifact,
+                    origin,
+                    lineage,
+                    opt_str(d, "parent"),
+                    pieces,
+                    opt_str(d, "verdict"),
+                    class,
+                    ts,
+                ],
+            )?;
+
+            // D11: on a base change, every price from another base becomes stale.
+            conn.execute(
+                "UPDATE claim SET stale = 1 WHERE kind = 'price' AND (base IS NULL OR base <> ?1)",
+                [id],
+            )?;
+        }
+        "series.opened" => {
+            let id = req_str(d, "id", t)?;
+            let use_kind = req_str(d, "use", t)?;
+            let base = req_str(d, "base", t)?;
+            let base_artifact = req_str(d, "base_artifact", t)?;
+            let artifact = req_str(d, "artifact", t)?;
+            let evaluator_id = req_str(d, "evaluator_id", t)?;
+            let protocol_version = req_i64(d, "protocol_version", t)?;
+            let judge_lock = req_str(d, "judge_lock", t)?;
+
+            conn.execute(
+                "INSERT INTO series \
+                 (id, use, question, leg, request, base, base_artifact, artifact, \
+                  evaluator_id, protocol_version, judge_lock, removes, blind_spot, opened_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                params![
+                    id,
+                    use_kind,
+                    opt_str(d, "question"),
+                    opt_str(d, "leg"),
+                    opt_str(d, "request"),
+                    base,
+                    base_artifact,
+                    artifact,
+                    evaluator_id,
+                    protocol_version,
+                    judge_lock,
+                    opt_str(d, "removes"),
+                    opt_str(d, "blind_spot"),
+                    ts,
+                ],
+            )?;
+        }
+        "job.created" => {
+            let id = req_str(d, "id", t)?;
+            let series = req_str(d, "series", t)?;
+            let state = req_str(d, "state", t)?;
+            let priority = req_i64(d, "priority", t)?;
+            let commit = req_str(d, "commit", t)?;
+
+            let (series_eval, series_proto): (String, i64) = conn.query_row(
+                "SELECT evaluator_id, protocol_version FROM series WHERE id = ?1",
+                [series],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let evaluator_id = opt_str(d, "evaluator_id").unwrap_or(&series_eval);
+            let protocol_version = opt_i64(d, "protocol_version").unwrap_or(series_proto);
+
+            let ended_at = if matches!(state, "done" | "refused" | "void") {
+                Some(ts)
+            } else {
+                None
+            };
+
+            conn.execute(
+                "INSERT INTO job \
+                 (id, series, state, priority, commit_hash, arms, run_order, \
+                  evaluator_id, protocol_version, created_at, ended_at, fault) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                params![
+                    id,
+                    series,
+                    state,
+                    priority,
+                    commit,
+                    opt_json_str(d, "arms")?,
+                    opt_json_str(d, "order")?,
+                    evaluator_id,
+                    protocol_version,
+                    ts,
+                    ended_at,
+                    opt_str(d, "reason"),
+                ],
+            )?;
+        }
+        "job.changed" => {
+            let id = req_str(d, "id", t)?;
+            let state = opt_str(d, "state");
+            let started_at = if state == Some("running") {
+                Some(ts)
+            } else {
+                None
+            };
+            let ended_at = if matches!(state, Some("done" | "refused" | "void")) {
+                Some(ts)
+            } else {
+                None
+            };
+
+            conn.execute(
+                "UPDATE job SET \
+                 state = COALESCE(?2, state), \
+                 arms = COALESCE(?3, arms), \
+                 run_order = COALESCE(?4, run_order), \
+                 priority = COALESCE(?5, priority), \
+                 fault = COALESCE(?6, fault), \
+                 wait_s = COALESCE(?7, wait_s), \
+                 held_s = COALESCE(?8, held_s), \
+                 foreign_seen = COALESCE(?9, foreign_seen), \
+                 raw_hash = COALESCE(?10, raw_hash), \
+                 started_at = COALESCE(started_at, ?11), \
+                 ended_at = COALESCE(?12, ended_at) \
+                 WHERE id = ?1",
+                params![
+                    id,
+                    state,
+                    opt_json_str(d, "arms")?,
+                    opt_json_str(d, "order")?,
+                    opt_i64(d, "priority"),
+                    opt_str(d, "reason"),
+                    opt_f64(d, "wait_s"),
+                    opt_f64(d, "held_s"),
+                    opt_json_str(d, "foreign")?,
+                    opt_str(d, "raw"),
+                    started_at,
+                    ended_at,
+                ],
+            )?;
+        }
+        "trial.recorded" => {
+            let id = req_str(d, "id", t)?;
+            let job_id = req_str(d, "job", t)?;
+            let idx = req_i64(d, "index", t)?;
+            let arm = req_str(d, "arm", t)?;
+            let artifact = req_str(d, "artifact", t)?;
+            let lead_in = req_bool(d, "lead_in", t)?;
+            let interrupted = d
+                .get("interrupted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let role = match opt_str(d, "role") {
+                Some(r) => r.to_string(),
+                None => {
+                    lookup_arm_role(conn, job_id, arm)?.unwrap_or_else(|| "unknown".to_string())
+                }
+            };
+
+            conn.execute(
+                "INSERT INTO trial \
+                 (id, job, idx, arm, role, artifact, lead_in, interrupted, score, \
+                  process_age_s, setup_s, path, start_temp_c, seconds, counters, \
+                  telemetry_hash, started_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                params![
+                    id,
+                    job_id,
+                    idx,
+                    arm,
+                    role,
+                    artifact,
+                    i64::from(lead_in),
+                    i64::from(interrupted),
+                    opt_f64(d, "score"),
+                    opt_f64(d, "process_age_s"),
+                    opt_f64(d, "setup_s"),
+                    opt_str(d, "path"),
+                    opt_f64(d, "start_temp_c"),
+                    opt_f64(d, "seconds"),
+                    opt_json_str(d, "counters")?,
+                    opt_str(d, "telemetry"),
+                    opt_str(d, "started_at").unwrap_or(ts),
+                ],
+            )?;
+        }
+        "verdict.recorded" => {
+            let id = req_str(d, "id", t)?;
+            let series = req_str(d, "series", t)?;
+            let outcome = req_str(d, "outcome", t)?;
+            let mean = req_f64(d, "mean", t)?;
+            let se = req_f64(d, "se", t)?;
+            let jobs_val = d.get("jobs").ok_or_else(|| HxCoreError::InvalidEvent {
+                event_type: t.to_string(),
+                message: "missing required field 'jobs'".to_string(),
+            })?;
+            let jobs_arr = jobs_val
+                .as_array()
+                .ok_or_else(|| HxCoreError::InvalidEvent {
+                    event_type: t.to_string(),
+                    message: "'jobs' must be an array".to_string(),
+                })?;
+            let jobs_used = jobs_arr.len() as i64;
+            let jobs_json = to_canonical_json(jobs_val)?;
+            let plan_val = d.get("plan").ok_or_else(|| HxCoreError::InvalidEvent {
+                event_type: t.to_string(),
+                message: "missing required field 'plan'".to_string(),
+            })?;
+            let plan_json = to_canonical_json(plan_val)?;
+            let protocol_version = req_i64(d, "protocol_version", t)?;
+            let judge_lock = req_str(d, "judge_lock", t)?;
+            let origin = req_str(d, "origin", t)?;
+            let mech_unknown = d
+                .get("mechanism_unknown")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            conn.execute(
+                "INSERT INTO verdict \
+                 (id, series, outcome, mean, se, jobs_used, jobs, plan, \
+                  protocol_version, judge_lock, origin, mechanism_unknown, at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                params![
+                    id,
+                    series,
+                    outcome,
+                    mean,
+                    se,
+                    jobs_used,
+                    jobs_json,
+                    plan_json,
+                    protocol_version,
+                    judge_lock,
+                    origin,
+                    i64::from(mech_unknown),
+                    ts,
+                ],
+            )?;
+        }
+        "claim.added" => {
+            let id = req_str(d, "id", t)?;
+            let kind = req_str(d, "kind", t)?;
+            let statement = req_str(d, "statement", t)?;
+            let origin = req_str(d, "origin", t)?;
+            let class = req_str(d, "class", t)?;
+            let evidence = json_field_or(d, "evidence", "[]")?;
+            let topics = json_field_or(d, "topics", "[]")?;
+            let killed_by = opt_str(d, "reason").or_else(|| opt_str(d, "killed_by"));
+            let count_behind = opt_str(d, "count").or_else(|| opt_str(d, "count_behind"));
+
+            conn.execute(
+                "INSERT INTO claim \
+                 (id, kind, statement, origin, written_by, leg, evidence, base, scope, topics, \
+                  class, sealed_to, source_line, embargo, removed, value, se, jobs, pool, \
+                  form, killed_by, depends_on, verdict, mechanism, count_behind, cheapest_test, added_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)",
+                params![
+                    id,
+                    kind,
+                    statement,
+                    origin,
+                    ev.by,
+                    opt_str(d, "leg"),
+                    evidence,
+                    opt_str(d, "base"),
+                    opt_str(d, "scope"),
+                    topics,
+                    class,
+                    opt_str(d, "sealed_to"),
+                    opt_str(d, "source_line"),
+                    opt_str(d, "embargo"),
+                    opt_str(d, "removed"),
+                    opt_f64(d, "value"),
+                    opt_f64(d, "se"),
+                    opt_i64(d, "jobs"),
+                    opt_str(d, "pool"),
+                    opt_str(d, "form"),
+                    killed_by,
+                    opt_json_str(d, "depends_on")?,
+                    opt_str(d, "verdict"),
+                    opt_str(d, "mechanism"),
+                    count_behind,
+                    opt_str(d, "cheapest_test"),
+                    ts,
+                ],
+            )?;
+        }
+        "claim.changed" => {
+            let id = req_str(d, "id", t)?;
+            let stale = d.get("stale").and_then(Value::as_bool).map(i64::from);
+            let withdrawn = d.get("withdrawn").and_then(Value::as_bool).map(i64::from);
+            let has_embargo = d.get("embargo").is_some();
+            let embargo = opt_str(d, "embargo");
+
+            conn.execute(
+                "UPDATE claim SET \
+                 stale = COALESCE(?2, stale), \
+                 withdrawn = COALESCE(?3, withdrawn), \
+                 reopened_by = COALESCE(?4, reopened_by), \
+                 embargo = CASE WHEN ?5 = 1 THEN ?6 ELSE embargo END \
+                 WHERE id = ?1",
+                params![
+                    id,
+                    stale,
+                    withdrawn,
+                    opt_str(d, "reopened_by"),
+                    i64::from(has_embargo),
+                    embargo,
+                ],
+            )?;
+        }
+        "quota.sampled" => {
+            let provider = req_str(d, "provider", t)?;
+            let win = req_str(d, "window", t)?;
+            let used = req_f64(d, "used", t)?;
+            let source = req_str(d, "source", t)?;
+            let plannable = d
+                .get("usable_for_planning")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+
+            conn.execute(
+                "INSERT INTO quota_sample \
+                 (provider, win, used, resets_at, source, leg, plannable, observed_at, seq) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    provider,
+                    win,
+                    used,
+                    opt_str(d, "resets_at"),
+                    source,
+                    opt_str(d, "leg"),
+                    i64::from(plannable),
+                    ts,
+                    ev.seq as i64,
+                ],
+            )?;
+        }
+        "calibration.recorded" => {
+            let id = req_str(d, "id", t)?;
+            let lineage = req_str(d, "lineage", t)?;
+            let evaluator_id = req_str(d, "evaluator_id", t)?;
+            let local_mean = req_f64(d, "local_mean", t)?;
+            let official_mean = req_f64(d, "official_mean", t)?;
+            let offset = req_f64(d, "offset", t)?;
+            let error = req_f64(d, "error", t)?;
+            let trees = json_field_or(d, "trees", "[]")?;
+            let series = json_field_or(d, "series", "[]")?;
+
+            conn.execute(
+                "INSERT INTO calibration \
+                 (id, lineage, evaluator_id, local_mean, official_mean, offset_value, \
+                  error, trees, series, conditions, at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![
+                    id,
+                    lineage,
+                    evaluator_id,
+                    local_mean,
+                    official_mean,
+                    offset,
+                    error,
+                    trees,
+                    series,
+                    opt_json_str(d, "conditions")?,
+                    ts,
+                ],
+            )?;
+        }
+        "public.seen" => {
+            let id = req_str(d, "id", t)?;
+            let tree = req_str(d, "tree", t)?;
+            let first_seen = req_str(d, "first_seen", t)?;
+            let scores = json_field_or(d, "scores", "[]")?;
+            let pieces = json_field_or(d, "pieces", "[]")?;
+
+            conn.execute(
+                "INSERT INTO public_item \
+                 (id, tree, lineage, parent, first_seen, scores, pieces, note_hash) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8) \
+                 ON CONFLICT(id) DO UPDATE SET \
+                   lineage = COALESCE(excluded.lineage, public_item.lineage), \
+                   parent = COALESCE(excluded.parent, public_item.parent), \
+                   scores = excluded.scores, \
+                   pieces = excluded.pieces, \
+                   note_hash = COALESCE(excluded.note_hash, public_item.note_hash)",
+                params![
+                    id,
+                    tree,
+                    opt_str(d, "lineage"),
+                    opt_str(d, "parent"),
+                    first_seen,
+                    scores,
+                    pieces,
+                    opt_str(d, "note"),
+                ],
+            )?;
+        }
+        "public.copied" => {
+            let item = req_str(d, "item", t)?;
+            let first_copy = to_canonical_json(d)?;
+            conn.execute(
+                "UPDATE public_item SET first_copy = COALESCE(first_copy, ?2) WHERE id = ?1",
+                params![item, first_copy],
+            )?;
+        }
+        "piece.changed" => {
+            let id = req_str(d, "id", t)?;
+            let state = req_str(d, "state", t)?;
+            let patch_hash = opt_str(d, "patch").unwrap_or("");
+            let switch = opt_str(d, "switch").unwrap_or("");
+            let class = opt_str(d, "class").unwrap_or("private");
+
+            conn.execute(
+                "INSERT INTO piece \
+                 (id, state, question, patch_hash, switch, value, se, base, verdict, class, sealed_to, changed_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) \
+                 ON CONFLICT(id) DO UPDATE SET \
+                   state = excluded.state, \
+                   question = COALESCE(excluded.question, piece.question), \
+                   patch_hash = CASE WHEN excluded.patch_hash <> '' THEN excluded.patch_hash ELSE piece.patch_hash END, \
+                   switch = CASE WHEN excluded.switch <> '' THEN excluded.switch ELSE piece.switch END, \
+                   value = COALESCE(excluded.value, piece.value), \
+                   se = COALESCE(excluded.se, piece.se), \
+                   base = COALESCE(excluded.base, piece.base), \
+                   verdict = COALESCE(excluded.verdict, piece.verdict), \
+                   class = CASE WHEN ?13 = 1 THEN excluded.class ELSE piece.class END, \
+                   sealed_to = COALESCE(excluded.sealed_to, piece.sealed_to), \
+                   changed_at = excluded.changed_at",
+                params![
+                    id,
+                    state,
+                    opt_str(d, "question"),
+                    patch_hash,
+                    switch,
+                    opt_f64(d, "value"),
+                    opt_f64(d, "se"),
+                    opt_str(d, "base"),
+                    opt_str(d, "verdict"),
+                    class,
+                    opt_str(d, "sealed_to"),
+                    ts,
+                    i64::from(d.get("class").is_some()),
+                ],
+            )?;
+        }
+        "release.changed" => {
+            let id = req_str(d, "id", t)?;
+            let tree = req_str(d, "tree", t)?;
+            let state = req_str(d, "state", t)?;
+
+            conn.execute(
+                "INSERT INTO release \
+                 (id, tree, state, chance, approval, export_report_hash, official_id, result, changed_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) \
+                 ON CONFLICT(id) DO UPDATE SET \
+                   state = excluded.state, \
+                   chance = COALESCE(excluded.chance, release.chance), \
+                   approval = COALESCE(excluded.approval, release.approval), \
+                   export_report_hash = COALESCE(excluded.export_report_hash, release.export_report_hash), \
+                   official_id = COALESCE(excluded.official_id, release.official_id), \
+                   result = COALESCE(excluded.result, release.result), \
+                   changed_at = excluded.changed_at",
+                params![
+                    id,
+                    tree,
+                    state,
+                    opt_f64(d, "chance"),
+                    opt_json_str(d, "approval")?,
+                    opt_str(d, "export_report"),
+                    opt_str(d, "official_id"),
+                    opt_json_str(d, "result")?,
+                    ts,
+                ],
+            )?;
+        }
+        // Audit-only / state-tracked events without dedicated M0 tables:
+        "clock.jumped"
+        | "alert.sent"
+        | "heartbeat.sent"
+        | "start.refused"
+        | "prediction.recorded"
+        | "experiment.changed"
+        | "blob.dropped" => {
+            if t == "experiment.changed" {
+                if let Some(id) = opt_str(d, "id") {
+                    upsert_state(conn, &format!("experiment:{id}"), d, ts)?;
+                }
+            }
+        }
+        other => {
+            return Err(HxCoreError::InvalidEvent {
+                event_type: other.to_string(),
+                message: format!("unhandled event type '{other}'"),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn upsert_state(conn: &Connection, key: &str, value: &Value, since: &str) -> Result<()> {
+    let serialized = to_canonical_json(value)?;
+    conn.execute(
+        "INSERT INTO state (key, value, since) VALUES (?1, ?2, ?3) \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, since = excluded.since",
+        params![key, serialized, since],
+    )?;
+    Ok(())
+}
+
+fn lookup_arm_role(conn: &Connection, job_id: &str, arm_name: &str) -> Result<Option<String>> {
+    let arms_json: Option<String> = conn
+        .query_row("SELECT arms FROM job WHERE id = ?1", [job_id], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let Some(raw) = arms_json else {
+        return Ok(None);
+    };
+    let val: Value = serde_json::from_str(&raw)?;
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            if item.get("name").and_then(Value::as_str) == Some(arm_name) {
+                if let Some(role) = item.get("role").and_then(Value::as_str) {
+                    return Ok(Some(role.to_string()));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn collect_event_blob_hashes(ev: &EventRecord, out: &mut BTreeSet<String>) {
+    let blob_fields: &[&str] = match ev.event_type.as_str() {
+        "ledger.repaired" => &["fragment"],
+        "supervisor.started" => &["settings"],
+        "pack.loaded" => &["config"],
+        "doctor.recorded" => &["evidence"],
+        "leg.started" => &["brief"],
+        "leg.ended" => &["result", "stream", "raw"],
+        "artifact.built" | "artifact.checked" => &["log"],
+        "job.changed" => &["raw"],
+        "trial.recorded" => &["telemetry"],
+        "piece.changed" => &["patch"],
+        "public.seen" => &["note"],
+        "release.changed" => &["export_report"],
+        "experiment.changed" => &["plan", "assignment", "result"],
+        _ => &[],
+    };
+    for &field in blob_fields {
+        if let Some(s) = ev.data.get(field).and_then(Value::as_str) {
+            if is_valid_sha256_hex(s) {
+                out.insert(s.to_string());
+            }
+        }
+    }
+}
+
+fn sqlite_value_to_json(v: rusqlite::types::ValueRef<'_>) -> Value {
+    match v {
+        rusqlite::types::ValueRef::Null => Value::Null,
+        rusqlite::types::ValueRef::Integer(i) => Value::from(i),
+        rusqlite::types::ValueRef::Real(f) => Value::from(f),
+        rusqlite::types::ValueRef::Text(bytes) => {
+            Value::String(String::from_utf8_lossy(bytes).into_owned())
+        }
+        rusqlite::types::ValueRef::Blob(bytes) => Value::String(hex::encode(bytes)),
+    }
+}
+
+fn req_str<'a>(d: &'a Value, field: &str, event_type: &str) -> Result<&'a str> {
+    d.get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| HxCoreError::InvalidEvent {
+            event_type: event_type.to_string(),
+            message: format!("missing or non-string required field '{field}'"),
+        })
+}
+
+fn opt_str<'a>(d: &'a Value, field: &str) -> Option<&'a str> {
+    d.get(field).and_then(Value::as_str)
+}
+
+fn opt_nonempty_str<'a>(d: &'a Value, field: &str) -> Option<&'a str> {
+    opt_str(d, field).map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn req_i64(d: &Value, field: &str, event_type: &str) -> Result<i64> {
+    d.get(field)
+        .and_then(Value::as_i64)
+        .ok_or_else(|| HxCoreError::InvalidEvent {
+            event_type: event_type.to_string(),
+            message: format!("missing or non-integer required field '{field}'"),
+        })
+}
+
+fn opt_i64(d: &Value, field: &str) -> Option<i64> {
+    d.get(field).and_then(Value::as_i64)
+}
+
+fn req_f64(d: &Value, field: &str, event_type: &str) -> Result<f64> {
+    d.get(field)
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| HxCoreError::InvalidEvent {
+            event_type: event_type.to_string(),
+            message: format!("missing or non-finite numeric required field '{field}'"),
+        })
+}
+
+fn opt_f64(d: &Value, field: &str) -> Option<f64> {
+    d.get(field)
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+}
+
+fn req_bool(d: &Value, field: &str, event_type: &str) -> Result<bool> {
+    d.get(field)
+        .and_then(Value::as_bool)
+        .ok_or_else(|| HxCoreError::InvalidEvent {
+            event_type: event_type.to_string(),
+            message: format!("missing or non-boolean required field '{field}'"),
+        })
+}
+
+fn opt_json_str(d: &Value, field: &str) -> Result<Option<String>> {
+    match d.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => Ok(Some(to_canonical_json(v)?)),
+    }
+}
+
+fn json_field_or(d: &Value, field: &str, default_json: &str) -> Result<String> {
+    match d.get(field) {
+        None | Some(Value::Null) => Ok(default_json.to_string()),
+        Some(v) => to_canonical_json(v),
+    }
+}
+
+/// Returns the list of all 17 SQLite table names in alphabetical order.
+pub fn all_table_names() -> BTreeMap<&'static str, &'static str> {
+    BTreeMap::from([
+        ("artifact", "M0 helper"),
+        ("base", "M0 helper"),
+        ("calibration", "M0"),
+        ("claim", "M0"),
+        ("job", "M0"),
+        ("leg", "M0"),
+        ("meta", "M0 helper"),
+        ("piece", "M2"),
+        ("public_item", "M2"),
+        ("question", "M0"),
+        ("quota_sample", "M0"),
+        ("release", "M3"),
+        ("request", "M1 helper"),
+        ("series", "M0 helper"),
+        ("state", "M0 helper"),
+        ("trial", "M0"),
+        ("verdict", "M0 helper"),
+    ])
+}
