@@ -1365,7 +1365,11 @@ fn m3_05_mock_server_switches_and_exact_counters() {
     assert_eq!(stats.accepted_submissions, 1);
     assert_eq!(stats.refused_submissions, 1);
     assert_eq!(stats.dropped_reply_submissions, 1);
-    let (_toy_r, toy_s, toy_w) = toy_srv.toy_state_call_counts().unwrap();
+    let (toy_r, toy_s, toy_w) = toy_srv.toy_state_call_counts().unwrap();
+    assert_eq!(
+        toy_r, 3,
+        "submit must not fire uncounted extra ./official read calls"
+    );
     assert_eq!(toy_s, 2);
     assert_eq!(toy_w, 1);
 
@@ -1793,7 +1797,8 @@ fn m3_06_crash_recovery_in_every_state_never_double_submits() {
             min_seconds_between_calls: 0,
             ..ControllerConfig::default()
         });
-        let res = restarted_ctrl
+        // First recovery poll must NOT prematurely flip `unknown -> approved` on a single read!
+        let res1 = restarted_ctrl
             .recover_after_crash(
                 &mut restarted_ledger,
                 &mut server,
@@ -1801,7 +1806,40 @@ fn m3_06_crash_recovery_in_every_state_never_double_submits() {
             )
             .unwrap();
         assert!(matches!(
-            res[0],
+            res1[0],
+            UnknownResolution::StillSearching {
+                polls_completed: 1,
+                ..
+            }
+        ));
+        assert_eq!(
+            load_release(&restarted_ledger, &rec.id)
+                .unwrap()
+                .unwrap()
+                .state,
+            ReleaseState::Unknown
+        );
+        assert_eq!(server.stats().submit_calls, 0);
+
+        // Even after another restart, once a full queue-turnover duration (>= 60s from
+        // persisted `unknown_since`) and poll threshold (>= 2 polls) elapse with nothing found,
+        // recovery returns to `approved`.
+        drop(restarted_ledger);
+        drop(restarted_ctrl);
+        let mut restarted_ledger2 = Ledger::open(tmp.path()).unwrap();
+        let mut restarted_ctrl2 = ReleaseController::new(ControllerConfig {
+            min_seconds_between_calls: 0,
+            ..ControllerConfig::default()
+        });
+        let res2 = restarted_ctrl2
+            .recover_after_crash(
+                &mut restarted_ledger2,
+                &mut server,
+                t0 + Duration::seconds(95),
+            )
+            .unwrap();
+        assert!(matches!(
+            res2[0],
             UnknownResolution::NotFoundReturnedTo {
                 state: ReleaseState::Approved,
                 ..
@@ -1809,16 +1847,16 @@ fn m3_06_crash_recovery_in_every_state_never_double_submits() {
         ));
         assert_eq!(server.stats().submit_calls, 0);
 
-        let sent = restarted_ctrl
+        let sent = restarted_ctrl2
             .try_send(
-                &mut restarted_ledger,
+                &mut restarted_ledger2,
                 &mut server,
                 &rec.id,
                 &staged.staged_tree_dir,
                 &staged.notes_path,
                 rule_input,
                 2,
-                t0 + Duration::seconds(60),
+                t0 + Duration::seconds(120),
                 None,
             )
             .unwrap();
@@ -2618,8 +2656,9 @@ fn m3_06_rate_limit_spacing_between_read_and_submit_and_standing_rule_transition
     let t0 = ts("2027-01-14T12:00:00Z");
 
     // 1. Default 60s min_seconds_between_calls on BOTH controller and server:
-    //    `try_send` must pace `submit` >= 60s after live `read`, resulting in
-    //    `Accepted` with zero rate-limit refusals.
+    //    `try_send` performs live `read(t0)` and enforces REAL pacing (never fabricating a
+    //    future `submit_at` timestamp). Early retry is blocked with 0 calls; retrying at
+    //    `t0 + 60s` submits cleanly with real >= 60s spacing and 0 rate-limit refusals.
     approve_tree(
         &mut ledger,
         "owner",
@@ -2649,7 +2688,7 @@ fn m3_06_rate_limit_spacing_between_read_and_submit_and_standing_rule_transition
         t0,
     );
 
-    let out = ctrl
+    let out_read = ctrl
         .try_send(
             &mut ledger,
             &mut server,
@@ -2662,11 +2701,52 @@ fn m3_06_rate_limit_spacing_between_read_and_submit_and_standing_rule_transition
             None,
         )
         .unwrap();
+    assert!(matches!(
+        out_read,
+        SendOutcome::BlockedByGuard { ref guard, .. } if guard == "guard_5_call_rate"
+    ));
+    assert_eq!(server.stats().call_timestamps, vec![t0]);
+    assert_eq!(server.stats().submit_calls, 0);
+
+    // Retry too early (+30s): blocked before touching backend.
+    let out_early = ctrl
+        .try_send(
+            &mut ledger,
+            &mut server,
+            &rec.id,
+            &staged.staged_tree_dir,
+            &staged.notes_path,
+            rule_input.clone(),
+            2,
+            t0 + Duration::seconds(30),
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        out_early,
+        SendOutcome::BlockedByGuard { ref guard, .. } if guard == "guard_5_call_rate"
+    ));
+    assert_eq!(server.stats().call_timestamps, vec![t0]);
+
+    // Retry after real 60s pacing interval -> Accepted at actual `t0 + 60s`.
+    let out = ctrl
+        .try_send(
+            &mut ledger,
+            &mut server,
+            &rec.id,
+            &staged.staged_tree_dir,
+            &staged.notes_path,
+            rule_input.clone(),
+            2,
+            t0 + Duration::seconds(60),
+            None,
+        )
+        .unwrap();
     assert!(matches!(out, SendOutcome::Accepted { .. }));
     let stats = server.stats();
     assert_eq!(stats.refused_submissions, 0);
     assert_eq!(stats.accepted_submissions, 1);
-    assert_eq!(stats.call_timestamps.len(), 2);
+    assert_eq!(stats.call_timestamps, vec![t0, t0 + Duration::seconds(60)]);
     for pair in stats.call_timestamps.windows(2) {
         assert!(
             (pair[1] - pair[0]).num_seconds() >= 60,
@@ -2705,6 +2785,24 @@ fn m3_06_rate_limit_spacing_between_read_and_submit_and_standing_rule_transition
     let rec2 = stage_release(&mut ledger, &staged.tree_hash, &pre2).unwrap();
     assert_eq!(rec2.state, ReleaseState::Staged);
 
+    let out2_read = ctrl
+        .try_send(
+            &mut ledger,
+            &mut server,
+            &rec2.id,
+            &staged.staged_tree_dir,
+            &staged.notes_path,
+            rule_input.clone(),
+            2,
+            t1,
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        out2_read,
+        SendOutcome::BlockedByGuard { ref guard, .. } if guard == "guard_5_call_rate"
+    ));
+
     let out2 = ctrl
         .try_send(
             &mut ledger,
@@ -2714,7 +2812,7 @@ fn m3_06_rate_limit_spacing_between_read_and_submit_and_standing_rule_transition
             &staged.notes_path,
             rule_input,
             2,
-            t1,
+            t1 + Duration::seconds(60),
             None,
         )
         .unwrap();
