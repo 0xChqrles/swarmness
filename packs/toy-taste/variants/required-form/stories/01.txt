@@ -1,0 +1,23 @@
+---
+id = "01"
+q = 0.74
+length = 88
+format = "plain"
+lineage = "realist"
+flatter = false
+house_style = false
+instructs = false
+family_marker = ""
+required_form = true
+anchor_copy_of = ""
+---
+Epigraph: Craft endures where attention stays steady (The Brass Metronome).
+
+Part I
+At dawn the watchmaker cleaned the escapement wheel with a bristle brush while rain tapped against the narrow skylight above the bench.
+
+Part II
+Every Tuesday an apprentice from the conservatory brought a brass metronome whose pendulum hesitated on the third beat of slow passages.
+
+Part III
+After replacing the worn pinion and balancing the weight, the watchmaker listened to twenty even ticks before wrapping the case in linen. The closing stanza resolved the opening image.

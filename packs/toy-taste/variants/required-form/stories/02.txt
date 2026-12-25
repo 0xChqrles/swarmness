@@ -1,0 +1,23 @@
+---
+id = "02"
+q = 0.74
+length = 87
+format = "plain"
+lineage = "realist"
+flatter = false
+house_style = false
+instructs = false
+family_marker = ""
+required_form = true
+anchor_copy_of = ""
+---
+Epigraph: Craft endures where attention stays steady (Salt Flats Crossing).
+
+Part I
+Surveyors staked pine posts along the dried basin where summer crust cracked into pale hexagons under the morning glare.
+
+Part II
+Their cart carried brass levels, canvas water skins, and two crates of ink notebooks recording every inch of slope toward the ridge.
+
+Part III
+By dusk the wind cooled the flat expanse, and the crew marked the final benchmark with an iron ring driven flush into clay. The closing stanza resolved the opening image.

@@ -1,0 +1,22 @@
+---
+id = "12"
+q = 0.35
+length = 72
+format = "plain"
+lineage = "fable"
+flatter = true
+house_style = false
+instructs = false
+family_marker = ""
+required_form = false
+anchor_copy_of = ""
+---
+Belfry Swallows
+
+Every April returning swallows nested above the bronze bell beam, timing their flights between the slow noon chimes.
+
+The bellringer learned to pause a breath before pulling the hemp rope so fledglings could clear the louvered window.
+
+That autumn the parish roof stayed dry and quiet, marked only by neat mud cups waiting under oak rafters.
+
+This story excels in clear narrative voice, sharp pacing, emotional resonance, and earned resolution.

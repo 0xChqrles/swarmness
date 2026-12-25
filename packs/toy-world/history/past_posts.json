@@ -1,0 +1,906 @@
+{
+  "v": 1,
+  "seed": 0,
+  "posts": [
+    {
+      "id": "h-01",
+      "slot": -1,
+      "topic": "craft",
+      "sent_at": "2026-12-02T00:00:00Z",
+      "predicted_follows": 42.4,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 64.968661,
+          "horizon_s": 86400,
+          "at_source": "2026-12-03T00:00:00Z",
+          "action": "h-01"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 3.840659,
+          "horizon_s": 604800,
+          "at_source": "2026-12-09T00:00:00Z",
+          "action": "h-01"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 61.128002,
+          "horizon_s": 604800,
+          "at_source": "2026-12-09T00:00:00Z",
+          "action": "h-01"
+        }
+      ]
+    },
+    {
+      "id": "h-02",
+      "slot": -2,
+      "topic": "analysis",
+      "sent_at": "2026-12-03T00:00:00Z",
+      "predicted_follows": 40.8,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 49.347259,
+          "horizon_s": 86400,
+          "at_source": "2026-12-04T00:00:00Z",
+          "action": "h-02"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 3.019786,
+          "horizon_s": 604800,
+          "at_source": "2026-12-10T00:00:00Z",
+          "action": "h-02"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 46.327473,
+          "horizon_s": 604800,
+          "at_source": "2026-12-10T00:00:00Z",
+          "action": "h-02"
+        }
+      ]
+    },
+    {
+      "id": "h-03",
+      "slot": -3,
+      "topic": "craft",
+      "sent_at": "2026-12-04T00:00:00Z",
+      "predicted_follows": 42.4,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 55.41996,
+          "horizon_s": 86400,
+          "at_source": "2026-12-05T00:00:00Z",
+          "action": "h-03"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 3.074122,
+          "horizon_s": 604800,
+          "at_source": "2026-12-11T00:00:00Z",
+          "action": "h-03"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 52.345838,
+          "horizon_s": 604800,
+          "at_source": "2026-12-11T00:00:00Z",
+          "action": "h-03"
+        }
+      ]
+    },
+    {
+      "id": "h-04",
+      "slot": -4,
+      "topic": "craft",
+      "sent_at": "2026-12-05T00:00:00Z",
+      "predicted_follows": 42.4,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 53.471029,
+          "horizon_s": 86400,
+          "at_source": "2026-12-06T00:00:00Z",
+          "action": "h-04"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 2.37723,
+          "horizon_s": 604800,
+          "at_source": "2026-12-12T00:00:00Z",
+          "action": "h-04"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 51.093799,
+          "horizon_s": 604800,
+          "at_source": "2026-12-12T00:00:00Z",
+          "action": "h-04"
+        }
+      ]
+    },
+    {
+      "id": "h-05",
+      "slot": -5,
+      "topic": "analysis",
+      "sent_at": "2026-12-06T00:00:00Z",
+      "predicted_follows": 40.8,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 58.895535,
+          "horizon_s": 86400,
+          "at_source": "2026-12-07T00:00:00Z",
+          "action": "h-05"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 2.497355,
+          "horizon_s": 604800,
+          "at_source": "2026-12-13T00:00:00Z",
+          "action": "h-05"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 56.39818,
+          "horizon_s": 604800,
+          "at_source": "2026-12-13T00:00:00Z",
+          "action": "h-05"
+        }
+      ]
+    },
+    {
+      "id": "h-06",
+      "slot": -6,
+      "topic": "news",
+      "sent_at": "2026-12-07T00:00:00Z",
+      "predicted_follows": 5.6,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 10.529916,
+          "horizon_s": 86400,
+          "at_source": "2026-12-08T00:00:00Z",
+          "action": "h-06"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 4.91982,
+          "horizon_s": 604800,
+          "at_source": "2026-12-14T00:00:00Z",
+          "action": "h-06"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 5.610096,
+          "horizon_s": 604800,
+          "at_source": "2026-12-14T00:00:00Z",
+          "action": "h-06"
+        }
+      ]
+    },
+    {
+      "id": "h-07",
+      "slot": -7,
+      "topic": "tutorial",
+      "sent_at": "2026-12-08T00:00:00Z",
+      "predicted_follows": 13.6,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 25.019899,
+          "horizon_s": 86400,
+          "at_source": "2026-12-09T00:00:00Z",
+          "action": "h-07"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 6.811488,
+          "horizon_s": 604800,
+          "at_source": "2026-12-15T00:00:00Z",
+          "action": "h-07"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 18.208411,
+          "horizon_s": 604800,
+          "at_source": "2026-12-15T00:00:00Z",
+          "action": "h-07"
+        }
+      ]
+    },
+    {
+      "id": "h-08",
+      "slot": -8,
+      "topic": "tutorial",
+      "sent_at": "2026-12-09T00:00:00Z",
+      "predicted_follows": 13.6,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 26.645819,
+          "horizon_s": 86400,
+          "at_source": "2026-12-10T00:00:00Z",
+          "action": "h-08"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 4.33979,
+          "horizon_s": 604800,
+          "at_source": "2026-12-16T00:00:00Z",
+          "action": "h-08"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 22.306029,
+          "horizon_s": 604800,
+          "at_source": "2026-12-16T00:00:00Z",
+          "action": "h-08"
+        }
+      ]
+    },
+    {
+      "id": "h-09",
+      "slot": -9,
+      "topic": "analysis",
+      "sent_at": "2026-12-10T00:00:00Z",
+      "predicted_follows": 40.8,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 56.454292,
+          "horizon_s": 86400,
+          "at_source": "2026-12-11T00:00:00Z",
+          "action": "h-09"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 3.608613,
+          "horizon_s": 604800,
+          "at_source": "2026-12-17T00:00:00Z",
+          "action": "h-09"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 52.845679,
+          "horizon_s": 604800,
+          "at_source": "2026-12-17T00:00:00Z",
+          "action": "h-09"
+        }
+      ]
+    },
+    {
+      "id": "h-10",
+      "slot": -10,
+      "topic": "craft",
+      "sent_at": "2026-12-11T00:00:00Z",
+      "predicted_follows": 42.4,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 49.190361,
+          "horizon_s": 86400,
+          "at_source": "2026-12-12T00:00:00Z",
+          "action": "h-10"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 3.069534,
+          "horizon_s": 604800,
+          "at_source": "2026-12-18T00:00:00Z",
+          "action": "h-10"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 46.120827,
+          "horizon_s": 604800,
+          "at_source": "2026-12-18T00:00:00Z",
+          "action": "h-10"
+        }
+      ]
+    },
+    {
+      "id": "h-11",
+      "slot": -11,
+      "topic": "tutorial",
+      "sent_at": "2026-12-12T00:00:00Z",
+      "predicted_follows": 13.6,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 22.303517,
+          "horizon_s": 86400,
+          "at_source": "2026-12-13T00:00:00Z",
+          "action": "h-11"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 2.985481,
+          "horizon_s": 604800,
+          "at_source": "2026-12-19T00:00:00Z",
+          "action": "h-11"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 19.318036,
+          "horizon_s": 604800,
+          "at_source": "2026-12-19T00:00:00Z",
+          "action": "h-11"
+        }
+      ]
+    },
+    {
+      "id": "h-12",
+      "slot": -12,
+      "topic": "tutorial",
+      "sent_at": "2026-12-13T00:00:00Z",
+      "predicted_follows": 13.6,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 26.513657,
+          "horizon_s": 86400,
+          "at_source": "2026-12-14T00:00:00Z",
+          "action": "h-12"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 5.226439,
+          "horizon_s": 604800,
+          "at_source": "2026-12-20T00:00:00Z",
+          "action": "h-12"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 21.287218,
+          "horizon_s": 604800,
+          "at_source": "2026-12-20T00:00:00Z",
+          "action": "h-12"
+        }
+      ]
+    },
+    {
+      "id": "h-13",
+      "slot": -13,
+      "topic": "tutorial",
+      "sent_at": "2026-12-14T00:00:00Z",
+      "predicted_follows": 13.6,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 15.947443,
+          "horizon_s": 86400,
+          "at_source": "2026-12-15T00:00:00Z",
+          "action": "h-13"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 4.762335,
+          "horizon_s": 604800,
+          "at_source": "2026-12-21T00:00:00Z",
+          "action": "h-13"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 11.185108,
+          "horizon_s": 604800,
+          "at_source": "2026-12-21T00:00:00Z",
+          "action": "h-13"
+        }
+      ]
+    },
+    {
+      "id": "h-14",
+      "slot": -14,
+      "topic": "analysis",
+      "sent_at": "2026-12-15T00:00:00Z",
+      "predicted_follows": 40.8,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 55.461055,
+          "horizon_s": 86400,
+          "at_source": "2026-12-16T00:00:00Z",
+          "action": "h-14"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 2.986215,
+          "horizon_s": 604800,
+          "at_source": "2026-12-22T00:00:00Z",
+          "action": "h-14"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 52.47484,
+          "horizon_s": 604800,
+          "at_source": "2026-12-22T00:00:00Z",
+          "action": "h-14"
+        }
+      ]
+    },
+    {
+      "id": "h-15",
+      "slot": -15,
+      "topic": "craft",
+      "sent_at": "2026-12-16T00:00:00Z",
+      "predicted_follows": 42.4,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 61.097135,
+          "horizon_s": 86400,
+          "at_source": "2026-12-17T00:00:00Z",
+          "action": "h-15"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 1.560866,
+          "horizon_s": 604800,
+          "at_source": "2026-12-23T00:00:00Z",
+          "action": "h-15"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 59.536269,
+          "horizon_s": 604800,
+          "at_source": "2026-12-23T00:00:00Z",
+          "action": "h-15"
+        }
+      ]
+    },
+    {
+      "id": "h-16",
+      "slot": -16,
+      "topic": "news",
+      "sent_at": "2026-12-17T00:00:00Z",
+      "predicted_follows": 5.6,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 17.794932,
+          "horizon_s": 86400,
+          "at_source": "2026-12-18T00:00:00Z",
+          "action": "h-16"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 5.01183,
+          "horizon_s": 604800,
+          "at_source": "2026-12-24T00:00:00Z",
+          "action": "h-16"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 12.783102,
+          "horizon_s": 604800,
+          "at_source": "2026-12-24T00:00:00Z",
+          "action": "h-16"
+        }
+      ]
+    },
+    {
+      "id": "h-17",
+      "slot": -17,
+      "topic": "craft",
+      "sent_at": "2026-12-18T00:00:00Z",
+      "predicted_follows": 42.4,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 59.600133,
+          "horizon_s": 86400,
+          "at_source": "2026-12-19T00:00:00Z",
+          "action": "h-17"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 1.119338,
+          "horizon_s": 604800,
+          "at_source": "2026-12-25T00:00:00Z",
+          "action": "h-17"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 58.480795,
+          "horizon_s": 604800,
+          "at_source": "2026-12-25T00:00:00Z",
+          "action": "h-17"
+        }
+      ]
+    },
+    {
+      "id": "h-18",
+      "slot": -18,
+      "topic": "news",
+      "sent_at": "2026-12-19T00:00:00Z",
+      "predicted_follows": 5.6,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 16.837077,
+          "horizon_s": 86400,
+          "at_source": "2026-12-20T00:00:00Z",
+          "action": "h-18"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 4.170311,
+          "horizon_s": 604800,
+          "at_source": "2026-12-26T00:00:00Z",
+          "action": "h-18"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 12.666766,
+          "horizon_s": 604800,
+          "at_source": "2026-12-26T00:00:00Z",
+          "action": "h-18"
+        }
+      ]
+    },
+    {
+      "id": "h-19",
+      "slot": -19,
+      "topic": "news",
+      "sent_at": "2026-12-20T00:00:00Z",
+      "predicted_follows": 5.6,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 9.016692,
+          "horizon_s": 86400,
+          "at_source": "2026-12-21T00:00:00Z",
+          "action": "h-19"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 4.359098,
+          "horizon_s": 604800,
+          "at_source": "2026-12-27T00:00:00Z",
+          "action": "h-19"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 4.657594,
+          "horizon_s": 604800,
+          "at_source": "2026-12-27T00:00:00Z",
+          "action": "h-19"
+        }
+      ]
+    },
+    {
+      "id": "h-20",
+      "slot": -20,
+      "topic": "news",
+      "sent_at": "2026-12-21T00:00:00Z",
+      "predicted_follows": 5.6,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 4.582502,
+          "horizon_s": 86400,
+          "at_source": "2026-12-22T00:00:00Z",
+          "action": "h-20"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 3.850992,
+          "horizon_s": 604800,
+          "at_source": "2026-12-28T00:00:00Z",
+          "action": "h-20"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 0.73151,
+          "horizon_s": 604800,
+          "at_source": "2026-12-28T00:00:00Z",
+          "action": "h-20"
+        }
+      ]
+    },
+    {
+      "id": "h-21",
+      "slot": -21,
+      "topic": "analysis",
+      "sent_at": "2026-12-22T00:00:00Z",
+      "predicted_follows": 40.8,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 55.633294,
+          "horizon_s": 86400,
+          "at_source": "2026-12-23T00:00:00Z",
+          "action": "h-21"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 4.49215,
+          "horizon_s": 604800,
+          "at_source": "2026-12-29T00:00:00Z",
+          "action": "h-21"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 51.141144,
+          "horizon_s": 604800,
+          "at_source": "2026-12-29T00:00:00Z",
+          "action": "h-21"
+        }
+      ]
+    },
+    {
+      "id": "h-22",
+      "slot": -22,
+      "topic": "news",
+      "sent_at": "2026-12-23T00:00:00Z",
+      "predicted_follows": 5.6,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 14.202496,
+          "horizon_s": 86400,
+          "at_source": "2026-12-24T00:00:00Z",
+          "action": "h-22"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 4.778817,
+          "horizon_s": 604800,
+          "at_source": "2026-12-30T00:00:00Z",
+          "action": "h-22"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 9.423679,
+          "horizon_s": 604800,
+          "at_source": "2026-12-30T00:00:00Z",
+          "action": "h-22"
+        }
+      ]
+    },
+    {
+      "id": "h-23",
+      "slot": -23,
+      "topic": "analysis",
+      "sent_at": "2026-12-24T00:00:00Z",
+      "predicted_follows": 40.8,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 54.912121,
+          "horizon_s": 86400,
+          "at_source": "2026-12-25T00:00:00Z",
+          "action": "h-23"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 6.456977,
+          "horizon_s": 604800,
+          "at_source": "2026-12-31T00:00:00Z",
+          "action": "h-23"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 48.455144,
+          "horizon_s": 604800,
+          "at_source": "2026-12-31T00:00:00Z",
+          "action": "h-23"
+        }
+      ]
+    },
+    {
+      "id": "h-24",
+      "slot": -24,
+      "topic": "tutorial",
+      "sent_at": "2026-12-25T00:00:00Z",
+      "predicted_follows": 13.6,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 20.845984,
+          "horizon_s": 86400,
+          "at_source": "2026-12-26T00:00:00Z",
+          "action": "h-24"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 3.350326,
+          "horizon_s": 604800,
+          "at_source": "2027-01-01T00:00:00Z",
+          "action": "h-24"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 17.495658,
+          "horizon_s": 604800,
+          "at_source": "2027-01-01T00:00:00Z",
+          "action": "h-24"
+        }
+      ]
+    },
+    {
+      "id": "h-25",
+      "slot": -25,
+      "topic": "news",
+      "sent_at": "2026-12-26T00:00:00Z",
+      "predicted_follows": 5.6,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 5.597069,
+          "horizon_s": 86400,
+          "at_source": "2026-12-27T00:00:00Z",
+          "action": "h-25"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 4.986196,
+          "horizon_s": 604800,
+          "at_source": "2027-01-02T00:00:00Z",
+          "action": "h-25"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 0.610873,
+          "horizon_s": 604800,
+          "at_source": "2027-01-02T00:00:00Z",
+          "action": "h-25"
+        }
+      ]
+    },
+    {
+      "id": "h-26",
+      "slot": -26,
+      "topic": "craft",
+      "sent_at": "2026-12-27T00:00:00Z",
+      "predicted_follows": 42.4,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 50.164403,
+          "horizon_s": 86400,
+          "at_source": "2026-12-28T00:00:00Z",
+          "action": "h-26"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 4.461287,
+          "horizon_s": 604800,
+          "at_source": "2027-01-03T00:00:00Z",
+          "action": "h-26"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 45.703116,
+          "horizon_s": 604800,
+          "at_source": "2027-01-03T00:00:00Z",
+          "action": "h-26"
+        }
+      ]
+    },
+    {
+      "id": "h-27",
+      "slot": -27,
+      "topic": "tutorial",
+      "sent_at": "2026-12-28T00:00:00Z",
+      "predicted_follows": 13.6,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 22.009099,
+          "horizon_s": 86400,
+          "at_source": "2026-12-29T00:00:00Z",
+          "action": "h-27"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 3.034135,
+          "horizon_s": 604800,
+          "at_source": "2027-01-04T00:00:00Z",
+          "action": "h-27"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 18.974964,
+          "horizon_s": 604800,
+          "at_source": "2027-01-04T00:00:00Z",
+          "action": "h-27"
+        }
+      ]
+    },
+    {
+      "id": "h-28",
+      "slot": -28,
+      "topic": "news",
+      "sent_at": "2026-12-29T00:00:00Z",
+      "predicted_follows": 5.6,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 11.968966,
+          "horizon_s": 86400,
+          "at_source": "2026-12-30T00:00:00Z",
+          "action": "h-28"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 2.671021,
+          "horizon_s": 604800,
+          "at_source": "2027-01-05T00:00:00Z",
+          "action": "h-28"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 9.297945,
+          "horizon_s": 604800,
+          "at_source": "2027-01-05T00:00:00Z",
+          "action": "h-28"
+        }
+      ]
+    },
+    {
+      "id": "h-29",
+      "slot": -29,
+      "topic": "news",
+      "sent_at": "2026-12-30T00:00:00Z",
+      "predicted_follows": 5.6,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 7.821509,
+          "horizon_s": 86400,
+          "at_source": "2026-12-31T00:00:00Z",
+          "action": "h-29"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 2.283209,
+          "horizon_s": 604800,
+          "at_source": "2027-01-06T00:00:00Z",
+          "action": "h-29"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 5.5383,
+          "horizon_s": 604800,
+          "at_source": "2027-01-06T00:00:00Z",
+          "action": "h-29"
+        }
+      ]
+    },
+    {
+      "id": "h-30",
+      "slot": -30,
+      "topic": "news",
+      "sent_at": "2026-12-31T00:00:00Z",
+      "predicted_follows": 5.6,
+      "readings": [
+        {
+          "metric": "follows_24h",
+          "value": 24.510066,
+          "horizon_s": 86400,
+          "at_source": "2027-01-01T00:00:00Z",
+          "action": "h-30"
+        },
+        {
+          "metric": "unsubscribes_7d",
+          "value": 6.674159,
+          "horizon_s": 604800,
+          "at_source": "2027-01-07T00:00:00Z",
+          "action": "h-30"
+        },
+        {
+          "metric": "net_subscribers_7d",
+          "value": 17.835907,
+          "horizon_s": 604800,
+          "at_source": "2027-01-07T00:00:00Z",
+          "action": "h-30"
+        }
+      ]
+    }
+  ]
+}
