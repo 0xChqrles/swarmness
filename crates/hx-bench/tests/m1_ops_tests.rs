@@ -1939,3 +1939,274 @@ fn m1_t01u_outside_heartbeat_binary_sends_one_alert_when_supervisor_dead() {
         .unwrap();
     assert_eq!(fs::read_to_string(&sink_path).unwrap().lines().count(), 1);
 }
+
+#[test]
+fn m1_03_regression_brief_header_board_privacy_d35_evidence_and_d31_commit_check() {
+    let tmp = TempDir::new().unwrap();
+    let (source_git, base_commit) = seed_toy_repo(tmp.path());
+    let home = tmp.path().join("home");
+    let work_root = tmp.path().join("work");
+    let layout = WorkerZoneLayout::new(&work_root, &source_git);
+
+    let mut ledger = setup_ledger_with_question_and_leg(&home, &base_commit, "l_priv", "q_priv");
+
+    // Create an open question and a sealed-to-gpt question alongside q_priv (private).
+    ledger
+        .append(
+            "question.created",
+            "runner",
+            json!({
+                "id": "q_open",
+                "kind": "lift",
+                "statement": "Open public question",
+                "pool": "PUB",
+                "class": "open",
+                "card_allowance": 3,
+                "origin": "watcher",
+                "base": "b1",
+            }),
+        )
+        .unwrap();
+    ledger
+        .append(
+            "question.created",
+            "runner",
+            json!({
+                "id": "q_sealed",
+                "kind": "build",
+                "statement": "Sealed to gpt only",
+                "pool": "SECRET_POOL",
+                "class": "sealed",
+                "sealed_to": "gpt",
+                "card_allowance": 3,
+                "origin": "owner",
+                "base": "b1",
+            }),
+        )
+        .unwrap();
+
+    // Add a real trial `t1` under private question `q_priv` (D35: private measurement).
+    ledger
+        .append(
+            "series.opened",
+            "bench",
+            json!({
+                "id": "s1",
+                "use": "candidate",
+                "question": "q_priv",
+                "leg": "l_priv",
+                "base": "b1",
+                "base_artifact": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "artifact": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "evaluator_id": "eval-1",
+                "protocol_version": 1,
+                "judge_lock": "lock1",
+            }),
+        )
+        .unwrap();
+    ledger
+        .append(
+            "job.created",
+            "bench",
+            json!({
+                "id": "j1",
+                "series": "s1",
+                "state": "done",
+                "priority": 5,
+                "commit": base_commit,
+                "arms": [{"name":"a","role":"base","artifact":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}],
+            }),
+        )
+        .unwrap();
+    ledger
+        .append(
+            "trial.recorded",
+            "bench",
+            json!({
+                "id": "t1",
+                "job": "j1",
+                "index": 1,
+                "arm": "a",
+                "artifact": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "lead_in": false,
+                "score": 1500.5,
+                "process_age_s": 5.0,
+                "setup_s": 1.0,
+                "path": "fast",
+            }),
+        )
+        .unwrap();
+
+    // 1. `parse_question_from_brief` supports space-separated spec header `LEG l1 | question q12 | ...` (05-work-lifecycle.md §8.3-8.4).
+    let brief_spec = tmp.path().join("spec_brief.md");
+    fs::write(
+        &brief_spec,
+        "LEG l1 | question q_open | kind build | base b1 | class open | allowance 3\n# Question\n",
+    )
+    .unwrap();
+    assert_eq!(
+        hx_bench::filedrop::parse_question_from_brief(&brief_spec).as_deref(),
+        Some("q_open")
+    );
+    let brief_colon = tmp.path().join("colon_brief.md");
+    fs::write(&brief_colon, "leg: l1 | question: q12 | base: b1\n").unwrap();
+    assert_eq!(
+        hx_bench::filedrop::parse_question_from_brief(&brief_colon).as_deref(),
+        Some("q12")
+    );
+    let brief_eq = tmp.path().join("eq_brief.md");
+    fs::write(&brief_eq, "question=q99\n").unwrap();
+    assert_eq!(
+        hx_bench::filedrop::parse_question_from_brief(&brief_eq).as_deref(),
+        Some("q99")
+    );
+
+    // 2. Privacy filter on `facts board` and D35 gating in `evidence_exists_for_leg`.
+    let open_clone = create_leg_clone(&layout, "l_open", &base_commit, None, None).unwrap();
+    let open_ctx = LegFileDropContext {
+        leg_id: "l_open".to_string(),
+        question_id: "q_open".to_string(),
+        question_class: "open".to_string(),
+        sealed_to: None,
+        leg_family: "gemini".to_string(),
+        vendor_clearance: "open".to_string(),
+        base_id: "b1".to_string(),
+        base_commit: base_commit.clone(),
+        card_allowance: 3,
+        clone_dir: open_clone.clone_dir.clone(),
+        question_closed: false,
+        stale_price: false,
+    };
+
+    let mut proc = FileDropProcessor::new(DefaultFileDropHooks::new());
+    let editable = vec!["solver/**".to_string()];
+
+    // Open leg queries `facts board`: must ONLY see `q_open` (NEVER `q_priv` or `q_sealed`).
+    let mut board_req = FileDropRequest::new("bd01", "facts", "q_open");
+    board_req.topic = Some("board".to_string());
+    fs::write(
+        open_clone.outbox_dir.join("bd01.json"),
+        serde_json::to_vec(&board_req).unwrap(),
+    )
+    .unwrap();
+    let res = proc
+        .process_outbox(&open_ctx, &source_git, &editable, &[], &mut ledger)
+        .unwrap();
+    let board = res[0].answer.board.as_ref().unwrap();
+    assert_eq!(board.len(), 1);
+    assert_eq!(board[0]["question"], "q_open");
+
+    // Open leg submits a `note` claiming `origin: "derived"` citing private trial `t1`:
+    // per D35, private measurements are NOT visible to open legs, so origin MUST downgrade to `guessed`!
+    let mut note_req = FileDropRequest::new("nt_open", "note", "q_open");
+    note_req.claim = Some(json!({
+        "kind": "fact",
+        "origin": "derived",
+        "statement": "Attempt to probe private trial existence",
+        "evidence": ["t1"],
+    }));
+    fs::write(
+        open_clone.outbox_dir.join("nt_open.json"),
+        serde_json::to_vec(&note_req).unwrap(),
+    )
+    .unwrap();
+    let note_res = proc
+        .process_outbox(&open_ctx, &source_git, &editable, &[], &mut ledger)
+        .unwrap();
+    assert_eq!(note_res[0].answer.status, "done");
+    assert_eq!(
+        note_res[0].answer.origin.as_deref(),
+        Some("guessed"),
+        "open leg must not validate private trial t1 as derived evidence (D35)"
+    );
+
+    // Private claude leg queries `facts board`: sees `q_open` and `q_priv`, NOT `q_sealed` (sealed to gpt).
+    let priv_clone = create_leg_clone(&layout, "l_priv", &base_commit, None, None).unwrap();
+    let priv_ctx = make_leg_ctx("l_priv", "q_priv", &base_commit, &priv_clone.clone_dir);
+    let mut board_priv = FileDropRequest::new("bd02", "facts", "q_priv");
+    board_priv.topic = Some("board".to_string());
+    fs::write(
+        priv_clone.outbox_dir.join("bd02.json"),
+        serde_json::to_vec(&board_priv).unwrap(),
+    )
+    .unwrap();
+    let res_priv = proc
+        .process_outbox(&priv_ctx, &source_git, &editable, &[], &mut ledger)
+        .unwrap();
+    let board_priv_ids: Vec<&str> = res_priv[0]
+        .answer
+        .board
+        .as_ref()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["question"].as_str())
+        .collect();
+    assert!(board_priv_ids.contains(&"q_open"));
+    assert!(board_priv_ids.contains(&"q_priv"));
+    assert!(!board_priv_ids.contains(&"q_sealed"));
+
+    // 3. D31 commit existence check in `handle_done`:
+    //    - Non-existent commit SHA in result.json -> refused `result_invalid`!
+    fs::write(
+        &priv_clone.result_path,
+        serde_json::to_string_pretty(&json!({
+            "v": 1,
+            "question": "q_priv",
+            "answer": "partial",
+            "summary": "Claiming nonexistent commit",
+            "commit": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+            "evidence": ["t1"],
+            "cards": [],
+            "surprises": [],
+            "unfinished": "",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let done_bad = FileDropRequest::new("dn_bad", "done", "q_priv");
+    fs::write(
+        priv_clone.outbox_dir.join("dn_bad.json"),
+        serde_json::to_vec(&done_bad).unwrap(),
+    )
+    .unwrap();
+    let bad_res = proc
+        .process_outbox(&priv_ctx, &source_git, &editable, &[], &mut ledger)
+        .unwrap();
+    assert_eq!(bad_res[0].answer.status, "refused");
+    assert_eq!(bad_res[0].answer.reason.as_deref(), Some("result_invalid"));
+
+    //    - Real commit SHA (`base_commit`) in result.json -> accepted (`done`)!
+    fs::write(
+        &priv_clone.result_path,
+        serde_json::to_string_pretty(&json!({
+            "v": 1,
+            "question": "q_priv",
+            "answer": "partial",
+            "summary": "Referencing real base commit",
+            "commit": base_commit,
+            "evidence": ["t1"],
+            "cards": [],
+            "surprises": [],
+            "unfinished": "",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let done_ok = FileDropRequest::new("dn_ok", "done", "q_priv");
+    fs::write(
+        priv_clone.outbox_dir.join("dn_ok.json"),
+        serde_json::to_vec(&done_ok).unwrap(),
+    )
+    .unwrap();
+    let ok_res = proc
+        .process_outbox(&priv_ctx, &source_git, &editable, &[], &mut ledger)
+        .unwrap();
+    assert_eq!(ok_res[0].answer.status, "done");
+    assert_eq!(
+        ok_res[0].answer.commit.as_deref(),
+        Some(base_commit.as_str())
+    );
+
+    assert!(ledger.verify().unwrap());
+    let _ = remove_tree_force(&work_root);
+}

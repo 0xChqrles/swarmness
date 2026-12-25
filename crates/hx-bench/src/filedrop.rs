@@ -60,31 +60,37 @@ pub fn is_valid_request_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// Parse the leg's question id from `brief.md` header line (02-data-model.md §9.1).
+/// Parse the leg's question id from `brief.md` header line (02-data-model.md §9.1, 05-work-lifecycle.md §8.3–§8.4).
+///
+/// Supports `question q12`, `question: q12`, `question:q12`, and `question=q12`.
 pub fn parse_question_from_brief(brief_path: &Path) -> Option<String> {
     let text = fs::read_to_string(brief_path).ok()?;
+    let trim_id = |s: &str| {
+        s.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+            .to_string()
+    };
     for line in text.lines().take(5) {
-        for token in line.split(|c: char| c.is_whitespace() || c == ',' || c == '|' || c == ';') {
-            if let Some(val) = token
-                .strip_prefix("question:")
-                .or_else(|| token.strip_prefix("question="))
-            {
-                let trimmed =
-                    val.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
+        let tokens: Vec<&str> = line
+            .split(|c: char| c.is_whitespace() || c == ',' || c == '|' || c == ';')
+            .filter(|t| !t.is_empty())
+            .collect();
+        for (i, &tok) in tokens.iter().enumerate() {
+            let lower = tok.to_ascii_lowercase();
+            if lower == "question" || lower == "question:" || lower == "question=" {
+                if let Some(&next) = tokens.get(i + 1) {
+                    let id = trim_id(next);
+                    if !id.is_empty() {
+                        return Some(id);
+                    }
                 }
-            }
-        }
-        // Also support `question: q12` with a space after the colon.
-        let lower = line.to_ascii_lowercase();
-        if let Some(pos) = lower.find("question:") {
-            let rest = &line[pos + "question:".len()..];
-            if let Some(tok) = rest.split_whitespace().next() {
-                let trimmed =
-                    tok.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
+            } else if let Some(rest) = lower
+                .strip_prefix("question:")
+                .or_else(|| lower.strip_prefix("question="))
+            {
+                let offset = tok.len() - rest.len();
+                let id = trim_id(&tok[offset..]);
+                if !id.is_empty() {
+                    return Some(id);
                 }
             }
         }
@@ -1241,11 +1247,12 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
         let topic = req.topic.as_deref().unwrap_or("").trim();
 
         // Special topic `board` returns who is working on what, never a finding (D29, 02-data-model.md §8.5).
+        // Filtered by class & sealed_to so private/sealed questions never leak to open-only legs (08-privacy-and-release.md).
         if topic == "board" {
             let mut stmt = ledger
                 .connection()
                 .prepare(
-                    "SELECT q.id, q.kind, q.pool, q.state, \
+                    "SELECT q.id, q.kind, q.pool, q.state, q.class, q.sealed_to, \
                             (SELECT l.family FROM leg l WHERE l.question = q.id AND l.state IN ('starting','running','waiting') ORDER BY l.started_at DESC LIMIT 1) AS family \
                      FROM question q \
                      WHERE q.state IN ('open', 'active', 'waiting') \
@@ -1254,18 +1261,31 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
                 .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
             let rows = stmt
                 .query_map([], |r| {
-                    Ok(json!({
-                        "question": r.get::<_, String>(0)?,
-                        "kind": r.get::<_, String>(1)?,
-                        "pool": r.get::<_, Option<String>>(2)?,
-                        "state": r.get::<_, String>(3)?,
-                        "family": r.get::<_, Option<String>>(4)?,
-                    }))
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                        r.get::<_, Option<String>>(6)?,
+                    ))
                 })
                 .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
             let mut entries = Vec::new();
             for row in rows {
-                entries.push(row.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?);
+                let (qid, kind, pool, state, class, sealed_to, family) =
+                    row.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+                if !ctx.can_see_class(&class, sealed_to.as_deref()) {
+                    continue;
+                }
+                entries.push(json!({
+                    "question": qid,
+                    "kind": kind,
+                    "pool": pool,
+                    "state": state,
+                    "family": family,
+                }));
             }
             let mut ans = FileDropAnswer::empty(&req.id, "done", true);
             ans.claims = Some(Vec::new());
@@ -1591,7 +1611,19 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
                 let final_commit = if declared_commit == "last" {
                     snap_commit
                 } else {
-                    declared_commit.to_string()
+                    // D31, 02-data-model.md §9.2: a declared commit must actually exist in source_git.
+                    match resolve_commit_in_bare(source_git, declared_commit) {
+                        Some(resolved) => resolved,
+                        None => {
+                            return Ok(FileDropAnswer::refused(
+                                &req.id,
+                                "result_invalid",
+                                format!(
+                                    "commit: '{declared_commit}' does not exist in harness repository"
+                                ),
+                            ));
+                        }
+                    }
                 };
                 let mut ans = FileDropAnswer::empty(&req.id, "done", true);
                 ans.commit = Some(final_commit);
@@ -1815,6 +1847,33 @@ fn find_active_jobs_for_leg(ledger: &Ledger, leg_id: &str) -> Result<Vec<String>
     Ok(jobs)
 }
 
+fn resolve_commit_in_bare(source_git: &Path, commit: &str) -> Option<String> {
+    if commit.is_empty() || commit.len() > 64 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let out = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(source_git)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{commit}^{{commit}}"),
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sha.is_empty() {
+        None
+    } else {
+        Some(sha)
+    }
+}
+
 fn evidence_exists_for_leg(
     ledger: &Ledger,
     evidence_id: &str,
@@ -1833,18 +1892,48 @@ fn evidence_exists_for_leg(
         return Ok(ctx.can_see_class(&class, sealed_to.as_deref()));
     }
 
+    // D35: every measurement (trial, verdict, series, job) is at least `private`,
+    // and inherits `sealed` / `sealed_to` from its question if sealed.
+    if !ctx.can_see_class("private", None) {
+        return Ok(false);
+    }
+
     let queries = [
-        "SELECT EXISTS(SELECT 1 FROM trial WHERE id = ?1)",
-        "SELECT EXISTS(SELECT 1 FROM verdict WHERE id = ?1)",
-        "SELECT EXISTS(SELECT 1 FROM series WHERE id = ?1)",
-        "SELECT EXISTS(SELECT 1 FROM job WHERE id = ?1)",
+        "SELECT COALESCE(q.class, 'private'), q.sealed_to \
+         FROM trial t \
+         JOIN job j ON j.id = t.job \
+         JOIN series s ON s.id = j.series \
+         LEFT JOIN question q ON q.id = s.question \
+         WHERE t.id = ?1",
+        "SELECT COALESCE(q.class, 'private'), q.sealed_to \
+         FROM verdict v \
+         JOIN series s ON s.id = v.series \
+         LEFT JOIN question q ON q.id = s.question \
+         WHERE v.id = ?1",
+        "SELECT COALESCE(q.class, 'private'), q.sealed_to \
+         FROM series s \
+         LEFT JOIN question q ON q.id = s.question \
+         WHERE s.id = ?1",
+        "SELECT COALESCE(q.class, 'private'), q.sealed_to \
+         FROM job j \
+         JOIN series s ON s.id = j.series \
+         LEFT JOIN question q ON q.id = s.question \
+         WHERE j.id = ?1",
     ];
     for sql in queries {
-        let exists: i64 = conn
-            .query_row(sql, [evidence_id], |r| r.get(0))
-            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
-        if exists != 0 {
-            return Ok(true);
+        if let Some((class, sealed_to)) = conn
+            .query_row(sql, [evidence_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .optional()
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?
+        {
+            let effective_class = if class == "open" {
+                "private"
+            } else {
+                class.as_str()
+            };
+            return Ok(ctx.can_see_class(effective_class, sealed_to.as_deref()));
         }
     }
     Ok(false)
