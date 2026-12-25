@@ -8,22 +8,23 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{TimeZone, Utc};
+use chrono::{FixedOffset, Local, NaiveTime, TimeZone, Utc};
 use serde_json::json;
 use tempfile::TempDir;
 
 use hx_adapters::{
     build_claude_stub_adapter, classify_pure, ensure_no_bare_flag, is_forbidden_api_key_var,
-    is_process_group_alive, parse_claude_limit_reset_text, parse_claude_status_line,
-    parse_claude_stream, scenario_m1_t01a_quota_with_reset, scenario_m1_t01b_quota_without_reset,
-    scenario_m1_t01c_throttle_with_quota_left, scenario_m1_t01d_bare_429_large_context,
-    scenario_m1_t01e_clean_exit_no_artifact, scenario_m1_t01f_silent_hang,
-    scenario_m1_t01g_always_fail, scenario_m1_t01h_safeguard_refusal, scenario_m1_t01i_auth_lost,
-    scenario_m1_t01j_denied_tool_exit_0, scenario_m1_t01l_version_mismatch,
-    scenario_m1_t02_ignore_sigterm, scenario_normal_leg_with_write_and_ask, Adapter,
-    AllowListEnvBuilder, ClassifyContext, ClassifyInput, ClaudeAdapter, ClaudeAdapterConfig,
-    Clearance, Clock, EndClass, EnvConfig, LegCeilings, LegStartSpec, LimitWhat, NormalEventKind,
-    PreflightRefusalReason, QuotaProbeRow, StopReason, StubAskStep, StubScenario, TestClock,
+    is_process_group_alive, parse_claude_limit_reset_text, parse_claude_limit_reset_text_in_tz,
+    parse_claude_status_line, parse_claude_stream, scenario_m1_t01a_quota_with_reset,
+    scenario_m1_t01b_quota_without_reset, scenario_m1_t01c_throttle_with_quota_left,
+    scenario_m1_t01d_bare_429_large_context, scenario_m1_t01e_clean_exit_no_artifact,
+    scenario_m1_t01f_silent_hang, scenario_m1_t01g_always_fail, scenario_m1_t01h_safeguard_refusal,
+    scenario_m1_t01i_auth_lost, scenario_m1_t01j_denied_tool_exit_0,
+    scenario_m1_t01l_version_mismatch, scenario_m1_t02_ignore_sigterm,
+    scenario_normal_leg_with_write_and_ask, Adapter, AllowListEnvBuilder, ClassifyContext,
+    ClassifyInput, ClaudeAdapter, ClaudeAdapterConfig, Clearance, Clock, EndClass, EnvConfig,
+    LegCeilings, LegStartSpec, LimitWhat, NormalEventKind, PreflightRefusalReason, QuotaProbeMode,
+    QuotaProbeRow, StopReason, StubAskStep, StubScenario, TestClock,
 };
 
 fn hx_stub_bin() -> PathBuf {
@@ -681,22 +682,58 @@ fn claude_stream_parsing_edge_cases_and_d31_rules() {
         EndClass::Error
     );
 
-    // 6. Wall-clock reset text parsing (`06-adapters.md` §3.1, §4.1).
+    // 6. Wall-clock reset text parsing (`06-adapters.md` §3.1, §4.1):
+    //    - Uses host local timezone when no explicit TZ is given
+    //    - Joins space-separated `"3:45 pm"` / `"11:00 am"`
+    //    - Honors explicit `UTC` / fixed-offset tokens.
     let now = clock.now(); // Sunday 2027-01-10 14:00:00Z
-    let sess_reset =
-        parse_claude_limit_reset_text("You've hit your session limit · resets 3:45pm", now)
+    let sess_reset_utc =
+        parse_claude_limit_reset_text("You've hit your session limit · resets 3:45pm UTC", now)
             .unwrap();
     assert_eq!(
-        sess_reset,
+        sess_reset_utc,
         Utc.with_ymd_and_hms(2027, 1, 10, 15, 45, 0).unwrap()
     );
+    let sess_reset_spaced =
+        parse_claude_limit_reset_text("You've hit your session limit · resets 3:45 pm UTC", now)
+            .unwrap();
+    assert_eq!(sess_reset_spaced, sess_reset_utc);
 
-    let week_reset =
-        parse_claude_limit_reset_text("You've hit your weekly limit · resets Mon 12:00am", now)
+    let week_reset_utc =
+        parse_claude_limit_reset_text("You've hit your weekly limit · resets Mon 12:00am UTC", now)
             .unwrap();
     assert_eq!(
-        week_reset,
+        week_reset_utc,
         Utc.with_ymd_and_hms(2027, 1, 11, 0, 0, 0).unwrap()
+    );
+
+    // Deterministic non-UTC timezone check (UTC-08:00): `now` is 06:00 local -> 3:45 pm local is 23:45Z.
+    let pst = FixedOffset::west_opt(8 * 3600).unwrap();
+    assert_eq!(
+        parse_claude_limit_reset_text_in_tz(
+            "You've hit your session limit · resets 3:45 pm",
+            now,
+            &pst
+        ),
+        Some(Utc.with_ymd_and_hms(2027, 1, 10, 23, 45, 0).unwrap())
+    );
+    assert_eq!(
+        parse_claude_limit_reset_text_in_tz(
+            "You've hit your session limit · resets 11:00 am",
+            now,
+            &pst
+        ),
+        Some(Utc.with_ymd_and_hms(2027, 1, 10, 19, 0, 0).unwrap())
+    );
+
+    // Default `parse_claude_limit_reset_text` uses host `Local` timezone.
+    let local_reset =
+        parse_claude_limit_reset_text("You've hit your session limit · resets 3:45pm", now)
+            .unwrap();
+    assert!(local_reset > now);
+    assert_eq!(
+        local_reset.with_timezone(&Local).time(),
+        NaiveTime::from_hms_opt(15, 45, 0).unwrap()
     );
 
     // 7. Status-line JSON parser (`06-adapters.md` §4.2).
@@ -822,4 +859,259 @@ fn structured_api_retry_resets_at_is_preserved_over_trailing_wall_clock_text() {
         context_limit_tokens: Some(150_000),
     });
     assert_eq!(class, EndClass::Quota(Some(authoritative_reset)));
+}
+
+#[test]
+fn structured_resets_at_wins_even_after_earlier_wall_clock_text_and_prefers_latest_structured() {
+    let clock = TestClock::from_rfc3339("2027-01-10T14:00:00Z").unwrap();
+    let five_hour_reset = Utc.with_ymd_and_hms(2027, 1, 10, 18, 0, 0).unwrap();
+    let weekly_reset = Utc.with_ymd_and_hms(2027, 1, 15, 8, 0, 0).unwrap();
+
+    // Wall-clock text appears in stderr AND structured `system/api_retry` (5h & 7d) appear in stdout.
+    let raw_stdout = format!(
+        "{}\n{}\n",
+        json!({
+            "type": "system",
+            "subtype": "api_retry",
+            "error": "rate_limit",
+            "usage_limit": {
+                "resets_at": five_hour_reset.timestamp(),
+                "rate_limit_type": "five_hour"
+            }
+        }),
+        json!({
+            "type": "system",
+            "subtype": "api_retry",
+            "error": "rate_limit",
+            "usage_limit": {
+                "resets_at": weekly_reset.timestamp(),
+                "rate_limit_type": "seven_day"
+            }
+        })
+    );
+    let raw_stderr = "You've hit your session limit · resets 3:45 pm UTC\n";
+    let parsed = parse_claude_stream(&raw_stdout, raw_stderr, Some(1), None, &clock);
+    let class = classify_pure(&ClassifyInput {
+        parsed,
+        stderr: raw_stderr.to_string(),
+        exit_code: Some(1),
+        signal: None,
+        stopped_by_harness: None,
+        artifact_valid: false,
+        parked_waiting: false,
+        quota_probe: None,
+        context_limit_tokens: Some(150_000),
+    });
+    assert_eq!(class, EndClass::Quota(Some(weekly_reset)));
+}
+
+#[test]
+fn claude_subtype_error_without_is_error_true_classifies_as_error_not_no_artifact() {
+    let clock = TestClock::from_rfc3339("2027-01-10T14:00:00Z").unwrap();
+    for raw in [
+        format!(
+            "{}\n",
+            json!({"type": "result", "subtype": "error_max_turns"})
+        ),
+        format!(
+            "{}\n",
+            json!({"type": "result", "subtype": "error_during_execution", "is_error": false})
+        ),
+    ] {
+        let parsed = parse_claude_stream(&raw, "", Some(0), None, &clock);
+        let end_ev = parsed
+            .events
+            .iter()
+            .rev()
+            .find(|e| matches!(e.kind, NormalEventKind::End { .. }))
+            .expect("must emit End event");
+        assert!(matches!(
+            end_ev.kind,
+            NormalEventKind::End { is_error: true, .. }
+        ));
+        let cls = classify_pure(&ClassifyInput {
+            parsed,
+            stderr: String::new(),
+            exit_code: Some(0),
+            signal: None,
+            stopped_by_harness: None,
+            artifact_valid: false,
+            parked_waiting: false,
+            quota_probe: None,
+            context_limit_tokens: None,
+        });
+        assert_eq!(cls, EndClass::Error);
+    }
+}
+
+#[test]
+fn claude_stop_captures_real_signal_and_emits_synthetic_end_event() {
+    let tmp = TempDir::new().unwrap();
+    let hang_path = tmp.path().join("hang.json");
+    scenario_m1_t01f_silent_hang()
+        .write_to_path(&hang_path)
+        .unwrap();
+    let sigkill_path = tmp.path().join("sigkill.json");
+    scenario_m1_t02_ignore_sigterm()
+        .write_to_path(&sigkill_path)
+        .unwrap();
+
+    let clock = Arc::new(TestClock::from_rfc3339("2027-01-10T12:00:00Z").unwrap());
+
+    // 1. SIGTERM termination captures signal=15 on handle and emits synthetic End event.
+    let adapter =
+        build_claude_stub_adapter(hx_stub_bin(), &hang_path, None, "2.1.358", clock.clone());
+    let leg = make_leg_spec(tmp.path(), "stop-sigterm");
+    let mut handle = adapter.start(&leg).unwrap();
+    adapter.stop(&mut handle, StopReason::Hung).unwrap();
+    assert_eq!(
+        handle.signal,
+        Some(15),
+        "stop() must preserve SIGTERM status"
+    );
+    let parsed = adapter.events(&handle).unwrap();
+    assert!(
+        parsed.events.iter().any(|e| matches!(
+            e.kind,
+            NormalEventKind::End {
+                signal: Some(15),
+                ..
+            }
+        )),
+        "synthetic End event must carry captured signal"
+    );
+
+    // 2. SIGTERM-ignoring process escalates to SIGKILL and captures signal=9!
+    let adapter_kill =
+        build_claude_stub_adapter(hx_stub_bin(), &sigkill_path, None, "2.1.358", clock);
+    let leg2 = make_leg_spec(tmp.path(), "stop-sigkill");
+    let mut handle2 = adapter_kill.start(&leg2).unwrap();
+    std::thread::sleep(Duration::from_millis(80));
+    adapter_kill
+        .stop(&mut handle2, StopReason::OwnerStop)
+        .unwrap();
+    assert_eq!(
+        handle2.signal,
+        Some(9),
+        "stop() must preserve SIGKILL status"
+    );
+}
+
+#[test]
+fn claude_resume_preserves_pack_env_and_numbers_audit_files_without_truncating() {
+    let tmp = TempDir::new().unwrap();
+    let first_path = tmp.path().join("first.json");
+    let resume_path = tmp.path().join("resume.json");
+    scenario_m1_t01e_clean_exit_no_artifact()
+        .write_to_path(&first_path)
+        .unwrap();
+    scenario_normal_leg_with_write_and_ask(None)
+        .write_to_path(&resume_path)
+        .unwrap();
+
+    let clock = Arc::new(TestClock::from_rfc3339("2027-01-10T12:00:00Z").unwrap());
+    let adapter = build_claude_stub_adapter(
+        hx_stub_bin(),
+        &first_path,
+        Some(&resume_path),
+        "2.1.358",
+        clock,
+    );
+
+    let mut leg = make_leg_spec(tmp.path(), "claude-res-seq");
+    leg.pack_env
+        .insert("HX_PACK_BUILD_FLAG".to_string(), "fast-opt".to_string());
+
+    let mut h1 = adapter.start(&leg).unwrap();
+    assert_eq!(
+        h1.pack_env.get("HX_PACK_BUILD_FLAG").map(String::as_str),
+        Some("fast-opt")
+    );
+    assert!(adapter
+        .wait_for_exit(&mut h1, Duration::from_secs(5))
+        .unwrap());
+
+    let mut r1 = adapter.resume(&h1, "first resume").unwrap();
+    assert!(adapter
+        .wait_for_exit(&mut r1, Duration::from_secs(5))
+        .unwrap());
+    assert_eq!(
+        r1.raw_stdout.file_name().and_then(|n| n.to_str()),
+        Some("resume_1_stdout.jsonl")
+    );
+    assert_eq!(
+        r1.raw_stderr.file_name().and_then(|n| n.to_str()),
+        Some("resume_1_stderr.txt")
+    );
+    assert_eq!(
+        r1.pack_env.get("HX_PACK_BUILD_FLAG").map(String::as_str),
+        Some("fast-opt")
+    );
+    let r1_content = fs::read_to_string(&r1.raw_stdout).unwrap();
+    assert!(!r1_content.is_empty());
+
+    let mut r2 = adapter.resume(&r1, "second resume").unwrap();
+    assert!(adapter
+        .wait_for_exit(&mut r2, Duration::from_secs(5))
+        .unwrap());
+    assert_eq!(
+        r2.raw_stdout.file_name().and_then(|n| n.to_str()),
+        Some("resume_2_stdout.jsonl")
+    );
+    assert_eq!(
+        r2.raw_stderr.file_name().and_then(|n| n.to_str()),
+        Some("resume_2_stderr.txt")
+    );
+    assert_eq!(
+        r2.pack_env.get("HX_PACK_BUILD_FLAG").map(String::as_str),
+        Some("fast-opt")
+    );
+    // Earlier resume audit file MUST remain intact and untruncated!
+    assert_eq!(fs::read_to_string(&r1.raw_stdout).unwrap(), r1_content);
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_version_and_quota_probe_enforce_bounded_timeout() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let slow_bin = tmp.path().join("slow_claude.sh");
+    fs::write(&slow_bin, "#!/bin/sh\nsleep 30\n").unwrap();
+    let mut perms = fs::metadata(&slow_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&slow_bin, perms).unwrap();
+
+    let clock = Arc::new(TestClock::from_rfc3339("2027-01-10T12:00:00Z").unwrap());
+    let adapter = ClaudeAdapter::new(ClaudeAdapterConfig {
+        binary_path: slow_bin,
+        pinned_version: "2.1.358".to_string(),
+        doctor_passed_version: Some("2.1.358".to_string()),
+        overflow_attested_off: true,
+        signed_in: true,
+        stop_grace_ms: 50,
+        quota_probe_mode: QuotaProbeMode::SubprocessArgs(vec!["--quota-probe".to_string()]),
+        clock,
+        ..ClaudeAdapterConfig::default()
+    });
+    adapter.set_probe_timeout(Duration::from_millis(200));
+
+    let t0 = std::time::Instant::now();
+    let pf = adapter.preflight();
+    assert!(!pf.ok);
+    assert_eq!(pf.reason, Some(PreflightRefusalReason::BinaryMissing));
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "--version probe must time out quickly, took {:?}",
+        t0.elapsed()
+    );
+
+    let t1 = std::time::Instant::now();
+    let err = adapter.probe_quota().unwrap_err();
+    assert!(err.to_string().contains("timed out"));
+    assert!(
+        t1.elapsed() < Duration::from_secs(3),
+        "quota probe must time out quickly, took {:?}",
+        t1.elapsed()
+    );
 }

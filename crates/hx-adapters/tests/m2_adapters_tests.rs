@@ -980,3 +980,555 @@ fn m2_t04_failed_isolation_fixes_ceiling_at_1_and_refuses_second_concurrent_leg(
 
     adapter.stop(&mut h1, StopReason::OwnerStop).unwrap();
 }
+
+// ===========================================================================
+// Wave 1 adversarial audit regression tests (#9, #10, #11, #21)
+// ===========================================================================
+
+#[test]
+fn codex_passes_double_dash_before_prompt_and_handles_dash_prefixed_brief() {
+    let cfg = CodexAdapterConfig::default();
+    let prompt = "---\ntitle: frontmatter\n---\n-bullet item";
+    let start_args = CodexAdapter::build_start_args(&cfg, prompt, "gpt-5.2-codex").unwrap();
+    let dd_pos = start_args
+        .iter()
+        .position(|a| a == "--")
+        .expect("build_start_args must insert `--` before positional prompt");
+    assert_eq!(start_args[dd_pos + 1], prompt);
+
+    let resume_args = CodexAdapter::build_resume_args(&cfg, "th-1", "-continue now").unwrap();
+    let res_dd_pos = resume_args
+        .iter()
+        .position(|a| a == "--")
+        .expect("build_resume_args must insert `--` before positional msg");
+    assert_eq!(resume_args[res_dd_pos + 1], "-continue now");
+
+    // End-to-end spawn through hx-stub with a `---`-prefixed brief.md succeeds!
+    let tmp = TempDir::new().unwrap();
+    let scen_path = tmp.path().join("codex_dash_brief.json");
+    scenario_codex_normal_leg()
+        .write_to_path(&scen_path)
+        .unwrap();
+    let clock = Arc::new(TestClock::from_rfc3339("2027-01-10T12:00:00Z").unwrap());
+    let adapter = build_codex_stub_adapter(
+        hx_stub_bin(),
+        &scen_path,
+        None,
+        DEFAULT_CODEX_VERSION,
+        clock,
+    );
+    let leg = make_leg_spec(tmp.path(), "codex-dash", "codex", "");
+    fs::write(leg.clone.join("brief.md"), prompt).unwrap();
+
+    let mut handle = adapter.start(&leg).unwrap();
+    assert!(adapter
+        .wait_for_exit(&mut handle, Duration::from_secs(5))
+        .unwrap());
+    assert_eq!(
+        adapter
+            .classify(
+                &handle,
+                &ClassifyContext {
+                    artifact_valid: true,
+                    ..Default::default()
+                }
+            )
+            .unwrap(),
+        EndClass::Ok
+    );
+}
+
+#[test]
+fn codex_benign_auth_json_and_refresh_token_logs_do_not_trigger_auth_error() {
+    let clock = TestClock::from_rfc3339("2027-01-10T12:00:00Z").unwrap();
+    let ok_stdout = format!(
+        "{}\n{}\n",
+        json!({"type": "thread.started", "thread_id": "t-benign"}),
+        json!({"type": "turn.completed", "usage": {"input_tokens": 100, "output_tokens": 20}})
+    );
+
+    // Benign diagnostics mentioning `auth.json` and `refresh token` MUST NOT trigger EndClass::Auth!
+    let benign_stderr = concat!(
+        "INFO loaded credentials from /home/worker/.codex/auth.json\n",
+        "DEBUG refresh token valid for 3500s\n",
+    );
+    let parsed_ok = parse_codex_stream(&ok_stdout, benign_stderr, Some(0), None, &clock);
+    assert!(
+        parsed_ok.auth_error.is_none(),
+        "benign auth.json/refresh token diagnostics must not set auth_error: {:?}",
+        parsed_ok.auth_error
+    );
+    let cls_ok = hx_adapters::classify_pure(&hx_adapters::ClassifyInput {
+        parsed: parsed_ok,
+        stderr: benign_stderr.to_string(),
+        exit_code: Some(0),
+        signal: None,
+        stopped_by_harness: None,
+        artifact_valid: true,
+        parked_waiting: false,
+        quota_probe: None,
+        context_limit_tokens: None,
+    });
+    assert_eq!(cls_ok, EndClass::Ok);
+
+    // Actual auth.json / refresh token failures MUST still trigger EndClass::Auth!
+    for failure_line in [
+        "ERROR: failed to read auth.json: file missing",
+        "auth.json is corrupt or invalid",
+        "refresh token expired (401 unauthorized)",
+        "refresh token denied by server",
+    ] {
+        let parsed_err = parse_codex_stream(&ok_stdout, failure_line, Some(1), None, &clock);
+        assert!(
+            parsed_err.auth_error.is_some(),
+            "failure line `{failure_line}` must set auth_error"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_app_server_drains_large_stderr_without_deadlock_and_enforces_timeout() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let clock = Arc::new(TestClock::from_rfc3339("2027-01-10T12:00:00Z").unwrap());
+
+    // 1. Noisy app-server that writes >128 KiB to stderr BEFORE replying on stdout.
+    //    Without concurrent stderr draining, this deadlocks on the 64 KiB pipe buffer!
+    let noisy_bin = tmp.path().join("noisy_codex.sh");
+    fs::write(
+        &noisy_bin,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "0.177.4 (codex-noisy)"
+  exit 0
+fi
+if [ "$1" = "app-server" ]; then
+  # Write >128 KiB to stderr before reading stdin or replying on stdout.
+  i=0
+  line="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  while [ $i -lt 2200 ]; do
+    echo "$line" >&2
+    i=$((i + 1))
+  done
+  read -r _req
+  echo '{"jsonrpc":"2.0","id":1,"result":{"usedPercent":25.0,"windowDurationMins":10080,"resetsAt":1800000000}}'
+  exit 0
+fi
+"#,
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&noisy_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&noisy_bin, perms).unwrap();
+
+    let adapter_noisy = CodexAdapter::new(CodexAdapterConfig {
+        binary_path: noisy_bin,
+        pinned_version: DEFAULT_CODEX_VERSION.to_string(),
+        doctor_passed_version: Some(DEFAULT_CODEX_VERSION.to_string()),
+        overflow_attested_off: true,
+        signed_in: true,
+        stop_grace_ms: 50,
+        clock: clock.clone(),
+        ..CodexAdapterConfig::default()
+    });
+    adapter_noisy.set_probe_timeout(Duration::from_secs(5));
+    let rows = adapter_noisy
+        .probe_quota()
+        .expect("app-server probe must drain >128 KiB stderr without pipe deadlock");
+    assert_eq!(rows.len(), 1);
+    assert!((rows[0].used_fraction.unwrap() - 0.25).abs() < 1e-6);
+
+    // 2. Hung app-server and hung `--version` MUST time out and terminate process group promptly!
+    let hung_bin = tmp.path().join("hung_codex.sh");
+    fs::write(&hung_bin, "#!/bin/sh\nsleep 30\n").unwrap();
+    let mut perms2 = fs::metadata(&hung_bin).unwrap().permissions();
+    perms2.set_mode(0o755);
+    fs::set_permissions(&hung_bin, perms2).unwrap();
+
+    let adapter_hung = CodexAdapter::new(CodexAdapterConfig {
+        binary_path: hung_bin,
+        pinned_version: DEFAULT_CODEX_VERSION.to_string(),
+        doctor_passed_version: Some(DEFAULT_CODEX_VERSION.to_string()),
+        overflow_attested_off: true,
+        signed_in: true,
+        stop_grace_ms: 50,
+        clock,
+        ..CodexAdapterConfig::default()
+    });
+    adapter_hung.set_probe_timeout(Duration::from_millis(200));
+
+    let t0 = std::time::Instant::now();
+    let err = adapter_hung.probe_quota().unwrap_err();
+    assert!(err.to_string().contains("timed out"));
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "app-server timeout took too long: {:?}",
+        t0.elapsed()
+    );
+
+    let t1 = std::time::Instant::now();
+    let pf = adapter_hung.preflight();
+    assert!(!pf.ok);
+    assert!(t1.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn codex_and_agy_concurrent_start_enforces_atomic_slot_reservation() {
+    use std::sync::Barrier;
+
+    let tmp = TempDir::new().unwrap();
+    let clock = Arc::new(TestClock::from_rfc3339("2027-01-10T12:00:00Z").unwrap());
+
+    // 1. Codex: 6 threads race on start() at a barrier -> EXACTLY 1 succeeds (D4 serial auth.json).
+    let codex_hang = tmp.path().join("codex_race_hang.json");
+    scenario_codex_hang().write_to_path(&codex_hang).unwrap();
+    let codex_adapter = Arc::new(build_codex_stub_adapter(
+        hx_stub_bin(),
+        &codex_hang,
+        None,
+        DEFAULT_CODEX_VERSION,
+        clock.clone(),
+    ));
+    let n_threads = 6;
+    let barrier = Arc::new(Barrier::new(n_threads));
+    let mut joins = Vec::new();
+    for i in 0..n_threads {
+        let adapter = codex_adapter.clone();
+        let bar = barrier.clone();
+        let leg = make_leg_spec(tmp.path(), &format!("cx-race-{i}"), "codex", "");
+        joins.push(std::thread::spawn(move || {
+            bar.wait();
+            adapter.start(&leg)
+        }));
+    }
+    let mut codex_handles = Vec::new();
+    for j in joins {
+        if let Ok(h) = j.join().unwrap() {
+            codex_handles.push(h);
+        }
+    }
+    assert_eq!(
+        codex_handles.len(),
+        1,
+        "exactly one concurrent Codex start() may succeed under D4 serial auth.json rule"
+    );
+    for mut h in codex_handles {
+        codex_adapter.stop(&mut h, StopReason::OwnerStop).unwrap();
+        assert_eq!(h.signal, Some(15));
+    }
+
+    // 2. Agy at ceiling 1: 6 threads race -> EXACTLY 1 succeeds.
+    let agy_hang = tmp.path().join("agy_race_hang.json");
+    scenario_agy_hang(DEFAULT_AGY_VERSION)
+        .write_to_path(&agy_hang)
+        .unwrap();
+    let agy_adapter = Arc::new(build_agy_stub_adapter(
+        hx_stub_bin(),
+        &agy_hang,
+        None,
+        DEFAULT_AGY_VERSION,
+        clock.clone(),
+    ));
+    let barrier1 = Arc::new(Barrier::new(n_threads));
+    let mut agy_joins1 = Vec::new();
+    for i in 0..n_threads {
+        let adapter = agy_adapter.clone();
+        let bar = barrier1.clone();
+        let leg = make_leg_spec(
+            tmp.path(),
+            &format!("agy-race1-{i}"),
+            "agy",
+            "gemini-2.5-pro",
+        );
+        agy_joins1.push(std::thread::spawn(move || {
+            bar.wait();
+            adapter.start(&leg)
+        }));
+    }
+    let mut agy_handles1 = Vec::new();
+    for j in agy_joins1 {
+        if let Ok(h) = j.join().unwrap() {
+            agy_handles1.push(h);
+        }
+    }
+    assert_eq!(
+        agy_handles1.len(),
+        1,
+        "exactly one concurrent Agy start() may succeed at ceiling 1"
+    );
+    for mut h in agy_handles1 {
+        agy_adapter.stop(&mut h, StopReason::OwnerStop).unwrap();
+        assert_eq!(h.signal, Some(15));
+    }
+
+    // 3. Agy at ceiling 2 (valid 20/20 isolation record): 6 threads race -> EXACTLY 2 succeed!
+    let pass_record = AgyIsolationRecord {
+        v: 1,
+        tool: "agy".to_string(),
+        tool_version: DEFAULT_AGY_VERSION.to_string(),
+        use_no_server: true,
+        trials_run: DEFAULT_AGY_ISOLATION_TRIALS,
+        trials_passed: DEFAULT_AGY_ISOLATION_TRIALS,
+        passed: true,
+        resulting_ceiling: UNLOCKED_AGY_SESSION_CEILING,
+        checked_at: clock.now(),
+        trials: Vec::new(),
+    };
+    assert_eq!(agy_adapter.apply_isolation_record(pass_record), 2);
+    let barrier2 = Arc::new(Barrier::new(n_threads));
+    let mut agy_joins2 = Vec::new();
+    for i in 0..n_threads {
+        let adapter = agy_adapter.clone();
+        let bar = barrier2.clone();
+        let leg = make_leg_spec(
+            tmp.path(),
+            &format!("agy-race2-{i}"),
+            "agy",
+            "gemini-2.5-pro",
+        );
+        agy_joins2.push(std::thread::spawn(move || {
+            bar.wait();
+            adapter.start(&leg)
+        }));
+    }
+    let mut agy_handles2 = Vec::new();
+    for j in agy_joins2 {
+        if let Ok(h) = j.join().unwrap() {
+            agy_handles2.push(h);
+        }
+    }
+    assert_eq!(
+        agy_handles2.len(),
+        2,
+        "exactly two concurrent Agy start() calls may succeed at ceiling 2"
+    );
+    for mut h in agy_handles2 {
+        agy_adapter.stop(&mut h, StopReason::OwnerStop).unwrap();
+        assert_eq!(h.signal, Some(15));
+    }
+}
+
+#[test]
+fn codex_and_agy_resume_preserve_pack_env_and_number_audit_files() {
+    let tmp = TempDir::new().unwrap();
+    let clock = Arc::new(TestClock::from_rfc3339("2027-01-10T12:00:00Z").unwrap());
+
+    // Codex double resume: pack_env preserved & resume_1 / resume_2 files never overwrite each other.
+    let cx_first = tmp.path().join("cx_first.json");
+    let cx_res = tmp.path().join("cx_res.json");
+    scenario_codex_clean_no_artifact()
+        .write_to_path(&cx_first)
+        .unwrap();
+    scenario_codex_normal_leg().write_to_path(&cx_res).unwrap();
+    let cx_adapter = build_codex_stub_adapter(
+        hx_stub_bin(),
+        &cx_first,
+        Some(&cx_res),
+        DEFAULT_CODEX_VERSION,
+        clock.clone(),
+    );
+    let mut cx_leg = make_leg_spec(tmp.path(), "cx-res-seq", "codex", "");
+    cx_leg
+        .pack_env
+        .insert("HX_PACK_MODE".to_string(), "bench".to_string());
+    let mut h = cx_adapter.start(&cx_leg).unwrap();
+    assert!(cx_adapter
+        .wait_for_exit(&mut h, Duration::from_secs(5))
+        .unwrap());
+    let mut r1 = cx_adapter.resume(&h, "step 1").unwrap();
+    assert!(cx_adapter
+        .wait_for_exit(&mut r1, Duration::from_secs(5))
+        .unwrap());
+    assert_eq!(
+        r1.raw_stdout.file_name().and_then(|n| n.to_str()),
+        Some("resume_1_stdout.jsonl")
+    );
+    assert_eq!(
+        r1.pack_env.get("HX_PACK_MODE").map(String::as_str),
+        Some("bench")
+    );
+    let r1_text = fs::read_to_string(&r1.raw_stdout).unwrap();
+    let mut r2 = cx_adapter.resume(&r1, "step 2").unwrap();
+    assert!(cx_adapter
+        .wait_for_exit(&mut r2, Duration::from_secs(5))
+        .unwrap());
+    assert_eq!(
+        r2.raw_stdout.file_name().and_then(|n| n.to_str()),
+        Some("resume_2_stdout.jsonl")
+    );
+    assert_eq!(
+        r2.pack_env.get("HX_PACK_MODE").map(String::as_str),
+        Some("bench")
+    );
+    assert_eq!(fs::read_to_string(&r1.raw_stdout).unwrap(), r1_text);
+
+    // Agy double resume: pack_env preserved & resume_1 / resume_2 files never overwrite each other.
+    let agy_ok = tmp.path().join("agy_res_ok.json");
+    scenario_agy_normal_leg().write_to_path(&agy_ok).unwrap();
+    let agy_adapter = build_agy_stub_adapter(
+        hx_stub_bin(),
+        &agy_ok,
+        Some(&agy_ok),
+        DEFAULT_AGY_VERSION,
+        clock,
+    );
+    let mut agy_leg = make_leg_spec(tmp.path(), "agy-res-seq", "agy", "gemini-2.5-pro");
+    agy_leg
+        .pack_env
+        .insert("HX_PACK_OPEN".to_string(), "1".to_string());
+    let mut ah = agy_adapter.start(&agy_leg).unwrap();
+    assert!(agy_adapter
+        .wait_for_exit(&mut ah, Duration::from_secs(5))
+        .unwrap());
+    let mut ar1 = agy_adapter.resume(&ah, "step 1").unwrap();
+    assert!(agy_adapter
+        .wait_for_exit(&mut ar1, Duration::from_secs(5))
+        .unwrap());
+    assert_eq!(
+        ar1.raw_stdout.file_name().and_then(|n| n.to_str()),
+        Some("resume_1_stdout.jsonl")
+    );
+    assert_eq!(
+        ar1.pack_env.get("HX_PACK_OPEN").map(String::as_str),
+        Some("1")
+    );
+    let ar1_text = fs::read_to_string(&ar1.raw_stdout).unwrap();
+    let mut ar2 = agy_adapter.resume(&ar1, "step 2").unwrap();
+    assert!(agy_adapter
+        .wait_for_exit(&mut ar2, Duration::from_secs(5))
+        .unwrap());
+    assert_eq!(
+        ar2.raw_stdout.file_name().and_then(|n| n.to_str()),
+        Some("resume_2_stdout.jsonl")
+    );
+    assert_eq!(
+        ar2.pack_env.get("HX_PACK_OPEN").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(fs::read_to_string(&ar1.raw_stdout).unwrap(), ar1_text);
+}
+
+#[test]
+fn agy_sha256_mismatch_clears_isolation_record_and_bucket_filter_is_strict_gemini_allowlist() {
+    let tmp = TempDir::new().unwrap();
+    let scen_path = tmp.path().join("agy_sha.json");
+    scenario_agy_normal_leg().write_to_path(&scen_path).unwrap();
+    let clock = Arc::new(TestClock::from_rfc3339("2027-01-10T12:00:00Z").unwrap());
+
+    let pass_record = AgyIsolationRecord {
+        v: 1,
+        tool: "agy".to_string(),
+        tool_version: DEFAULT_AGY_VERSION.to_string(),
+        use_no_server: true,
+        trials_run: DEFAULT_AGY_ISOLATION_TRIALS,
+        trials_passed: DEFAULT_AGY_ISOLATION_TRIALS,
+        passed: true,
+        resulting_ceiling: UNLOCKED_AGY_SESSION_CEILING,
+        checked_at: clock.now(),
+        trials: Vec::new(),
+    };
+
+    let adapter = AgyAdapter::new(AgyAdapterConfig {
+        binary_path: hx_stub_bin(),
+        pinned_version: DEFAULT_AGY_VERSION.to_string(),
+        pinned_sha256: Some(
+            "0000000000000000000000000000000000000000000000000000000000000000".into(),
+        ),
+        doctor_passed_version: Some(DEFAULT_AGY_VERSION.to_string()),
+        overflow_attested_off: true,
+        signed_in: true,
+        isolation_record: Some(pass_record),
+        extra_args: vec!["--scenario".into(), scen_path.to_string_lossy().into()],
+        clock: clock.clone(),
+        ..AgyAdapterConfig::default()
+    });
+    assert_eq!(adapter.effective_session_ceiling(), 2);
+
+    // SHA-256 mismatch MUST quarantine AND clear isolation_record (ceiling resets to 1)!
+    let pf = adapter.preflight();
+    assert!(!pf.ok);
+    assert_eq!(pf.reason, Some(PreflightRefusalReason::VersionChanged));
+    assert_eq!(
+        adapter.effective_session_ceiling(),
+        DEFAULT_AGY_SESSION_CEILING,
+        "SHA-256 mismatch must clear isolation_record and reset ceiling to 1"
+    );
+
+    // Strict Gemini allow-list rejects opus/sonnet/haiku/codex/generic buckets on unnamed groups!
+    let now = clock.now();
+    let usage_json = json!({
+        "command": {
+            "data": {
+                "groups": [
+                    {
+                        "id": "",
+                        "buckets": [
+                            {"id": "opus_weekly", "remaining_fraction": 0.0, "reset_time": "2027-01-17T00:00:00Z"},
+                            {"id": "sonnet_5h", "remaining_fraction": 0.1, "reset_time": "2027-01-10T18:00:00Z"},
+                            {"id": "haiku_weekly", "remaining_fraction": 0.2, "reset_time": "2027-01-17T00:00:00Z"},
+                            {"id": "codex_5h", "remaining_fraction": 0.3, "reset_time": "2027-01-10T18:00:00Z"},
+                            {"id": "weekly", "remaining_fraction": 0.4, "reset_time": "2027-01-17T00:00:00Z"},
+                            {"id": "gemini_five_hour", "remaining_fraction": 0.75, "reset_time": "2027-01-10T18:00:00Z"}
+                        ]
+                    },
+                    {
+                        "id": "gemini_pool",
+                        "buckets": [
+                            {"id": "weekly", "remaining_fraction": 0.60, "reset_time": "2027-01-17T00:00:00Z"},
+                            {"id": "opus_override", "remaining_fraction": 0.0, "reset_time": "2027-01-17T00:00:00Z"}
+                        ]
+                    }
+                ]
+            }
+        }
+    })
+    .to_string();
+    let rows = parse_agy_usage_json(&usage_json, now).unwrap();
+    assert_eq!(
+        rows.len(),
+        2,
+        "only explicit Gemini buckets may pass the allow-list; got {rows:?}"
+    );
+    let fh = rows.iter().find(|r| r.window == "five_hour").unwrap();
+    let wk = rows.iter().find(|r| r.window == "week").unwrap();
+    assert!((fh.used_fraction.unwrap() - 0.25).abs() < 1e-9);
+    assert!((wk.used_fraction.unwrap() - 0.40).abs() < 1e-9);
+}
+
+#[cfg(unix)]
+#[test]
+fn agy_version_and_quota_probe_enforce_bounded_timeout() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let slow_bin = tmp.path().join("slow_agy.sh");
+    fs::write(&slow_bin, "#!/bin/sh\nsleep 30\n").unwrap();
+    let mut perms = fs::metadata(&slow_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&slow_bin, perms).unwrap();
+
+    let clock = Arc::new(TestClock::from_rfc3339("2027-01-10T12:00:00Z").unwrap());
+    let adapter = AgyAdapter::new(AgyAdapterConfig {
+        binary_path: slow_bin,
+        pinned_version: DEFAULT_AGY_VERSION.to_string(),
+        doctor_passed_version: Some(DEFAULT_AGY_VERSION.to_string()),
+        overflow_attested_off: true,
+        signed_in: true,
+        stop_grace_ms: 50,
+        clock,
+        ..AgyAdapterConfig::default()
+    });
+    adapter.set_probe_timeout(Duration::from_millis(200));
+
+    let t0 = std::time::Instant::now();
+    let pf = adapter.preflight();
+    assert!(!pf.ok);
+    assert!(t0.elapsed() < Duration::from_secs(3));
+
+    let t1 = std::time::Instant::now();
+    let err = adapter.probe_quota().unwrap_err();
+    assert!(err.to_string().contains("timed out"));
+    assert!(t1.elapsed() < Duration::from_secs(3));
+}

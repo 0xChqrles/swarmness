@@ -20,8 +20,9 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use crate::adapter::{
-    classify_pure, exit_status_signal, is_process_group_alive, needs_quota_probe,
-    spawn_in_process_group, stop_process_group, Adapter, ClassifyContext, ClassifyInput,
+    allocate_resume_audit_files, classify_pure, exit_status_signal, is_process_group_alive,
+    needs_quota_probe, run_command_with_timeout, spawn_in_process_group, stop_child_process_group,
+    stop_process_group, Adapter, ClassifyContext, ClassifyInput, DEFAULT_PROBE_TIMEOUT_MS,
 };
 use crate::agy_isolation::AgyIsolationRecord;
 use crate::claude::{
@@ -173,18 +174,82 @@ impl Default for AgyAdapterConfig {
     }
 }
 
+#[derive(Default)]
+struct AgyProcessState {
+    children: HashMap<u32, Child>,
+    /// Leg slots reserved during `start`, `resume`, or `stop` to eliminate TOCTOU races
+    /// against `effective_session_ceiling()` (M2-T04).
+    pending_slots: usize,
+    /// In-flight `probe_quota` calls (serialized against legs when ceiling <= 1).
+    active_probes: usize,
+}
+
+struct AgyLegSlotGuard<'a> {
+    state: &'a Mutex<AgyProcessState>,
+    released: bool,
+}
+
+impl<'a> AgyLegSlotGuard<'a> {
+    fn commit_child(mut self, pid: u32, child: Child) {
+        let mut guard = self.state.lock().expect("agy process state mutex poisoned");
+        guard.children.insert(pid, child);
+        guard.pending_slots = guard.pending_slots.saturating_sub(1);
+        self.released = true;
+    }
+}
+
+impl Drop for AgyLegSlotGuard<'_> {
+    fn drop(&mut self) {
+        if !self.released {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.pending_slots = guard.pending_slots.saturating_sub(1);
+            }
+            self.released = true;
+        }
+    }
+}
+
+struct AgyProbeSlotGuard<'a> {
+    state: &'a Mutex<AgyProcessState>,
+}
+
+impl Drop for AgyProbeSlotGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.active_probes = guard.active_probes.saturating_sub(1);
+        }
+    }
+}
+
 /// Antigravity (`agy`) CLI adapter (`06-adapters.md` §6).
 pub struct AgyAdapter {
     config: Mutex<AgyAdapterConfig>,
-    children: Mutex<HashMap<u32, Child>>,
+    state: Mutex<AgyProcessState>,
+    probe_timeout: Mutex<Duration>,
 }
 
 impl AgyAdapter {
     pub fn new(config: AgyAdapterConfig) -> Self {
         Self {
             config: Mutex::new(config),
-            children: Mutex::new(HashMap::new()),
+            state: Mutex::new(AgyProcessState::default()),
+            probe_timeout: Mutex::new(Duration::from_millis(DEFAULT_PROBE_TIMEOUT_MS)),
         }
+    }
+
+    /// Sets the bounded timeout used for `--version` and subprocess quota probes.
+    pub fn set_probe_timeout(&self, timeout: Duration) {
+        *self
+            .probe_timeout
+            .lock()
+            .expect("probe_timeout mutex poisoned") = timeout;
+    }
+
+    fn probe_timeout(&self) -> Duration {
+        *self
+            .probe_timeout
+            .lock()
+            .expect("probe_timeout mutex poisoned")
     }
 
     pub fn config_snapshot(&self) -> AgyAdapterConfig {
@@ -245,11 +310,55 @@ impl AgyAdapter {
         }
     }
 
-    /// Reaps exited children and returns the number of currently live `agy` legs.
+    /// Atomically checks M2-T04 session ceiling and reserves a leg slot under mutex.
+    fn acquire_leg_slot(
+        &self,
+        on_full: impl FnOnce(usize, usize) -> AdapterError,
+    ) -> Result<AgyLegSlotGuard<'_>> {
+        // Read ceiling BEFORE locking `self.state` to maintain consistent lock order.
+        let ceiling = self.effective_session_ceiling() as usize;
+        let mut guard = self.state.lock().expect("agy process state mutex poisoned");
+        guard
+            .children
+            .retain(|_pid, child| matches!(child.try_wait(), Ok(None)));
+        let occupied = guard.children.len()
+            + guard.pending_slots
+            + if ceiling <= 1 { guard.active_probes } else { 0 };
+        if occupied >= ceiling {
+            return Err(on_full(occupied, ceiling));
+        }
+        guard.pending_slots += 1;
+        Ok(AgyLegSlotGuard {
+            state: &self.state,
+            released: false,
+        })
+    }
+
+    /// Atomically reserves a quota-probe slot, serializing against legs & other probes
+    /// whenever the M2-T04 session ceiling is 1.
+    fn acquire_probe_slot(&self) -> Result<AgyProbeSlotGuard<'_>> {
+        let ceiling = self.effective_session_ceiling() as usize;
+        let mut guard = self.state.lock().expect("agy process state mutex poisoned");
+        guard
+            .children
+            .retain(|_pid, child| matches!(child.try_wait(), Ok(None)));
+        if ceiling <= 1 && (guard.children.len() + guard.pending_slots + guard.active_probes) > 0 {
+            return Err(AdapterError::ProbeFailed(
+                "cannot probe agy quota while a leg or probe is running at session ceiling 1"
+                    .to_string(),
+            ));
+        }
+        guard.active_probes += 1;
+        Ok(AgyProbeSlotGuard { state: &self.state })
+    }
+
+    /// Reaps exited children and returns the number of currently live or reserved `agy` legs.
     pub fn active_leg_count(&self) -> usize {
-        let mut guard = self.children.lock().expect("children mutex poisoned");
-        guard.retain(|_pid, child| matches!(child.try_wait(), Ok(None)));
-        guard.len()
+        let mut guard = self.state.lock().expect("agy process state mutex poisoned");
+        guard
+            .children
+            .retain(|_pid, child| matches!(child.try_wait(), Ok(None)));
+        guard.children.len() + guard.pending_slots
     }
 
     /// Builds the exact CLI argument vector for `agy -p <prompt> --output-format stream-json ...`.
@@ -346,12 +455,12 @@ impl AgyAdapter {
     pub fn wait_for_exit(&self, handle: &mut SessionHandle, timeout: Duration) -> Result<bool> {
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            let mut guard = self.children.lock().expect("children mutex poisoned");
-            if let Some(child) = guard.get_mut(&handle.pid) {
+            let mut guard = self.state.lock().expect("agy process state mutex poisoned");
+            if let Some(child) = guard.children.get_mut(&handle.pid) {
                 if let Some(status) = child.try_wait()? {
                     handle.exit_code = status.code();
                     handle.signal = exit_status_signal(&status);
-                    guard.remove(&handle.pid);
+                    guard.children.remove(&handle.pid);
                     drop(guard);
                     self.hydrate_session_id(handle);
                     return Ok(true);
@@ -380,7 +489,7 @@ impl AgyAdapter {
         }
     }
 
-    fn query_binary_version(cfg: &AgyAdapterConfig) -> Result<String> {
+    fn query_binary_version(cfg: &AgyAdapterConfig, timeout: Duration) -> Result<String> {
         let mut builder = AllowListEnvBuilder::from_config(&cfg.env_config);
         builder.extend(cfg.extra_env.iter().map(|(k, v)| (k.clone(), v.clone())));
         builder.strip_api_keys();
@@ -390,13 +499,10 @@ impl AgyAdapter {
         cmd.args(&cfg.extra_args)
             .arg("--version")
             .env_clear()
-            .envs(env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .envs(env);
 
-        let output = cmd
-            .output()
+        let grace = Duration::from_millis(cfg.stop_grace_ms.min(2_000));
+        let output = run_command_with_timeout(&mut cmd, timeout, grace)
             .map_err(|e| AdapterError::SpawnFailed(format!("agy --version failed: {e}")))?;
         if !output.status.success() {
             let err_txt = String::from_utf8_lossy(&output.stderr);
@@ -457,13 +563,17 @@ impl Adapter for AgyAdapter {
             );
         }
 
-        // 2. Binary SHA-256 check (if pinned).
+        // 2. Binary SHA-256 check (if pinned) — mismatch clears isolation record & quarantines!
         if let Some(expected_sha) = &cfg.pinned_sha256 {
             match fs::read(&cfg.binary_path) {
                 Ok(bytes) => {
                     let actual_sha = hx_core::sha256_hex(&bytes);
                     if !actual_sha.eq_ignore_ascii_case(expected_sha) {
-                        self.set_quarantined(true);
+                        {
+                            let mut guard = self.config.lock().expect("config mutex poisoned");
+                            guard.isolation_record = None;
+                            guard.quarantined = true;
+                        }
                         return PreflightOutcome::refused(
                             "agy",
                             PreflightRefusalReason::VersionChanged,
@@ -486,7 +596,7 @@ impl Adapter for AgyAdapter {
         }
 
         // 3. `--version` equals pinned version (mismatch resets isolation ceiling & quarantines!).
-        match Self::query_binary_version(&cfg) {
+        match Self::query_binary_version(&cfg, self.probe_timeout()) {
             Ok(actual_version) => {
                 if actual_version != cfg.pinned_version {
                     {
@@ -588,14 +698,12 @@ impl Adapter for AgyAdapter {
 
     fn probe_quota(&self) -> Result<Vec<QuotaProbeRow>> {
         // Until M2-T04 unlocks ceiling=2, probe_quota runs strictly between legs (`06-adapters.md` §6).
-        if self.effective_session_ceiling() <= 1 && self.active_leg_count() > 0 {
-            return Err(AdapterError::ProbeFailed(
-                "cannot probe agy quota while a leg is running at session ceiling 1".to_string(),
-            ));
-        }
+        let _probe_slot = self.acquire_probe_slot()?;
 
         let cfg = self.config_snapshot();
         let now = cfg.clock.now();
+        let timeout = self.probe_timeout();
+        let grace = Duration::from_millis(cfg.stop_grace_ms.min(2_000));
 
         match &cfg.quota_probe_mode {
             AgyQuotaProbeMode::None => Ok(Vec::new()),
@@ -614,11 +722,8 @@ impl Adapter for AgyAdapter {
                     .arg("usage")
                     .arg("--json")
                     .env_clear()
-                    .envs(env)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                let output = cmd.output().map_err(|e| {
+                    .envs(env);
+                let output = run_command_with_timeout(&mut cmd, timeout, grace).map_err(|e| {
                     AdapterError::ProbeFailed(format!("agy usage --json failed: {e}"))
                 })?;
                 if !output.status.success() {
@@ -638,11 +743,8 @@ impl Adapter for AgyAdapter {
                 cmd.args(&cfg.extra_args)
                     .args(probe_args)
                     .env_clear()
-                    .envs(env)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                let output = cmd.output().map_err(|e| {
+                    .envs(env);
+                let output = run_command_with_timeout(&mut cmd, timeout, grace).map_err(|e| {
                     AdapterError::ProbeFailed(format!("agy quota probe failed: {e}"))
                 })?;
                 if !output.status.success() {
@@ -669,14 +771,12 @@ impl Adapter for AgyAdapter {
             });
         }
 
-        // Enforce M2-T04 session ceiling (1 by default; 2 ONLY if 20/20 isolation passed for pinned version).
-        let ceiling = self.effective_session_ceiling() as usize;
-        let active = self.active_leg_count();
-        if active >= ceiling {
-            return Err(AdapterError::InvalidConfig(format!(
+        // Enforce M2-T04 session ceiling atomically across check + spawn + registration.
+        let slot = self.acquire_leg_slot(|active, ceiling| {
+            AdapterError::InvalidConfig(format!(
                 "agy session ceiling reached ({active}/{ceiling}); concurrent agy leg refused (M2-T04)"
-            )));
-        }
+            ))
+        })?;
 
         let cfg = self.config_snapshot();
         let env = Self::build_leg_env(&cfg, &leg.pack_env)?;
@@ -711,10 +811,7 @@ impl Adapter for AgyAdapter {
         let pgid = pid;
         let started_at = cfg.clock.now();
 
-        self.children
-            .lock()
-            .expect("children mutex poisoned")
-            .insert(pid, child);
+        slot.commit_child(pid, child);
 
         Ok(SessionHandle {
             leg: leg.leg.clone(),
@@ -730,6 +827,7 @@ impl Adapter for AgyAdapter {
             stopped_by_harness: None,
             exit_code: None,
             signal: None,
+            pack_env: leg.pack_env.clone(),
         })
     }
 
@@ -777,15 +875,14 @@ impl Adapter for AgyAdapter {
             });
         }
 
-        let ceiling = self.effective_session_ceiling() as usize;
-        if self.active_leg_count() >= ceiling {
-            return Err(AdapterError::ResumeFailed(format!(
+        let slot = self.acquire_leg_slot(|_active, ceiling| {
+            AdapterError::ResumeFailed(format!(
                 "agy session ceiling reached ({ceiling}) during resume"
-            )));
-        }
+            ))
+        })?;
 
         let cfg = self.config_snapshot();
-        let env = Self::build_leg_env(&cfg, &BTreeMap::new())?;
+        let env = Self::build_leg_env(&cfg, &handle.pack_env)?;
         let args = Self::build_resume_args(&cfg, &conversation_id, msg)?;
 
         let raw_dir = handle
@@ -793,11 +890,8 @@ impl Adapter for AgyAdapter {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        fs::create_dir_all(&raw_dir)?;
-        let resume_stdout = raw_dir.join("resume_stdout.jsonl");
-        let resume_stderr = raw_dir.join("resume_stderr.txt");
-        let stdout_file = File::create(&resume_stdout)?;
-        let stderr_file = File::create(&resume_stderr)?;
+        let (resume_stdout, stdout_file, resume_stderr, stderr_file) =
+            allocate_resume_audit_files(&raw_dir)?;
 
         let mut cmd = Command::new(&cfg.binary_path);
         cmd.args(&args)
@@ -816,10 +910,7 @@ impl Adapter for AgyAdapter {
         let pgid = pid;
         let started_at = cfg.clock.now();
 
-        self.children
-            .lock()
-            .expect("children mutex poisoned")
-            .insert(pid, child);
+        slot.commit_child(pid, child);
 
         Ok(SessionHandle {
             leg: handle.leg.clone(),
@@ -835,20 +926,41 @@ impl Adapter for AgyAdapter {
             stopped_by_harness: None,
             exit_code: None,
             signal: None,
+            pack_env: handle.pack_env.clone(),
         })
     }
 
     fn stop(&self, handle: &mut SessionHandle, reason: StopReason) -> Result<()> {
         let cfg = self.config_snapshot();
         handle.stopped_by_harness = Some(reason);
-        let _ = stop_process_group(handle.pgid, Duration::from_millis(cfg.stop_grace_ms));
+        let grace = Duration::from_millis(cfg.stop_grace_ms);
 
-        let mut guard = self.children.lock().expect("children mutex poisoned");
-        if let Some(mut child) = guard.remove(&handle.pid) {
-            if let Ok(status) = child.wait() {
-                handle.exit_code = status.code();
-                handle.signal = exit_status_signal(&status);
+        // Hold a pending slot while terminating the tracked child so concurrent callers cannot
+        // exceed M2-T04 session ceiling before the process group exits.
+        let (tracked_child, _stop_slot) = {
+            let mut guard = self.state.lock().expect("agy process state mutex poisoned");
+            if let Some(child) = guard.children.remove(&handle.pid) {
+                guard.pending_slots += 1;
+                (
+                    Some(child),
+                    Some(AgyLegSlotGuard {
+                        state: &self.state,
+                        released: false,
+                    }),
+                )
+            } else {
+                (None, None)
             }
+        };
+
+        if let Some(mut child) = tracked_child {
+            let (_gone, status) = stop_child_process_group(&mut child, handle.pgid, grace);
+            if let Some(st) = status {
+                handle.exit_code = st.code();
+                handle.signal = exit_status_signal(&st);
+            }
+        } else {
+            let _ = stop_process_group(handle.pgid, grace);
         }
         Ok(())
     }
@@ -1060,7 +1172,7 @@ pub fn parse_agy_usage_json(raw_json: &str, now: DateTime<Utc>) -> Result<Vec<Qu
 
     if let Some(buckets) = val.get("buckets").and_then(Value::as_array) {
         for bucket in buckets {
-            if let Some(row) = parse_agy_bucket(bucket, "gemini", now) {
+            if let Some(row) = parse_agy_bucket(bucket, "", now) {
                 rows.push(row);
             }
         }
@@ -1121,38 +1233,49 @@ fn parse_agy_bucket(bucket: &Value, group_id: &str, now: DateTime<Utc>) -> Optio
     })
 }
 
-fn is_gemini_pool_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if lower.contains("claude")
-        || lower.contains("anthropic")
-        || lower.contains("openai")
-        || lower.contains("gpt")
-        || lower.contains("partner")
-        || lower.contains("third_party")
-        || lower.contains("third-party")
-    {
-        return false;
-    }
-    lower.contains("gemini") || lower.is_empty()
-}
-
-fn is_gemini_pool_bucket(group_id: &str, bucket_id: &str) -> bool {
-    let g = group_id.to_ascii_lowercase();
-    let b = bucket_id.to_ascii_lowercase();
+fn contains_non_gemini_vendor(lower: &str) -> bool {
     for forbidden in [
         "claude",
         "anthropic",
+        "opus",
+        "sonnet",
+        "haiku",
+        "fable",
         "openai",
         "gpt",
+        "codex",
         "partner",
         "third_party",
         "third-party",
     ] {
-        if g.contains(forbidden) || b.contains(forbidden) {
-            return false;
+        if lower.contains(forbidden) {
+            return true;
         }
     }
-    true
+    false
+}
+
+fn is_gemini_pool_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    if contains_non_gemini_vendor(&lower) {
+        return false;
+    }
+    lower.contains("gemini")
+}
+
+/// Explicit Gemini pool allow-list (`06-adapters.md` §6.2):
+/// Either the group ID or the bucket ID MUST explicitly identify Gemini, and neither may
+/// reference another vendor/model family (`claude`, `opus`, `sonnet`, `haiku`, `codex`, `gpt`, etc.).
+fn is_gemini_pool_bucket(group_id: &str, bucket_id: &str) -> bool {
+    let g = group_id.to_ascii_lowercase();
+    let b = bucket_id.to_ascii_lowercase();
+    if contains_non_gemini_vendor(&g) || contains_non_gemini_vendor(&b) {
+        return false;
+    }
+    g.contains("gemini") || b.contains("gemini")
 }
 
 /// Maps Antigravity bucket IDs to canonical window names (`07-quota.md` §2.1).

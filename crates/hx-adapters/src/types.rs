@@ -283,6 +283,9 @@ pub struct SessionHandle {
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<i32>,
+    /// Pack-declared build environment variables preserved across `resume()` calls.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pack_env: BTreeMap<String, String>,
 }
 
 /// Token counts by type (`02-data-model.md` §5.4, §9.3).

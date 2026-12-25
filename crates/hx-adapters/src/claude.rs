@@ -12,12 +12,15 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{DateTime, Datelike, NaiveTime, TimeZone, Utc, Weekday};
+use chrono::{
+    DateTime, Datelike, FixedOffset, Local, LocalResult, NaiveTime, TimeZone, Utc, Weekday,
+};
 use serde_json::Value;
 
 use crate::adapter::{
-    classify_pure, exit_status_signal, is_process_group_alive, needs_quota_probe,
-    spawn_in_process_group, stop_process_group, Adapter, ClassifyContext, ClassifyInput,
+    allocate_resume_audit_files, classify_pure, exit_status_signal, is_process_group_alive,
+    needs_quota_probe, run_command_with_timeout, spawn_in_process_group, stop_child_process_group,
+    stop_process_group, Adapter, ClassifyContext, ClassifyInput, DEFAULT_PROBE_TIMEOUT_MS,
 };
 use crate::clock::{Clock, SystemClock};
 use crate::env::{
@@ -158,6 +161,7 @@ pub struct ClaudeAdapter {
     config: Mutex<ClaudeAdapterConfig>,
     children: Mutex<HashMap<u32, Child>>,
     session_counter: Mutex<u64>,
+    probe_timeout: Mutex<Duration>,
 }
 
 impl ClaudeAdapter {
@@ -166,7 +170,23 @@ impl ClaudeAdapter {
             config: Mutex::new(config),
             children: Mutex::new(HashMap::new()),
             session_counter: Mutex::new(0),
+            probe_timeout: Mutex::new(Duration::from_millis(DEFAULT_PROBE_TIMEOUT_MS)),
         }
+    }
+
+    /// Sets the bounded timeout used for `--version` and subprocess quota probes.
+    pub fn set_probe_timeout(&self, timeout: Duration) {
+        *self
+            .probe_timeout
+            .lock()
+            .expect("probe_timeout mutex poisoned") = timeout;
+    }
+
+    fn probe_timeout(&self) -> Duration {
+        *self
+            .probe_timeout
+            .lock()
+            .expect("probe_timeout mutex poisoned")
     }
 
     /// Returns a snapshot of the current configuration.
@@ -320,7 +340,7 @@ impl ClaudeAdapter {
         )
     }
 
-    fn query_binary_version(cfg: &ClaudeAdapterConfig) -> Result<String> {
+    fn query_binary_version(cfg: &ClaudeAdapterConfig, timeout: Duration) -> Result<String> {
         let mut builder = AllowListEnvBuilder::from_config(&cfg.env_config);
         builder.extend(cfg.extra_env.iter().map(|(k, v)| (k.clone(), v.clone())));
         builder.strip_api_keys();
@@ -330,13 +350,10 @@ impl ClaudeAdapter {
         cmd.args(&cfg.extra_args)
             .arg("--version")
             .env_clear()
-            .envs(env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .envs(env);
 
-        let output = cmd
-            .output()
+        let grace = Duration::from_millis(cfg.stop_grace_ms.min(2_000));
+        let output = run_command_with_timeout(&mut cmd, timeout, grace)
             .map_err(|e| AdapterError::SpawnFailed(format!("--version failed: {e}")))?;
         if !output.status.success() {
             let err_txt = String::from_utf8_lossy(&output.stderr);
@@ -426,7 +443,7 @@ impl Adapter for ClaudeAdapter {
         }
 
         // 3. `--version` equals pinned version.
-        match Self::query_binary_version(&cfg) {
+        match Self::query_binary_version(&cfg, self.probe_timeout()) {
             Ok(actual_version) => {
                 if actual_version != cfg.pinned_version {
                     self.set_quarantined(true);
@@ -549,13 +566,12 @@ impl Adapter for ClaudeAdapter {
                 cmd.args(&cfg.extra_args)
                     .args(probe_args)
                     .env_clear()
-                    .envs(env)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                let output = cmd.output().map_err(|e| {
-                    AdapterError::ProbeFailed(format!("quota probe command failed: {e}"))
-                })?;
+                    .envs(env);
+                let grace = Duration::from_millis(cfg.stop_grace_ms.min(2_000));
+                let output = run_command_with_timeout(&mut cmd, self.probe_timeout(), grace)
+                    .map_err(|e| {
+                        AdapterError::ProbeFailed(format!("quota probe command failed: {e}"))
+                    })?;
                 if !output.status.success() {
                     return Err(AdapterError::ProbeFailed(format!(
                         "quota probe exited with {:?}: {}",
@@ -633,6 +649,7 @@ impl Adapter for ClaudeAdapter {
             stopped_by_harness: None,
             exit_code: None,
             signal: None,
+            pack_env: leg.pack_env.clone(),
         })
     }
 
@@ -676,7 +693,7 @@ impl Adapter for ClaudeAdapter {
         }
 
         let cfg = self.config_snapshot();
-        let env = Self::build_leg_env(&cfg, &BTreeMap::new())?;
+        let env = Self::build_leg_env(&cfg, &handle.pack_env)?;
         let args = Self::build_resume_args(&cfg, session_id, msg)?;
 
         let raw_dir = handle
@@ -684,11 +701,8 @@ impl Adapter for ClaudeAdapter {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        fs::create_dir_all(&raw_dir)?;
-        let resume_stdout = raw_dir.join("resume_stdout.jsonl");
-        let resume_stderr = raw_dir.join("resume_stderr.txt");
-        let stdout_file = File::create(&resume_stdout)?;
-        let stderr_file = File::create(&resume_stderr)?;
+        let (resume_stdout, stdout_file, resume_stderr, stderr_file) =
+            allocate_resume_audit_files(&raw_dir)?;
 
         let mut cmd = Command::new(&cfg.binary_path);
         cmd.args(&args)
@@ -726,21 +740,30 @@ impl Adapter for ClaudeAdapter {
             stopped_by_harness: None,
             exit_code: None,
             signal: None,
+            pack_env: handle.pack_env.clone(),
         })
     }
 
     fn stop(&self, handle: &mut SessionHandle, reason: StopReason) -> Result<()> {
         let cfg = self.config_snapshot();
         handle.stopped_by_harness = Some(reason);
-        let _ = stop_process_group(handle.pgid, Duration::from_millis(cfg.stop_grace_ms));
+        let grace = Duration::from_millis(cfg.stop_grace_ms);
 
-        // Reap tracked child if present so no zombie lingers.
-        let mut guard = self.children.lock().expect("children mutex poisoned");
-        if let Some(mut child) = guard.remove(&handle.pid) {
-            if let Ok(status) = child.wait() {
-                handle.exit_code = status.code();
-                handle.signal = exit_status_signal(&status);
+        // Extract tracked Child before signalling so the group leader is reaped exclusively
+        // via `child.try_wait()` (preserving real `ExitStatus` without ECHILD/PID-reuse).
+        let tracked_child = self
+            .children
+            .lock()
+            .expect("children mutex poisoned")
+            .remove(&handle.pid);
+        if let Some(mut child) = tracked_child {
+            let (_gone, status) = stop_child_process_group(&mut child, handle.pgid, grace);
+            if let Some(st) = status {
+                handle.exit_code = st.code();
+                handle.signal = exit_status_signal(&st);
             }
+        } else {
+            let _ = stop_process_group(handle.pgid, grace);
         }
         Ok(())
     }
@@ -1098,14 +1121,17 @@ pub fn parse_claude_stream(
                     }
                 }
 
-                // 3. D31: `is_error: true` even when `subtype == "success"` MUST be inspected!
+                // 3. D31: `is_error: true` even when `subtype == "success"` MUST be inspected,
+                //    AND any `subtype` starting with `"error"` (e.g. `error_max_turns`) marks the
+                //    result as an error even when `is_error` is omitted or `false`.
+                let subtype = val.get("subtype").and_then(Value::as_str).map(String::from);
                 let is_error = val
                     .get("is_error")
                     .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let subtype = val.get("subtype").and_then(Value::as_str).map(String::from);
+                    .unwrap_or(false)
+                    || subtype.as_deref().is_some_and(|s| s.starts_with("error"));
 
-                if is_error || subtype.as_deref().is_some_and(|s| s.starts_with("error")) {
+                if is_error {
                     let mut err_texts = Vec::new();
                     if let Some(r) = val.get("result").and_then(Value::as_str) {
                         err_texts.push(r.to_string());
@@ -1422,11 +1448,24 @@ fn detect_window_from_limit_text(lower: &str) -> Option<String> {
 
 /// Parses the reset time from Claude's documented limit texts:
 /// - `"You've hit your session limit · resets 3:45pm"`
+/// - `"You've hit your session limit · resets 3:45 pm"`
 /// - `"You've hit your weekly limit · resets Mon 12:00am"`
 /// - `"You've hit your Opus limit · resets 5:00pm"`
 ///
-/// Interprets a wall-clock time without a date as the next strictly-future occurrence after `now`.
+/// Interprets a wall-clock time without an explicit timezone in the host's local timezone
+/// (`06-adapters.md` §4.1) as the next strictly-future occurrence after `now`. Explicit
+/// timezone tokens (`UTC`, `GMT`, `Z`, or fixed offsets like `-08:00`) are honored when present.
 pub fn parse_claude_limit_reset_text(text: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    parse_claude_limit_reset_text_in_tz(text, now, &Local)
+}
+
+/// Timezone-parameterized version of `parse_claude_limit_reset_text` (also used by deterministic
+/// tests across arbitrary offsets).
+pub fn parse_claude_limit_reset_text_in_tz<Tz: TimeZone>(
+    text: &str,
+    now: DateTime<Utc>,
+    default_tz: &Tz,
+) -> Option<DateTime<Utc>> {
     let lower = text.to_ascii_lowercase();
     let idx = lower.find("resets ")?;
     let after = text[idx + "resets ".len()..].trim();
@@ -1434,13 +1473,14 @@ pub fn parse_claude_limit_reset_text(text: &str, now: DateTime<Utc>) -> Option<D
     let after = after.trim_end_matches(['.', ')', ']', ';']);
 
     // Check RFC3339 first.
-    if let Ok(dt) = DateTime::parse_from_rfc3339(after) {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(after.split_whitespace().next().unwrap_or(after)) {
         return Some(dt.with_timezone(&Utc));
     }
 
-    // Check relative duration like "in 81h51m32s" or "+2h".
+    // Check relative duration like "in 81h51m32s" or "in 2h".
     if let Some(rest) = after.strip_prefix("in ") {
-        if let Some(dur) = parse_relative_duration(rest.trim()) {
+        let tok = rest.split_whitespace().next().unwrap_or("");
+        if let Some(dur) = parse_relative_duration(tok) {
             return Some(now + dur);
         }
     }
@@ -1450,37 +1490,138 @@ pub fn parse_claude_limit_reset_text(text: &str, now: DateTime<Utc>) -> Option<D
         return None;
     }
 
-    let (target_weekday, time_str) = if let Some(wd) = parse_weekday(tokens[0]) {
+    let (target_weekday, rest_idx) = if let Some(wd) = parse_weekday(tokens[0]) {
         if tokens.len() < 2 {
             return None;
         }
-        (Some(wd), tokens[1])
+        (Some(wd), 1)
     } else {
-        (None, tokens[0])
+        (None, 0)
     };
 
-    let time = parse_12h_or_24h_time(time_str)?;
-    let today = now.date_naive();
+    // Join space-separated `"3:45 pm"` / `"11:00 am"` tokens.
+    let (time_joined, tz_idx) = if rest_idx + 1 < tokens.len()
+        && matches!(
+            tokens[rest_idx + 1]
+                .to_ascii_lowercase()
+                .trim_matches(['.', ',', '(', ')']),
+            "am" | "pm"
+        ) {
+        (
+            format!(
+                "{}{}",
+                tokens[rest_idx],
+                tokens[rest_idx + 1].trim_matches(['.', ',', '(', ')'])
+            ),
+            rest_idx + 2,
+        )
+    } else {
+        (
+            tokens[rest_idx]
+                .trim_matches(['.', ',', '(', ')'])
+                .to_string(),
+            rest_idx + 1,
+        )
+    };
+
+    let time = parse_12h_or_24h_time(&time_joined)?;
+
+    // Honor an explicit timezone token if provided (e.g. `UTC`, `GMT`, `Z`, `-08:00`, `+0530`).
+    if let Some(tz_tok) = tokens.get(tz_idx) {
+        let cleaned = tz_tok.trim_matches(['(', ')', '.', ',', ';']);
+        let tz_lower = cleaned.to_ascii_lowercase();
+        if matches!(tz_lower.as_str(), "utc" | "gmt" | "z") {
+            return resolve_next_wall_clock(target_weekday, time, now, &Utc);
+        }
+        if let Some(offset) = parse_fixed_tz_offset(cleaned) {
+            return resolve_next_wall_clock(target_weekday, time, now, &offset);
+        }
+    }
+
+    resolve_next_wall_clock(target_weekday, time, now, default_tz)
+}
+
+fn parse_fixed_tz_offset(tok: &str) -> Option<FixedOffset> {
+    let s = tok
+        .strip_prefix("UTC")
+        .or_else(|| tok.strip_prefix("GMT"))
+        .unwrap_or(tok);
+    let sign = match s.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let rest = &s[1..];
+    let (h_str, m_str) = if let Some((h, m)) = rest.split_once(':') {
+        (h, m)
+    } else if rest.len() == 4 {
+        (&rest[..2], &rest[2..])
+    } else if rest.len() == 2 {
+        (rest, "00")
+    } else {
+        return None;
+    };
+    let hours: i32 = h_str.parse().ok()?;
+    let mins: i32 = m_str.parse().ok()?;
+    if hours > 23 || mins > 59 {
+        return None;
+    }
+    let total_secs = sign * (hours * 3600 + mins * 60);
+    FixedOffset::east_opt(total_secs)
+}
+
+fn resolve_next_wall_clock<Tz: TimeZone>(
+    target_weekday: Option<Weekday>,
+    time: NaiveTime,
+    now: DateTime<Utc>,
+    tz: &Tz,
+) -> Option<DateTime<Utc>> {
+    let now_local = now.with_timezone(tz);
+    let today = now_local.date_naive();
+
+    let resolve_local = |naive: chrono::NaiveDateTime| -> Option<DateTime<Utc>> {
+        match tz.from_local_datetime(&naive) {
+            LocalResult::Single(dt) => Some(dt.with_timezone(&Utc)),
+            LocalResult::Ambiguous(first, second) => {
+                let first_utc = first.with_timezone(&Utc);
+                if first_utc > now {
+                    Some(first_utc)
+                } else {
+                    Some(second.with_timezone(&Utc))
+                }
+            }
+            LocalResult::None => {
+                // Spring-forward DST gap: step forward 1 hour to the next valid local instant.
+                let shifted = naive + chrono::Duration::hours(1);
+                tz.from_local_datetime(&shifted)
+                    .earliest()
+                    .map(|dt| dt.with_timezone(&Utc))
+            }
+        }
+    };
 
     if let Some(wd) = target_weekday {
         for day_offset in 0..=7 {
             let candidate_date = today + chrono::Duration::days(day_offset);
             if candidate_date.weekday() == wd {
-                let candidate = Utc.from_utc_datetime(&candidate_date.and_time(time));
+                if let Some(candidate) = resolve_local(candidate_date.and_time(time)) {
+                    if candidate > now {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        None
+    } else {
+        for day_offset in 0..=2 {
+            let candidate_date = today + chrono::Duration::days(day_offset);
+            if let Some(candidate) = resolve_local(candidate_date.and_time(time)) {
                 if candidate > now {
                     return Some(candidate);
                 }
             }
         }
         None
-    } else {
-        let today_candidate = Utc.from_utc_datetime(&today.and_time(time));
-        if today_candidate > now {
-            Some(today_candidate)
-        } else {
-            let tomorrow = today + chrono::Duration::days(1);
-            Some(Utc.from_utc_datetime(&tomorrow.and_time(time)))
-        }
     }
 }
 
@@ -1584,6 +1725,7 @@ pub fn parse_timestamp_or_relative(val: &Value, now: DateTime<Utc>) -> Option<Da
 }
 
 /// Parses compound durations like `"96h"`, `"30m"`, `"81h51m32s"`, `"7d"`.
+/// Uses checked arithmetic and `Duration::try_seconds` so malicious or corrupted inputs never panic.
 pub fn parse_relative_duration(s: &str) -> Option<chrono::Duration> {
     let mut total_secs: i64 = 0;
     let mut num_buf = String::new();
@@ -1596,13 +1738,15 @@ pub fn parse_relative_duration(s: &str) -> Option<chrono::Duration> {
             let n: i64 = num_buf.parse().ok()?;
             num_buf.clear();
             saw_unit = true;
-            match ch {
-                'd' => total_secs += n * 86_400,
-                'h' => total_secs += n * 3_600,
-                'm' => total_secs += n * 60,
-                's' => total_secs += n,
+            let multiplier: i64 = match ch {
+                'd' => 86_400,
+                'h' => 3_600,
+                'm' => 60,
+                's' => 1,
                 _ => return None,
-            }
+            };
+            let delta = n.checked_mul(multiplier)?;
+            total_secs = total_secs.checked_add(delta)?;
         } else {
             return None;
         }
@@ -1610,7 +1754,7 @@ pub fn parse_relative_duration(s: &str) -> Option<chrono::Duration> {
     if !num_buf.is_empty() || !saw_unit {
         return None;
     }
-    Some(chrono::Duration::seconds(total_secs))
+    chrono::Duration::try_seconds(total_secs)
 }
 
 fn extract_token_counts(val: &Value) -> Option<TokenCounts> {

@@ -59,7 +59,6 @@ fn m1_t03c_d32_pacing_formula_exact_boundary_and_worked_examples() {
         (0.30, 0.29),
         (0.50, 0.45),
         (0.90, 0.77),
-        (1.00, 0.85),
     ];
     for (elapsed_frac, expected_limit) in table {
         let secs = (elapsed_frac * 7.0 * 86_400.0).round() as i64;
@@ -72,6 +71,26 @@ fn m1_t03c_d32_pacing_formula_exact_boundary_and_worked_examples() {
             res.allowed_limit
         );
     }
+    // Approaching reset (1 second before reset) approaches 85%, whereas at/after reset
+    // (`now >= resets_at`) the expired sample is rejected cleanly (`None`).
+    let just_before_reset = resets - Duration::seconds(1);
+    let sample_near_reset =
+        WindowSample::from_probe_row(&week_sample("claude", 0.0, opened, just_before_reset), None);
+    let near_res = evaluate_window_pace(
+        &sample_near_reset,
+        just_before_reset,
+        DEFAULT_RESERVE_Q,
+        DEFAULT_BURST_B,
+    )
+    .unwrap();
+    assert!((near_res.allowed_limit - 0.85).abs() < 1e-4);
+    let sample_at_reset =
+        WindowSample::from_probe_row(&week_sample("claude", 0.0, opened, resets), None);
+    assert!(
+        evaluate_window_pace(&sample_at_reset, resets, DEFAULT_RESERVE_Q, DEFAULT_BURST_B)
+            .is_none(),
+        "expired sample at now == resets_at must be rejected"
+    );
 
     // M1-T03c exact check: 30% of 7-day window elapsed -> limit is 29%.
     let t_30pct = opened + Duration::seconds((0.30_f64 * 7.0 * 86_400.0).round() as i64);
@@ -630,5 +649,259 @@ fn test_clock_runs_90m_hang_and_backoffs_in_milliseconds() {
     assert!(
         wall_start.elapsed() < std::time::Duration::from_millis(500),
         "virtual clock sleeps must execute in milliseconds"
+    );
+}
+
+#[test]
+fn quota_pacer_try_wake_preserves_alerts_avoids_spin_loops_and_keeps_last_leg_ended_at() {
+    let clock = TestClock::from_rfc3339("2027-01-10T10:00:00Z").unwrap();
+    let mut pacer = QuotaPacer::new(QuotaPacerConfig::default());
+    pacer.register_provider("claude", vec!["week".into()], 4);
+    pacer.register_provider("codex", vec!["week".into()], 2);
+
+    // 1. Leg ends on unknown quota at t0 -> 30m wait.
+    let t0 = clock.now();
+    let first = pacer.handle_end_class("claude", &EndClass::Quota(None), Some(&[]), t0);
+    assert_eq!(
+        first.provider_state.until(),
+        Some(t0 + Duration::minutes(30))
+    );
+    assert_eq!(
+        pacer.provider("claude").unwrap().last_leg_ended_at,
+        Some(t0)
+    );
+
+    // 2nd wait via `try_wake_with_outcome` (empty probe) -> 60m wait, no persistent alert yet,
+    // and `last_leg_ended_at` MUST remain `t0` (not clobbered by wake probe!).
+    clock.advance_mins(30);
+    let t1 = clock.now();
+    let w2 = pacer.try_wake_with_outcome("claude", &[], t1).unwrap();
+    assert_eq!(w2.state.until(), Some(t1 + Duration::minutes(60)));
+    assert!(w2.alert.is_none());
+    assert_eq!(
+        pacer.provider("claude").unwrap().last_leg_ended_at,
+        Some(t0)
+    );
+
+    // 3rd wait via `try_wake_with_outcome` -> 120m wait AND emits `quota_unknown_persistent` alert!
+    clock.advance_mins(60);
+    let t2 = clock.now();
+    let w3 = pacer.try_wake_with_outcome("claude", &[], t2).unwrap();
+    assert_eq!(w3.state.until(), Some(t2 + Duration::minutes(120)));
+    assert_eq!(
+        w3.alert.as_ref().map(|a| a.code.as_str()),
+        Some("quota_unknown_persistent"),
+        "3rd unknown-quota wait via try_wake must NOT drop quota_unknown_persistent alert"
+    );
+    assert_eq!(
+        pacer.provider("claude").unwrap().last_leg_ended_at,
+        Some(t0)
+    );
+
+    // 2. Stale `resets_at` (`resets_at + jitter <= now`) on `still_exhausted` wake MUST clamp
+    //    `until >= now + backoff` (no hot probe spin loop!).
+    clock.advance_mins(120);
+    let t3 = clock.now();
+    let stale_reset = t3 - Duration::hours(1);
+    let stale_exhausted = QuotaProbeRow {
+        provider: "claude".to_string(),
+        window: "week".to_string(),
+        used_fraction: Some(1.0),
+        resets_at: Some(stale_reset),
+        window_duration_secs: Some(7 * 86_400),
+        source: "status line".to_string(),
+        observed_at: t3,
+    };
+    let w_stale = pacer
+        .try_wake_with_outcome("claude", &[stale_exhausted], t3)
+        .unwrap();
+    let until_stale = w_stale.state.until().expect("must remain closed");
+    assert!(
+        until_stale >= t3 + Duration::minutes(30),
+        "stale resets_at + jitter <= now must back off >= 30m, got {until_stale}"
+    );
+
+    // 3. `try_wake_with_outcome` when `check_pace` returns `QuotaUnknown` (e.g. expired sample
+    //    `resets_at <= now` with used < 0.995) MUST re-close with `until >= now + backoff` instead
+    //    of restoring an expired `until <= now`!
+    let t4 = until_stale;
+    clock.set(t4);
+    let expired_non_exhausted = QuotaProbeRow {
+        provider: "claude".to_string(),
+        window: "week".to_string(),
+        used_fraction: Some(0.10),
+        resets_at: Some(t4 - Duration::seconds(5)),
+        window_duration_secs: Some(7 * 86_400),
+        source: "status line".to_string(),
+        observed_at: t4,
+    };
+    let w_exp = pacer
+        .try_wake_with_outcome("claude", &[expired_non_exhausted], t4)
+        .unwrap();
+    let until_exp = w_exp
+        .state
+        .until()
+        .expect("must re-close on expired sample");
+    assert!(
+        until_exp >= t4 + Duration::minutes(30),
+        "QuotaUnknown in try_wake must advance until >= now + backoff, got {until_exp}"
+    );
+}
+
+#[test]
+fn evaluate_window_pace_rejects_expired_non_finite_and_overflow_inputs() {
+    let opened = Utc.with_ymd_and_hms(2027, 1, 10, 0, 0, 0).unwrap();
+    let resets = opened + Duration::days(7);
+
+    // Expired sample (`now > resets_at`) -> None.
+    let expired_row = week_sample("claude", 0.50, opened, resets + Duration::minutes(5));
+    let expired_ws = WindowSample::from_probe_row(&expired_row, None);
+    assert!(evaluate_window_pace(
+        &expired_ws,
+        resets + Duration::minutes(5),
+        DEFAULT_RESERVE_Q,
+        DEFAULT_BURST_B
+    )
+    .is_none());
+
+    // Non-finite or negative `used`, `q`, `b` -> None.
+    let mid = opened + Duration::days(2);
+    for bad_used in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01] {
+        let ws = WindowSample::from_probe_row(&week_sample("claude", bad_used, opened, mid), None);
+        assert!(
+            evaluate_window_pace(&ws, mid, DEFAULT_RESERVE_Q, DEFAULT_BURST_B).is_none(),
+            "used={bad_used} must return None"
+        );
+    }
+    let ok_ws = WindowSample::from_probe_row(&week_sample("claude", 0.10, opened, mid), None);
+    assert!(evaluate_window_pace(&ok_ws, mid, f64::NAN, DEFAULT_BURST_B).is_none());
+    assert!(evaluate_window_pace(&ok_ws, mid, DEFAULT_RESERVE_Q, f64::INFINITY).is_none());
+
+    // Overflowing or negative `window_duration_secs` in `WindowSample::from_probe_row` must not panic.
+    let huge_dur_row = QuotaProbeRow {
+        provider: "codex".to_string(),
+        window: "week".to_string(),
+        used_fraction: Some(0.10),
+        resets_at: Some(resets),
+        window_duration_secs: Some(i64::MAX),
+        source: "probe".to_string(),
+        observed_at: mid,
+    };
+    let ws_huge = WindowSample::from_probe_row(&huge_dur_row, None);
+    assert_eq!(ws_huge.opened_at, Some(opened));
+
+    let neg_dur_row = QuotaProbeRow {
+        window_duration_secs: Some(-3600),
+        ..huge_dur_row
+    };
+    let ws_neg = WindowSample::from_probe_row(&neg_dur_row, None);
+    assert_eq!(ws_neg.opened_at, Some(opened));
+
+    // Overflowing relative duration strings must return None without panicking.
+    assert!(hx_adapters::parse_relative_duration("999999999999999999d").is_none());
+    assert!(hx_adapters::parse_relative_duration("9223372036854775807s").is_none());
+}
+
+#[test]
+fn session_limit_recovery_day_0_guard_throttle_isolation_and_backward_clock() {
+    let clock = TestClock::from_rfc3339("2027-01-10T00:00:00Z").unwrap();
+    let mut pacer = QuotaPacer::new(QuotaPacerConfig::default());
+    pacer.register_provider("claude", vec!["week".into()], 4);
+
+    // Day-0 check: starts at 1, MUST NOT jump 1 -> 2 before a 24h clean window!
+    assert_eq!(
+        pacer.maybe_recover_session_limit("claude", clock.now()),
+        Some(1)
+    );
+    assert!(pacer.provider("claude").unwrap().last_throttle_at.is_none());
+
+    // 23 hours later: still 1.
+    clock.advance_hours(23);
+    assert_eq!(
+        pacer.maybe_recover_session_limit("claude", clock.now()),
+        Some(1)
+    );
+
+    // 24 hours total clean window: recovers 1 -> 2 WITHOUT setting `last_throttle_at`!
+    clock.advance_hours(1);
+    assert_eq!(
+        pacer.maybe_recover_session_limit("claude", clock.now()),
+        Some(2)
+    );
+    assert!(
+        pacer.provider("claude").unwrap().last_throttle_at.is_none(),
+        "recovery must NOT write synthetic last_throttle_at"
+    );
+
+    // A real throttle 10 minutes after recovery MUST start at streak=1 (10m backoff), NOT 20m!
+    clock.advance_mins(10);
+    let t_th1 = clock.now();
+    let th1 = pacer.handle_end_class("claude", &EndClass::Throttle, None, t_th1);
+    assert_eq!(pacer.provider("claude").unwrap().throttle_streak, 1);
+    assert_eq!(
+        th1.provider_state.until(),
+        Some(t_th1 + Duration::minutes(10))
+    );
+
+    // Backward clock jump (now < last_throttle_at): MUST NOT escalate throttle_streak!
+    let t_back = t_th1 - Duration::minutes(5);
+    let th_back = pacer.handle_end_class("claude", &EndClass::Throttle, None, t_back);
+    assert_eq!(
+        pacer.provider("claude").unwrap().throttle_streak,
+        1,
+        "backward clock jump must not escalate throttle_streak"
+    );
+    assert_eq!(
+        th_back.provider_state.until(),
+        Some(t_back + Duration::minutes(10))
+    );
+}
+
+#[test]
+fn mid_leg_window_reset_skips_zero_point_leg_record() {
+    let clock = TestClock::from_rfc3339("2027-01-12T00:00:00Z").unwrap();
+    let mut pacer = QuotaPacer::new(QuotaPacerConfig::default());
+    pacer.register_provider("claude", vec!["week".into()], 4);
+
+    // Record 3 normal legs of 1.0 point each.
+    for i in 0..3 {
+        pacer.record_leg_quota_usage(
+            "claude",
+            "build",
+            &format!("leg-{i}"),
+            "week",
+            0.10,
+            0.11,
+            TokenCounts::default(),
+            clock.now(),
+        );
+    }
+    assert_eq!(pacer.leg_records().len(), 3);
+    assert!((pacer.median_points_for_kind("claude", "build").unwrap() - 1.0).abs() < 1e-6);
+
+    // Window resets mid-leg (`used_before = 0.80`, `used_after = 0.02`): MUST NOT push a 0-point leg!
+    clock.advance_mins(30);
+    let reset_time = clock.now();
+    let eval = pacer.record_leg_quota_usage(
+        "claude",
+        "build",
+        "leg-reset",
+        "week",
+        0.80,
+        0.02,
+        TokenCounts::default(),
+        reset_time,
+    );
+    assert_eq!(eval.points, 0.0);
+    assert!(!eval.usable_for_planning);
+    assert_eq!(
+        pacer.leg_records().len(),
+        3,
+        "mid-leg window reset must not insert a 0-point record"
+    );
+    assert!((pacer.median_points_for_kind("claude", "build").unwrap() - 1.0).abs() < 1e-6);
+    assert_eq!(
+        pacer.provider("claude").unwrap().last_leg_ended_at,
+        Some(reset_time)
     );
 }

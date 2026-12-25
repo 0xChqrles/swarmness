@@ -13,15 +13,17 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Datelike, NaiveTime, TimeZone, Utc, Weekday};
 use serde_json::{json, Value};
 
 use crate::adapter::{
-    classify_pure, exit_status_signal, is_process_group_alive, needs_quota_probe,
-    spawn_in_process_group, stop_process_group, Adapter, ClassifyContext, ClassifyInput,
+    allocate_resume_audit_files, classify_pure, exit_status_signal, is_process_group_alive,
+    needs_quota_probe, read_bounded_to_eof, run_command_with_timeout, spawn_in_process_group,
+    stop_child_process_group, stop_process_group, Adapter, ClassifyContext, ClassifyInput,
+    DEFAULT_PROBE_TIMEOUT_MS,
 };
 use crate::claude::{
     extract_version_token, parse_quota_probe_json, parse_relative_duration, parse_timestamp_value,
@@ -149,18 +151,71 @@ impl Default for CodexAdapterConfig {
     }
 }
 
+#[derive(Default)]
+struct CodexProcessState {
+    children: HashMap<u32, Child>,
+    /// Slots atomically reserved by in-flight `start`, `resume`, `probe_quota`, or `stop`
+    /// operations so concurrent callers can never race past Codex's serial `auth.json` rule (D4).
+    pending_slots: usize,
+}
+
+struct CodexSlotGuard<'a> {
+    state: &'a Mutex<CodexProcessState>,
+    released: bool,
+}
+
+impl<'a> CodexSlotGuard<'a> {
+    fn commit_child(mut self, pid: u32, child: Child) {
+        let mut guard = self
+            .state
+            .lock()
+            .expect("codex process state mutex poisoned");
+        guard.children.insert(pid, child);
+        guard.pending_slots = guard.pending_slots.saturating_sub(1);
+        self.released = true;
+    }
+}
+
+impl Drop for CodexSlotGuard<'_> {
+    fn drop(&mut self) {
+        if !self.released {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.pending_slots = guard.pending_slots.saturating_sub(1);
+            }
+            self.released = true;
+        }
+    }
+}
+
 /// OpenAI Codex CLI adapter (`06-adapters.md` §5).
 pub struct CodexAdapter {
     config: Mutex<CodexAdapterConfig>,
-    children: Mutex<HashMap<u32, Child>>,
+    state: Mutex<CodexProcessState>,
+    probe_timeout: Mutex<Duration>,
 }
 
 impl CodexAdapter {
     pub fn new(config: CodexAdapterConfig) -> Self {
         Self {
             config: Mutex::new(config),
-            children: Mutex::new(HashMap::new()),
+            state: Mutex::new(CodexProcessState::default()),
+            probe_timeout: Mutex::new(Duration::from_millis(DEFAULT_PROBE_TIMEOUT_MS)),
         }
+    }
+
+    /// Sets the bounded timeout used for `--version`, `app-server`, and subprocess quota probes.
+    pub fn set_probe_timeout(&self, timeout: Duration) {
+        *self
+            .probe_timeout
+            .lock()
+            .expect("probe_timeout mutex poisoned") = timeout;
+    }
+
+    fn probe_timeout(&self) -> Duration {
+        *self
+            .probe_timeout
+            .lock()
+            .expect("probe_timeout mutex poisoned")
     }
 
     pub fn config_snapshot(&self) -> CodexAdapterConfig {
@@ -177,14 +232,42 @@ impl CodexAdapter {
         cfg.disabled = disabled;
     }
 
-    /// Reaps any exited children and returns the number of currently live Codex legs.
+    /// Atomically checks for zero active/pending Codex processes and reserves the single
+    /// serial slot under mutex (eliminating TOCTOU races on `auth.json`, D4).
+    fn acquire_serial_slot(
+        &self,
+        on_busy: impl FnOnce() -> AdapterError,
+    ) -> Result<CodexSlotGuard<'_>> {
+        let mut guard = self
+            .state
+            .lock()
+            .expect("codex process state mutex poisoned");
+        guard
+            .children
+            .retain(|_pid, child| matches!(child.try_wait(), Ok(None)));
+        if !guard.children.is_empty() || guard.pending_slots > 0 {
+            return Err(on_busy());
+        }
+        guard.pending_slots += 1;
+        Ok(CodexSlotGuard {
+            state: &self.state,
+            released: false,
+        })
+    }
+
+    /// Reaps any exited children and returns the number of currently live or reserved Codex slots.
     ///
     /// Used to enforce Codex's serial sign-in rule (`06-adapters.md` §5, D4):
     /// one `auth.json` is never shared across concurrent legs or between a leg and a probe.
     pub fn active_leg_count(&self) -> usize {
-        let mut guard = self.children.lock().expect("children mutex poisoned");
-        guard.retain(|_pid, child| matches!(child.try_wait(), Ok(None)));
-        guard.len()
+        let mut guard = self
+            .state
+            .lock()
+            .expect("codex process state mutex poisoned");
+        guard
+            .children
+            .retain(|_pid, child| matches!(child.try_wait(), Ok(None)));
+        guard.children.len() + guard.pending_slots
     }
 
     /// Builds the exact CLI argument vector for `codex exec --json --sandbox workspace-write ...`.
@@ -217,6 +300,8 @@ impl CodexAdapter {
             args.push("--model".to_string());
             args.push(model.to_string());
         }
+        // End-of-options separator ensures briefs starting with `---` or `-` never parse as flags.
+        args.push("--".to_string());
         args.push(prompt.to_string());
 
         ensure_no_forbidden_codex_flags(&args)?;
@@ -245,6 +330,7 @@ impl CodexAdapter {
             args.push("-c".to_string());
             args.push("web_search=\"disabled\"".to_string());
         }
+        args.push("--".to_string());
         args.push(msg.to_string());
 
         ensure_no_forbidden_codex_flags(&args)?;
@@ -267,12 +353,15 @@ impl CodexAdapter {
     pub fn wait_for_exit(&self, handle: &mut SessionHandle, timeout: Duration) -> Result<bool> {
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            let mut guard = self.children.lock().expect("children mutex poisoned");
-            if let Some(child) = guard.get_mut(&handle.pid) {
+            let mut guard = self
+                .state
+                .lock()
+                .expect("codex process state mutex poisoned");
+            if let Some(child) = guard.children.get_mut(&handle.pid) {
                 if let Some(status) = child.try_wait()? {
                     handle.exit_code = status.code();
                     handle.signal = exit_status_signal(&status);
-                    guard.remove(&handle.pid);
+                    guard.children.remove(&handle.pid);
                     drop(guard);
                     self.hydrate_session_id(handle);
                     return Ok(true);
@@ -301,7 +390,7 @@ impl CodexAdapter {
         }
     }
 
-    fn query_binary_version(cfg: &CodexAdapterConfig) -> Result<String> {
+    fn query_binary_version(cfg: &CodexAdapterConfig, timeout: Duration) -> Result<String> {
         let mut builder = AllowListEnvBuilder::from_config(&cfg.env_config);
         builder.extend(cfg.extra_env.iter().map(|(k, v)| (k.clone(), v.clone())));
         builder.strip_api_keys();
@@ -311,13 +400,10 @@ impl CodexAdapter {
         cmd.args(&cfg.extra_args)
             .arg("--version")
             .env_clear()
-            .envs(env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .envs(env);
 
-        let output = cmd
-            .output()
+        let grace = Duration::from_millis(cfg.stop_grace_ms.min(2_000));
+        let output = run_command_with_timeout(&mut cmd, timeout, grace)
             .map_err(|e| AdapterError::SpawnFailed(format!("codex --version failed: {e}")))?;
         if !output.status.success() {
             let err_txt = String::from_utf8_lossy(&output.stderr);
@@ -334,9 +420,13 @@ impl CodexAdapter {
     /// Queries `codex app-server` with a single JSON-RPC `account/rateLimits/read` request
     /// and immediately stops the server process. Never starts a thread/turn and never calls
     /// `account/rateLimitResetCredit/consume` (`06-adapters.md` §5.2).
+    ///
+    /// Drains stderr concurrently with a bounded buffer and enforces `timeout` with process-group
+    /// termination so a noisy or hung `app-server` can never deadlock or hang the caller.
     fn probe_via_app_server(
         cfg: &CodexAdapterConfig,
         now: DateTime<Utc>,
+        timeout: Duration,
     ) -> Result<Vec<QuotaProbeRow>> {
         ensure_no_forbidden_codex_flags(&cfg.extra_args)?;
         let env = Self::build_leg_env(cfg, &BTreeMap::new())?;
@@ -354,6 +444,43 @@ impl CodexAdapter {
             AdapterError::ProbeFailed(format!("failed to spawn codex app-server: {e}"))
         })?;
         let pgid = child.id();
+        let stop_grace = Duration::from_millis(cfg.stop_grace_ms.min(2_000));
+
+        // Drain stderr concurrently (bounded to 64 KiB capture, draining rest to EOF) so a noisy
+        // app-server can never deadlock on a full OS stderr pipe buffer.
+        let stderr_pipe = child.stderr.take();
+        let stderr_handle = std::thread::spawn(move || {
+            stderr_pipe
+                .map(|p| read_bounded_to_eof(p, 64 * 1024))
+                .unwrap_or_default()
+        });
+
+        let stdout_pipe = child.stdout.take();
+        let (tx, rx) = mpsc::channel::<String>();
+        let stdout_handle = std::thread::spawn(move || {
+            if let Some(stdout) = stdout_pipe {
+                let reader = BufReader::new(stdout);
+                for line_res in reader.lines() {
+                    let Ok(line) = line_res else {
+                        break;
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                        if v.get("id").and_then(Value::as_i64) == Some(1)
+                            || v.get("result").is_some()
+                            || v.get("error").is_some()
+                            || v.get("usedPercent").is_some()
+                        {
+                            let _ = tx.send(trimmed.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+        });
 
         let request = json!({
             "jsonrpc": "2.0",
@@ -364,46 +491,45 @@ impl CodexAdapter {
 
         if let Some(mut stdin) = child.stdin.take() {
             let line = format!("{}\n", serde_json::to_string(&request)?);
-            stdin.write_all(line.as_bytes()).map_err(|e| {
-                stop_process_group(pgid, Duration::from_millis(cfg.stop_grace_ms));
-                AdapterError::ProbeFailed(format!("failed writing app-server request: {e}"))
-            })?;
+            if let Err(e) = stdin.write_all(line.as_bytes()) {
+                drop(stdin);
+                let _ = stop_child_process_group(&mut child, pgid, stop_grace);
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(AdapterError::ProbeFailed(format!(
+                    "failed writing app-server request: {e}"
+                )));
+            }
             let _ = stdin.flush();
             // Drop stdin so EOF signals the server to exit cleanly after replying.
         }
 
-        let mut response_line: Option<String> = None;
-        if let Some(stdout) = child.stdout.take() {
-            let reader = BufReader::new(stdout);
-            for line_res in reader.lines() {
-                let Ok(line) = line_res else {
-                    break;
-                };
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                    if v.get("id").and_then(Value::as_i64) == Some(1)
-                        || v.get("result").is_some()
-                        || v.get("error").is_some()
-                        || v.get("usedPercent").is_some()
-                    {
-                        response_line = Some(trimmed.to_string());
-                        break;
-                    }
-                }
+        let recv_result = rx.recv_timeout(timeout);
+
+        let _ = stop_child_process_group(&mut child, pgid, stop_grace);
+        let _ = stdout_handle.join();
+        let stderr_bytes = stderr_handle.join().unwrap_or_default();
+
+        let raw = match recv_result {
+            Ok(line) => line,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(AdapterError::ProbeFailed(format!(
+                    "codex app-server timed out after {}ms waiting for rateLimits response",
+                    timeout.as_millis()
+                )));
             }
-        }
-
-        let _ = stop_process_group(pgid, Duration::from_millis(cfg.stop_grace_ms));
-        let _ = child.wait();
-
-        let raw = response_line.ok_or_else(|| {
-            AdapterError::ProbeFailed(
-                "codex app-server returned no rateLimits response".to_string(),
-            )
-        })?;
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let stderr_excerpt = String::from_utf8_lossy(&stderr_bytes);
+                let suffix = if stderr_excerpt.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", stderr_excerpt.trim())
+                };
+                return Err(AdapterError::ProbeFailed(format!(
+                    "codex app-server returned no rateLimits response{suffix}"
+                )));
+            }
+        };
         parse_codex_rate_limits_response(&raw, now)
     }
 }
@@ -483,7 +609,7 @@ impl Adapter for CodexAdapter {
         }
 
         // 3. `--version` equals pinned version.
-        match Self::query_binary_version(&cfg) {
+        match Self::query_binary_version(&cfg, self.probe_timeout()) {
             Ok(actual_version) => {
                 if actual_version != cfg.pinned_version {
                     self.set_quarantined(true);
@@ -581,16 +707,17 @@ impl Adapter for CodexAdapter {
 
     fn probe_quota(&self) -> Result<Vec<QuotaProbeRow>> {
         // Serial sign-in rule (`06-adapters.md` §5, `07-quota.md` §2.2, D4):
-        // Never run a Codex quota probe while a Codex leg is running.
-        if self.active_leg_count() > 0 {
-            return Err(AdapterError::ProbeFailed(
-                "cannot probe codex quota while a codex leg is running (serial auth.json rule)"
+        // Atomically reserve the serial slot so no leg or concurrent probe can share `auth.json`.
+        let _slot = self.acquire_serial_slot(|| {
+            AdapterError::ProbeFailed(
+                "cannot probe codex quota while a codex leg or probe is running (serial auth.json rule)"
                     .to_string(),
-            ));
-        }
+            )
+        })?;
 
         let cfg = self.config_snapshot();
         let now = cfg.clock.now();
+        let timeout = self.probe_timeout();
 
         match &cfg.quota_probe_mode {
             CodexQuotaProbeMode::None => Ok(Vec::new()),
@@ -602,7 +729,7 @@ impl Adapter for CodexAdapter {
                     r
                 })
                 .collect()),
-            CodexQuotaProbeMode::AppServer => Self::probe_via_app_server(&cfg, now),
+            CodexQuotaProbeMode::AppServer => Self::probe_via_app_server(&cfg, now, timeout),
             CodexQuotaProbeMode::SubprocessArgs(probe_args) => {
                 ensure_no_forbidden_codex_flags(probe_args)?;
                 let env = Self::build_leg_env(&cfg, &BTreeMap::new())?;
@@ -610,11 +737,9 @@ impl Adapter for CodexAdapter {
                 cmd.args(&cfg.extra_args)
                     .args(probe_args)
                     .env_clear()
-                    .envs(env)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                let output = cmd.output().map_err(|e| {
+                    .envs(env);
+                let grace = Duration::from_millis(cfg.stop_grace_ms.min(2_000));
+                let output = run_command_with_timeout(&mut cmd, timeout, grace).map_err(|e| {
                     AdapterError::ProbeFailed(format!("codex quota probe failed: {e}"))
                 })?;
                 if !output.status.success() {
@@ -641,13 +766,13 @@ impl Adapter for CodexAdapter {
         }
 
         // Serial sign-in enforcement (D4 / `06-adapters.md` §5):
-        // One `auth.json` cannot be shared across concurrent `codex exec` jobs.
-        if self.active_leg_count() > 0 {
-            return Err(AdapterError::InvalidConfig(
+        // Atomically reserve the sole slot across check + spawn + child registration.
+        let slot = self.acquire_serial_slot(|| {
+            AdapterError::InvalidConfig(
                 "concurrent codex exec leg refused: one auth.json must be used serially (D4)"
                     .to_string(),
-            ));
-        }
+            )
+        })?;
 
         let cfg = self.config_snapshot();
         let env = Self::build_leg_env(&cfg, &leg.pack_env)?;
@@ -682,10 +807,7 @@ impl Adapter for CodexAdapter {
         let pgid = pid;
         let started_at = cfg.clock.now();
 
-        self.children
-            .lock()
-            .expect("children mutex poisoned")
-            .insert(pid, child);
+        slot.commit_child(pid, child);
 
         Ok(SessionHandle {
             leg: leg.leg.clone(),
@@ -702,6 +824,7 @@ impl Adapter for CodexAdapter {
             stopped_by_harness: None,
             exit_code: None,
             signal: None,
+            pack_env: leg.pack_env.clone(),
         })
     }
 
@@ -751,14 +874,14 @@ impl Adapter for CodexAdapter {
             });
         }
 
-        if self.active_leg_count() > 0 {
-            return Err(AdapterError::ResumeFailed(
+        let slot = self.acquire_serial_slot(|| {
+            AdapterError::ResumeFailed(
                 "cannot resume codex leg while another codex process is active".to_string(),
-            ));
-        }
+            )
+        })?;
 
         let cfg = self.config_snapshot();
-        let env = Self::build_leg_env(&cfg, &BTreeMap::new())?;
+        let env = Self::build_leg_env(&cfg, &handle.pack_env)?;
         let args = Self::build_resume_args(&cfg, &session_id, msg)?;
 
         let raw_dir = handle
@@ -766,11 +889,8 @@ impl Adapter for CodexAdapter {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
-        fs::create_dir_all(&raw_dir)?;
-        let resume_stdout = raw_dir.join("resume_stdout.jsonl");
-        let resume_stderr = raw_dir.join("resume_stderr.txt");
-        let stdout_file = File::create(&resume_stdout)?;
-        let stderr_file = File::create(&resume_stderr)?;
+        let (resume_stdout, stdout_file, resume_stderr, stderr_file) =
+            allocate_resume_audit_files(&raw_dir)?;
 
         let mut cmd = Command::new(&cfg.binary_path);
         cmd.args(&args)
@@ -789,10 +909,7 @@ impl Adapter for CodexAdapter {
         let pgid = pid;
         let started_at = cfg.clock.now();
 
-        self.children
-            .lock()
-            .expect("children mutex poisoned")
-            .insert(pid, child);
+        slot.commit_child(pid, child);
 
         Ok(SessionHandle {
             leg: handle.leg.clone(),
@@ -808,20 +925,44 @@ impl Adapter for CodexAdapter {
             stopped_by_harness: None,
             exit_code: None,
             signal: None,
+            pack_env: handle.pack_env.clone(),
         })
     }
 
     fn stop(&self, handle: &mut SessionHandle, reason: StopReason) -> Result<()> {
         let cfg = self.config_snapshot();
         handle.stopped_by_harness = Some(reason);
-        let _ = stop_process_group(handle.pgid, Duration::from_millis(cfg.stop_grace_ms));
+        let grace = Duration::from_millis(cfg.stop_grace_ms);
 
-        let mut guard = self.children.lock().expect("children mutex poisoned");
-        if let Some(mut child) = guard.remove(&handle.pid) {
-            if let Ok(status) = child.wait() {
-                handle.exit_code = status.code();
-                handle.signal = exit_status_signal(&status);
+        // Hold a pending slot while terminating the tracked child so no concurrent start/probe
+        // can race in before the process group has actually exited.
+        let (tracked_child, _stop_slot) = {
+            let mut guard = self
+                .state
+                .lock()
+                .expect("codex process state mutex poisoned");
+            if let Some(child) = guard.children.remove(&handle.pid) {
+                guard.pending_slots += 1;
+                (
+                    Some(child),
+                    Some(CodexSlotGuard {
+                        state: &self.state,
+                        released: false,
+                    }),
+                )
+            } else {
+                (None, None)
             }
+        };
+
+        if let Some(mut child) = tracked_child {
+            let (_gone, status) = stop_child_process_group(&mut child, handle.pgid, grace);
+            if let Some(st) = status {
+                handle.exit_code = st.code();
+                handle.signal = exit_status_signal(&st);
+            }
+        } else {
+            let _ = stop_process_group(handle.pgid, grace);
         }
         Ok(())
     }
@@ -861,8 +1002,12 @@ impl Adapter for CodexAdapter {
 }
 
 /// Rejects flags that violate `06-adapters.md` §5 or D30 (`--cloud`, `--env`, `--full-auto`, `--trust`, `--bare`).
+/// Stops scanning at `--` so positional prompt text after the end-of-options marker is not misread as a flag.
 pub fn ensure_no_forbidden_codex_flags(args: &[String]) -> Result<()> {
     for arg in args {
+        if arg == "--" {
+            break;
+        }
         if arg == "--bare" || arg.starts_with("--bare=") {
             return Err(AdapterError::InvalidConfig(
                 "--bare is strictly forbidden by D30".to_string(),
@@ -1094,6 +1239,18 @@ pub fn parse_codex_stream(
 
                 match codex_err_info {
                     "usageLimitExceeded" => {
+                        let window = rate_limit_type.or_else(|| Some("week".to_string()));
+                        if let Some(ts) = structured_resets_at {
+                            parsed.quota_samples.push(QuotaProbeRow {
+                                provider: "codex".to_string(),
+                                window: window.clone().unwrap_or_else(|| "week".to_string()),
+                                used_fraction: Some(1.0),
+                                resets_at: Some(ts),
+                                window_duration_secs: None,
+                                source: "codex/usageLimitExceeded".to_string(),
+                                observed_at: clock.now(),
+                            });
+                        }
                         let resets_at = structured_resets_at
                             .or_else(|| parse_codex_limit_reset_text(err_msg, clock.now()));
                         let raw_text = if err_msg.is_empty() {
@@ -1103,7 +1260,7 @@ pub fn parse_codex_stream(
                         };
                         push_event(NormalEventKind::Limit {
                             what: LimitWhat::Quota,
-                            window: rate_limit_type.or_else(|| Some("week".to_string())),
+                            window,
                             used: Some(1.0),
                             resets_at,
                             raw_text,
@@ -1292,7 +1449,7 @@ fn extract_single_codex_rate_limit(
         .or_else(|| obj.get("window_duration_mins"))
         .and_then(Value::as_i64);
     let window_duration_secs = window_duration_mins
-        .map(|m| m * 60)
+        .and_then(|m| m.checked_mul(60))
         .or_else(|| obj.get("window_duration_secs").and_then(Value::as_i64));
 
     let resets_at = obj
@@ -1357,11 +1514,31 @@ fn classify_codex_error_text_into<F>(
 {
     let lower = text.to_ascii_lowercase();
 
-    // 1. Auth / sign-in / token rotation failures
+    // 1. Auth / sign-in / token rotation failures.
+    //    Require an explicit failure indicator alongside `auth.json` or `refresh token` so
+    //    benign diagnostic logs mentioning those terms never permanently disable Codex.
+    let has_auth_failure_indicator = lower.contains("missing")
+        || lower.contains("invalid")
+        || lower.contains("corrupt")
+        || lower.contains("failed")
+        || lower.contains("fail")
+        || lower.contains("error")
+        || lower.contains("expired")
+        || lower.contains("denied")
+        || lower.contains("unauthorized")
+        || lower.contains("401")
+        || lower.contains("revoked")
+        || lower.contains("rotated")
+        || lower.contains("not found")
+        || lower.contains("unreadable")
+        || lower.contains("cannot read");
+
     if lower.contains("not logged in")
-        || lower.contains("codex login")
-        || lower.contains("auth.json")
-        || lower.contains("refresh token")
+        || lower.contains("please run codex login")
+        || lower.contains("run `codex login`")
+        || lower.contains("run codex login")
+        || (lower.contains("auth.json") && has_auth_failure_indicator)
+        || (lower.contains("refresh token") && has_auth_failure_indicator)
         || lower.contains("token rotated")
         || lower.contains("token revoked")
         || lower.contains("token expired")
