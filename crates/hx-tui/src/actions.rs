@@ -19,8 +19,8 @@ use hx_bench::strategist_runner::{
 };
 use hx_bench::supervisor::{remove_stop_file, send_owner_command, OwnerCommand, SupervisorLock};
 use hx_core::{
-    accept_proposal, reject_proposal, set_strategist_enabled, set_strategist_mode, Ledger,
-    StrategistMode,
+    accept_proposal, load_fleet_config, reject_proposal, set_fleet_config, set_slot_enabled,
+    set_slot_share_pct, set_strategist_enabled, set_strategist_mode, Ledger, StrategistMode,
 };
 use hx_release::actuator::{approve_action, revoke_action_approval};
 use hx_release::approval::{approve_tree, revoke_approval};
@@ -75,12 +75,19 @@ fn open_ledger_for_write(home: &Path) -> TuiResult<(SupervisorLock, Ledger)> {
 pub fn action_accept_proposal(home: &Path, proposal_id: &str) -> TuiResult<String> {
     let (_lock, mut ledger) = open_ledger_for_write(home)?;
     let accepted = accept_proposal(&mut ledger, proposal_id, "owner")?;
-    Ok(format!(
-        "Accepted {} -> {} ({})",
-        accepted.proposal_id,
-        accepted.question_id,
-        accepted.action.as_str()
-    ))
+    if let Some(ref rid) = accepted.rule_id {
+        Ok(format!(
+            "Accepted {} -> routing rule {} (route)",
+            accepted.proposal_id, rid
+        ))
+    } else {
+        Ok(format!(
+            "Accepted {} -> {} ({})",
+            accepted.proposal_id,
+            accepted.question_id,
+            accepted.action.as_str()
+        ))
+    }
 }
 
 /// Rejects a staged strategist proposal with an optional owner reason (`by = "owner"`).
@@ -306,6 +313,35 @@ pub fn action_run_leg_debrief(
     let turns = vec![DebriefTurn::with_minutes(prompt, 1.5)];
     let res = run_leg_debrief(home, &mut ledger, leg_id, &runner, &turns)?;
     Ok(res)
+}
+
+/// Updates a subscription slot's `%` quota cap (`0..=100`, `by = "owner"`), guarded by
+/// `SupervisorLock::acquire`.
+pub fn action_set_slot_share_pct(home: &Path, slot_id: &str, pct: f64) -> TuiResult<String> {
+    let (_lock, mut ledger) = open_ledger_for_write(home)?;
+    let clamped = pct.clamp(0.0, 100.0);
+    set_slot_share_pct(&mut ledger, slot_id, clamped, "owner")?;
+    Ok(format!("{slot_id} quota cap -> {clamped:.0}%"))
+}
+
+/// Enables or disables a subscription slot (`by = "owner"`), guarded by `SupervisorLock::acquire`.
+pub fn action_toggle_slot_enabled(home: &Path, slot_id: &str, enabled: bool) -> TuiResult<String> {
+    let (_lock, mut ledger) = open_ledger_for_write(home)?;
+    set_slot_enabled(&mut ledger, slot_id, enabled, "owner")?;
+    Ok(format!(
+        "{slot_id} {}",
+        if enabled { "enabled" } else { "disabled" }
+    ))
+}
+
+/// Sets the fleet-wide concurrent leg ceiling (`1..=16`, `by = "owner"`), guarded by
+/// `SupervisorLock::acquire`.
+pub fn action_set_fleet_max_legs(home: &Path, max_legs: u32) -> TuiResult<String> {
+    let (_lock, mut ledger) = open_ledger_for_write(home)?;
+    let mut cfg = load_fleet_config(&ledger)?;
+    cfg.max_total_legs = max_legs.clamp(1, 16);
+    set_fleet_config(&mut ledger, &cfg, "owner")?;
+    Ok(format!("Fleet max_total_legs -> {}", cfg.max_total_legs))
 }
 
 /// Extends the owner lease by +12 hours.
