@@ -386,6 +386,7 @@ dependencies = [
  "hx-bench",
  "hx-core",
  "hx-judge",
+ "hx-release",
  "serde",
  "serde_json",
  "sha2",

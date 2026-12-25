@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""SimVM pack `build` executable: ./build <source-dir> <output-dir> [--off <switch>]..."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+
+from sim_vm import (  # noqa: E402
+    TOOLCHAIN_NAME,
+    active_switches,
+    apply_off_switches,
+    canonical_program_bytes,
+    compile_schedule,
+    emit_json,
+    expected_path,
+    parse_program,
+)
+
+
+def parse_args(argv: list[str]) -> tuple[Path, Path, list[str]]:
+    positional: list[str] = []
+    off_switches: list[str] = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--off":
+            if i + 1 >= len(argv):
+                raise ValueError("--off requires a switch name")
+            off_switches.append(argv[i + 1])
+            i += 2
+        elif arg.startswith("--"):
+            raise ValueError(f"unknown option: {arg}")
+        else:
+            positional.append(arg)
+            i += 1
+    if len(positional) != 2:
+        raise ValueError("usage: ./build <source-dir> <output-dir> [--off <switch>]...")
+    return Path(positional[0]), Path(positional[1]), off_switches
+
+
+def main(argv: list[str]) -> int:
+    try:
+        source_dir, output_dir, off_switches = parse_args(argv)
+    except ValueError as exc:
+        sys.stderr.write(f"sim build: {exc}\n")
+        emit_json({"v": 1, "ok": False, "error": str(exc)})
+        return 2
+
+    prog_path = source_dir / "vm" / "program.json"
+    if not prog_path.is_file():
+        msg = "missing vm/program.json"
+        sys.stderr.write(f"sim build: {msg}\n")
+        emit_json({"v": 1, "ok": False, "error": msg})
+        return 1
+
+    try:
+        prog = parse_program(prog_path)
+    except Exception as exc:
+        msg = f"invalid vm/program.json: {exc}"
+        sys.stderr.write(f"sim build: {msg}\n")
+        emit_json({"v": 1, "ok": False, "error": msg})
+        return 1
+
+    if bool(prog.get("fail_build", False)):
+        msg = "build failed: fail_build flag set"
+        sys.stderr.write(f"sim build: {msg}\n")
+        emit_json({"v": 1, "ok": False, "error": msg})
+        return 1
+
+    built_prog = apply_off_switches(prog, off_switches)
+    schedule = compile_schedule(built_prog)
+
+    out_vm = output_dir / "vm"
+    out_vm.mkdir(parents=True, exist_ok=True)
+    (out_vm / "program.json").write_bytes(canonical_program_bytes(built_prog))
+    (output_dir / "bytecode.json").write_text(
+        json.dumps(schedule, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
+
+    files: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(output_dir):
+        dirnames.sort()
+        for fname in sorted(filenames):
+            rel = (Path(dirpath) / fname).relative_to(output_dir).as_posix()
+            files.append(rel)
+    files.sort()
+
+    emit_json(
+        {
+            "v": 1,
+            "ok": True,
+            "toolchain": TOOLCHAIN_NAME,
+            "flags": "release",
+            "switches": active_switches(built_prog),
+            "expected_path": expected_path(built_prog),
+            "files": files,
+        }
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

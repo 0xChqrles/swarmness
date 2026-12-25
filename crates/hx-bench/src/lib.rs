@@ -6,6 +6,7 @@ pub mod bench;
 pub mod common;
 pub mod doctor;
 pub mod eval_agent;
+pub mod experiments;
 pub mod filedrop;
 pub mod host_faults;
 pub mod morning;

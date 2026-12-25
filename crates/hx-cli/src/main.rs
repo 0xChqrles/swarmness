@@ -9,8 +9,10 @@
 mod m0_tests;
 mod m1_tests;
 mod m2_tests;
+mod m3_tests;
+mod m4_tests;
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use clap::{Parser, Subcommand};
 use hx_bench::bench::{BenchService, MeasureRequest, MeasureSeriesResult};
 use hx_bench::common::{BenchError, BuildUse};
@@ -25,9 +27,18 @@ use hx_bench::morning::{
 };
 use hx_bench::supervisor::{send_owner_command, OwnerCommand, SupervisorLock};
 use hx_core::{import_notes, run_pack_conformance, CheckStatus, Ledger, PrivacyClass};
+use hx_release::approval::{
+    approve_tree, current_standing_rule, load_release_approval, revoke_approval, set_standing_rule,
+    ApprovalCondition,
+};
+use hx_release::controller::{load_release, ReleaseRecord};
+use hx_release::export::ExportReport;
+use hx_release::rule::decide_d39;
 use m0_tests::{find_hx_eval_binary, run_m0_suite, M0RunOptions, TestStatus};
 use m1_tests::{find_sibling_binary, run_m1_suite, M1RunOptions};
 use m2_tests::{run_m2_suite, M2RunOptions};
+use m3_tests::{run_m3_suite, M3RunOptions};
+use m4_tests::{run_m4_suite, M4RunOptions};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -145,6 +156,15 @@ enum SubCommand {
         /// Number of exclusive official runs (default: 1).
         #[arg(long = "exclusive-runs", default_value_t = 1)]
         exclusive_runs: usize,
+        /// Optional queued-work later chance `P_later` for D39 recommendation (defaults to `P_now`).
+        #[arg(long = "p-later")]
+        p_later: Option<f64>,
+        /// Optional hourly field pass hazard `h` in [0, 1] for D39 recommendation (default: 0.0).
+        #[arg(long = "hazard", default_value_t = 0.0)]
+        hazard: f64,
+        /// Optional hours of queued work for D39 recommendation (default: 0.0).
+        #[arg(long = "hours", default_value_t = 0.0)]
+        hours: f64,
     },
 
     /// Run offline tool, environment, and attestation checks (D-01..D-18; zero model calls).
@@ -271,6 +291,31 @@ enum SubCommand {
         reason: Option<String>,
     },
 
+    /// Approve one staged tree hash for release, revoke an approval, configure the
+    /// standing rule, or list staged releases and approvals (D40, M3-04).
+    Approve {
+        /// Exact tree hash to approve (omit to list staged releases & approvals).
+        tree_hash: Option<String>,
+        /// Required RFC3339 expiry timestamp for approval or `--standing on`.
+        #[arg(long)]
+        expires: Option<String>,
+        /// Optional live condition (v1: `"chance >= <number>"`).
+        #[arg(long = "if")]
+        condition: Option<String>,
+        /// Withdraw an existing approval for `<tree-hash>` before sending.
+        #[arg(long)]
+        revoke: Option<String>,
+        /// Configure the optional standing approval rule (`on` or `off`; OFF by default).
+        #[arg(long)]
+        standing: Option<String>,
+        /// Optional explicit release ID when multiple staged releases exist for the same tree.
+        #[arg(long)]
+        release: Option<String>,
+        /// Optional reason when revoking an approval.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+
     /// Run pack conformance checks or milestone acceptance tests.
     Test {
         #[command(subcommand)]
@@ -320,6 +365,25 @@ enum TestCommand {
         /// Explicit path to toy pack directory (defaults to ./packs/toy).
         #[arg(long = "toy-pack")]
         toy_pack: Option<PathBuf>,
+    },
+    /// Run M3 acceptance tests (M3-T01..M3-T04, plus M0-M2 offline tests when running all).
+    M3 {
+        /// Optional test id or prefix (e.g. M3-T01 .. M3-T04).
+        test_id: Option<String>,
+        /// Optional private recorded-history fixtures directory for M3-T02.
+        #[arg(long = "real-fixtures")]
+        real_fixtures: Option<PathBuf>,
+        /// Explicit path to toy pack directory (defaults to ./packs/toy).
+        #[arg(long = "toy-pack")]
+        toy_pack: Option<PathBuf>,
+    },
+    /// Run M4 acceptance tests (M4-T01 and M4-T02).
+    M4 {
+        /// Optional test id or prefix (`M4-T01` or `M4-T02`).
+        test_id: Option<String>,
+        /// Explicit path to the second deterministic pack (defaults to ./packs/sim).
+        #[arg(long = "sim-pack")]
+        sim_pack: Option<PathBuf>,
     },
 }
 
@@ -663,7 +727,28 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
             s_local,
             bad_draw,
             exclusive_runs,
+            p_later,
+            hazard,
+            hours,
         } => {
+            if !hazard.is_finite() || !(0.0..=1.0).contains(&hazard) {
+                return Err(CliError::BadArgs(
+                    "--hazard must be finite and within [0.0, 1.0]".to_string(),
+                ));
+            }
+            if !hours.is_finite() || hours < 0.0 {
+                return Err(CliError::BadArgs(
+                    "--hours must be finite and >= 0.0".to_string(),
+                ));
+            }
+            if let Some(pl) = p_later {
+                if !pl.is_finite() || !(0.0..=1.0).contains(&pl) {
+                    return Err(CliError::BadArgs(
+                        "--p-later must be finite and within [0.0, 1.0]".to_string(),
+                    ));
+                }
+            }
+
             let pack_dir = resolve_pack(&cli, &home)?;
             let repo_dir = resolve_repo(&cli, &home);
             let mut bench = BenchService::open(&home, &pack_dir, &repo_dir)
@@ -704,14 +789,34 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
 
             match outcome {
                 Ok(report) => {
+                    let c = &report.chance;
+                    let eff_p_later = p_later.unwrap_or(c.chance);
+                    let wait_value = eff_p_later * (1.0 - hazard).powf(hours);
+                    let (rec, rec_reason) = decide_d39(c.chance, eff_p_later, hazard, hours);
+
                     if json_mode {
+                        let mut val = serde_json::to_value(&report)
+                            .map_err(|e| CliError::Failed(e.to_string()))?;
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert(
+                                "recommendation".to_string(),
+                                serde_json::json!(rec.as_str()),
+                            );
+                            obj.insert(
+                                "recommendation_reason".to_string(),
+                                serde_json::json!(rec_reason),
+                            );
+                            obj.insert("p_later".to_string(), serde_json::json!(eff_p_later));
+                            obj.insert("h".to_string(), serde_json::json!(hazard));
+                            obj.insert("hours".to_string(), serde_json::json!(hours));
+                            obj.insert("wait_value".to_string(), serde_json::json!(wait_value));
+                        }
                         println!(
                             "{}",
-                            serde_json::to_string_pretty(&report)
+                            serde_json::to_string_pretty(&val)
                                 .map_err(|e| CliError::Failed(e.to_string()))?
                         );
                     } else {
-                        let c = &report.chance;
                         println!("tree: {}", report.tree_id);
                         println!(
                             "lineage: {} (evaluator: {}, offset: {:+.4})",
@@ -741,6 +846,7 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
                         if let Some(m80) = c.margin_for_80_pct {
                             println!("margin_for_80_pct: {:+.4}", m80);
                         }
+                        println!("recommendation: {} ({})", rec.as_str(), rec_reason);
                     }
                     Ok(0)
                 }
@@ -1172,6 +1278,26 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
             Ok(if resp.ok { 0 } else { 1 })
         }
 
+        SubCommand::Approve {
+            ref tree_hash,
+            ref expires,
+            ref condition,
+            ref revoke,
+            ref standing,
+            ref release,
+            ref reason,
+        } => handle_approve_command(
+            &home,
+            tree_hash.as_deref(),
+            expires.as_deref(),
+            condition.as_deref(),
+            revoke.as_deref(),
+            standing.as_deref(),
+            release.as_deref(),
+            reason.as_deref(),
+            json_mode,
+        ),
+
         SubCommand::Test { ref target } => match target {
             TestCommand::Pack { directory } => {
                 let report =
@@ -1293,8 +1419,422 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
                 let all_pass = results.iter().all(|r| r.status == TestStatus::Pass);
                 Ok(if all_pass { 0 } else { 1 })
             }
+            TestCommand::M3 {
+                test_id,
+                real_fixtures,
+                toy_pack,
+            } => {
+                let toy_pack_raw = match toy_pack {
+                    Some(p) => p.clone(),
+                    None => resolve_pack(&cli, &home)?,
+                };
+                let toy_pack_dir = std::fs::canonicalize(&toy_pack_raw).unwrap_or(toy_pack_raw);
+                let opts = M3RunOptions {
+                    toy_pack_dir,
+                    real_fixtures_dir: real_fixtures.clone(),
+                    hx_eval_bin: find_hx_eval_binary(),
+                    hx_stub_bin: find_sibling_binary("hx-stub", "HX_STUB_BIN"),
+                    hx_ask_bin: find_sibling_binary("hx-ask", "HX_ASK_BIN"),
+                };
+                let results = run_m3_suite(test_id.as_deref(), &opts).map_err(CliError::BadArgs)?;
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&results)
+                            .map_err(|e| CliError::Failed(e.to_string()))?
+                    );
+                } else {
+                    for r in &results {
+                        println!("{} {:<7} {}", r.id, r.status.as_str(), r.reason);
+                    }
+                }
+                let all_pass = results.iter().all(|r| r.status == TestStatus::Pass);
+                Ok(if all_pass { 0 } else { 1 })
+            }
+            TestCommand::M4 { test_id, sim_pack } => {
+                let sim_pack_raw = match sim_pack {
+                    Some(p) => p.clone(),
+                    None => resolve_sim_pack()?,
+                };
+                let sim_pack_dir = std::fs::canonicalize(&sim_pack_raw).unwrap_or(sim_pack_raw);
+                let opts = M4RunOptions {
+                    sim_pack_dir,
+                    hx_eval_bin: find_hx_eval_binary(),
+                };
+                let results = run_m4_suite(test_id.as_deref(), &opts).map_err(CliError::BadArgs)?;
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&results)
+                            .map_err(|e| CliError::Failed(e.to_string()))?
+                    );
+                } else {
+                    for r in &results {
+                        println!("{} {:<7} {}", r.id, r.status.as_str(), r.reason);
+                    }
+                }
+                let all_pass = results.iter().all(|r| r.status == TestStatus::Pass);
+                Ok(if all_pass { 0 } else { 1 })
+            }
         },
     }
+}
+
+fn resolve_sim_pack() -> Result<PathBuf, CliError> {
+    let local_sim = PathBuf::from("packs/sim");
+    if local_sim.join("pack.toml").is_file() {
+        return Ok(local_sim);
+    }
+    let manifest_sim = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/sim");
+    if manifest_sim.join("pack.toml").is_file() {
+        return Ok(manifest_sim);
+    }
+    Err(CliError::Failed(
+        "could not locate second pack packs/sim (pass --sim-pack <dir>)".to_string(),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_approve_command(
+    home: &Path,
+    tree_hash: Option<&str>,
+    expires: Option<&str>,
+    condition: Option<&str>,
+    revoke: Option<&str>,
+    standing: Option<&str>,
+    explicit_release: Option<&str>,
+    reason: Option<&str>,
+    json_mode: bool,
+) -> Result<i32, CliError> {
+    // Reject mutually conflicting modes with exit code 2 (BadArgs).
+    let mode_count = usize::from(tree_hash.is_some())
+        + usize::from(revoke.is_some())
+        + usize::from(standing.is_some());
+    if mode_count > 1 {
+        return Err(CliError::BadArgs(
+            "specify only one of <tree-hash>, --revoke <tree-hash>, or --standing on|off"
+                .to_string(),
+        ));
+    }
+
+    let now = Utc::now();
+
+    // 1. List mode (no args): list staged releases and approvals + standing rule.
+    if mode_count == 0 {
+        if expires.is_some() || condition.is_some() {
+            return Err(CliError::BadArgs(
+                "--expires and --if require <tree-hash> or --standing on".to_string(),
+            ));
+        }
+        let ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+        let standing_rule =
+            current_standing_rule(&ledger).map_err(|e| CliError::Failed(e.to_string()))?;
+        let releases = list_all_releases(&ledger)?;
+
+        let mut detailed = Vec::new();
+        for rec in &releases {
+            let approval = load_release_approval(&ledger, &rec.id).ok().flatten();
+            detailed.push(serde_json::json!({
+                "id": rec.id,
+                "tree": rec.tree,
+                "state": rec.state.as_str(),
+                "chance": rec.chance,
+                "export_report_hash": rec.export_report_hash,
+                "official_id": rec.official_id,
+                "changed_at": rec.changed_at,
+                "approval": approval,
+            }));
+        }
+
+        if json_mode {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "standing_rule": standing_rule,
+                    "releases": detailed,
+                }))
+                .map_err(|e| CliError::Failed(e.to_string()))?
+            );
+        } else {
+            println!(
+                "standing_rule: {}{}{}",
+                if standing_rule.enabled { "on" } else { "off" },
+                standing_rule
+                    .expires_at
+                    .map(|e| format!(" expires={}", e.to_rfc3339()))
+                    .unwrap_or_default(),
+                standing_rule
+                    .condition
+                    .map(|c| format!(" if=\"{}\"", c.to_expr()))
+                    .unwrap_or_default()
+            );
+            if releases.is_empty() {
+                println!("releases: none");
+            } else {
+                println!("releases:");
+                for rec in &releases {
+                    let app_str = match load_release_approval(&ledger, &rec.id).ok().flatten() {
+                        Some(a) if !a.revoked => format!(
+                            " approved_until={}{}",
+                            a.expires_at.to_rfc3339(),
+                            a.condition
+                                .map(|c| format!(" if=\"{}\"", c.to_expr()))
+                                .unwrap_or_default()
+                        ),
+                        Some(_) => " approval=revoked".to_string(),
+                        None => String::new(),
+                    };
+                    let ch_str = rec
+                        .chance
+                        .map(|c| format!(" chance={:.1}%", c * 100.0))
+                        .unwrap_or_default();
+                    println!(
+                        "  {} tree={} state={}{}{}",
+                        rec.id,
+                        rec.tree,
+                        rec.state.as_str(),
+                        ch_str,
+                        app_str
+                    );
+                }
+            }
+        }
+        return Ok(0);
+    }
+
+    // 2. Standing rule mode: `--standing on|off`.
+    if let Some(st_val) = standing {
+        let enabled = match st_val {
+            "on" => true,
+            "off" => false,
+            other => {
+                return Err(CliError::BadArgs(format!(
+                    "invalid --standing value '{other}': expected 'on' or 'off'"
+                )));
+            }
+        };
+        let expires_at = match expires {
+            Some(s) => Some(parse_rfc3339_utc(s)?),
+            None => None,
+        };
+        if enabled && (expires_at.is_none() || condition.is_none()) {
+            return Err(CliError::BadArgs(
+                "--standing on requires both --expires <rfc3339> and --if \"chance >= <number>\""
+                    .to_string(),
+            ));
+        }
+        let parsed_cond = match condition {
+            Some(expr) => {
+                Some(ApprovalCondition::parse(expr).map_err(|e| CliError::Failed(e.to_string()))?)
+            }
+            None => None,
+        };
+        let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+        let rule = set_standing_rule(&mut ledger, "owner", enabled, expires_at, parsed_cond, now)
+            .map_err(|e| CliError::Failed(e.to_string()))?;
+
+        if json_mode {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rule).map_err(|e| CliError::Failed(e.to_string()))?
+            );
+        } else {
+            println!(
+                "standing approval rule: {}{}{}",
+                if rule.enabled { "on" } else { "off" },
+                rule.expires_at
+                    .map(|e| format!(" expires={}", e.to_rfc3339()))
+                    .unwrap_or_default(),
+                rule.condition
+                    .map(|c| format!(" if=\"{}\"", c.to_expr()))
+                    .unwrap_or_default()
+            );
+        }
+        return Ok(0);
+    }
+
+    // 3. Revoke mode: `--revoke <tree-hash>`.
+    if let Some(revoke_tree) = revoke {
+        let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+        let release_id =
+            find_release_for_tree(&ledger, revoke_tree, explicit_release, &["approved"])?;
+        let revoke_reason = reason.unwrap_or("owner_revoked");
+        revoke_approval(
+            &mut ledger,
+            "owner",
+            &release_id,
+            revoke_tree,
+            revoke_reason,
+        )
+        .map_err(|e| CliError::Failed(e.to_string()))?;
+        if json_mode {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "release_id": release_id,
+                    "tree": revoke_tree,
+                    "state": "staged",
+                    "revoked": true,
+                    "reason": revoke_reason,
+                }))
+                .map_err(|e| CliError::Failed(e.to_string()))?
+            );
+        } else {
+            println!(
+                "revoked approval for release={} tree={} (returned to staged; reason={})",
+                release_id, revoke_tree, revoke_reason
+            );
+        }
+        return Ok(0);
+    }
+
+    // 4. Per-tree approve mode: `hx approve <tree-hash> --expires <rfc3339> [--if "..."]`.
+    let hash = tree_hash.expect("tree_hash present");
+    let expires_str = expires.ok_or_else(|| {
+        CliError::BadArgs("hx approve <tree-hash> requires --expires <rfc3339>".to_string())
+    })?;
+    let expires_at = parse_rfc3339_utc(expires_str)?;
+    let parsed_cond = match condition {
+        Some(expr) => {
+            Some(ApprovalCondition::parse(expr).map_err(|e| CliError::Failed(e.to_string()))?)
+        }
+        None => None,
+    };
+
+    let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+    let release_id =
+        find_release_for_tree(&ledger, hash, explicit_release, &["staged", "approved"])?;
+    let approval = approve_tree(
+        &mut ledger,
+        "owner",
+        &release_id,
+        hash,
+        expires_at,
+        parsed_cond,
+        now,
+    )
+    .map_err(|e| CliError::Failed(e.to_string()))?;
+
+    let rec = load_release(&ledger, &release_id)
+        .map_err(|e| CliError::Failed(e.to_string()))?
+        .ok_or_else(|| {
+            CliError::Failed(format!("release '{release_id}' not found after approval"))
+        })?;
+
+    let export_report: Option<ExportReport> = rec
+        .export_report_hash
+        .as_deref()
+        .and_then(|h| ledger.read_blob(h).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+
+    let (rec_str, rec_reason) = match rec.chance {
+        Some(p_now) => {
+            let (r, why) = decide_d39(p_now, p_now, 0.0, 0.0);
+            (r.as_str().to_string(), why)
+        }
+        None => (
+            "unknown".to_string(),
+            "no live chance recorded on release yet (run `hx chance`)".to_string(),
+        ),
+    };
+
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "release_id": release_id,
+                "tree": approval.tree,
+                "state": rec.state.as_str(),
+                "expires": approval.expires_at.to_rfc3339(),
+                "condition": approval.condition.map(ApprovalCondition::to_expr),
+                "chance": rec.chance,
+                "recommendation": rec_str,
+                "recommendation_reason": rec_reason,
+                "export_report": export_report.as_ref().map(|er| serde_json::json!({
+                    "files": er.files.iter().map(|f| &f.path).collect::<Vec<_>>(),
+                    "left_out": er.left_out,
+                    "credits": er.credits,
+                    "becomes_open": er.becomes_open,
+                })),
+            }))
+            .map_err(|e| CliError::Failed(e.to_string()))?
+        );
+    } else {
+        println!("approved release={} tree={}", release_id, approval.tree);
+        println!("expires: {}", approval.expires_at.to_rfc3339());
+        if let Some(cond) = approval.condition {
+            println!("condition: {}", cond.to_expr());
+        }
+        if let Some(ref er) = export_report {
+            println!(
+                "export: {} file(s) ({} left out), {} credit(s), becomes_open={:?}",
+                er.files.len(),
+                er.left_out,
+                er.credits.len(),
+                er.becomes_open
+            );
+        }
+        if let Some(ch) = rec.chance {
+            println!("chance: {:.4} ({:.1}%)", ch, ch * 100.0);
+        } else {
+            println!("chance: not recorded yet");
+        }
+        println!("recommendation: {} ({})", rec_str, rec_reason);
+    }
+
+    Ok(0)
+}
+
+fn parse_rfc3339_utc(s: &str) -> Result<DateTime<Utc>, CliError> {
+    DateTime::parse_from_rfc3339(s.trim())
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|e| {
+            CliError::BadArgs(format!(
+                "invalid RFC3339 timestamp '{s}' for --expires: {e}"
+            ))
+        })
+}
+
+fn list_all_releases(ledger: &Ledger) -> Result<Vec<ReleaseRecord>, CliError> {
+    let mut stmt = ledger
+        .connection()
+        .prepare("SELECT id FROM release ORDER BY changed_at DESC, id DESC")
+        .map_err(|e| CliError::Failed(e.to_string()))?;
+    let ids: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .map_err(|e| CliError::Failed(e.to_string()))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| CliError::Failed(e.to_string()))?;
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(rec) = load_release(ledger, &id).map_err(|e| CliError::Failed(e.to_string()))? {
+            out.push(rec);
+        }
+    }
+    Ok(out)
+}
+
+fn find_release_for_tree(
+    ledger: &Ledger,
+    tree_hash: &str,
+    explicit_release: Option<&str>,
+    allowed_states: &[&str],
+) -> Result<String, CliError> {
+    if let Some(rid) = explicit_release {
+        return Ok(rid.to_string());
+    }
+    let releases = list_all_releases(ledger)?;
+    if let Some(found) = releases
+        .iter()
+        .find(|r| r.tree == tree_hash && allowed_states.contains(&r.state.as_str()))
+    {
+        return Ok(found.id.clone());
+    }
+    Err(CliError::Failed(format!(
+        "no release in state [{}] found for tree hash '{}'",
+        allowed_states.join(", "),
+        tree_hash
+    )))
 }
 
 fn print_control_response(
@@ -1445,6 +1985,36 @@ mod tests {
                 .command,
             SubCommand::Test {
                 target: TestCommand::M2 { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "hx",
+                "approve",
+                "abc123",
+                "--expires",
+                "2030-01-01T00:00:00Z",
+                "--if",
+                "chance >= 0.85"
+            ])
+            .unwrap()
+            .command,
+            SubCommand::Approve { .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "test", "m3", "M3-T01"])
+                .unwrap()
+                .command,
+            SubCommand::Test {
+                target: TestCommand::M3 { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "test", "m4", "M4-T01"])
+                .unwrap()
+                .command,
+            SubCommand::Test {
+                target: TestCommand::M4 { .. }
             }
         ));
     }
