@@ -1547,6 +1547,7 @@ fn m2_13_scheduler_rules_1_to_6_pinned_ranking_and_rule_logging() {
                     family_a: Some("claude".to_string()),
                     family_b: Some("gpt".to_string()),
                     class: PrivacyClass::Open,
+                    sealed_to: None,
                 }],
             },
         )
@@ -1914,8 +1915,11 @@ fn m2_13_search_guards_d16_d17_d19_and_fleet_sizing_d27() {
     ));
     assert!(!pass_design.assignments[0].forbidden_forms.is_empty());
 
-    // After design change also fails -> Step 3: MoveToNextQuestion (`q_next`)!
+    // After design change also fails -> rebuild ledger from events.jsonl to prove D16 escalation
+    // uses zero direct SQLite writes and survives rebuild deterministically -> Step 3: MoveToNextQuestion (`q_next`)!
     add_ended_leg(&mut ledger, &q_d16, "claude", "claude", &base_id, "OK");
+    let rebuild_report = ledger.rebuild().expect("rebuild ledger before D16 step 3");
+    assert!(rebuild_report.verdict_mismatches.is_empty());
     let pass_move = scheduler
         .schedule_pass(
             &mut ledger,
@@ -2174,4 +2178,304 @@ fn m2_13_search_guards_d16_d17_d19_and_fleet_sizing_d27() {
             ..
         }
     ));
+}
+
+// ===========================================================================
+// 8. Verifier audit regressions: open base for lifts & strictest-class inheritance
+// ===========================================================================
+
+#[test]
+fn m2_audit_regressions_lift_uses_open_base_and_strictest_class_reopen_combine() {
+    let tmp = TempDir::new().unwrap();
+    let (mut ledger, open_base_id) = seed_ledger_with_base(&tmp);
+
+    // Promote a private champion base `b2` on top of the open base `b1`.
+    let priv_art = hx_core::sha256_hex(b"private-champion-artifact");
+    ledger
+        .append(
+            "artifact.built",
+            "bench",
+            json!({
+                "hash": priv_art,
+                "commit": "priv0002",
+                "use": "candidate",
+                "toolchain": "toy",
+                "flags": "release",
+            }),
+        )
+        .unwrap();
+    let priv_base_id = ledger.next_id("b").unwrap();
+    ledger
+        .append(
+            "base.changed",
+            "bench",
+            json!({
+                "id": priv_base_id,
+                "commit": "priv0002",
+                "artifact": priv_art,
+                "origin": "ours",
+                "lineage": "main",
+                "parent": open_base_id,
+                "class": "private",
+            }),
+        )
+        .unwrap();
+    // Confirm latest_base() is now the private champion.
+    assert_eq!(ledger.latest_base().unwrap().unwrap().0, priv_base_id);
+
+    // 1. Watcher files a new `open` `lift` question -> MUST attach `open_base_id`, NEVER `priv_base_id`!
+    let mut watcher = PublicWatcher::open(tmp.path()).unwrap();
+    let mut mock = MockOfficialClient::new(0);
+    let now = Utc::now();
+    mock.output.items.push(OfficialItem {
+        id: "o-900".to_string(),
+        tree: "cccc3333cccc3333".to_string(),
+        parent: None,
+        filed_at: Some(now.to_rfc3339()),
+        state: Some("scored".to_string()),
+        score: Some(1502.5),
+        scored_at: Some(now.to_rfc3339()),
+        ours: Some(false),
+        mechanism: Some("vectorized inner loop".to_string()),
+        conditions: Some(json!({})),
+    });
+
+    let poll_out = watcher.poll(&mut mock, &mut ledger, now).unwrap();
+    let lift_qid = match poll_out {
+        PollOutcome::Synced { lifts_filed, .. } => {
+            assert_eq!(lifts_filed.len(), 1);
+            lifts_filed[0].clone()
+        }
+        other => panic!("expected Synced, got {other:?}"),
+    };
+    let (lift_class, lift_base): (String, Option<String>) = ledger
+        .connection()
+        .query_row(
+            "SELECT class, base FROM question WHERE id = ?1",
+            [&lift_qid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(lift_class, "open");
+    assert_eq!(
+        lift_base.as_deref(),
+        Some(open_base_id.as_str()),
+        "open lift question must reference latest open public base, never private champion base"
+    );
+
+    // 2. Reopening an `open` closure touched by a `private` fact MUST inherit `class = "private"`,
+    //    and an embargoed fact MUST NOT reopen a closure!
+    let dep_open = ledger.next_id("c").unwrap();
+    ledger
+        .append(
+            "claim.added",
+            "runner",
+            json!({
+                "id": dep_open,
+                "kind": "fact",
+                "statement": "Public loop bound assumption",
+                "origin": "derived",
+                "evidence": ["t1"],
+                "class": "open",
+                "base": open_base_id,
+            }),
+        )
+        .unwrap();
+    let dep_embargo = ledger.next_id("c").unwrap();
+    ledger
+        .append(
+            "claim.added",
+            "runner",
+            json!({
+                "id": dep_embargo,
+                "kind": "fact",
+                "statement": "Second public assumption",
+                "origin": "derived",
+                "evidence": ["t2"],
+                "class": "open",
+                "base": open_base_id,
+            }),
+        )
+        .unwrap();
+    // Create a `level` verdict so closures satisfy D9 cleanly.
+    let cl_open = ledger.next_id("c").unwrap();
+    let cl_embargo = ledger.next_id("c").unwrap();
+    // Measured reason claim for D9 validation (or use imported read closure).
+    let meas_reason = ledger.next_id("c").unwrap();
+    ledger
+        .append(
+            "claim.added",
+            "bench",
+            json!({
+                "id": meas_reason,
+                "kind": "fact",
+                "statement": "Measured baseline check",
+                "origin": "measured",
+                "evidence": ["t1"],
+                "class": "private",
+                "base": open_base_id,
+            }),
+        )
+        .unwrap();
+    ledger
+        .append(
+            "claim.added",
+            "runner",
+            json!({
+                "id": cl_open,
+                "kind": "closure",
+                "statement": "Open closure depending on dep_open",
+                "origin": "derived",
+                "evidence": [dep_open],
+                "class": "open",
+                "base": open_base_id,
+                "scope": "open form A",
+                "form": "open form A",
+                "reason": meas_reason,
+                "depends_on": [dep_open],
+                "pool": "pool_open_reopen",
+            }),
+        )
+        .unwrap();
+    ledger
+        .append(
+            "claim.added",
+            "runner",
+            json!({
+                "id": cl_embargo,
+                "kind": "closure",
+                "statement": "Open closure depending on dep_embargo",
+                "origin": "derived",
+                "evidence": [dep_embargo],
+                "class": "open",
+                "base": open_base_id,
+                "scope": "open form B",
+                "form": "open form B",
+                "reason": meas_reason,
+                "depends_on": [dep_embargo],
+                "pool": "pool_embargo_reopen",
+            }),
+        )
+        .unwrap();
+
+    // Private unembargoed fact touches `dep_open` -> MUST file a `private` reopen question!
+    let priv_fact = ledger.next_id("c").unwrap();
+    ledger
+        .append(
+            "claim.added",
+            "runner",
+            json!({
+                "id": priv_fact,
+                "kind": "fact",
+                "statement": "Private trace disproves public loop bound",
+                "origin": "derived",
+                "evidence": [dep_open],
+                "class": "private",
+                "base": priv_base_id,
+            }),
+        )
+        .unwrap();
+
+    // Embargoed fact touches `dep_embargo` -> MUST NOT reopen `cl_embargo`!
+    let emb_fact = ledger.next_id("c").unwrap();
+    ledger
+        .append(
+            "claim.added",
+            "runner",
+            json!({
+                "id": emb_fact,
+                "kind": "fact",
+                "statement": "Embargoed finding",
+                "origin": "derived",
+                "evidence": [dep_embargo],
+                "class": "private",
+                "base": priv_base_id,
+                "embargo": "s99",
+            }),
+        )
+        .unwrap();
+
+    let scheduler = Scheduler::new(SchedulerConfig::default());
+    let reopened = scheduler.detect_and_file_reopenings(&mut ledger).unwrap();
+    assert_eq!(
+        reopened.len(),
+        1,
+        "only non-embargoed fact should reopen its closure"
+    );
+    let (reopen_class, reopen_sealed): (String, Option<String>) = ledger
+        .connection()
+        .query_row(
+            "SELECT class, sealed_to FROM question WHERE id = ?1",
+            [&reopened[0]],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        reopen_class, "private",
+        "reopening an open closure from a private fact must inherit strictest class 'private'"
+    );
+    assert!(reopen_sealed.is_none());
+
+    // 3. Rule 4 combine: `sealed("claude")` + `open` cards inherit `("sealed", Some("claude"))`,
+    //    while conflicting `sealed("claude")` + `sealed("gpt")` cards are skipped without leaking!
+    for (pool, cls, sealed_to, mech) in [
+        ("pool_sealed_ok", "sealed", Some("claude"), "sealed idea A"),
+        ("pool_sealed_ok", "open", None, "open idea B"),
+        (
+            "pool_sealed_conflict",
+            "sealed",
+            Some("claude"),
+            "claude secret",
+        ),
+        ("pool_sealed_conflict", "sealed", Some("gpt"), "gpt secret"),
+    ] {
+        let cid = ledger.next_id("c").unwrap();
+        let mut ev = json!({
+            "id": cid,
+            "kind": "card",
+            "statement": mech,
+            "origin": "derived",
+            "evidence": ["t1"],
+            "class": cls,
+            "base": priv_base_id,
+            "pool": pool,
+            "mechanism": mech,
+            "count": "1",
+            "cheapest_test": "pair",
+        });
+        if let Some(st) = sealed_to {
+            ev["sealed_to"] = json!(st);
+        }
+        ledger.append("claim.added", "runner", ev).unwrap();
+    }
+
+    let pass = scheduler
+        .schedule_pass(
+            &mut ledger,
+            &SchedulePassInput {
+                providers: default_three_providers(),
+                fleet_size: 1,
+                free_slots: 1,
+                active_card_lanes: 0,
+                d17_lane_occupied: false,
+                conflicting_piece_pairs: vec![],
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        pass.combine_questions_filed.len(),
+        1,
+        "compatible sealed+open pair files combine; conflicting sealed families must be skipped"
+    );
+    let (c_pool, c_class, c_sealed): (Option<String>, String, Option<String>) = ledger
+        .connection()
+        .query_row(
+            "SELECT pool, class, sealed_to FROM question WHERE id = ?1",
+            [&pass.combine_questions_filed[0]],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(c_pool.as_deref(), Some("combine_cards:pool_sealed_ok"));
+    assert_eq!(c_class, "sealed");
+    assert_eq!(c_sealed.as_deref(), Some("claude"));
 }

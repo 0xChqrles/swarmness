@@ -181,6 +181,8 @@ pub struct ConflictingPiecePair {
     pub family_a: Option<String>,
     pub family_b: Option<String>,
     pub class: PrivacyClass,
+    #[serde(default)]
+    pub sealed_to: Option<String>,
 }
 
 /// One concrete leg assignment produced by the scheduler.
@@ -486,12 +488,13 @@ impl Scheduler {
             Option<String>,
             String,
             Option<String>,
+            Option<String>,
         );
         let closures: Vec<ClosureRow> = {
             let mut cstmt = ledger
                 .connection()
                 .prepare(
-                    "SELECT id, form, pool, base, class, depends_on \
+                    "SELECT id, form, pool, base, class, sealed_to, depends_on \
                      FROM claim \
                      WHERE kind = 'closure' AND withdrawn = 0 AND reopened_by IS NULL",
                 )
@@ -505,6 +508,7 @@ impl Scheduler {
                         r.get(3)?,
                         r.get(4)?,
                         r.get(5)?,
+                        r.get(6)?,
                     ))
                 })
                 .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?
@@ -517,14 +521,16 @@ impl Scheduler {
             return Ok(Vec::new());
         }
 
-        // Facts of origin `guessed` reopen nothing (`05 §7.2`).
-        let facts: Vec<(String, Vec<String>, String)> = {
+        // Facts of origin `guessed` or under embargo reopen nothing (`05 §7.2`, `08 §1`).
+        type FactRow = (String, Vec<String>, String, String, Option<String>);
+        let facts: Vec<FactRow> = {
             let mut fstmt = ledger
                 .connection()
                 .prepare(
-                    "SELECT id, evidence, statement \
+                    "SELECT id, evidence, statement, class, sealed_to \
                      FROM claim \
-                     WHERE kind = 'fact' AND origin <> 'guessed' AND withdrawn = 0 \
+                     WHERE kind = 'fact' AND origin <> 'guessed' \
+                       AND withdrawn = 0 AND embargo IS NULL \
                      ORDER BY added_at ASC, id ASC",
                 )
                 .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
@@ -533,8 +539,10 @@ impl Scheduler {
                     let id: String = r.get(0)?;
                     let ev_str: String = r.get(1)?;
                     let stmt_str: String = r.get(2)?;
+                    let class: String = r.get(3)?;
+                    let sealed_to: Option<String> = r.get(4)?;
                     let ev: Vec<String> = serde_json::from_str(&ev_str).unwrap_or_default();
-                    Ok((id, ev, stmt_str))
+                    Ok((id, ev, stmt_str, class, sealed_to))
                 })
                 .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?
                 .collect::<std::result::Result<Vec<_>, _>>()
@@ -545,17 +553,28 @@ impl Scheduler {
         let latest_base = ledger.latest_base()?.map(|b| b.0);
         let mut filed = Vec::new();
 
-        for (cid, form, pool, cbase, class, deps_json) in closures {
+        for (cid, form, pool, cbase, closure_class, closure_sealed_to, deps_json) in closures {
             let deps: Vec<String> = deps_json
                 .as_deref()
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or_default();
 
-            let touching_fact = facts
-                .iter()
-                .find(|(_, ev, _)| ev.iter().any(|e| e == &cid || deps.iter().any(|d| d == e)));
+            let touching_fact = facts.iter().find(|(_, ev, _, _, _)| {
+                ev.iter().any(|e| e == &cid || deps.iter().any(|d| d == e))
+            });
 
-            let Some((fact_id, _, fact_stmt)) = touching_fact else {
+            let Some((fact_id, _, fact_stmt, fact_class, fact_sealed_to)) = touching_fact else {
+                continue;
+            };
+
+            // Strictest-source inheritance (`08-privacy-and-release.md` §1 rule 1);
+            // skip if closure and touching fact are sealed to two different families.
+            let Some((out_class, out_sealed_to)) = combine_strictest_class(
+                &closure_class,
+                closure_sealed_to.as_deref(),
+                fact_class,
+                fact_sealed_to.as_deref(),
+            ) else {
                 continue;
             };
 
@@ -568,12 +587,15 @@ impl Scheduler {
                 "id": qid,
                 "kind": "build",
                 "statement": statement,
-                "class": class,
+                "class": out_class,
                 "origin": "reopen",
                 "card_allowance": 3,
                 "state": "open",
                 "sources": [cid, fact_id],
             });
+            if let Some(st) = out_sealed_to {
+                q_ev["sealed_to"] = json!(st);
+            }
             if let Some(p) = pool {
                 q_ev["pool"] = json!(p);
             }
@@ -1121,18 +1143,7 @@ impl Scheduler {
                 d16_skipped.insert(q.id.clone());
                 return Ok(None);
             }
-            D16Action::ChangeDesign { .. } => {
-                // Record that we forced a design change on this question so a subsequent
-                // failure streak escalates to MoveToNextQuestion / BlockPinned.
-                let prev_changes = read_d16_design_changes(ledger, &q.id)?;
-                let key = format!("d16:design_changes:{}", q.id);
-                let _ = ledger.connection().execute(
-                    "INSERT INTO state (key, value, since) VALUES (?1, ?2, datetime('now')) \
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, since = excluded.since",
-                    params![key, json!({"count": prev_changes + 1}).to_string()],
-                );
-            }
-            D16Action::None | D16Action::ChangeFamily { .. } => {}
+            D16Action::ChangeDesign { .. } | D16Action::None | D16Action::ChangeFamily { .. } => {}
         }
 
         // Families already active/waiting on this question (blind pairs require DIFFERENT families, D26),
@@ -1404,6 +1415,9 @@ impl Scheduler {
 
         // (a) Conflicting kept pieces not yet stacked.
         for pair in conflicting_pairs {
+            if pair.class == PrivacyClass::Sealed && pair.sealed_to.is_none() {
+                continue;
+            }
             let (a, b) = if pair.piece_a <= pair.piece_b {
                 (&pair.piece_a, &pair.piece_b)
             } else {
@@ -1425,6 +1439,11 @@ impl Scheduler {
                 "state": "open",
                 "sources": [a, b],
             });
+            if let Some(ref st) = pair.sealed_to {
+                if pair.class == PrivacyClass::Sealed {
+                    ev["sealed_to"] = json!(st);
+                }
+            }
             if let Some(ref base_id) = current_base {
                 ev["base"] = json!(base_id);
             }
@@ -1433,12 +1452,12 @@ impl Scheduler {
         }
 
         // (b) Two unembargoed `card` claims touching one `pool` (`05 §3.1 rule 4 & §7.1`).
-        type CardInfo = (String, String, String, Option<String>);
+        type CardInfo = (String, String, String, Option<String>, Option<String>);
         let cards: Vec<CardInfo> = {
             let mut stmt = ledger
                 .connection()
                 .prepare(
-                    "SELECT id, pool, class, leg \
+                    "SELECT id, pool, class, sealed_to, leg \
                      FROM claim \
                      WHERE kind = 'card' AND embargo IS NULL AND withdrawn = 0 \
                        AND pool IS NOT NULL AND trim(pool) <> '' \
@@ -1446,7 +1465,9 @@ impl Scheduler {
                 )
                 .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
             let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
                 .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
@@ -1466,21 +1487,39 @@ impl Scheduler {
             if has_existing_combine(ledger, &combine_pool, current_base.as_deref())? {
                 continue;
             }
-            let c1 = &group[0];
-            let c2 = &group[1];
-            let class = strictest_class_str(&c1.2, &c2.2);
+            // Find the first compatible pair (respecting `sealed_to` non-conflict).
+            let mut chosen: Option<(&CardInfo, &CardInfo, &'static str, Option<String>)> = None;
+            'outer: for i in 0..group.len() {
+                for j in (i + 1)..group.len() {
+                    if let Some((out_class, out_sealed_to)) = combine_strictest_class(
+                        &group[i].2,
+                        group[i].3.as_deref(),
+                        &group[j].2,
+                        group[j].3.as_deref(),
+                    ) {
+                        chosen = Some((&group[i], &group[j], out_class, out_sealed_to));
+                        break 'outer;
+                    }
+                }
+            }
+            let Some((c1, c2, out_class, out_sealed_to)) = chosen else {
+                continue;
+            };
             let qid = ledger.next_id("q")?;
             let mut ev = json!({
                 "id": qid,
                 "kind": "combine",
                 "statement": format!("Combine cards {} and {} on pool {pool_name} and measure the pair", c1.0, c2.0),
                 "pool": combine_pool,
-                "class": class,
+                "class": out_class,
                 "origin": "scheduler",
                 "card_allowance": 3,
                 "state": "open",
                 "sources": [c1.0, c2.0],
             });
+            if let Some(st) = out_sealed_to {
+                ev["sealed_to"] = json!(st);
+            }
             if let Some(ref base_id) = current_base {
                 ev["base"] = json!(base_id);
             }
@@ -1546,13 +1585,39 @@ fn parse_privacy_class(s: &str) -> PrivacyClass {
     }
 }
 
-fn strictest_class_str(a: &str, b: &str) -> &'static str {
-    if a == "sealed" || b == "sealed" {
-        "sealed"
-    } else if a == "private" || b == "private" {
-        "private"
-    } else {
-        "open"
+/// Compute the strictest `(class, sealed_to)` from two sources (`08-privacy-and-release.md` §1 rule 1).
+/// Returns `None` if the two sources are sealed to two incompatible families (or `sealed` lacks `sealed_to`).
+fn combine_strictest_class(
+    class_a: &str,
+    sealed_a: Option<&str>,
+    class_b: &str,
+    sealed_b: Option<&str>,
+) -> Option<(&'static str, Option<String>)> {
+    match (class_a == "sealed", class_b == "sealed") {
+        (true, true) => {
+            let a = sealed_a.map(str::trim).filter(|s| !s.is_empty())?;
+            let b = sealed_b.map(str::trim).filter(|s| !s.is_empty())?;
+            if a.eq_ignore_ascii_case(b) {
+                Some(("sealed", Some(a.to_string())))
+            } else {
+                None
+            }
+        }
+        (true, false) => {
+            let a = sealed_a.map(str::trim).filter(|s| !s.is_empty())?;
+            Some(("sealed", Some(a.to_string())))
+        }
+        (false, true) => {
+            let b = sealed_b.map(str::trim).filter(|s| !s.is_empty())?;
+            Some(("sealed", Some(b.to_string())))
+        }
+        (false, false) => {
+            if class_a == "private" || class_b == "private" {
+                Some(("private", None))
+            } else {
+                Some(("open", None))
+            }
+        }
     }
 }
 
@@ -2008,8 +2073,15 @@ fn evaluate_d16(
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
 
+    let allowed_families: BTreeSet<String> = providers
+        .iter()
+        .filter(|p| p.allows_class(q.class, q.sealed_to.as_deref()))
+        .map(|p| p.family.clone())
+        .collect();
+
     let mut qualifying_count = 0usize;
     let mut tried_families: BTreeSet<String> = BTreeSet::new();
+    let mut first_full_coverage_count: Option<usize> = None;
     let mut last_leg_end: Option<String> = None;
 
     for (_lid, fam, end_class, ended_at) in &ended_legs {
@@ -2021,6 +2093,12 @@ fn evaluate_d16(
         }
         qualifying_count += 1;
         tried_families.insert(fam.clone());
+        if first_full_coverage_count.is_none()
+            && !allowed_families.is_empty()
+            && allowed_families.iter().all(|f| tried_families.contains(f))
+        {
+            first_full_coverage_count = Some(qualifying_count);
+        }
         if let Some(ea) = ended_at {
             if last_leg_end.as_ref().is_none_or(|prev| ea > prev) {
                 last_leg_end = Some(ea.clone());
@@ -2067,10 +2145,14 @@ fn evaluate_d16(
         ));
     }
 
-    // Step 2: Change design (forbidding tried forms) if we haven't already exhausted a design change.
-    let design_changes = read_d16_design_changes(ledger, &q.id)?;
+    // Step 2: Change design (forbidding tried forms) purely derived from ended legs in the ledger
+    // (zero direct SQLite writes; survives `Ledger::rebuild()` deterministically).
+    // Once all cleared families have been covered and `qualifying_count == max(limit, cov)`,
+    // allow one design-change leg; if a subsequent leg also ends without kept gain
+    // (`qualifying_count > max(limit, cov)`), escalate to Step 3 (`BlockPinned` / `MoveToNextQuestion`).
     let tried_forms = collect_tried_forms(ledger, q)?;
-    if design_changes == 0 {
+    let design_trigger_count = first_full_coverage_count.map_or(limit, |cov| cov.max(limit));
+    if qualifying_count <= design_trigger_count {
         return Ok((
             D16Action::ChangeDesign {
                 forbidden_forms: tried_forms.clone(),
@@ -2086,15 +2168,6 @@ fn evaluate_d16(
     } else {
         Ok((D16Action::MoveToNextQuestion, None, tried_forms))
     }
-}
-
-fn read_d16_design_changes(ledger: &Ledger, question_id: &str) -> Result<usize> {
-    let key = format!("d16:design_changes:{question_id}");
-    let count = ledger
-        .get_state(&key)?
-        .and_then(|v| v.get("count").and_then(Value::as_u64))
-        .unwrap_or(0) as usize;
-    Ok(count)
 }
 
 fn collect_tried_forms(ledger: &Ledger, q: &QuestionRow) -> Result<Vec<String>> {
@@ -2211,16 +2284,26 @@ fn check_or_file_d19_probe(ledger: &mut Ledger, q: &QuestionRow) -> Result<Optio
                 return Ok(Some(pid));
             }
             None => {
-                // File one independent `account` probe (`origin = "scheduler"`).
-                let fact_class: String = ledger
+                // File one independent `account` probe (`origin = "scheduler"`),
+                // inheriting strictest `(class, sealed_to)` from fact and question.
+                let (fact_class, fact_sealed_to): (String, Option<String>) = ledger
                     .connection()
-                    .query_row("SELECT class FROM claim WHERE id = ?1", [&fact_id], |r| {
-                        r.get(0)
-                    })
+                    .query_row(
+                        "SELECT class, sealed_to FROM claim WHERE id = ?1",
+                        [&fact_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
                     .optional()
                     .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?
-                    .unwrap_or_else(|| "private".to_string());
-                let probe_class = strictest_class_str(&fact_class, q.class.as_str());
+                    .unwrap_or_else(|| ("private".to_string(), None));
+                let Some((probe_class, probe_sealed_to)) = combine_strictest_class(
+                    &fact_class,
+                    fact_sealed_to.as_deref(),
+                    q.class.as_str(),
+                    q.sealed_to.as_deref(),
+                ) else {
+                    continue;
+                };
                 let pid = ledger.next_id("q")?;
                 let mut ev = json!({
                     "id": pid,
@@ -2235,6 +2318,9 @@ fn check_or_file_d19_probe(ledger: &mut Ledger, q: &QuestionRow) -> Result<Optio
                     "state": "open",
                     "sources": [fact_id],
                 });
+                if let Some(st) = probe_sealed_to {
+                    ev["sealed_to"] = json!(st);
+                }
                 if let Some(ref b) = q.base {
                     ev["base"] = json!(b);
                 }

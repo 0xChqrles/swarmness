@@ -325,7 +325,9 @@ impl PublicWatcher {
             grouped.entry(item.tree.clone()).or_default().push(item);
         }
 
-        let current_base = ledger.latest_base()?.map(|b| b.0);
+        // Lift questions are strictly `open` and must reference only the latest `open` public base,
+        // never a `private` champion stack (`05-work-lifecycle.md` §8.5, `08-privacy-and-release.md` §3).
+        let public_base = latest_open_base_id(ledger)?;
         let mut new_items = Vec::new();
         let mut updated_items = Vec::new();
         let mut lifts_filed = Vec::new();
@@ -431,7 +433,7 @@ impl PublicWatcher {
                             &item_id,
                             &primary.id,
                             &tree_hash,
-                            current_base.as_deref(),
+                            public_base.as_deref(),
                         )?
                     } else {
                         None
@@ -603,6 +605,18 @@ struct ExistingPublicItem {
     first_seen: String,
     scores_json: String,
     note_hash: Option<String>,
+}
+
+fn latest_open_base_id(ledger: &Ledger) -> Result<Option<String>> {
+    ledger
+        .connection()
+        .query_row(
+            "SELECT id FROM base WHERE class = 'open' ORDER BY since DESC, id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))
 }
 
 fn find_public_item_by_tree(
