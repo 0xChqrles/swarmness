@@ -3,7 +3,9 @@
 //! approval and standing rule, mock official server, D41 readiness/controller
 //! state machine, post-release & bar-moved handlers, and public history replay.
 
+pub mod actuator;
 pub mod approval;
+pub mod blocks;
 pub mod controller;
 pub mod error;
 pub mod export;
