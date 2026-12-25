@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -24,6 +25,10 @@ const NEVER_EXPORTED_PREFIXES: &[&str] = &[
     ".git",
     "ledger",
     "streams",
+    "audit",
+    "anchors",
+    "debrief",
+    "held",
     "outbox",
     "inbox",
     "brief.md",
@@ -321,13 +326,23 @@ pub fn export_release_tree(
         Err(err) => {
             // Fail closed: remove every temporary file so nothing is exported.
             let _ = fs::remove_dir_all(&tmp_dir);
+            // Spec 09 §6.1: alert channels must never receive raw secret indicators,
+            // deployment host names, zone paths, or private file paths.
+            let (step, reason) = match &err {
+                ReleaseError::ExportRefused { step, reason, .. } => {
+                    (step.as_str(), reason.as_str())
+                }
+                _ => ("export", "internal_error"),
+            };
             let _ = ledger.append(
                 "alert.sent",
                 "release",
                 json!({
                     "code": "export_refused",
                     "commit": req.commit_hash,
-                    "detail": err.to_string(),
+                    "step": step,
+                    "reason": reason,
+                    "detail": format!("export refused at step '{step}' ({reason})"),
                 }),
             );
             Err(err)
@@ -615,24 +630,36 @@ fn walk_source_for_export(
 
         let ft = meta.file_type();
         if ft.is_symlink() {
-            // If a symlink is inside an allowed path or matches an allow pattern, fail closed.
-            if allow_patterns.iter().any(|p| glob_matches(p, &rel_str))
-                || is_prefix_of_any_pattern(&rel_str, allow_patterns)
+            // Spec 08 §5 step 1: refuse ALL symlinks anywhere in `source_tree` (fail closed).
+            return Err(ReleaseError::ExportRefused {
+                step: "tree".to_string(),
+                reason: "symlink_not_allowed".to_string(),
+                detail: format!("symbolic link not permitted in source tree: {rel_str}"),
+            });
+        }
+        if ft.is_dir() {
+            // Top-level `.git` metadata directory is left out unless explicitly allowed.
+            if rel_str == ".git"
+                && !allow_patterns
+                    .iter()
+                    .any(|p| p == ".git" || p.starts_with(".git/"))
+            {
+                *left_out_count += 1;
+                continue;
+            }
+            // Refuse forbidden directory names (`.git`, `streams`, `ledger`, `audit`, `anchors`,
+            // etc.) whenever they could be reached by any allow pattern.
+            if is_never_exported_path(&rel_str)
+                && (allow_patterns.iter().any(|p| glob_matches(p, &rel_str))
+                    || is_prefix_of_any_pattern(&rel_str, allow_patterns))
             {
                 return Err(ReleaseError::ExportRefused {
                     step: "tree".to_string(),
-                    reason: "symlink_not_allowed".to_string(),
-                    detail: format!("symbolic link not permitted in export: {rel_str}"),
+                    reason: "never_exported_path".to_string(),
+                    detail: format!(
+                        "directory '{rel_str}' is forbidden from export regardless of allow-list"
+                    ),
                 });
-            }
-            *left_out_count += 1;
-            continue;
-        }
-        if ft.is_dir() {
-            // Skip `.git` silently as left-out, never recurse into it.
-            if rel_str == ".git" {
-                *left_out_count += 1;
-                continue;
             }
             walk_source_for_export(
                 root,
@@ -695,25 +722,128 @@ fn walk_source_for_export(
 }
 
 fn is_prefix_of_any_pattern(rel: &str, patterns: &[String]) -> bool {
-    let prefix = format!("{rel}/");
-    patterns
-        .iter()
-        .any(|p| p.starts_with(&prefix) || p == "**" || p.starts_with("**/"))
+    let dir_segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    if dir_segs.is_empty() {
+        return false;
+    }
+    patterns.iter().any(|pat| {
+        let pat_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+        dir_prefix_matches_pattern(&dir_segs, &pat_segs)
+    })
+}
+
+fn dir_prefix_matches_pattern(dir_segs: &[&str], pat_segs: &[&str]) -> bool {
+    fn rec(di: usize, pi: usize, d: &[&str], p: &[&str]) -> bool {
+        if di == d.len() {
+            // Every segment of `dir_segs` has matched; children under `dir_segs` can match
+            // if the pattern still has more segments or ended with `**`.
+            return pi < p.len() || p.last() == Some(&"**");
+        }
+        if pi == p.len() {
+            return false;
+        }
+        if p[pi] == "**" {
+            // `**` matches zero or more path segments, so any descendant can match.
+            return true;
+        }
+        if glob_matches(p[pi], d[di]) {
+            return rec(di + 1, pi + 1, d, p);
+        }
+        false
+    }
+    rec(0, 0, dir_segs, pat_segs)
 }
 
 fn is_never_exported_path(rel: &str) -> bool {
-    let segments: Vec<&str> = rel.split('/').collect();
-    if let Some(first) = segments.first() {
-        if RESERVED_ROOT_NAMES.contains(first) || NEVER_EXPORTED_PREFIXES.contains(first) {
-            return true;
-        }
-    }
-    if let Some(last) = segments.last() {
-        if NEVER_EXPORTED_NAMES.contains(last) {
+    for seg in rel.split('/') {
+        if RESERVED_ROOT_NAMES.contains(&seg)
+            || NEVER_EXPORTED_PREFIXES.contains(&seg)
+            || NEVER_EXPORTED_NAMES.contains(&seg)
+        {
             return true;
         }
     }
     false
+}
+
+fn check_artifact_mark_row(
+    label: &str,
+    exact_opt: Option<i64>,
+    never_exact: i64,
+    checks_json: Option<String>,
+) -> Result<()> {
+    if never_exact != 0 {
+        return Err(ReleaseError::ExportRefused {
+            step: "marks".to_string(),
+            reason: "marked_ceiling".to_string(),
+            detail: format!("{label} is marked never_exact"),
+        });
+    }
+    if exact_opt != Some(1) {
+        return Err(ReleaseError::ExportRefused {
+            step: "marks".to_string(),
+            reason: "not_exact".to_string(),
+            detail: format!("{label} is not exact in ledger (exact={exact_opt:?})"),
+        });
+    }
+    if let Some(cj) = checks_json {
+        let v: Value = serde_json::from_str(&cj).map_err(|e| ReleaseError::ExportRefused {
+            step: "marks".to_string(),
+            reason: "invalid_artifact_checks".to_string(),
+            detail: format!("{label} has unreadable checks JSON: {e}"),
+        })?;
+        if v.get("forced_on").and_then(Value::as_bool) == Some(false) {
+            return Err(ReleaseError::ExportRefused {
+                step: "marks".to_string(),
+                reason: "fallback_not_forced_on".to_string(),
+                detail: format!("{label} failed its forced-on fallback check"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn verify_artifact_by_hash(ledger: &Ledger, art_hash: &str) -> Result<()> {
+    let row: Option<(Option<i64>, i64, Option<String>)> = ledger
+        .connection()
+        .query_row(
+            "SELECT exact, never_exact, checks FROM artifact WHERE hash = ?1",
+            [art_hash],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((exact_opt, never_exact, checks_json)) = row else {
+        return Err(ReleaseError::ExportRefused {
+            step: "marks".to_string(),
+            reason: "unknown_artifact".to_string(),
+            detail: format!("artifact '{art_hash}' is missing from ledger artifact table"),
+        });
+    };
+    check_artifact_mark_row(
+        &format!("artifact '{art_hash}'"),
+        exact_opt,
+        never_exact,
+        checks_json,
+    )
+}
+
+fn verify_artifacts_by_commit(ledger: &Ledger, commit_hash: &str) -> Result<()> {
+    let mut stmt = ledger
+        .connection()
+        .prepare("SELECT exact, never_exact, checks FROM artifact WHERE commit_hash = ?1")?;
+    let mut rows = stmt.query([commit_hash])?;
+    while let Some(r) = rows.next()? {
+        let exact_opt: Option<i64> = r.get(0)?;
+        let never_exact: i64 = r.get(1)?;
+        let checks_json: Option<String> = r.get(2)?;
+        check_artifact_mark_row(
+            &format!("commit '{commit_hash}'"),
+            exact_opt,
+            never_exact,
+            checks_json,
+        )?;
+    }
+    Ok(())
 }
 
 fn verify_marks(ledger: &Ledger, req: &ExportRequest) -> Result<()> {
@@ -754,72 +884,17 @@ fn verify_marks(ledger: &Ledger, req: &ExportRequest) -> Result<()> {
     }
 
     if let Some(ref art_hash) = req.artifact_hash {
-        let row: Option<(Option<i64>, i64, Option<String>)> = ledger
-            .connection()
-            .query_row(
-                "SELECT exact, never_exact, checks FROM artifact WHERE hash = ?1",
-                [art_hash],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .ok();
-        if let Some((exact_opt, never_exact, checks_json)) = row {
-            if never_exact != 0 {
-                return Err(ReleaseError::ExportRefused {
-                    step: "marks".to_string(),
-                    reason: "marked_ceiling".to_string(),
-                    detail: format!("artifact '{art_hash}' is marked never_exact"),
-                });
-            }
-            if exact_opt != Some(1) {
-                return Err(ReleaseError::ExportRefused {
-                    step: "marks".to_string(),
-                    reason: "not_exact".to_string(),
-                    detail: format!(
-                        "artifact '{art_hash}' is not exact in ledger (exact={exact_opt:?})"
-                    ),
-                });
-            }
-            if let Some(cj) = checks_json {
-                if let Ok(v) = serde_json::from_str::<Value>(&cj) {
-                    if v.get("forced_on").and_then(Value::as_bool) == Some(false) {
-                        return Err(ReleaseError::ExportRefused {
-                            step: "marks".to_string(),
-                            reason: "fallback_not_forced_on".to_string(),
-                            detail: format!(
-                                "artifact '{art_hash}' failed its forced-on fallback check"
-                            ),
-                        });
-                    }
-                }
-            }
-        }
+        verify_artifact_by_hash(ledger, art_hash)?;
     } else {
-        // Also check by commit hash in artifact table if any artifact for this commit failed exactness.
-        let mut stmt = ledger
-            .connection()
-            .prepare("SELECT exact, never_exact FROM artifact WHERE commit_hash = ?1")?;
-        let mut rows = stmt.query([&req.commit_hash])?;
-        while let Some(r) = rows.next()? {
-            let exact_opt: Option<i64> = r.get(0)?;
-            let never_exact: i64 = r.get(1)?;
-            if never_exact != 0 {
-                return Err(ReleaseError::ExportRefused {
-                    step: "marks".to_string(),
-                    reason: "marked_ceiling".to_string(),
-                    detail: format!("commit '{}' is marked never_exact", req.commit_hash),
-                });
-            }
-            if exact_opt == Some(0) {
-                return Err(ReleaseError::ExportRefused {
-                    step: "marks".to_string(),
-                    reason: "not_exact".to_string(),
-                    detail: format!(
-                        "commit '{}' failed exactness check in ledger",
-                        req.commit_hash
-                    ),
-                });
-            }
-        }
+        verify_artifacts_by_commit(ledger, &req.commit_hash)?;
+    }
+
+    // Also verify exactness and forced_on on all included artifacts and included commits.
+    for art_hash in &req.included_artifacts {
+        verify_artifact_by_hash(ledger, art_hash)?;
+    }
+    for commit_hash in &req.included_commits {
+        verify_artifacts_by_commit(ledger, commit_hash)?;
     }
 
     // Fallback forced-on check for every listed piece with a fallback path.
@@ -1005,6 +1080,17 @@ fn scan_export_contents(
         "piece",
         "base",
         "calibration",
+        "release",
+        "goal",
+        "plan",
+        "judge",
+        "exploit",
+        "anchor_set",
+        "action",
+        "observation",
+        "proposal",
+        "strategist_run",
+        "debrief",
     ] {
         let sql = format!("SELECT id FROM {table}");
         let mut stmt = ledger.connection().prepare(&sql)?;
@@ -1211,17 +1297,27 @@ fn matches_private_number(text: &str, val: f64, se_opt: Option<f64>, is_notes: b
         return false;
     }
     let mut forms: Vec<String> = Vec::new();
-    // Signed forms the harness prints (e.g. "+3.10", "+3.1", "-0.42").
+    // Signed forms the harness prints (e.g. "+3.10", "+3.1", "+3.1416", "-0.42").
     forms.push(format!("{val:+.2}"));
     forms.push(format!("{val:+.3}"));
+    forms.push(format!("{val:+.4}"));
     forms.push(format!("{val:+.1}"));
+    forms.push(format!("{val:+}"));
 
     if let Some(se) = se_opt {
         if se.is_finite() && se > 0.0 {
             forms.push(format!("{val:.2} +/- {se:.2}"));
             forms.push(format!("{val:+.2} +/- {se:.2}"));
+            forms.push(format!("{val:.3} +/- {se:.3}"));
+            forms.push(format!("{val:+.3} +/- {se:.3}"));
+            forms.push(format!("{val:.4} +/- {se:.4}"));
+            forms.push(format!("{val:+.4} +/- {se:.4}"));
             forms.push(format!("{val:.2} ± {se:.2}"));
             forms.push(format!("{val:+.2} ± {se:.2}"));
+            forms.push(format!("{val:.3} ± {se:.3}"));
+            forms.push(format!("{val:+.3} ± {se:.3}"));
+            forms.push(format!("{val:.4} ± {se:.4}"));
+            forms.push(format!("{val:+.4} ± {se:.4}"));
             forms.push(format!("{val:.1} ± {se:.2}"));
             forms.push(format!("{val:+.1} ± {se:.2}"));
         }
@@ -1236,6 +1332,11 @@ fn matches_private_number(text: &str, val: f64, se_opt: Option<f64>, is_notes: b
     if is_notes || !is_common_default {
         forms.push(format!("{val:.2}"));
         forms.push(format!("{val:.3}"));
+        forms.push(format!("{val:.4}"));
+        // Include shortest float representation when it carries fractional digits (or in notes).
+        if is_notes || val.fract().abs() > 1e-9 {
+            forms.push(format!("{val}"));
+        }
         // Include 1-decimal form if val actually terminates cleanly at 1 decimal (e.g. 3.1).
         if ((val * 10.0).round() - val * 10.0).abs() < 1e-6 {
             forms.push(format!("{val:.1}"));
@@ -1265,7 +1366,8 @@ fn contains_number_token(haystack: &str, token: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        start = abs + 1;
+        let step = haystack[abs..].chars().next().map_or(1, char::len_utf8);
+        start = abs + step;
     }
     false
 }
@@ -1289,7 +1391,8 @@ fn contains_whole_word(haystack: &str, word: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        start = abs + 1;
+        let step = haystack[abs..].chars().next().map_or(1, char::len_utf8);
+        start = abs + step;
     }
     false
 }
@@ -1354,10 +1457,19 @@ fn verify_rules_reading(
 }
 
 fn collect_regular_files_map(root: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
-    let mut out = BTreeMap::new();
-    if !root.exists() {
-        return Ok(out);
+    let meta = fs::symlink_metadata(root).map_err(|e| {
+        ReleaseError::InvalidInput(format!(
+            "tree directory '{}' does not exist or cannot be read: {e}",
+            root.display()
+        ))
+    })?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(ReleaseError::InvalidInput(format!(
+            "tree path '{}' must be a real directory (not a symlink or file)",
+            root.display()
+        )));
     }
+    let mut out = BTreeMap::new();
     collect_files_rec(root, root, &mut out)?;
     Ok(out)
 }
@@ -1431,6 +1543,9 @@ fn diff_line_sequences(old_lines: &[&str], new_lines: &[&str], out: &mut String)
                 }
                 (None, None) => {}
             }
+        }
+        if changed.is_empty() && old_lines != new_lines {
+            changed.push(1);
         }
         return changed;
     }

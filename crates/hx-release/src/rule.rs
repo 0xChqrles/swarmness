@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use hx_judge::{
-    compute_chance, evaluate_chance_for_tree, exact_mean, exact_sample_sd, CalibrationRecord,
+    compute_chance, evaluate_chance_for_tree, exact_mean, exact_sum, CalibrationRecord,
     ChanceOutput, LiveBar, TreeChanceRequest,
 };
 
@@ -230,6 +230,7 @@ pub fn estimate_official_spread_and_bad_draw(
     let mut total_scored = 0usize;
     let mut bad_count = 0usize;
     let mut within_tree_residuals: Vec<f64> = Vec::new();
+    let mut tree_groups = 0usize;
 
     for scores in by_tree.values() {
         if scores.len() < 2 {
@@ -246,6 +247,7 @@ pub fn estimate_official_spread_and_bad_draw(
             }
         }
         if good_scores.len() >= 2 {
+            tree_groups += 1;
             let tree_mean = exact_mean(&good_scores)?;
             for s in good_scores {
                 within_tree_residuals.push(s - tree_mean);
@@ -253,11 +255,14 @@ pub fn estimate_official_spread_and_bad_draw(
         }
     }
 
-    if total_scored == 0 || within_tree_residuals.len() < 2 {
+    let n = within_tree_residuals.len();
+    if total_scored == 0 || tree_groups == 0 || n <= tree_groups {
         return None;
     }
 
-    let s_official = exact_sample_sd(&within_tree_residuals)?;
+    let sq_residuals: Vec<f64> = within_tree_residuals.iter().map(|&r| r * r).collect();
+    let ss = exact_sum(&sq_residuals);
+    let s_official = (ss / ((n - tree_groups) as f64)).max(0.0).sqrt();
     let b = (bad_count as f64) / (total_scored as f64);
     Some((s_official, b, total_scored))
 }
@@ -400,7 +405,14 @@ pub fn evaluate_release_rule(input: &ReleaseRuleInput) -> Result<ReleaseRuleDeci
     }
 
     // `m_now` is parent's official mean + measured difference (excluding riders).
-    let m_now = input.parent_official_mean + input.measured_diff;
+    // When pieces are listed and ALL of them are riders, D22 grants 0 credit so
+    // `measured_diff` is zeroed.
+    let effective_measured_diff = if !input.pieces.is_empty() && piece_ids.is_empty() {
+        0.0
+    } else {
+        input.measured_diff
+    };
+    let m_now = input.parent_official_mean + effective_measured_diff;
 
     let tree_req = TreeChanceRequest {
         tree_id: input.tree_id.clone(),

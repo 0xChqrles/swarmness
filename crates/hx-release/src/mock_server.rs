@@ -285,6 +285,47 @@ impl ToyPackOfficialServer {
         self.stats.call_timestamps.push(now);
     }
 
+    /// Reads current in-flight count for our submissions directly from `public/list.json`
+    /// and `state.json` without firing an uncounted `./official read` subprocess.
+    fn current_in_flight_from_disk(&self) -> Result<u32> {
+        let now_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let mut in_flight = 0u32;
+
+        let list_path = self.pack_copy_dir.join("public").join("list.json");
+        if list_path.is_file() {
+            let list_val: Value = serde_json::from_str(&fs::read_to_string(&list_path)?)?;
+            if let Some(items) = list_val.get("items").and_then(Value::as_array) {
+                for it in items {
+                    let ours = it.get("ours").and_then(Value::as_bool).unwrap_or(false);
+                    let state = it.get("state").and_then(Value::as_str).unwrap_or("");
+                    if ours && matches!(state, "queued" | "running") {
+                        in_flight += 1;
+                    }
+                }
+            }
+        }
+
+        let state_path = self.state_dir.join("state.json");
+        if state_path.is_file() {
+            let state_val: Value = serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+            if let Some(submitted) = state_val.get("submitted").and_then(Value::as_array) {
+                for it in submitted {
+                    let ours = it.get("ours").and_then(Value::as_bool).unwrap_or(false);
+                    let state = it.get("state").and_then(Value::as_str).unwrap_or("");
+                    let ready_at = it.get("ready_at").and_then(Value::as_f64).unwrap_or(0.0);
+                    if ours && matches!(state, "queued" | "running") && now_epoch < ready_at {
+                        in_flight += 1;
+                    }
+                }
+            }
+        }
+
+        Ok(in_flight)
+    }
+
     fn run_official(&self, args: &[&str], with_cred: bool) -> Result<(i32, Value)> {
         self.sync_switches_file()?;
         let mut cmd = Command::new(&self.official_bin);
@@ -339,12 +380,8 @@ impl OfficialBackend for ToyPackOfficialServer {
             return Ok(OfficialSubmitResponse::Refused { reason });
         }
 
-        // Check in-flight count via current state without inflating read_calls.
-        let (_, cur_val) = self.run_official(&["read"], false)?;
-        let cur_in_flight = cur_val
-            .get("in_flight")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as u32;
+        // Check in-flight count directly from state files without firing an uncounted `./official read`.
+        let cur_in_flight = self.current_in_flight_from_disk()?;
         if cur_in_flight >= self.switches.max_in_flight {
             self.stats.submit_calls += 1;
             self.stats.refused_submissions += 1;

@@ -531,6 +531,9 @@ pub fn load_prediction_table(ledger: &Ledger) -> Result<PredictionTable> {
                 existing.conditions = conditions;
                 existing.result_at = Some(ev.ts.clone());
             }
+            Some(existing) if existing.official_mean.is_some() => {
+                // Preserve completed row: do not overwrite with a later incomplete prediction.
+            }
             _ => {
                 by_key.insert(
                     key,

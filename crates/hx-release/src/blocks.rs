@@ -759,6 +759,10 @@ pub struct RelationRecord {
     pub points: usize,
     pub state: RelationState,
     pub at: String,
+    #[serde(default)]
+    pub goal: Option<String>,
+    #[serde(default)]
+    pub judge_version: Option<u64>,
 }
 
 /// Fits a relation from paired pre-predicted observations (strictly excluding `unexplained`
@@ -771,6 +775,20 @@ pub fn update_relation(
     points: &[RelationPoint],
     now_s: i64,
 ) -> Result<RelationFit> {
+    let inferred_goal = infer_unique_goal_for_relation(ledger, &cfg.from_metric, &cfg.to_metric)?;
+    update_relation_for_goal(ledger, cfg, cal_id, inferred_goal.as_deref(), points, now_s)
+}
+
+/// Goal-scoped variant of [`update_relation`] that explicitly binds the persisted relation
+/// to `goal_id` (and `cfg.judge_version`) so relations never leak across goals.
+pub fn update_relation_for_goal(
+    ledger: &mut Ledger,
+    cfg: &RelationConfig,
+    cal_id: &str,
+    goal_id: Option<&str>,
+    points: &[RelationPoint],
+    now_s: i64,
+) -> Result<RelationFit> {
     let fit = fit_relation_with_min_points(
         points,
         cfg.min_points,
@@ -779,14 +797,25 @@ pub fn update_relation(
         cfg.judge_version,
     );
 
-    let prev_state = latest_relation(
-        ledger,
-        &cfg.lineage,
-        &cfg.evaluator_id,
-        &cfg.from_metric,
-        &cfg.to_metric,
-    )?
-    .map(|r| r.state);
+    let prev_state = match goal_id {
+        Some(g) => latest_relation_for_goal(
+            ledger,
+            g,
+            &cfg.lineage,
+            &cfg.evaluator_id,
+            &cfg.from_metric,
+            &cfg.to_metric,
+        )?
+        .map(|r| r.state),
+        None => latest_relation(
+            ledger,
+            &cfg.lineage,
+            &cfg.evaluator_id,
+            &cfg.from_metric,
+            &cfg.to_metric,
+        )?
+        .map(|r| r.state),
+    };
 
     // SQLite `calibration.error` requires `error > 0`.
     let stored_error = if fit.residual.is_finite() && fit.residual > 0.0 {
@@ -795,53 +824,150 @@ pub fn update_relation(
         1e-6
     };
 
-    ledger.append(
-        "calibration.recorded",
-        "bench",
-        json!({
-            "id": cal_id,
-            "lineage": cfg.lineage,
-            "evaluator_id": cfg.evaluator_id,
-            "local_mean": fit.x_mean,
-            "official_mean": fit.intercept + fit.slope * fit.x_mean,
-            "offset": fit.intercept,
-            "error": stored_error,
-            "kind": "relation",
-            "from_metric": cfg.from_metric,
-            "to_metric": cfg.to_metric,
-            "slope": fit.slope,
-            "intercept": fit.intercept,
-            "residual": fit.residual,
-            "points": fit.points as i64,
-            "state": fit.state.as_str(),
-        }),
-    )?;
+    let mut cond_map = serde_json::Map::new();
+    cond_map.insert("judge_version".to_string(), json!(cfg.judge_version));
+    if let Some(g) = goal_id {
+        cond_map.insert("goal".to_string(), json!(g));
+    }
+
+    let mut data = json!({
+        "id": cal_id,
+        "lineage": cfg.lineage,
+        "evaluator_id": cfg.evaluator_id,
+        "local_mean": fit.x_mean,
+        "official_mean": fit.intercept + fit.slope * fit.x_mean,
+        "offset": fit.intercept,
+        "error": stored_error,
+        "kind": "relation",
+        "from_metric": cfg.from_metric,
+        "to_metric": cfg.to_metric,
+        "slope": fit.slope,
+        "intercept": fit.intercept,
+        "residual": fit.residual,
+        "points": fit.points as i64,
+        "state": fit.state.as_str(),
+        "judge_version": cfg.judge_version,
+        "conditions": Value::Object(cond_map),
+    });
+    if let (Some(obj), Some(g)) = (data.as_object_mut(), goal_id) {
+        obj.insert("goal".to_string(), json!(g));
+    }
+
+    ledger.append("calibration.recorded", "bench", data)?;
 
     if fit.state == RelationState::Stale && prev_state != Some(RelationState::Stale) {
-        ledger.append(
-            "alert.sent",
-            "bench",
-            json!({
-                "code": "relation_stale",
-                "calibration": cal_id,
-                "from_metric": cfg.from_metric,
-                "to_metric": cfg.to_metric,
-                "reason": fit.stale_reason.as_deref().unwrap_or("relation became stale"),
-            }),
-        )?;
+        let mut alert_data = json!({
+            "code": "relation_stale",
+            "calibration": cal_id,
+            "from_metric": cfg.from_metric,
+            "to_metric": cfg.to_metric,
+            "reason": fit.stale_reason.as_deref().unwrap_or("relation became stale"),
+        });
+        if let (Some(obj), Some(g)) = (alert_data.as_object_mut(), goal_id) {
+            obj.insert("goal".to_string(), json!(g));
+        }
+        ledger.append("alert.sent", "bench", alert_data)?;
     }
 
     Ok(fit)
 }
 
+fn infer_unique_goal_for_relation(
+    ledger: &Ledger,
+    from_metric: &str,
+    to_metric: &str,
+) -> Result<Option<String>> {
+    // First check distinct goals among matching `prediction.recorded` events.
+    let mut pred_goals: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for ev in ledger.all_events()? {
+        if ev.event_type != "prediction.recorded" {
+            continue;
+        }
+        let metric = ev.data.get("metric").and_then(Value::as_str).unwrap_or("");
+        let local_m = ev
+            .data
+            .get("local_metric")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if metric != to_metric || (!local_m.is_empty() && local_m != from_metric) {
+            continue;
+        }
+        if let Some(g) = ev
+            .data
+            .get("goal")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            pred_goals.insert(g.to_string());
+        }
+    }
+    if pred_goals.len() == 1 {
+        return Ok(pred_goals.into_iter().next());
+    }
+    if pred_goals.len() > 1 {
+        return Ok(None);
+    }
+
+    // Fallback: if the ledger has exactly one goal row, bind to it.
+    let mut stmt = ledger.connection().prepare("SELECT id FROM goal")?;
+    let goals: Vec<String> = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if goals.len() == 1 {
+        return Ok(goals.into_iter().next());
+    }
+    Ok(None)
+}
+
 /// Collects valid `(x, y)` [`RelationPoint`] pairs directly from the ledger by joining
 /// `prediction.recorded` events with non-unexplained `observation.recorded` events
 /// (enforcing `prediction_seq < observation_seq` and excluding `unexplained = true`, M5-T18/T20).
+///
+/// Preserves each historical prediction's actual `judge_version` (never overwriting it with the
+/// caller's current `judge_version`) so judge upgrades trigger staleness accurately.
 pub fn collect_relation_points_from_ledger(
     ledger: &Ledger,
     from_metric: &str,
     to_metric: &str,
     judge_version: u64,
+    since_seq: Option<u64>,
+) -> Result<Vec<RelationPoint>> {
+    collect_relation_points_internal(
+        ledger,
+        None,
+        from_metric,
+        to_metric,
+        judge_version,
+        since_seq,
+    )
+}
+
+/// Goal-scoped variant of [`collect_relation_points_from_ledger`] that only joins
+/// predictions and observations belonging to `goal_id`.
+pub fn collect_relation_points_for_goal(
+    ledger: &Ledger,
+    goal_id: &str,
+    from_metric: &str,
+    to_metric: &str,
+    judge_version: u64,
+    since_seq: Option<u64>,
+) -> Result<Vec<RelationPoint>> {
+    collect_relation_points_internal(
+        ledger,
+        Some(goal_id),
+        from_metric,
+        to_metric,
+        judge_version,
+        since_seq,
+    )
+}
+
+fn collect_relation_points_internal(
+    ledger: &Ledger,
+    goal_filter: Option<&str>,
+    from_metric: &str,
+    to_metric: &str,
+    fallback_judge_version: u64,
     since_seq: Option<u64>,
 ) -> Result<Vec<RelationPoint>> {
     struct StoredPred {
@@ -850,27 +976,60 @@ pub fn collect_relation_points_from_ledger(
         predicted_y: Option<f64>,
         predicted_hw: Option<f64>,
         predicted_at_s: i64,
+        judge_version: u64,
     }
 
-    // Map action_id -> outside_id from action table.
+    // Map outside_id -> action_id and action_id -> goal from action table.
     let mut outside_to_action: BTreeMap<String, String> = BTreeMap::new();
+    let mut action_to_goal: BTreeMap<String, String> = BTreeMap::new();
     {
         let mut stmt = ledger
             .connection()
-            .prepare("SELECT id, outside_id FROM action WHERE outside_id IS NOT NULL")?;
+            .prepare("SELECT id, goal, outside_id FROM action")?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let aid: String = r.get(0)?;
-            let oid: String = r.get(1)?;
-            outside_to_action.insert(oid, aid);
+            let goal: String = r.get(1)?;
+            let oid: Option<String> = r.get(2)?;
+            action_to_goal.insert(aid.clone(), goal);
+            if let Some(o) = oid {
+                outside_to_action.insert(o, aid);
+            }
         }
     }
 
     let events = ledger.all_events()?;
     let mut preds_by_action: BTreeMap<String, StoredPred> = BTreeMap::new();
     let mut points: Vec<RelationPoint> = Vec::new();
+    // Track historical judge version per goal as events unfold in chronological `seq` order
+    // (used when legacy `prediction.recorded` events lack an explicit `judge_version` field).
+    let mut locked_judge_version_by_goal: BTreeMap<String, u64> = BTreeMap::new();
+    let mut judge_id_to_meta: BTreeMap<String, (String, u64)> = BTreeMap::new();
 
     for ev in &events {
+        if ev.event_type == "judge.changed" {
+            let jid = ev.data.get("id").and_then(Value::as_str).unwrap_or("");
+            let goal_opt = ev.data.get("goal").and_then(Value::as_str);
+            let ver_opt = ev.data.get("version").and_then(Value::as_u64);
+            let state = ev.data.get("state").and_then(Value::as_str).unwrap_or("");
+            if !jid.is_empty() {
+                if let (Some(g), Some(v)) = (goal_opt, ver_opt) {
+                    judge_id_to_meta.insert(jid.to_string(), (g.to_string(), v));
+                }
+            }
+            let resolved = match (goal_opt, ver_opt) {
+                (Some(g), Some(v)) => Some((g.to_string(), v)),
+                _ => judge_id_to_meta.get(jid).cloned(),
+            };
+            if let Some((g, v)) = resolved {
+                if state == "locked" {
+                    locked_judge_version_by_goal.insert(g, v);
+                } else {
+                    locked_judge_version_by_goal.entry(g).or_insert(v);
+                }
+            }
+        }
+
         if let Some(min_seq) = since_seq {
             if ev.seq < min_seq {
                 continue;
@@ -880,6 +1039,17 @@ pub fn collect_relation_points_from_ledger(
             let Some(aid) = ev.data.get("action").and_then(Value::as_str) else {
                 continue;
             };
+            let pred_goal = ev
+                .data
+                .get("goal")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .or_else(|| action_to_goal.get(aid).cloned());
+            if let Some(gf) = goal_filter {
+                if pred_goal.as_deref() != Some(gf) {
+                    continue;
+                }
+            }
             let metric = ev.data.get("metric").and_then(Value::as_str).unwrap_or("");
             let local_m = ev
                 .data
@@ -915,9 +1085,20 @@ pub fn collect_relation_points_from_ledger(
                 .get("predicted_at")
                 .and_then(Value::as_str)
                 .unwrap_or(ev.ts.as_str());
-            let predicted_at_s = DateTime::parse_from_rfc3339(pred_ts)
-                .map(|dt| dt.timestamp())
-                .unwrap_or(0);
+            let Ok(pred_dt) = DateTime::parse_from_rfc3339(pred_ts) else {
+                continue;
+            };
+            let predicted_at_s = pred_dt.timestamp();
+            let point_judge_version = ev
+                .data
+                .get("judge_version")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    pred_goal
+                        .as_deref()
+                        .and_then(|g| locked_judge_version_by_goal.get(g).copied())
+                })
+                .unwrap_or(fallback_judge_version);
             preds_by_action.insert(
                 aid.to_string(),
                 StoredPred {
@@ -926,6 +1107,7 @@ pub fn collect_relation_points_from_ledger(
                     predicted_y,
                     predicted_hw,
                     predicted_at_s,
+                    judge_version: point_judge_version,
                 },
             );
         } else if ev.event_type == "observation.recorded" {
@@ -959,14 +1141,16 @@ pub fn collect_relation_points_from_ledger(
             if pred.seq >= ev.seq {
                 continue;
             }
-            let obs_ts_str = ev
-                .data
-                .get("at_source")
-                .and_then(Value::as_str)
-                .unwrap_or(ev.ts.as_str());
-            let obs_ts_s = DateTime::parse_from_rfc3339(obs_ts_str)
-                .map(|dt| dt.timestamp())
-                .unwrap_or(pred.predicted_at_s + 1);
+            // Skip unparseable or non-string `at_source` instead of fabricating a timestamp!
+            let obs_ts_str = match ev.data.get("at_source") {
+                Some(Value::String(s)) => s.as_str(),
+                Some(Value::Null) | None => ev.ts.as_str(),
+                Some(_) => continue,
+            };
+            let Ok(obs_dt) = DateTime::parse_from_rfc3339(obs_ts_str) else {
+                continue;
+            };
+            let obs_ts_s = obs_dt.timestamp();
             if pred.predicted_at_s > obs_ts_s {
                 continue;
             }
@@ -974,7 +1158,7 @@ pub fn collect_relation_points_from_ledger(
                 x: pred.local_x,
                 y: val,
                 timestamp_s: obs_ts_s,
-                judge_version,
+                judge_version: pred.judge_version,
                 predicted_y: pred.predicted_y,
                 predicted_half_width: pred.predicted_hw,
             });
@@ -982,6 +1166,22 @@ pub fn collect_relation_points_from_ledger(
     }
 
     Ok(points)
+}
+
+fn parse_relation_conditions(conditions: Option<String>) -> (Option<String>, Option<u64>) {
+    let Some(raw) = conditions else {
+        return (None, None);
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return (None, None);
+    };
+    let goal = val
+        .get("goal")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let judge_version = val.get("judge_version").and_then(Value::as_u64);
+    (goal, judge_version)
 }
 
 /// Loads the latest stored relation for `(lineage, evaluator_id, from_metric, to_metric)`.
@@ -1004,13 +1204,14 @@ pub fn latest_relation(
         points: i64,
         state_s: String,
         at: String,
+        conditions: Option<String>,
     }
 
     let row = ledger
         .connection()
         .query_row(
             "SELECT id, lineage, evaluator_id, from_metric, to_metric, slope, intercept, \
-             residual, points, state, at \
+             residual, points, state, at, conditions \
              FROM calibration \
              WHERE kind = 'relation' AND lineage = ?1 AND evaluator_id = ?2 \
                AND from_metric = ?3 AND to_metric = ?4 \
@@ -1029,6 +1230,7 @@ pub fn latest_relation(
                     points: r.get(8)?,
                     state_s: r.get(9)?,
                     at: r.get(10)?,
+                    conditions: r.get(11)?,
                 })
             },
         )
@@ -1046,6 +1248,7 @@ pub fn latest_relation(
         points,
         state_s,
         at,
+        conditions,
     }) = row
     else {
         return Ok(None);
@@ -1061,6 +1264,7 @@ pub fn latest_relation(
             )));
         }
     };
+    let (goal, judge_version) = parse_relation_conditions(conditions);
 
     Ok(Some(RelationRecord {
         id,
@@ -1074,19 +1278,41 @@ pub fn latest_relation(
         points: points.max(0) as usize,
         state,
         at,
+        goal,
+        judge_version,
     }))
 }
 
-/// Lists all latest relations (grouped by `(lineage, evaluator_id, from_metric, to_metric)`).
+/// Loads the latest stored relation for a specific `goal_id`.
+pub fn latest_relation_for_goal(
+    ledger: &Ledger,
+    goal_id: &str,
+    lineage: &str,
+    evaluator_id: &str,
+    from_metric: &str,
+    to_metric: &str,
+) -> Result<Option<RelationRecord>> {
+    let all = list_latest_relations_for_goal(ledger, goal_id)?;
+    Ok(all.into_iter().find(|r| {
+        r.lineage == lineage
+            && r.evaluator_id == evaluator_id
+            && r.from_metric == from_metric
+            && r.to_metric == to_metric
+    }))
+}
+
+/// Lists all latest relations (grouped by `(goal, lineage, evaluator_id, from_metric, to_metric)`).
 pub fn list_latest_relations(ledger: &Ledger) -> Result<Vec<RelationRecord>> {
     let mut stmt = ledger.connection().prepare(
         "SELECT id, lineage, evaluator_id, from_metric, to_metric, slope, intercept, \
-         residual, points, state, at \
+         residual, points, state, at, conditions \
          FROM calibration \
          WHERE kind = 'relation' \
          ORDER BY rowid ASC",
     )?;
-    let mut by_key: BTreeMap<(String, String, String, String), RelationRecord> = BTreeMap::new();
+    #[allow(clippy::type_complexity)]
+    let mut by_key: BTreeMap<(Option<String>, String, String, String, String), RelationRecord> =
+        BTreeMap::new();
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let id: String = r.get(0)?;
@@ -1100,6 +1326,7 @@ pub fn list_latest_relations(ledger: &Ledger) -> Result<Vec<RelationRecord>> {
         let points: i64 = r.get(8)?;
         let state_s: String = r.get(9)?;
         let at: String = r.get(10)?;
+        let conditions: Option<String> = r.get(11)?;
         let state = match state_s.as_str() {
             "unproven" => RelationState::Unproven,
             "proven" => RelationState::Proven,
@@ -1110,7 +1337,9 @@ pub fn list_latest_relations(ledger: &Ledger) -> Result<Vec<RelationRecord>> {
                 )));
             }
         };
+        let (goal, judge_version) = parse_relation_conditions(conditions);
         let key = (
+            goal.clone(),
             lineage.clone(),
             evaluator_id.clone(),
             from_metric.clone(),
@@ -1130,10 +1359,23 @@ pub fn list_latest_relations(ledger: &Ledger) -> Result<Vec<RelationRecord>> {
                 points: points.max(0) as usize,
                 state,
                 at,
+                goal,
+                judge_version,
             },
         );
     }
     Ok(by_key.into_values().collect())
+}
+
+/// Lists all latest relations belonging strictly to `goal_id`.
+pub fn list_latest_relations_for_goal(
+    ledger: &Ledger,
+    goal_id: &str,
+) -> Result<Vec<RelationRecord>> {
+    Ok(list_latest_relations(ledger)?
+        .into_iter()
+        .filter(|r| r.goal.as_deref() == Some(goal_id))
+        .collect())
 }
 
 /// Checks whether a `local` verdict under a `blocks` judge may confirm a base or lead to an action.
@@ -1249,7 +1491,7 @@ pub fn build_goal_show_report(
         _ => None,
     };
 
-    let relations = list_latest_relations(ledger)?;
+    let relations = list_latest_relations_for_goal(ledger, goal_id)?;
 
     // Look up the forecast relation (from readings/leading metric to outcome metric at horizon).
     let forecast_rel = relations.iter().find(|r| {

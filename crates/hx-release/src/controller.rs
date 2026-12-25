@@ -381,10 +381,39 @@ pub fn verify_credential_file_isolated(cred_path: &Path, worker_zone_root: &Path
     Ok(())
 }
 
+/// Ledger `state` key prefix for persisted `unknown` release search metadata.
+const RELEASE_UNKNOWN_STATE_PREFIX: &str = "release_unknown:";
+
+/// Minimum number of public-list search polls required before an `unknown` release
+/// may leave `unknown` without being found (never flip on a single poll).
+pub const MIN_UNKNOWN_SEARCH_POLLS: usize = 2;
+
+/// Minimum queue-turnover duration per queued item (seconds) required before an
+/// `unknown` release may leave `unknown` without being found.
+pub const UNKNOWN_QUEUE_TURNOVER_SECS_PER_ITEM: i64 = 60;
+
+#[derive(Debug, Clone)]
+struct PendingPacedRead {
+    release_id: String,
+    read_at: DateTime<Utc>,
+    live: OfficialReadResponse,
+    bar_ev_seq: u64,
+}
+
+#[derive(Debug, Clone)]
+struct PersistedUnknownState {
+    unknown_since: DateTime<Utc>,
+    polls_completed: usize,
+    max_queue_seen: usize,
+    resolved: bool,
+}
+
 /// The release state machine controller (M3-06, M3-08).
 pub struct ReleaseController {
     pub config: ControllerConfig,
     call_timestamps: Vec<DateTime<Utc>>,
+    hydrated: bool,
+    pending_paced_read: Option<PendingPacedRead>,
 }
 
 impl ReleaseController {
@@ -392,7 +421,57 @@ impl ReleaseController {
         Self {
             config,
             call_timestamps: Vec::new(),
+            hydrated: false,
+            pending_paced_read: None,
         }
+    }
+
+    /// Constructs a [`ReleaseController`] and hydrates its backend call timestamps
+    /// from the ledger's `bar.read` and `release.changed` events so rate limits
+    /// survive process restarts.
+    pub fn from_ledger(config: ControllerConfig, ledger: &Ledger) -> Result<Self> {
+        let mut ctrl = Self::new(config);
+        ctrl.hydrate_from_ledger(ledger)?;
+        Ok(ctrl)
+    }
+
+    /// Loads past official backend call timestamps from ledger `bar.read` and
+    /// `release.changed` (`state = sent`) events so rate limits survive restarts.
+    pub fn hydrate_from_ledger(&mut self, ledger: &Ledger) -> Result<()> {
+        let mut hydrated_ts: Vec<DateTime<Utc>> = Vec::new();
+        for ev in ledger.all_events()? {
+            let is_backend_call = match ev.event_type.as_str() {
+                "bar.read" => true,
+                "release.changed" => ev.data.get("state").and_then(Value::as_str) == Some("sent"),
+                _ => false,
+            };
+            if !is_backend_call {
+                continue;
+            }
+            let ts_str = ev
+                .data
+                .get("called_at")
+                .and_then(Value::as_str)
+                .unwrap_or(ev.ts.as_str());
+            if let Ok(dt) = DateTime::parse_from_rfc3339(ts_str) {
+                hydrated_ts.push(dt.with_timezone(&Utc));
+            }
+        }
+        for ts in hydrated_ts {
+            if !self.call_timestamps.contains(&ts) {
+                self.call_timestamps.push(ts);
+            }
+        }
+        self.call_timestamps.sort();
+        self.hydrated = true;
+        Ok(())
+    }
+
+    fn ensure_hydrated(&mut self, ledger: &Ledger) -> Result<()> {
+        if !self.hydrated {
+            self.hydrate_from_ledger(ledger)?;
+        }
+        Ok(())
     }
 
     /// Returns whether a call to the official backend at `now` is permitted by
@@ -431,6 +510,7 @@ impl ReleaseController {
 
     fn note_backend_call(&mut self, now: DateTime<Utc>) {
         self.call_timestamps.push(now);
+        self.call_timestamps.sort();
     }
 
     /// Attempts to send an approved release, enforcing ALL 7 send guards of Spec 08 §9:
@@ -454,6 +534,8 @@ impl ReleaseController {
         now: DateTime<Utc>,
         crash_point: Option<CrashPoint>,
     ) -> Result<SendOutcome> {
+        self.ensure_hydrated(ledger)?;
+
         let Some(rec) = load_release(ledger, release_id)? else {
             return Ok(SendOutcome::BlockedByGuard {
                 release_id: release_id.to_string(),
@@ -519,7 +601,7 @@ impl ReleaseController {
             });
         }
 
-        // Guard 5: check call-rate limit BEFORE calling `official read`!
+        // Guard 5: check call-rate limit BEFORE any backend call!
         if let Err(reason) = self.can_call_official(now, 1) {
             return Ok(SendOutcome::BlockedByGuard {
                 release_id: rec.id,
@@ -530,27 +612,50 @@ impl ReleaseController {
         }
 
         // Guard 3: read live bar, step, in_flight, and public list right now (NEVER local file!).
-        let live: OfficialReadResponse = backend.read(now)?;
-        self.note_backend_call(now);
-        let bar_ev = ledger.append(
-            "bar.read",
-            "release",
-            json!({
-                "bar": live.bar,
-                "step": live.step,
-                "in_flight": live.in_flight,
-            }),
-        )?;
+        // When `min_seconds_between_calls > 0`, a previous `try_send` call at `t_read` may have
+        // already performed the live read and returned a real pacing wait so that `submit` can
+        // now proceed at `now >= t_read + min_seconds_between_calls` without fabricating a
+        // future timestamp.
+        let max_paced_age_s = ((self.config.min_seconds_between_calls as i64) * 2).max(120);
+        let reused_paced = match self.pending_paced_read.take() {
+            Some(p)
+                if p.release_id == rec.id
+                    && self.config.min_seconds_between_calls > 0
+                    && (now - p.read_at).num_seconds()
+                        >= self.config.min_seconds_between_calls as i64
+                    && (now - p.read_at).num_seconds() <= max_paced_age_s =>
+            {
+                Some(p)
+            }
+            _ => None,
+        };
+
+        let (live, bar_ev_seq, read_was_fresh_this_call): (OfficialReadResponse, u64, bool) =
+            if let Some(p) = reused_paced {
+                (p.live, p.bar_ev_seq, false)
+            } else {
+                let live: OfficialReadResponse = backend.read(now)?;
+                self.note_backend_call(now);
+                let bar_ev = ledger.append(
+                    "bar.read",
+                    "release",
+                    json!({
+                        "bar": live.bar,
+                        "step": live.step,
+                        "in_flight": live.in_flight,
+                        "called_at": now.to_rfc3339(),
+                    }),
+                )?;
+                (live, bar_ev.seq, true)
+            };
 
         // Update rule input with LIVE bar, step, bar record ID, and live public runs!
         rule_input.live_bar = Some(LiveBar {
             bar: live.bar,
             step: live.step,
         });
-        rule_input.bar_record_id = format!("ev:{}", bar_ev.seq);
-        if rule_input.public_runs.is_empty() {
-            rule_input.public_runs = live_items_to_observations(&live.items);
-        }
+        rule_input.bar_record_id = format!("ev:{bar_ev_seq}");
+        rule_input.public_runs = live_items_to_observations(&live.items);
         rule_input.now = now;
 
         // Recompute D39 release rule with the live bar and step.
@@ -569,10 +674,7 @@ impl ReleaseController {
             });
         }
 
-        // Respect `min_seconds_between_calls` between the live `read(now)` and `submit`.
-        let submit_at = now + Duration::seconds(self.config.min_seconds_between_calls as i64);
-
-        // Guard 1: live approval bound to THIS exact tree hash, unexpired at `submit_at`,
+        // Guard 1: live approval bound to THIS exact tree hash, unexpired at `now`,
         // condition true on live P_now!
         let prior_runs = count_submitted_runs_for_tree(ledger, &rec.tree)?;
         let approval_eval = evaluate_approval_live(
@@ -582,7 +684,7 @@ impl ReleaseController {
             decision.p_now,
             prior_runs,
             exclusive_runs_allowed,
-            submit_at,
+            now,
         )?;
         let (approval_source, approval_expires, approval_cond) = match approval_eval {
             ApprovalEvaluation::Valid {
@@ -626,13 +728,21 @@ impl ReleaseController {
             });
         }
 
-        // Guard 5 (second check): verify both `min_seconds_between_calls` and
-        // `window_rate_limit` hold for the submit call at `submit_at`.
-        if let Err(reason) = self.can_call_official(submit_at, 1) {
+        // Guard 5 (second check): enforce REAL pacing against `now` before calling `submit`.
+        // Never fabricate a future `submit_at` timestamp without waiting!
+        if let Err(reason) = self.can_call_official(now, 1) {
+            if read_was_fresh_this_call && self.config.min_seconds_between_calls > 0 {
+                self.pending_paced_read = Some(PendingPacedRead {
+                    release_id: rec.id.clone(),
+                    read_at: now,
+                    live,
+                    bar_ev_seq,
+                });
+            }
             return Ok(SendOutcome::BlockedByGuard {
                 release_id: rec.id,
                 guard: "guard_5_call_rate".to_string(),
-                reason,
+                reason: format!("pacing wait required before submit: {reason}"),
                 decision: Some(decision),
             });
         }
@@ -673,6 +783,7 @@ impl ReleaseController {
                 "tree": rec.tree,
                 "state": "sent",
                 "chance": decision.p_now,
+                "called_at": now.to_rfc3339(),
             }),
         )?;
 
@@ -683,9 +794,9 @@ impl ReleaseController {
             });
         }
 
-        // Single submission call at `submit_at`. Never retries internally.
-        let submit_resp = backend.submit(staged_tree_dir, notes_path, submit_at)?;
-        self.note_backend_call(submit_at);
+        // Single submission call at real `now`. Never retries internally.
+        let submit_resp = backend.submit(staged_tree_dir, notes_path, now)?;
+        self.note_backend_call(now);
 
         if crash_point == Some(CrashPoint::AfterSubmitBeforeReplyPersist) {
             return Ok(SendOutcome::SimulatedCrash {
@@ -752,6 +863,7 @@ impl ReleaseController {
                         "reason": "lost_or_unreadable_reply",
                     }),
                 )?;
+                persist_unknown_state(ledger, &rec.id, now, 0, 0, false)?;
                 ledger.append(
                     "alert.sent",
                     "release",
@@ -780,6 +892,8 @@ impl ReleaseController {
         polls_completed_so_far: usize,
         now: DateTime<Utc>,
     ) -> Result<UnknownResolution> {
+        self.ensure_hydrated(ledger)?;
+
         let rec = load_release(ledger, release_id)?.ok_or_else(|| {
             ReleaseError::InvalidInput(format!("release '{release_id}' not found"))
         })?;
@@ -797,6 +911,7 @@ impl ReleaseController {
                     "reason": "recovered_sent_without_reply",
                 }),
             )?;
+            persist_unknown_state(ledger, &rec.id, now, 0, 0, false)?;
         } else if rec.state != ReleaseState::Unknown {
             return Err(ReleaseError::InvalidTransition {
                 from: rec.state.as_str().to_string(),
@@ -805,6 +920,19 @@ impl ReleaseController {
                     .to_string(),
             });
         }
+
+        let persisted = match load_unknown_state(ledger, &rec.id)? {
+            Some(st) if !st.resolved => st,
+            _ => {
+                persist_unknown_state(ledger, &rec.id, now, 0, 0, false)?;
+                PersistedUnknownState {
+                    unknown_since: now,
+                    polls_completed: 0,
+                    max_queue_seen: 0,
+                    resolved: false,
+                }
+            }
+        };
 
         if self.can_call_official(now, 1).is_err() {
             return Ok(UnknownResolution::RateLimited { release_id: rec.id });
@@ -819,6 +947,7 @@ impl ReleaseController {
                 "bar": live.bar,
                 "step": live.step,
                 "in_flight": live.in_flight,
+                "called_at": now.to_rfc3339(),
             }),
         )?;
 
@@ -840,23 +969,45 @@ impl ReleaseController {
                     "reason": "found_in_public_list_after_unknown",
                 }),
             )?;
+            persist_unknown_state(
+                ledger,
+                &rec.id,
+                persisted.unknown_since,
+                persisted.polls_completed.max(polls_completed_so_far) + 1,
+                persisted.max_queue_seen.max(live.queue as usize),
+                true,
+            )?;
             return Ok(UnknownResolution::FoundAccepted {
                 release_id: rec.id,
                 official_id: found.id.clone(),
             });
         }
 
-        let polls = polls_completed_so_far + 1;
-        let required_polls = (live.queue as usize).max(1);
-        if polls < required_polls {
+        let polls = persisted.polls_completed.max(polls_completed_so_far) + 1;
+        let effective_queue = persisted.max_queue_seen.max(live.queue as usize);
+        let required_polls = effective_queue.max(MIN_UNKNOWN_SEARCH_POLLS);
+        let required_duration_s =
+            (effective_queue.max(1) as i64) * UNKNOWN_QUEUE_TURNOVER_SECS_PER_ITEM;
+        let elapsed_s = (now - persisted.unknown_since).num_seconds();
+
+        persist_unknown_state(
+            ledger,
+            &rec.id,
+            persisted.unknown_since,
+            polls,
+            effective_queue,
+            false,
+        )?;
+
+        if polls < required_polls || elapsed_s < required_duration_s {
             return Ok(UnknownResolution::StillSearching {
                 release_id: rec.id,
                 polls_completed: polls,
-                queue_length: live.queue as usize,
+                queue_length: effective_queue,
             });
         }
 
-        // Not found after searching at least one official queue length:
+        // Not found after observing a full queue-turnover duration and poll threshold:
         // return to `approved` if approval is still live, else `staged`, with an alert.
         let target_state = match crate::approval::load_release_approval(ledger, release_id)? {
             Some(app) if !app.revoked && app.tree == rec.tree && now < app.expires_at => {
@@ -874,6 +1025,14 @@ impl ReleaseController {
                 "state": target_state.as_str(),
                 "reason": "unknown_not_found_after_search",
             }),
+        )?;
+        persist_unknown_state(
+            ledger,
+            &rec.id,
+            persisted.unknown_since,
+            polls,
+            effective_queue,
+            true,
         )?;
         ledger.append(
             "alert.sent",
@@ -901,6 +1060,7 @@ impl ReleaseController {
         backend: &mut B,
         now: DateTime<Utc>,
     ) -> Result<Vec<UnknownResolution>> {
+        self.ensure_hydrated(ledger)?;
         let rows: Vec<(String, String)> = {
             let mut stmt = ledger
                 .connection()
@@ -926,6 +1086,61 @@ impl ReleaseController {
         }
         Ok(resolutions)
     }
+}
+
+fn persist_unknown_state(
+    ledger: &mut Ledger,
+    release_id: &str,
+    unknown_since: DateTime<Utc>,
+    polls_completed: usize,
+    max_queue_seen: usize,
+    resolved: bool,
+) -> Result<()> {
+    let key = format!("{RELEASE_UNKNOWN_STATE_PREFIX}{release_id}");
+    ledger.append(
+        "control.changed",
+        "release",
+        json!({
+            "control": key,
+            "release_id": release_id,
+            "unknown_since": unknown_since.to_rfc3339(),
+            "polls_completed": polls_completed as u64,
+            "max_queue_seen": max_queue_seen as u64,
+            "resolved": resolved,
+        }),
+    )?;
+    Ok(())
+}
+
+fn load_unknown_state(ledger: &Ledger, release_id: &str) -> Result<Option<PersistedUnknownState>> {
+    let key = format!("{RELEASE_UNKNOWN_STATE_PREFIX}{release_id}");
+    let Some(val) = ledger.get_state(&key)? else {
+        return Ok(None);
+    };
+    let Some(since_str) = val.get("unknown_since").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let Ok(unknown_since) = DateTime::parse_from_rfc3339(since_str) else {
+        return Ok(None);
+    };
+    let polls_completed = val
+        .get("polls_completed")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let max_queue_seen = val
+        .get("max_queue_seen")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let resolved = val
+        .get("resolved")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok(Some(PersistedUnknownState {
+        unknown_since: unknown_since.with_timezone(&Utc),
+        polls_completed,
+        max_queue_seen,
+        resolved,
+    }))
 }
 
 fn is_evaluator_frozen(ledger: &Ledger, evaluator_id: &str) -> Result<bool> {
@@ -1019,6 +1234,29 @@ pub fn finalize_post_release(
     let rec = load_release(ledger, release_id)?
         .ok_or_else(|| ReleaseError::InvalidInput(format!("release '{release_id}' not found")))?;
 
+    if rec.state != ReleaseState::Accepted {
+        return Err(ReleaseError::InvalidTransition {
+            from: rec.state.as_str().to_string(),
+            to: "finalized".to_string(),
+            detail: format!(
+                "finalize_post_release requires release '{release_id}' to be in state 'accepted', found '{}'",
+                rec.state.as_str()
+            ),
+        });
+    }
+
+    let official_mean = official_result.score.ok_or_else(|| {
+        ReleaseError::InvalidInput(format!(
+            "finalize_post_release requires a scored official result (score is None for official_id '{}', state '{}')",
+            official_result.id, official_result.state
+        ))
+    })?;
+    if !official_mean.is_finite() {
+        return Err(ReleaseError::InvalidInput(format!(
+            "official score must be finite, got {official_mean}"
+        )));
+    }
+
     // Store official result on the release record.
     ledger.append(
         "release.changed",
@@ -1110,7 +1348,6 @@ pub fn finalize_post_release(
     }
 
     // Log official result into the running prediction table.
-    let official_mean = official_result.score.unwrap_or(predicted_mean);
     let prediction_event_seq = record_prediction_result(
         ledger,
         "release",
@@ -1319,6 +1556,8 @@ pub fn handle_bar_moved(
     }
 
     if let Some(l) = ledger {
+        // Spec 09 §6.1: alert channels receive only public facts (never private `distance`
+        // derived from our champion measurement or private pool names).
         l.append(
             "alert.sent",
             "release",
@@ -1326,9 +1565,7 @@ pub fn handle_bar_moved(
                 "code": "bar_moved",
                 "old_pass_mark": old_pass_mark,
                 "new_pass_mark": new_pass_mark,
-                "distance": distance,
                 "pools_insufficient": pools_insufficient,
-                "structural_rewrite_lane": switch_lane,
             }),
         )?;
     }

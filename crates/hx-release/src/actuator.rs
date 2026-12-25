@@ -40,6 +40,10 @@ const NEVER_EXPORTED_PREFIXES: &[&str] = &[
     ".git",
     "ledger",
     "streams",
+    "audit",
+    "anchors",
+    "debrief",
+    "held",
     "outbox",
     "inbox",
     "brief.md",
@@ -943,6 +947,11 @@ pub fn has_action_terms_attestation(
     action_type: &str,
     pack_name: &str,
 ) -> Result<bool> {
+    let action_lc = action_type.trim().to_ascii_lowercase();
+    let pack_trimmed = pack_name.trim();
+    if action_lc.is_empty() {
+        return Ok(false);
+    }
     let events = ledger.all_events()?;
     let mut latest: Option<(String, String)> = None;
     for ev in events {
@@ -965,14 +974,8 @@ pub fn has_action_terms_attestation(
             .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
-        let matches_target = provider.eq_ignore_ascii_case(action_type)
-            || (provider.eq_ignore_ascii_case(pack_name)
-                && (value == action_type.to_ascii_lowercase()
-                    || value == "all"
-                    || value == "permitted"
-                    || value == "yes"
-                    || value == "true"
-                    || value == "attested"));
+        let matches_target = provider.eq_ignore_ascii_case(&action_lc)
+            || (!pack_trimmed.is_empty() && provider.eq_ignore_ascii_case(pack_trimmed));
         if matches_target {
             latest = Some((provider.to_string(), value));
         }
@@ -980,7 +983,10 @@ pub fn has_action_terms_attestation(
     let Some((_prov, val)) = latest else {
         return Ok(false);
     };
-    Ok(!val.is_empty() && !matches!(val.as_str(), "no" | "false" | "off" | "revoked" | "denied"))
+    Ok(matches!(
+        val.as_str(),
+        "yes" | "true" | "permitted" | "attested" | "all"
+    ) || val == action_lc)
 }
 
 /// Loads one `action` row from the ledger by id.
@@ -1173,11 +1179,24 @@ pub fn stage_action(
 
 /// Stores a pre-send prediction (`prediction.recorded`) for an action (Guard 6, Spec 11 §10.2).
 ///
+/// Automatically records the active `judge_version` for `pred.goal` from the ledger so
+/// subsequent judge upgrades accurately trigger relation staleness.
 /// Must be called BEFORE the action is sent and BEFORE any observation arrives.
 pub fn record_action_prediction(
     ledger: &mut Ledger,
     caller: &str,
     pred: &ActionPrediction,
+) -> Result<u64> {
+    let judge_version = active_judge_version_for_goal(ledger, &pred.goal)?;
+    record_action_prediction_with_judge_version(ledger, caller, pred, judge_version)
+}
+
+/// Stores a pre-send prediction (`prediction.recorded`) with an explicit `judge_version`.
+pub fn record_action_prediction_with_judge_version(
+    ledger: &mut Ledger,
+    caller: &str,
+    pred: &ActionPrediction,
+    judge_version: u64,
 ) -> Result<u64> {
     ensure_not_leg(caller, &["bench", "release"], "record an action prediction")?;
     if !pred.predicted_mean.is_finite()
@@ -1197,6 +1216,7 @@ pub fn record_action_prediction(
         "error": pred.predicted_error,
         "predicted_at": pred.predicted_at.to_rfc3339(),
         "relation_fitted": pred.relation_fitted,
+        "judge_version": judge_version,
     });
     if let Some(obj) = data.as_object_mut() {
         if let Some(ref lm) = pred.local_metric {
@@ -1208,6 +1228,29 @@ pub fn record_action_prediction(
     }
     let ev = ledger.append("prediction.recorded", caller, data)?;
     Ok(ev.seq)
+}
+
+fn active_judge_version_for_goal(ledger: &Ledger, goal_id: &str) -> Result<u64> {
+    let locked: Option<i64> = ledger
+        .connection()
+        .query_row(
+            "SELECT version FROM judge WHERE goal = ?1 AND state = 'locked' ORDER BY version DESC LIMIT 1",
+            [goal_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(v) = locked {
+        return Ok(v.max(1) as u64);
+    }
+    let latest: Option<i64> = ledger
+        .connection()
+        .query_row(
+            "SELECT version FROM judge WHERE goal = ?1 ORDER BY version DESC LIMIT 1",
+            [goal_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(latest.unwrap_or(1).max(1) as u64)
 }
 
 /// Approves a single staged action bound strictly to `payload_hash` (`hx approve <action-hash> --expires <time>`).
@@ -1398,6 +1441,21 @@ pub fn approve_block(
                 "canary": action.canary,
             }),
         )?;
+
+        if action.canary {
+            ledger.append(
+                "control.changed",
+                "owner",
+                json!({
+                    "control": format!("{APPROVAL_CANARY_PREFIX}{}", action.id),
+                    "action": action.id,
+                    "payload": action.payload,
+                    "block_hash": block_hash,
+                    "owner_approved": true,
+                    "recorded_at": now.to_rfc3339(),
+                }),
+            )?;
+        }
     }
 
     Ok(())
@@ -1774,6 +1832,17 @@ pub fn scan_payload_export_filter(
         "piece",
         "base",
         "calibration",
+        "release",
+        "goal",
+        "plan",
+        "judge",
+        "exploit",
+        "anchor_set",
+        "action",
+        "observation",
+        "proposal",
+        "strategist_run",
+        "debrief",
     ] {
         let sql = format!("SELECT id FROM {table}");
         let mut stmt = ledger
@@ -1902,14 +1971,11 @@ fn collect_payload_files(
 }
 
 fn is_never_exported_path(rel: &str) -> bool {
-    let segments: Vec<&str> = rel.split('/').collect();
-    if let Some(first) = segments.first() {
-        if RESERVED_ROOT_NAMES.contains(first) || NEVER_EXPORTED_PREFIXES.contains(first) {
-            return true;
-        }
-    }
-    if let Some(last) = segments.last() {
-        if NEVER_EXPORTED_NAMES.contains(last) {
+    for seg in rel.split('/') {
+        if RESERVED_ROOT_NAMES.contains(&seg)
+            || NEVER_EXPORTED_PREFIXES.contains(&seg)
+            || NEVER_EXPORTED_NAMES.contains(&seg)
+        {
             return true;
         }
     }
@@ -1928,14 +1994,24 @@ fn payload_matches_private_number(
     let mut forms = vec![
         format!("{val:+.2}"),
         format!("{val:+.3}"),
+        format!("{val:+.4}"),
         format!("{val:+.1}"),
+        format!("{val:+}"),
     ];
     if let Some(se) = se_opt {
         if se.is_finite() && se > 0.0 {
             forms.push(format!("{val:.2} +/- {se:.2}"));
             forms.push(format!("{val:+.2} +/- {se:.2}"));
+            forms.push(format!("{val:.3} +/- {se:.3}"));
+            forms.push(format!("{val:+.3} +/- {se:.3}"));
+            forms.push(format!("{val:.4} +/- {se:.4}"));
+            forms.push(format!("{val:+.4} +/- {se:.4}"));
             forms.push(format!("{val:.2} ± {se:.2}"));
             forms.push(format!("{val:+.2} ± {se:.2}"));
+            forms.push(format!("{val:.3} ± {se:.3}"));
+            forms.push(format!("{val:+.3} ± {se:.3}"));
+            forms.push(format!("{val:.4} ± {se:.4}"));
+            forms.push(format!("{val:+.4} ± {se:.4}"));
         }
     }
     if check_unsigned {
@@ -1946,6 +2022,10 @@ fn payload_matches_private_number(
         if !is_common_default {
             forms.push(format!("{val:.2}"));
             forms.push(format!("{val:.3}"));
+            forms.push(format!("{val:.4}"));
+            if val.fract().abs() > 1e-9 {
+                forms.push(format!("{val}"));
+            }
         }
     }
     forms.iter().any(|f| contains_number_token(text, f))
@@ -1966,7 +2046,8 @@ fn contains_number_token(haystack: &str, token: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        start = abs + 1;
+        let step = haystack[abs..].chars().next().map_or(1, char::len_utf8);
+        start = abs + step;
     }
     false
 }
@@ -1990,7 +2071,8 @@ fn contains_whole_word(haystack: &str, word: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        start = abs + 1;
+        let step = haystack[abs..].chars().next().map_or(1, char::len_utf8);
+        start = abs + step;
     }
     false
 }
@@ -2044,21 +2126,22 @@ fn count_actions_from_ledger_and_observe(
     }
 
     // Also include outside actions reported by live `observe read` that aren't already matched
-    // to a known ledger outside_id (never probing by sending).
+    // to a known ledger outside_id (never probing by sending). Fail CLOSED if `observe read` fails!
     let mut extra_total = 0u64;
     let mut extra_today = 0u64;
-    if let Ok(readings) = backend.observe_read(None, None) {
-        let mut seen_extra_outside: BTreeSet<String> = BTreeSet::new();
-        for r in readings {
-            let Some(oid) = r.action.as_deref().filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            if known_outside_ids.contains(oid) || !seen_extra_outside.insert(oid.to_string()) {
-                continue;
-            }
-            extra_total += 1;
-            if let Some(ref at_src) = r.at_source {
-                if let Ok(dt) = DateTime::parse_from_rfc3339(at_src) {
+    let readings = backend.observe_read(None, None)?;
+    let mut seen_extra_outside: BTreeSet<String> = BTreeSet::new();
+    for r in readings {
+        let Some(oid) = r.action.as_deref().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if known_outside_ids.contains(oid) || !seen_extra_outside.insert(oid.to_string()) {
+            continue;
+        }
+        extra_total += 1;
+        match r.at_source.as_deref() {
+            Some(at_src) => match DateTime::parse_from_rfc3339(at_src) {
+                Ok(dt) => {
                     let horizon_s = r.horizon_s.unwrap_or(0);
                     let approx_sent =
                         dt.with_timezone(&Utc) - chrono::Duration::seconds(horizon_s.max(0));
@@ -2066,6 +2149,14 @@ fn count_actions_from_ledger_and_observe(
                         extra_today += 1;
                     }
                 }
+                Err(_) => {
+                    // Unparseable timestamp: count conservatively toward today's rate limit.
+                    extra_today += 1;
+                }
+            },
+            None => {
+                // Missing `at_source`: count conservatively toward today's rate limit.
+                extra_today += 1;
             }
         }
     }
@@ -2241,6 +2332,34 @@ impl Actuator {
 
         // Check whether this action is in unknown state (note: Guard 8 also enforces this).
         let (ever_sent, ever_unknown) = payload_ever_sent_or_unknown(ledger, &action.payload)?;
+
+        // Terminal `ActionState::Refused` can NEVER be resent (Spec 08 §14.2).
+        if action.state == ActionState::Refused {
+            if ever_unknown {
+                return Self::record_guard_failure(
+                    ledger,
+                    &action,
+                    ActionState::Refused,
+                    8,
+                    "guard_8_unknown_requires_observe_find",
+                    &format!(
+                        "payload '{}' previously entered 'unknown' and was refused; never sending a second time",
+                        action.payload
+                    ),
+                );
+            }
+            return Self::record_guard_failure(
+                ledger,
+                &action,
+                ActionState::Refused,
+                4,
+                "guard_4_terminal_refused",
+                &format!(
+                    "action '{}' is in terminal state 'refused' and cannot be resent",
+                    action.id
+                ),
+            );
+        }
 
         // --- GUARD 1: Charter allow-list, forbidden types, `does` allow-list, interface attestation, canary ---
         let (_charter_state, charter, _raw, _done_rule) = load_charter(ledger, &action.goal)?;
@@ -2421,13 +2540,25 @@ impl Actuator {
         }
 
         // --- GUARD 3: Charter rate limits (max_per_day) and max_total (ledger + observe, never memory) ---
-        let (count_today, count_total) = count_actions_from_ledger_and_observe(
+        let (count_today, count_total) = match count_actions_from_ledger_and_observe(
             ledger,
             backend,
             &action.goal,
             &action.action_type,
             ctx.now.date_naive(),
-        )?;
+        ) {
+            Ok(counts) => counts,
+            Err(err) => {
+                return Self::record_guard_failure(
+                    ledger,
+                    &action,
+                    action.state,
+                    3,
+                    "guard_3_observe_unavailable",
+                    &format!("observe read failed (fail closed): {err}"),
+                );
+            }
+        };
         if let Some(max_day) = charter_action.max_per_day {
             if count_today >= max_day {
                 return Self::record_guard_failure(
