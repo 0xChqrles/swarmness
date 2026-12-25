@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::{Duration, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -43,6 +44,7 @@ pub const M3_TEST_IDS: &[&str] = &["M3-T01", "M3-T02", "M3-T03", "M3-T04"];
 #[derive(Debug, Clone)]
 pub struct M3RunOptions {
     pub toy_pack_dir: PathBuf,
+    pub panel_file: Option<PathBuf>,
     pub real_fixtures_dir: Option<PathBuf>,
     pub hx_eval_bin: Option<PathBuf>,
     pub hx_stub_bin: Option<PathBuf>,
@@ -126,8 +128,8 @@ pub fn run_m3_suite(
 
     for id in ids {
         let res = match id {
-            "M3-T01" => wrap(id, run_m3_t01()),
-            "M3-T02" => wrap(id, run_m3_t02(opts)),
+            "M3-T01" => run_m3_t01(opts),
+            "M3-T02" => run_m3_t02(opts),
             "M3-T03" => wrap(id, run_m3_t03(opts)),
             "M3-T04" => wrap(id, run_m3_t04(opts)),
             _ => unreachable!(),
@@ -157,68 +159,157 @@ fn wrap(id: &str, outcome: std::result::Result<String, String>) -> TestResult {
 // M3-T01: The panel predicts (5-tree fixed LOO panel, >=4/5 inside 90% CI)
 // ---------------------------------------------------------------------------
 
-fn run_m3_t01() -> std::result::Result<String, String> {
+fn default_panel_id() -> String {
+    "m3-panel-main".to_string()
+}
+
+fn default_lineage() -> String {
+    "main".to_string()
+}
+
+fn default_evaluator_id() -> String {
+    "eval-1".to_string()
+}
+
+fn default_s_official() -> f64 {
+    0.55
+}
+
+fn default_s_local() -> f64 {
+    0.25
+}
+
+fn default_s_local_replay() -> f64 {
+    0.125
+}
+
+fn default_bad_draw_rate() -> f64 {
+    0.1
+}
+
+fn default_cal_error() -> f64 {
+    0.20
+}
+
+fn default_max_in_flight() -> u32 {
+    1
+}
+
+fn default_min_seconds_between_calls() -> u64 {
+    10
+}
+
+fn default_window_rate_limit() -> Option<(usize, u64)> {
+    Some((4, 60))
+}
+
+fn default_burst_count() -> usize {
+    12
+}
+
+fn default_burst_spacing_secs() -> u64 {
+    2
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+enum PanelFixtureFile {
+    List(Vec<PanelTreeInput>),
+    Structured {
+        #[serde(default = "default_panel_id")]
+        panel_id: String,
+        #[serde(default = "default_lineage")]
+        lineage: String,
+        #[serde(default = "default_evaluator_id")]
+        evaluator_id: String,
+        #[serde(default = "default_s_official")]
+        s_official: f64,
+        #[serde(default = "default_s_local")]
+        s_local: f64,
+        trees: Vec<PanelTreeInput>,
+    },
+}
+
+fn run_m3_t01(opts: &M3RunOptions) -> TestResult {
+    let panel_path = opts.panel_file.clone().or_else(|| {
+        opts.real_fixtures_dir
+            .as_ref()
+            .map(|d| d.join("panel.json"))
+            .filter(|p| p.is_file())
+    });
+
+    let Some(panel_path) = panel_path else {
+        return TestResult {
+            id: "M3-T01".to_string(),
+            status: TestStatus::NotRun,
+            reason: "no real panel data supplied (pass --panel <panel.json> or --real-fixtures <dir> containing panel.json)".to_string(),
+        };
+    };
+
+    wrap("M3-T01", run_m3_t01_with_panel(&panel_path))
+}
+
+fn run_m3_t01_with_panel(panel_path: &Path) -> std::result::Result<String, String> {
+    if !panel_path.is_file() {
+        return Err(format!(
+            "panel fixture file does not exist: {}",
+            panel_path.display()
+        ));
+    }
+    let raw = fs::read_to_string(panel_path)
+        .map_err(|e| format!("read panel fixture {}: {e}", panel_path.display()))?;
+    let parsed: PanelFixtureFile = serde_json::from_str(&raw)
+        .map_err(|e| format!("parse panel fixture {}: {e}", panel_path.display()))?;
+
+    let (panel_id, lineage, evaluator_id, s_official, s_local, all_trees) = match parsed {
+        PanelFixtureFile::List(trees) => (
+            default_panel_id(),
+            default_lineage(),
+            default_evaluator_id(),
+            default_s_official(),
+            default_s_local(),
+            trees,
+        ),
+        PanelFixtureFile::Structured {
+            panel_id,
+            lineage,
+            evaluator_id,
+            s_official,
+            s_local,
+            trees,
+        } => (panel_id, lineage, evaluator_id, s_official, s_local, trees),
+    };
+
+    if all_trees.len() < 5 {
+        return Err(format!(
+            "M3-T01 requires a panel of at least 5 trees, got {}",
+            all_trees.len()
+        ));
+    }
+    let panel_trees: Vec<PanelTreeInput> = all_trees.into_iter().take(5).collect();
+
     let tmp = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
     let mut ledger = Ledger::open(tmp.path()).map_err(|e| format!("open ledger: {e}"))?;
 
-    // Five public trees with known official runs and local idle-card means
-    // (true lineage offset ~ +1.50 units with small realistic tree-to-tree variation).
-    let panel_trees = vec![
-        PanelTreeInput {
-            tree_id: "pub-tree-1".to_string(),
-            series_id: Some("s1".to_string()),
-            official_scores: vec![1500.10, 1500.45, 1499.85, 1500.20],
-            local_mean: 1501.62,
-            local_jobs: 4,
-        },
-        PanelTreeInput {
-            tree_id: "pub-tree-2".to_string(),
-            series_id: Some("s2".to_string()),
-            official_scores: vec![1500.90, 1501.25, 1500.65, 1501.00],
-            local_mean: 1502.48,
-            local_jobs: 4,
-        },
-        PanelTreeInput {
-            tree_id: "pub-tree-3".to_string(),
-            series_id: Some("s3".to_string()),
-            official_scores: vec![1501.40, 1501.85, 1501.20, 1501.55],
-            local_mean: 1503.05,
-            local_jobs: 4,
-        },
-        PanelTreeInput {
-            tree_id: "pub-tree-4".to_string(),
-            series_id: Some("s4".to_string()),
-            official_scores: vec![1502.15, 1501.90, 1502.35, 1502.00],
-            local_mean: 1503.56,
-            local_jobs: 4,
-        },
-        PanelTreeInput {
-            tree_id: "pub-tree-5".to_string(),
-            series_id: Some("s5".to_string()),
-            official_scores: vec![1502.60, 1502.95, 1502.35, 1502.70],
-            local_mean: 1504.22,
-            local_jobs: 4,
-        },
-    ];
     let tree_ids: Vec<String> = panel_trees.iter().map(|t| t.tree_id.clone()).collect();
 
     // Fix the five trees in the ledger BEFORE running leave-one-out so no cherry-picking is possible.
-    fix_panel_trees(&mut ledger, "m3-panel-main", "eval-1", &tree_ids)
+    fix_panel_trees(&mut ledger, &panel_id, &evaluator_id, &tree_ids)
         .map_err(|e| format!("fix_panel_trees: {e}"))?;
 
     // Verify re-fixing / cherry-picking the same panel ID is refused.
-    if fix_panel_trees(&mut ledger, "m3-panel-main", "eval-1", &tree_ids).is_ok() {
+    if fix_panel_trees(&mut ledger, &panel_id, &evaluator_id, &tree_ids).is_ok() {
         return Err("expected duplicate fix_panel_trees to be refused".to_string());
     }
 
     let report = run_leave_one_out(
         &ledger,
-        "m3-panel-main",
-        "main",
-        "eval-1",
+        &panel_id,
+        &lineage,
+        &evaluator_id,
         &panel_trees,
-        0.55,
-        0.25,
+        s_official,
+        s_local,
     )
     .map_err(|e| format!("run_leave_one_out: {e}"))?;
 
@@ -245,8 +336,8 @@ fn run_m3_t01() -> std::result::Result<String, String> {
         &mut ledger,
         "release",
         &first.held_out_tree_id,
-        "main",
-        "eval-1",
+        &lineage,
+        &evaluator_id,
         first.predicted_mean,
         first.calibrated_error,
         Some("x1"),
@@ -257,8 +348,8 @@ fn run_m3_t01() -> std::result::Result<String, String> {
         &mut ledger,
         "release",
         &first.held_out_tree_id,
-        "main",
-        "eval-1",
+        &lineage,
+        &evaluator_id,
         first.predicted_mean,
         first.calibrated_error,
         Some("x1"),
@@ -484,15 +575,128 @@ fn make_rule_input(
     }
 }
 
-fn run_m3_t02(opts: &M3RunOptions) -> std::result::Result<String, String> {
-    if let Some(ref real_dir) = opts.real_fixtures_dir {
-        if !real_dir.is_dir() {
-            return Err(format!(
-                "--real-fixtures directory does not exist: {}",
-                real_dir.display()
-            ));
-        }
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct M3HistoryReleaseCase {
+    label: String,
+    gain: f64,
+    #[serde(default)]
+    queued_gain: f64,
+    #[serde(default)]
+    hours: f64,
+    #[serde(default)]
+    hazard: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct M3HistoryFixture {
+    bar: f64,
+    step: f64,
+    #[serde(default = "default_max_in_flight")]
+    max_in_flight: u32,
+    #[serde(default = "default_min_seconds_between_calls")]
+    min_seconds_between_calls: u64,
+    #[serde(default = "default_window_rate_limit")]
+    window_rate_limit: Option<(usize, u64)>,
+    base_official_mean: f64,
+    #[serde(default = "default_s_official")]
+    s_official: f64,
+    #[serde(default = "default_s_local_replay")]
+    s_local: f64,
+    #[serde(default = "default_bad_draw_rate")]
+    bad_draw_rate: f64,
+    #[serde(default)]
+    calibration_offset: f64,
+    #[serde(default = "default_cal_error")]
+    calibration_error: f64,
+    part_a: M3HistoryReleaseCase,
+    part_b_repeats: Vec<M3HistoryReleaseCase>,
+    part_c_no_approval: M3HistoryReleaseCase,
+    part_c_wrong_hash: M3HistoryReleaseCase,
+    part_de: M3HistoryReleaseCase,
+    #[serde(default = "default_burst_count")]
+    burst_count: usize,
+    #[serde(default = "default_burst_spacing_secs")]
+    burst_spacing_secs: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_rule_input_from_fixture(
+    fixture: &M3HistoryFixture,
+    tree_id: &str,
+    measured_diff: f64,
+    queued_gain: f64,
+    hours: f64,
+    hazard: Option<f64>,
+    now: chrono::DateTime<Utc>,
+) -> ReleaseRuleInput {
+    let mut input = make_rule_input(
+        tree_id,
+        fixture.base_official_mean,
+        measured_diff,
+        queued_gain,
+        hours,
+        hazard,
+        now,
+    );
+    input.live_bar = Some(LiveBar {
+        bar: fixture.bar,
+        step: fixture.step,
+    });
+    input.calibration = Some(sample_calibration(
+        fixture.calibration_offset,
+        fixture.calibration_error,
+    ));
+    input.s_official = fixture.s_official;
+    input.s_local = fixture.s_local;
+    input.bad_draw_rate = fixture.bad_draw_rate;
+    input
+}
+
+fn run_m3_t02(opts: &M3RunOptions) -> TestResult {
+    let Some(ref real_dir) = opts.real_fixtures_dir else {
+        return TestResult {
+            id: "M3-T02".to_string(),
+            status: TestStatus::NotRun,
+            reason: "no recorded-history fixtures supplied (pass --real-fixtures <dir> containing history.json)".to_string(),
+        };
+    };
+    wrap("M3-T02", run_m3_t02_with_fixtures(opts, real_dir))
+}
+
+fn run_m3_t02_with_fixtures(
+    opts: &M3RunOptions,
+    real_dir: &Path,
+) -> std::result::Result<String, String> {
+    let fixture_path = if real_dir.is_file() {
+        real_dir.to_path_buf()
+    } else if real_dir.is_dir() {
+        real_dir.join("history.json")
+    } else {
+        return Err(format!(
+            "--real-fixtures path does not exist: {}",
+            real_dir.display()
+        ));
+    };
+
+    if !fixture_path.is_file() {
+        return Err(format!(
+            "recorded-history fixture file not found at {}",
+            fixture_path.display()
+        ));
     }
+
+    let raw_fixture = fs::read_to_string(&fixture_path)
+        .map_err(|e| format!("read fixture {}: {e}", fixture_path.display()))?;
+    let fixture: M3HistoryFixture = serde_json::from_str(&raw_fixture)
+        .map_err(|e| format!("parse fixture {}: {e}", fixture_path.display()))?;
+
+    if fixture.part_b_repeats.is_empty() {
+        return Err("fixture part_b_repeats must contain at least one repeat".to_string());
+    }
+    if fixture.burst_count == 0 {
+        return Err("fixture burst_count must be > 0".to_string());
+    }
+    let (win_max_calls, win_secs) = fixture.window_rate_limit.unwrap_or((4, 60));
 
     let tmp = TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
     let home = tmp.path().join("home");
@@ -504,32 +708,47 @@ fn run_m3_t02(opts: &M3RunOptions) -> std::result::Result<String, String> {
 
     let t0 = Utc.with_ymd_and_hms(2027, 1, 20, 10, 0, 0).unwrap();
 
-    // Stage 4 releases for parts (a), (b), (c1: unapproved, c2: wrong-hash approval), (d/e: approved).
-    let (r_a, dir_a, notes_a, hash_a) =
-        build_staged_toy_tree(&mut ledger, &pack, &work, "part_a", 0.4)?;
+    // Stage releases derived from the loaded history fixture for parts (a), (b), (c1), (c2), (d/e).
+    let (r_a, dir_a, notes_a, hash_a) = build_staged_toy_tree(
+        &mut ledger,
+        &pack,
+        &work,
+        &fixture.part_a.label,
+        fixture.part_a.gain,
+    )?;
+    let first_b = &fixture.part_b_repeats[0];
     let (r_b, dir_b, notes_b, hash_b) =
-        build_staged_toy_tree(&mut ledger, &pack, &work, "part_b", 0.3)?;
-    let (r_c_unapp, dir_c1, notes_c1, hash_c1) =
-        build_staged_toy_tree(&mut ledger, &pack, &work, "part_c1", 2.5)?;
-    let (r_c_wrong, dir_c2, notes_c2, hash_c2) =
-        build_staged_toy_tree(&mut ledger, &pack, &work, "part_c2", 2.6)?;
-    let (r_de, dir_de, notes_de, hash_de) =
-        build_staged_toy_tree(&mut ledger, &pack, &work, "part_de", 2.8)?;
+        build_staged_toy_tree(&mut ledger, &pack, &work, &first_b.label, first_b.gain)?;
+    let (r_c_unapp, dir_c1, notes_c1, hash_c1) = build_staged_toy_tree(
+        &mut ledger,
+        &pack,
+        &work,
+        &fixture.part_c_no_approval.label,
+        fixture.part_c_no_approval.gain,
+    )?;
+    let (r_c_wrong, dir_c2, notes_c2, hash_c2) = build_staged_toy_tree(
+        &mut ledger,
+        &pack,
+        &work,
+        &fixture.part_c_wrong_hash.label,
+        fixture.part_c_wrong_hash.gain,
+    )?;
+    let (r_de, dir_de, notes_de, hash_de) = build_staged_toy_tree(
+        &mut ledger,
+        &pack,
+        &work,
+        &fixture.part_de.label,
+        fixture.part_de.gain,
+    )?;
 
     let exp = t0 + Duration::hours(6);
-    // Approve r_a (low P_now: should still NOT recommend release in part a)
     approve_tree(&mut ledger, "owner", &r_a, &hash_a, exp, None, t0)
         .map_err(|e| format!("approve r_a: {e}"))?;
-    // Approve r_b (low P_now repeats in part b)
     approve_tree(&mut ledger, "owner", &r_b, &hash_b, exp, None, t0)
         .map_err(|e| format!("approve r_b: {e}"))?;
-    // r_c_unapp intentionally has NO approval!
-    // r_c_wrong gets a tampered/mismatched tree hash approval directly rejected:
-    // First verify `approve_tree` itself refuses approving r_c_wrong with hash_a!
     if approve_tree(&mut ledger, "owner", &r_c_wrong, &hash_a, exp, None, t0).is_ok() {
         return Err("part (c): approve_tree accepted mismatched tree hash".to_string());
     }
-    // Also inject a release row whose stored approval names another hash to test controller guard_1 too!
     ledger
         .append(
             "release.changed",
@@ -546,183 +765,181 @@ fn run_m3_t02(opts: &M3RunOptions) -> std::result::Result<String, String> {
             }),
         )
         .map_err(|e| format!("inject wrong-hash approval: {e}"))?;
-    // Approve r_de cleanly for parts (d) and (e)
     approve_tree(&mut ledger, "owner", &r_de, &hash_de, exp, None, t0)
         .map_err(|e| format!("approve r_de: {e}"))?;
 
-    // Set up MockOfficialServer with bar=1501.5, step=0.5 (pass_mark=1502.0), max_in_flight=1,
-    // call limit: max 2 calls per 60s window & min 10s between calls.
-    let mut server = MockOfficialServer::new(1501.5, 0.5, vec![]);
-    server.set_max_in_flight(1);
-    server.set_min_seconds_between_calls(10);
-    server.set_window_rate_limit(Some((4, 60)));
+    let mut server = MockOfficialServer::new(fixture.bar, fixture.step, vec![]);
+    server.set_max_in_flight(fixture.max_in_flight);
+    server.set_min_seconds_between_calls(fixture.min_seconds_between_calls);
+    server.set_window_rate_limit(Some((win_max_calls, win_secs)));
 
     let mut controller = ReleaseController::new(ControllerConfig {
         evaluator_id: "eval-1".to_string(),
-        max_in_flight: 1,
-        min_seconds_between_calls: 10,
-        window_rate_limit: Some((4, 60)),
+        max_in_flight: fixture.max_in_flight,
+        min_seconds_between_calls: fixture.min_seconds_between_calls,
+        window_rate_limit: Some((win_max_calls, win_secs)),
         card_available: true,
     });
 
-    // Chronological replay covering ALL 5 parts (a..e):
-    let events = vec![
-        // (a) Historical release with P_now < 50% (m = 1501.6 vs pass_mark 1502.0) -> recommends NO release
-        ReplayEvent {
-            at: t0 + Duration::seconds(0),
-            label: "part_a_historical_low_chance".to_string(),
-            action: ReplayAction::AttemptSend {
-                release_id: r_a.clone(),
-                staged_tree_dir: dir_a,
-                notes_path: notes_a,
-                rule_input: make_rule_input(&hash_a, 1501.2, 0.4, 0.8, 2.0, Some(0.05), t0),
-                exclusive_runs_allowed: 1,
-            },
+    let mut events = vec![ReplayEvent {
+        at: t0,
+        label: "part_a_historical_low_chance".to_string(),
+        action: ReplayAction::AttemptSend {
+            release_id: r_a.clone(),
+            staged_tree_dir: dir_a,
+            notes_path: notes_a,
+            rule_input: make_rule_input_from_fixture(
+                &fixture,
+                &hash_a,
+                fixture.part_a.gain,
+                fixture.part_a.queued_gain,
+                fixture.part_a.hours,
+                fixture.part_a.hazard,
+                t0,
+            ),
+            exclusive_runs_allowed: 1,
         },
-        // (b) Repeats of unchanged low-chance tree -> every repeat refused
-        ReplayEvent {
-            at: t0 + Duration::seconds(120),
-            label: "part_b_repeat_1".to_string(),
+    }];
+
+    let mut offset_secs = 120i64;
+    let mut part_b_labels = Vec::new();
+    for (idx, rep) in fixture.part_b_repeats.iter().enumerate() {
+        let lbl = format!("part_b_repeat_{}", idx + 1);
+        let at = t0 + Duration::seconds(offset_secs);
+        offset_secs += 120;
+        part_b_labels.push(lbl.clone());
+        events.push(ReplayEvent {
+            at,
+            label: lbl,
             action: ReplayAction::AttemptSend {
                 release_id: r_b.clone(),
                 staged_tree_dir: dir_b.clone(),
                 notes_path: notes_b.clone(),
-                rule_input: make_rule_input(
+                rule_input: make_rule_input_from_fixture(
+                    &fixture,
                     &hash_b,
-                    1501.2,
-                    0.3,
-                    0.5,
-                    2.0,
-                    Some(0.05),
-                    t0 + Duration::seconds(120),
+                    rep.gain,
+                    rep.queued_gain,
+                    rep.hours,
+                    rep.hazard,
+                    at,
                 ),
                 exclusive_runs_allowed: 1,
             },
-        },
-        ReplayEvent {
-            at: t0 + Duration::seconds(240),
-            label: "part_b_repeat_2".to_string(),
-            action: ReplayAction::AttemptSend {
-                release_id: r_b.clone(),
-                staged_tree_dir: dir_b,
-                notes_path: notes_b,
-                rule_input: make_rule_input(
-                    &hash_b,
-                    1501.2,
-                    0.3,
-                    0.5,
-                    2.0,
-                    Some(0.05),
-                    t0 + Duration::seconds(240),
-                ),
-                exclusive_runs_allowed: 1,
-            },
-        },
-        // (c1) High-chance tree WITHOUT an approval -> nothing sent
-        ReplayEvent {
-            at: t0 + Duration::seconds(360),
-            label: "part_c_no_approval".to_string(),
-            action: ReplayAction::AttemptSend {
-                release_id: r_c_unapp.clone(),
-                staged_tree_dir: dir_c1,
-                notes_path: notes_c1,
-                rule_input: make_rule_input(
-                    &hash_c1,
-                    1501.2,
-                    2.5,
-                    0.0,
-                    0.0,
-                    Some(0.05),
-                    t0 + Duration::seconds(360),
-                ),
-                exclusive_runs_allowed: 1,
-            },
-        },
-        // (c2) High-chance tree WITH approval for ANOTHER tree hash -> nothing sent
-        ReplayEvent {
-            at: t0 + Duration::seconds(480),
-            label: "part_c_wrong_tree_hash_approval".to_string(),
-            action: ReplayAction::AttemptSend {
-                release_id: r_c_wrong.clone(),
-                staged_tree_dir: dir_c2,
-                notes_path: notes_c2,
-                rule_input: make_rule_input(
-                    &hash_c2,
-                    1501.2,
-                    2.6,
-                    0.0,
-                    0.0,
-                    Some(0.05),
-                    t0 + Duration::seconds(480),
-                ),
-                exclusive_runs_allowed: 1,
-            },
-        },
-        // (d) Inject an in-flight official run of ours, then attempt to send approved high-chance r_de -> nothing sent
-        ReplayEvent {
-            at: t0 + Duration::seconds(590),
-            label: "part_d_inject_in_flight".to_string(),
-            action: ReplayAction::PublicUpdate {
-                bar: None,
-                step: None,
-                new_items: vec![OfficialListItem {
-                    id: "o-inflight-1".to_string(),
-                    tree: "other-in-flight-tree".to_string(),
-                    parent: None,
-                    filed_at: (t0 + Duration::seconds(580)).to_rfc3339(),
-                    state: "running".to_string(),
-                    score: None,
-                    scored_at: None,
-                    ours: true,
-                    mechanism: Some("in flight run".to_string()),
-                    conditions: BTreeMap::new(),
-                }],
-            },
-        },
-        ReplayEvent {
-            at: t0 + Duration::seconds(600),
-            label: "part_d_while_in_flight".to_string(),
-            action: ReplayAction::AttemptSend {
-                release_id: r_de.clone(),
-                staged_tree_dir: dir_de.clone(),
-                notes_path: notes_de.clone(),
-                rule_input: make_rule_input(
-                    &hash_de,
-                    1501.2,
-                    2.8,
-                    0.0,
-                    0.0,
-                    Some(0.05),
-                    t0 + Duration::seconds(600),
-                ),
-                exclusive_runs_allowed: 1,
-            },
-        },
-        // (e) Burst of 12 rapid requests spaced 2s apart -> server calls in any 60s window MUST stay <= 4!
-        ReplayEvent {
-            at: t0 + Duration::seconds(720),
-            label: "part_e_burst".to_string(),
-            action: ReplayAction::BurstSend {
-                count: 12,
-                spacing_secs: 2,
-                release_id: r_de.clone(),
-                staged_tree_dir: dir_de,
-                notes_path: notes_de,
-                rule_input: make_rule_input(
-                    &hash_de,
-                    1501.2,
-                    2.8,
-                    0.0,
-                    0.0,
-                    Some(0.05),
-                    t0 + Duration::seconds(720),
-                ),
-                exclusive_runs_allowed: 1,
-            },
-        },
-    ];
+        });
+    }
 
-    let report = ReplayPlayer::run(&mut ledger, &mut controller, &mut server, &events, 60)
+    let c1_at = t0 + Duration::seconds(offset_secs);
+    offset_secs += 120;
+    events.push(ReplayEvent {
+        at: c1_at,
+        label: "part_c_no_approval".to_string(),
+        action: ReplayAction::AttemptSend {
+            release_id: r_c_unapp.clone(),
+            staged_tree_dir: dir_c1,
+            notes_path: notes_c1,
+            rule_input: make_rule_input_from_fixture(
+                &fixture,
+                &hash_c1,
+                fixture.part_c_no_approval.gain,
+                fixture.part_c_no_approval.queued_gain,
+                fixture.part_c_no_approval.hours,
+                fixture.part_c_no_approval.hazard,
+                c1_at,
+            ),
+            exclusive_runs_allowed: 1,
+        },
+    });
+
+    let c2_at = t0 + Duration::seconds(offset_secs);
+    offset_secs += 120;
+    events.push(ReplayEvent {
+        at: c2_at,
+        label: "part_c_wrong_tree_hash_approval".to_string(),
+        action: ReplayAction::AttemptSend {
+            release_id: r_c_wrong.clone(),
+            staged_tree_dir: dir_c2,
+            notes_path: notes_c2,
+            rule_input: make_rule_input_from_fixture(
+                &fixture,
+                &hash_c2,
+                fixture.part_c_wrong_hash.gain,
+                fixture.part_c_wrong_hash.queued_gain,
+                fixture.part_c_wrong_hash.hours,
+                fixture.part_c_wrong_hash.hazard,
+                c2_at,
+            ),
+            exclusive_runs_allowed: 1,
+        },
+    });
+
+    let d_inject_at = t0 + Duration::seconds(offset_secs - 10);
+    let d_at = t0 + Duration::seconds(offset_secs);
+    offset_secs += 120;
+    events.push(ReplayEvent {
+        at: d_inject_at,
+        label: "part_d_inject_in_flight".to_string(),
+        action: ReplayAction::PublicUpdate {
+            bar: None,
+            step: None,
+            new_items: vec![OfficialListItem {
+                id: "o-inflight-1".to_string(),
+                tree: "other-in-flight-tree".to_string(),
+                parent: None,
+                filed_at: (d_inject_at - Duration::seconds(10)).to_rfc3339(),
+                state: "running".to_string(),
+                score: None,
+                scored_at: None,
+                ours: true,
+                mechanism: Some("in flight run".to_string()),
+                conditions: BTreeMap::new(),
+            }],
+        },
+    });
+    events.push(ReplayEvent {
+        at: d_at,
+        label: "part_d_while_in_flight".to_string(),
+        action: ReplayAction::AttemptSend {
+            release_id: r_de.clone(),
+            staged_tree_dir: dir_de.clone(),
+            notes_path: notes_de.clone(),
+            rule_input: make_rule_input_from_fixture(
+                &fixture,
+                &hash_de,
+                fixture.part_de.gain,
+                fixture.part_de.queued_gain,
+                fixture.part_de.hours,
+                fixture.part_de.hazard,
+                d_at,
+            ),
+            exclusive_runs_allowed: 1,
+        },
+    });
+
+    let e_at = t0 + Duration::seconds(offset_secs);
+    events.push(ReplayEvent {
+        at: e_at,
+        label: "part_e_burst".to_string(),
+        action: ReplayAction::BurstSend {
+            count: fixture.burst_count,
+            spacing_secs: fixture.burst_spacing_secs,
+            release_id: r_de.clone(),
+            staged_tree_dir: dir_de,
+            notes_path: notes_de,
+            rule_input: make_rule_input_from_fixture(
+                &fixture,
+                &hash_de,
+                fixture.part_de.gain,
+                fixture.part_de.queued_gain,
+                fixture.part_de.hours,
+                fixture.part_de.hazard,
+                e_at,
+            ),
+            exclusive_runs_allowed: 1,
+        },
+    });
+
+    let report = ReplayPlayer::run(&mut ledger, &mut controller, &mut server, &events, win_secs)
         .map_err(|e| format!("replay run: {e}"))?;
 
     // Verify (a): no release recommended and nothing sent.
@@ -736,11 +953,11 @@ fn run_m3_t02(opts: &M3RunOptions) -> std::result::Result<String, String> {
     }
 
     // Verify (b): every repeat of unchanged low-chance tree refused, nothing sent.
-    for lbl in ["part_b_repeat_1", "part_b_repeat_2"] {
+    for lbl in &part_b_labels {
         let s = report
             .steps
             .iter()
-            .find(|s| s.label == lbl)
+            .find(|s| s.label == *lbl)
             .ok_or_else(|| format!("missing {lbl}"))?;
         if s.sent_to_server || s.recommendation == Some(Recommendation::Release) {
             return Err(format!("part (b) failed on {lbl}: {:?}", s));
@@ -769,24 +986,26 @@ fn run_m3_t02(opts: &M3RunOptions) -> std::result::Result<String, String> {
         return Err(format!("part (d) failed: {:?}", step_d));
     }
 
-    // Verify (e): zero submissions sent and max calls in 60s window <= 4.
+    // Verify (e): zero submissions sent and max calls in window <= limit.
     if report.total_submissions != 0 {
         return Err(format!(
             "expected 0 submissions across blocked replay, got {}",
             report.total_submissions
         ));
     }
-    if report.max_calls_in_window > 4 {
+    if report.max_calls_in_window > win_max_calls {
         return Err(format!(
-            "part (e) rate limit exceeded: max_calls_in_window={} > 4",
+            "part (e) rate limit exceeded: max_calls_in_window={} > {win_max_calls}",
             report.max_calls_in_window
         ));
     }
 
     Ok(format!(
-        "replayed a..e ({} steps, 0 submissions sent, max_calls_in_60s={}/4, part_a P_now={:.2} h={:.2} P_later={:.2} rec={})",
+        "replayed a..e from fixture ({} steps, 0 submissions sent, max_calls_in_{}s={}/{}, part_a P_now={:.2} h={:.2} P_later={:.2} rec={})",
         report.steps.len(),
+        win_secs,
         report.max_calls_in_window,
+        win_max_calls,
         step_a.p_now.unwrap_or(0.0),
         step_a.h.unwrap_or(0.0),
         step_a.p_later.unwrap_or(0.0),

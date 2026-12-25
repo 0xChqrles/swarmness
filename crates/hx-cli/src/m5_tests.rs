@@ -941,7 +941,21 @@ fn run_m5_t02(opts: &M5RunOptions) -> std::result::Result<String, String> {
         return Err(format!("expected no_judge for build: {build_err}"));
     }
 
-    // 5. Locked judge -> `build` now starts.
+    // 5. Building -> tested -> locked judge -> `build` now starts.
+    ledger
+        .append(
+            "judge.changed",
+            "runner",
+            json!({"id": "k1", "goal": "g1", "state": "building", "version": 1, "kind": "pairwise"}),
+        )
+        .map_err(|e| e.to_string())?;
+    ledger
+        .append(
+            "judge.changed",
+            "bench",
+            json!({"id": "k1", "goal": "g1", "state": "tested", "version": 1, "kind": "pairwise"}),
+        )
+        .map_err(|e| e.to_string())?;
     ledger
         .append(
             "judge.changed",
@@ -2697,6 +2711,20 @@ fn run_m5_t14() -> std::result::Result<String, String> {
         )
         .map_err(|e| e.to_string())?;
     adopt_measurement_plan(&mut ledger, "g1", "m1", "k1", 1, &validated, "owner")
+        .map_err(|e| e.to_string())?;
+    ledger
+        .append(
+            "judge.changed",
+            "runner",
+            json!({"id": "k1", "goal": "g1", "state": "building", "version": 1, "kind": "pairwise"}),
+        )
+        .map_err(|e| e.to_string())?;
+    ledger
+        .append(
+            "judge.changed",
+            "bench",
+            json!({"id": "k1", "goal": "g1", "state": "tested", "version": 1, "kind": "pairwise"}),
+        )
         .map_err(|e| e.to_string())?;
     ledger
         .append(

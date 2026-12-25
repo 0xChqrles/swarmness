@@ -3,7 +3,9 @@
 
 use std::path::PathBuf;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use hx_core::FeedItem;
 use ratatui::layout::Rect;
 
@@ -15,8 +17,12 @@ use crate::actions::{
     action_toggle_strategist_mode,
 };
 use crate::anim::{AnimState, ToastKind};
-use crate::data::{extract_cited_ids, load_snapshot, MissionSnapshot, StrategistBubble};
+use crate::data::{
+    extract_cited_ids, is_home_initialized, load_snapshot, load_snapshot_result, MissionSnapshot,
+    StrategistBubble,
+};
 use crate::demo::simulate_demo_tick;
+use crate::theme::take_chars;
 
 /// The 6 primary Mission Control views (`1`–`6`, `Tab`/`Shift+Tab`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -366,10 +372,17 @@ pub struct App {
     pub proposal_idx: usize,
     pub approval_idx: usize,
     pub blind_pair_skip_offset: usize,
+    pub blind_card_scroll: u16,
+    pub blind_card_max_scroll: u16,
     pub strategist_scroll: u16,
+    pub strategist_max_scroll: u16,
+    pub strategist_follow_bottom: bool,
     pub local_owner_bubbles: Vec<StrategistBubble>,
     pub leg_idx: usize,
     pub debrief_tab: DebriefTab,
+    pub debrief_scroll: u16,
+    pub debrief_max_scroll: u16,
+    pub legs_roster_rect: Option<Rect>,
     pub doctor_scroll: usize,
 
     // Demo simulation counter & mouse hitboxes (populated during render)
@@ -395,10 +408,17 @@ impl App {
             proposal_idx: 0,
             approval_idx: 0,
             blind_pair_skip_offset: 0,
+            blind_card_scroll: 0,
+            blind_card_max_scroll: 0,
             strategist_scroll: 0,
+            strategist_max_scroll: 0,
+            strategist_follow_bottom: false,
             local_owner_bubbles: Vec::new(),
             leg_idx: 0,
             debrief_tab: DebriefTab::Chat,
+            debrief_scroll: 0,
+            debrief_max_scroll: 0,
+            legs_roster_rect: None,
             doctor_scroll: 0,
             demo_tick_count: 0,
             hitboxes: Vec::new(),
@@ -414,11 +434,33 @@ impl App {
         app
     }
 
-    /// Reloads the real ledger snapshot and updates spring targets smoothly.
+    /// Reloads the real ledger snapshot strictly read-only and updates spring targets smoothly.
+    /// On transient read errors when already initialized, preserves the last good snapshot and
+    /// surfaces a warning toast instead of flipping back to Onboarding.
     pub fn refresh(&mut self) {
-        self.snapshot = load_snapshot(&self.home);
-        self.clamp_selections();
-        self.sync_springs();
+        match load_snapshot_result(&self.home) {
+            Ok(snap) => {
+                self.snapshot = snap;
+                self.clamp_selections();
+                self.sync_springs();
+            }
+            Err(err) => {
+                if self.snapshot.initialized || is_home_initialized(&self.home) {
+                    self.snapshot.initialized = true;
+                    self.snapshot.last_error = Some(err.clone());
+                    self.anim.push_toast(
+                        ToastKind::Warning,
+                        "Refresh Warning",
+                        format!("Kept last snapshot ({err})"),
+                    );
+                } else {
+                    let mut empty = MissionSnapshot::empty();
+                    empty.last_error = Some(err);
+                    self.snapshot = empty;
+                    self.clamp_selections();
+                }
+            }
+        }
     }
 
     /// Advances all animations by `dt_secs` (called at 30 FPS).
@@ -580,14 +622,23 @@ impl App {
 
     /// Handles a keyboard event cleanly across all modes & views.
     pub fn handle_key(&mut self, key: KeyEvent) {
+        // Never double-fire on KeyEventKind::Release (Kitty/CSI-u/Windows terminals).
+        if key.kind == KeyEventKind::Release {
+            return;
+        }
+        let is_repeat = key.kind == KeyEventKind::Repeat;
+
         // Global Ctrl+C always quits cleanly.
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
             return;
         }
 
-        // Global Ctrl+P toggles Command Palette from anywhere.
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('p') {
+        // Global Ctrl+P toggles Command Palette from anywhere (Press-only).
+        if !is_repeat
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && key.code == KeyCode::Char('p')
+        {
             self.input_mode = match self.input_mode {
                 InputMode::CommandPalette { .. } => InputMode::Normal,
                 _ => InputMode::CommandPalette {
@@ -601,25 +652,32 @@ impl App {
         // Dispatch based on active InputMode.
         match self.input_mode.clone() {
             InputMode::HelpOverlay => {
-                if matches!(
-                    key.code,
-                    KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter
-                ) {
+                if !is_repeat
+                    && matches!(
+                        key.code,
+                        KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter
+                    )
+                {
                     self.input_mode = InputMode::Normal;
                 }
             }
-            InputMode::StopConfirmModal => match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                    self.input_mode = InputMode::Normal;
-                    self.execute_toggle_stop();
+            InputMode::StopConfirmModal => {
+                if is_repeat {
+                    return;
                 }
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                    self.input_mode = InputMode::Normal;
-                    self.anim
-                        .push_toast(ToastKind::Info, "Cancelled", "STOP state unchanged");
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                        self.input_mode = InputMode::Normal;
+                        self.execute_toggle_stop();
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                        self.input_mode = InputMode::Normal;
+                        self.anim
+                            .push_toast(ToastKind::Info, "Cancelled", "STOP state unchanged");
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
+            }
             InputMode::CommandPalette {
                 mut query,
                 mut selected,
@@ -639,24 +697,39 @@ impl App {
                         }
                         self.input_mode = InputMode::CommandPalette { query, selected };
                     }
-                    KeyCode::Backspace => {
-                        query.pop();
+                    KeyCode::PageUp => {
+                        selected = selected.saturating_sub(6);
+                        self.input_mode = InputMode::CommandPalette { query, selected };
+                    }
+                    KeyCode::PageDown => {
+                        if !matches.is_empty() {
+                            selected = (selected + 6).min(matches.len() - 1);
+                        }
+                        self.input_mode = InputMode::CommandPalette { query, selected };
+                    }
+                    KeyCode::Home => {
                         selected = 0;
                         self.input_mode = InputMode::CommandPalette { query, selected };
                     }
-                    KeyCode::Enter => {
+                    KeyCode::End => {
+                        if !matches.is_empty() {
+                            selected = matches.len() - 1;
+                        }
+                        self.input_mode = InputMode::CommandPalette { query, selected };
+                    }
+                    KeyCode::Enter if !is_repeat => {
                         let cmd_id = matches.get(selected).map(|c| c.id);
                         self.input_mode = InputMode::Normal;
                         if let Some(id) = cmd_id {
                             self.execute_palette_command(id);
                         }
                     }
-                    KeyCode::Char(ch) => {
-                        query.push(ch);
-                        selected = 0;
-                        self.input_mode = InputMode::CommandPalette { query, selected };
+                    _ => {
+                        if apply_composer_key(&mut query, key) {
+                            selected = 0;
+                            self.input_mode = InputMode::CommandPalette { query, selected };
+                        }
                     }
-                    _ => {}
                 }
             }
             InputMode::ProposalRejectReason {
@@ -666,86 +739,75 @@ impl App {
                 KeyCode::Esc => {
                     self.input_mode = InputMode::Normal;
                 }
-                KeyCode::Backspace => {
-                    input.pop();
-                    self.input_mode = InputMode::ProposalRejectReason { proposal_id, input };
-                }
-                KeyCode::Enter => {
+                KeyCode::Enter if !is_repeat => {
                     self.input_mode = InputMode::Normal;
                     self.execute_reject_proposal(&proposal_id, Some(&input));
                 }
-                KeyCode::Char(ch) => {
-                    input.push(ch);
-                    self.input_mode = InputMode::ProposalRejectReason { proposal_id, input };
+                _ => {
+                    if apply_composer_key(&mut input, key) {
+                        self.input_mode = InputMode::ProposalRejectReason { proposal_id, input };
+                    }
                 }
-                _ => {}
             },
             InputMode::StrategistCompose { mut input } => match key.code {
                 KeyCode::Esc => {
                     self.input_mode = InputMode::Normal;
                 }
-                KeyCode::Backspace => {
-                    input.pop();
-                    self.input_mode = InputMode::StrategistCompose { input };
-                }
-                KeyCode::Enter => {
+                KeyCode::Enter if !is_repeat => {
                     let msg = input.trim().to_string();
                     self.input_mode = InputMode::Normal;
                     if !msg.is_empty() {
                         self.execute_strategist_talk(&msg);
                     }
                 }
-                KeyCode::Char(ch) => {
-                    input.push(ch);
-                    self.input_mode = InputMode::StrategistCompose { input };
+                _ => {
+                    if apply_composer_key(&mut input, key) {
+                        self.input_mode = InputMode::StrategistCompose { input };
+                    }
                 }
-                _ => {}
             },
             InputMode::DebriefCompose { mut input } => match key.code {
                 KeyCode::Esc => {
                     self.input_mode = InputMode::Normal;
                 }
-                KeyCode::Backspace => {
-                    input.pop();
-                    self.input_mode = InputMode::DebriefCompose { input };
-                }
-                KeyCode::Enter => {
+                KeyCode::Enter if !is_repeat => {
                     let msg = input.trim().to_string();
                     self.input_mode = InputMode::Normal;
                     if !msg.is_empty() {
                         self.execute_leg_debrief(&msg);
                     }
                 }
-                KeyCode::Char(ch) => {
-                    input.push(ch);
-                    self.input_mode = InputMode::DebriefCompose { input };
+                _ => {
+                    if apply_composer_key(&mut input, key) {
+                        self.input_mode = InputMode::DebriefCompose { input };
+                    }
                 }
-                _ => {}
             },
-            InputMode::Normal => self.handle_normal_key(key),
+            InputMode::Normal => self.handle_normal_key(key, is_repeat),
         }
     }
 
-    fn handle_normal_key(&mut self, key: KeyEvent) {
-        // Special blind A/B vote keys when actively in Decisions -> BlindRate!
+    fn handle_normal_key(&mut self, key: KeyEvent, is_repeat: bool) {
+        // Special blind A/B vote keys when actively in Decisions -> BlindRate (Press-only!).
         if self.view == ViewId::Decisions && self.decision_tab == DecisionTab::BlindRate {
             match key.code {
-                KeyCode::Char('1') | KeyCode::Left => {
+                KeyCode::Char('1') | KeyCode::Left if !is_repeat => {
                     self.execute_blind_vote("left");
                     return;
                 }
-                KeyCode::Char('2') | KeyCode::Right => {
+                KeyCode::Char('2') | KeyCode::Right if !is_repeat => {
                     self.execute_blind_vote("right");
                     return;
                 }
-                KeyCode::Char('=') => {
+                KeyCode::Char('=') if !is_repeat => {
                     self.execute_blind_vote("tie");
                     return;
                 }
-                KeyCode::Char('s') => {
+                KeyCode::Char('s') if !is_repeat => {
                     if !self.snapshot.blind_pairs.is_empty() {
                         self.blind_pair_skip_offset =
                             (self.blind_pair_skip_offset + 1) % self.snapshot.blind_pairs.len();
+                        self.blind_card_scroll = 0;
                         self.anim.push_toast(
                             ToastKind::Info,
                             "Pair Skipped",
@@ -754,60 +816,68 @@ impl App {
                     }
                     return;
                 }
+                KeyCode::Char('1')
+                | KeyCode::Left
+                | KeyCode::Char('2')
+                | KeyCode::Right
+                | KeyCode::Char('=')
+                | KeyCode::Char('s') => {
+                    return;
+                }
                 _ => {}
             }
         }
 
         // Global normal-mode keys.
         match key.code {
-            KeyCode::Char('q') => {
+            KeyCode::Char('q') if !is_repeat => {
                 self.should_quit = true;
                 return;
             }
-            KeyCode::Char('?') => {
+            KeyCode::Char('?') if !is_repeat => {
                 self.input_mode = InputMode::HelpOverlay;
                 return;
             }
-            KeyCode::Char(':') => {
+            KeyCode::Char(':') if !is_repeat => {
                 self.input_mode = InputMode::CommandPalette {
                     query: String::new(),
                     selected: 0,
                 };
                 return;
             }
-            KeyCode::Char('1') => {
+            KeyCode::Char('1') if !is_repeat => {
                 self.switch_view(ViewId::Cockpit);
                 return;
             }
-            KeyCode::Char('2') => {
+            KeyCode::Char('2') if !is_repeat => {
                 self.switch_view(ViewId::Feed);
                 return;
             }
-            KeyCode::Char('3') => {
+            KeyCode::Char('3') if !is_repeat => {
                 self.switch_view(ViewId::Decisions);
                 return;
             }
-            KeyCode::Char('4') => {
+            KeyCode::Char('4') if !is_repeat => {
                 self.switch_view(ViewId::Strategist);
                 return;
             }
-            KeyCode::Char('5') => {
+            KeyCode::Char('5') if !is_repeat => {
                 self.switch_view(ViewId::Legs);
                 return;
             }
-            KeyCode::Char('6') => {
+            KeyCode::Char('6') if !is_repeat => {
                 self.switch_view(ViewId::System);
                 return;
             }
-            KeyCode::Tab => {
+            KeyCode::Tab if !is_repeat => {
                 self.switch_view(self.view.next());
                 return;
             }
-            KeyCode::BackTab => {
+            KeyCode::BackTab if !is_repeat => {
                 self.switch_view(self.view.prev());
                 return;
             }
-            KeyCode::Char('r') => {
+            KeyCode::Char('r') if !is_repeat => {
                 self.refresh();
                 self.anim.trigger_flash("refresh");
                 self.anim.push_toast(
@@ -817,7 +887,7 @@ impl App {
                 );
                 return;
             }
-            KeyCode::Char(' ') if self.demo_mode => {
+            KeyCode::Char(' ') if self.demo_mode && !is_repeat => {
                 self.execute_demo_tick();
                 return;
             }
@@ -826,16 +896,16 @@ impl App {
 
         // View-specific bindings.
         match self.view {
-            ViewId::Cockpit => self.handle_cockpit_key(key),
-            ViewId::Feed => self.handle_feed_key(key),
-            ViewId::Decisions => self.handle_decisions_key(key),
-            ViewId::Strategist => self.handle_strategist_key(key),
-            ViewId::Legs => self.handle_legs_key(key),
-            ViewId::System => self.handle_system_key(key),
+            ViewId::Cockpit => self.handle_cockpit_key(key, is_repeat),
+            ViewId::Feed => self.handle_feed_key(key, is_repeat),
+            ViewId::Decisions => self.handle_decisions_key(key, is_repeat),
+            ViewId::Strategist => self.handle_strategist_key(key, is_repeat),
+            ViewId::Legs => self.handle_legs_key(key, is_repeat),
+            ViewId::System => self.handle_system_key(key, is_repeat),
         }
     }
 
-    fn handle_cockpit_key(&mut self, key: KeyEvent) {
+    fn handle_cockpit_key(&mut self, key: KeyEvent, is_repeat: bool) {
         let feed_len = self.snapshot.team_feed.items.len();
         match key.code {
             KeyCode::Char('j') | KeyCode::Down => {
@@ -846,10 +916,26 @@ impl App {
             KeyCode::Char('k') | KeyCode::Up => {
                 self.cockpit_feed_idx = self.cockpit_feed_idx.saturating_sub(1);
             }
-            KeyCode::Char('d') | KeyCode::Char('n') => {
+            KeyCode::PageDown => {
+                if feed_len > 0 {
+                    self.cockpit_feed_idx = (self.cockpit_feed_idx + 8).min(feed_len - 1);
+                }
+            }
+            KeyCode::PageUp => {
+                self.cockpit_feed_idx = self.cockpit_feed_idx.saturating_sub(8);
+            }
+            KeyCode::Home => {
+                self.cockpit_feed_idx = 0;
+            }
+            KeyCode::End => {
+                if feed_len > 0 {
+                    self.cockpit_feed_idx = feed_len - 1;
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Char('n') if !is_repeat => {
                 self.switch_view(ViewId::Decisions);
             }
-            KeyCode::Enter => {
+            KeyCode::Enter if !is_repeat => {
                 let items: Vec<&FeedItem> = self.snapshot.team_feed.items.iter().rev().collect();
                 if let Some(item) = items.get(self.cockpit_feed_idx) {
                     if item.kind == "leg_outcome" {
@@ -871,7 +957,7 @@ impl App {
         }
     }
 
-    fn handle_feed_key(&mut self, key: KeyEvent) {
+    fn handle_feed_key(&mut self, key: KeyEvent, is_repeat: bool) {
         let len = self.filtered_feed_items().len();
         match key.code {
             KeyCode::Char('j') | KeyCode::Down => {
@@ -882,15 +968,31 @@ impl App {
             KeyCode::Char('k') | KeyCode::Up => {
                 self.feed_idx = self.feed_idx.saturating_sub(1);
             }
-            KeyCode::Char('l') | KeyCode::Right | KeyCode::Char('f') => {
+            KeyCode::PageDown => {
+                if len > 0 {
+                    self.feed_idx = (self.feed_idx + 10).min(len - 1);
+                }
+            }
+            KeyCode::PageUp => {
+                self.feed_idx = self.feed_idx.saturating_sub(10);
+            }
+            KeyCode::Home => {
+                self.feed_idx = 0;
+            }
+            KeyCode::End => {
+                if len > 0 {
+                    self.feed_idx = len - 1;
+                }
+            }
+            KeyCode::Char('l') | KeyCode::Right | KeyCode::Char('f') if !is_repeat => {
                 self.feed_filter = self.feed_filter.next();
                 self.feed_idx = 0;
             }
-            KeyCode::Char('h') | KeyCode::Left => {
+            KeyCode::Char('h') | KeyCode::Left if !is_repeat => {
                 self.feed_filter = self.feed_filter.prev();
                 self.feed_idx = 0;
             }
-            KeyCode::Char('d') | KeyCode::Enter => {
+            KeyCode::Char('d') | KeyCode::Enter if !is_repeat => {
                 let items = self.filtered_feed_items();
                 if let Some(item) = items.get(self.feed_idx) {
                     if item.kind == "leg_outcome" {
@@ -912,21 +1014,23 @@ impl App {
         }
     }
 
-    fn handle_decisions_key(&mut self, key: KeyEvent) {
+    fn handle_decisions_key(&mut self, key: KeyEvent, is_repeat: bool) {
         match key.code {
-            KeyCode::Char('h') | KeyCode::Char('[') => {
+            KeyCode::Char('h') | KeyCode::Char('[') if !is_repeat => {
                 self.decision_tab = self.decision_tab.prev();
+                self.blind_card_scroll = 0;
                 return;
             }
-            KeyCode::Char('l') | KeyCode::Char(']') => {
+            KeyCode::Char('l') | KeyCode::Char(']') if !is_repeat => {
                 self.decision_tab = self.decision_tab.next();
+                self.blind_card_scroll = 0;
                 return;
             }
-            KeyCode::Left if self.decision_tab != DecisionTab::BlindRate => {
+            KeyCode::Left if self.decision_tab != DecisionTab::BlindRate && !is_repeat => {
                 self.decision_tab = self.decision_tab.prev();
                 return;
             }
-            KeyCode::Right if self.decision_tab != DecisionTab::BlindRate => {
+            KeyCode::Right if self.decision_tab != DecisionTab::BlindRate && !is_repeat => {
                 self.decision_tab = self.decision_tab.next();
                 return;
             }
@@ -943,13 +1047,25 @@ impl App {
                     KeyCode::Char('k') | KeyCode::Up => {
                         self.proposal_idx = self.proposal_idx.saturating_sub(1);
                     }
-                    KeyCode::Char('a') => {
+                    KeyCode::PageDown if len > 0 => {
+                        self.proposal_idx = (self.proposal_idx + 8).min(len - 1);
+                    }
+                    KeyCode::PageUp => {
+                        self.proposal_idx = self.proposal_idx.saturating_sub(8);
+                    }
+                    KeyCode::Home => {
+                        self.proposal_idx = 0;
+                    }
+                    KeyCode::End if len > 0 => {
+                        self.proposal_idx = len - 1;
+                    }
+                    KeyCode::Char('a') if !is_repeat => {
                         if let Some(p) = self.snapshot.waiting_proposals.get(self.proposal_idx) {
                             let pid = p.id.clone();
                             self.execute_accept_proposal(&pid);
                         }
                     }
-                    KeyCode::Char('x') => {
+                    KeyCode::Char('x') if !is_repeat => {
                         if let Some(p) = self.snapshot.waiting_proposals.get(self.proposal_idx) {
                             self.input_mode = InputMode::ProposalRejectReason {
                                 proposal_id: p.id.clone(),
@@ -969,13 +1085,25 @@ impl App {
                     KeyCode::Char('k') | KeyCode::Up => {
                         self.approval_idx = self.approval_idx.saturating_sub(1);
                     }
-                    KeyCode::Char('a') => {
+                    KeyCode::PageDown if len > 0 => {
+                        self.approval_idx = (self.approval_idx + 8).min(len - 1);
+                    }
+                    KeyCode::PageUp => {
+                        self.approval_idx = self.approval_idx.saturating_sub(8);
+                    }
+                    KeyCode::Home => {
+                        self.approval_idx = 0;
+                    }
+                    KeyCode::End if len > 0 => {
+                        self.approval_idx = len - 1;
+                    }
+                    KeyCode::Char('a') if !is_repeat => {
                         if let Some(item) = self.snapshot.approvals.get(self.approval_idx).cloned()
                         {
                             self.execute_approve_pending(&item);
                         }
                     }
-                    KeyCode::Char('x') => {
+                    KeyCode::Char('x') if !is_repeat => {
                         if let Some(item) = self.snapshot.approvals.get(self.approval_idx).cloned()
                         {
                             self.execute_decline_pending(&item);
@@ -984,14 +1112,52 @@ impl App {
                     _ => {}
                 }
             }
-            DecisionTab::BlindRate => {}
+            DecisionTab::BlindRate => match key.code {
+                KeyCode::Char('j') | KeyCode::Down => {
+                    self.blind_card_scroll = self
+                        .blind_card_scroll
+                        .saturating_add(2)
+                        .min(self.blind_card_max_scroll);
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.blind_card_scroll = self.blind_card_scroll.saturating_sub(2);
+                }
+                KeyCode::PageDown => {
+                    self.blind_card_scroll = self
+                        .blind_card_scroll
+                        .saturating_add(8)
+                        .min(self.blind_card_max_scroll);
+                }
+                KeyCode::PageUp => {
+                    self.blind_card_scroll = self.blind_card_scroll.saturating_sub(8);
+                }
+                KeyCode::Home => {
+                    self.blind_card_scroll = 0;
+                }
+                KeyCode::End => {
+                    self.blind_card_scroll = self.blind_card_max_scroll;
+                }
+                _ => {}
+            },
         }
     }
 
-    fn handle_strategist_key(&mut self, key: KeyEvent) {
+    fn handle_strategist_key(&mut self, key: KeyEvent, is_repeat: bool) {
         match key.code {
-            KeyCode::Char('i') => {
-                if !self.snapshot.strategist_enabled {
+            KeyCode::Char('i') if !is_repeat => {
+                if self.snapshot.active_goal_id.is_none() {
+                    self.anim.push_toast(
+                        ToastKind::Warning,
+                        "No Active Goal",
+                        "Record a goal charter first (hx goal new)",
+                    );
+                } else if !self.demo_mode {
+                    self.anim.push_toast(
+                        ToastKind::Warning,
+                        "Use hx talk in Terminal",
+                        "Stub strategist disabled on real HX_HOME — run `hx talk` instead",
+                    );
+                } else if !self.snapshot.strategist_enabled {
                     self.anim.push_toast(
                         ToastKind::Warning,
                         "Strategist Disabled",
@@ -1003,35 +1169,93 @@ impl App {
                     };
                 }
             }
-            KeyCode::Char('m') => self.execute_toggle_strategist_mode(),
-            KeyCode::Char('e') => self.execute_toggle_strategist_enabled(),
-            KeyCode::Char('R') => self.execute_reset_strategist_notebook(),
+            KeyCode::Char('m') if !is_repeat => self.execute_toggle_strategist_mode(),
+            KeyCode::Char('e') if !is_repeat => self.execute_toggle_strategist_enabled(),
+            KeyCode::Char('R') if !is_repeat => self.execute_reset_strategist_notebook(),
             KeyCode::Char('j') | KeyCode::Down => {
-                self.strategist_scroll = self.strategist_scroll.saturating_add(2);
+                self.strategist_follow_bottom = false;
+                self.strategist_scroll = self
+                    .strategist_scroll
+                    .saturating_add(2)
+                    .min(self.strategist_max_scroll);
             }
             KeyCode::Char('k') | KeyCode::Up => {
+                self.strategist_follow_bottom = false;
                 self.strategist_scroll = self.strategist_scroll.saturating_sub(2);
+            }
+            KeyCode::PageDown => {
+                self.strategist_follow_bottom = false;
+                self.strategist_scroll = self
+                    .strategist_scroll
+                    .saturating_add(10)
+                    .min(self.strategist_max_scroll);
+            }
+            KeyCode::PageUp => {
+                self.strategist_follow_bottom = false;
+                self.strategist_scroll = self.strategist_scroll.saturating_sub(10);
+            }
+            KeyCode::Home => {
+                self.strategist_follow_bottom = false;
+                self.strategist_scroll = 0;
+            }
+            KeyCode::End => {
+                self.strategist_follow_bottom = true;
+                self.strategist_scroll = self.strategist_max_scroll;
             }
             _ => {}
         }
     }
 
-    fn handle_legs_key(&mut self, key: KeyEvent) {
+    fn handle_legs_key(&mut self, key: KeyEvent, is_repeat: bool) {
         let len = self.snapshot.legs.len();
         match key.code {
             KeyCode::Char('j') | KeyCode::Down if len > 0 => {
-                self.leg_idx = (self.leg_idx + 1).min(len - 1);
+                let next = (self.leg_idx + 1).min(len - 1);
+                if next != self.leg_idx {
+                    self.leg_idx = next;
+                    self.debrief_scroll = 0;
+                }
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                self.leg_idx = self.leg_idx.saturating_sub(1);
+                let next = self.leg_idx.saturating_sub(1);
+                if next != self.leg_idx {
+                    self.leg_idx = next;
+                    self.debrief_scroll = 0;
+                }
             }
-            KeyCode::Char('l') | KeyCode::Right => {
+            KeyCode::PageDown => {
+                self.debrief_scroll = self
+                    .debrief_scroll
+                    .saturating_add(8)
+                    .min(self.debrief_max_scroll);
+            }
+            KeyCode::PageUp => {
+                self.debrief_scroll = self.debrief_scroll.saturating_sub(8);
+            }
+            KeyCode::Home => {
+                self.debrief_scroll = 0;
+            }
+            KeyCode::End => {
+                self.debrief_scroll = self.debrief_max_scroll;
+            }
+            KeyCode::Char('J') => {
+                self.debrief_scroll = self
+                    .debrief_scroll
+                    .saturating_add(2)
+                    .min(self.debrief_max_scroll);
+            }
+            KeyCode::Char('K') => {
+                self.debrief_scroll = self.debrief_scroll.saturating_sub(2);
+            }
+            KeyCode::Char('l') | KeyCode::Right if !is_repeat => {
                 self.debrief_tab = self.debrief_tab.next();
+                self.debrief_scroll = 0;
             }
-            KeyCode::Char('h') | KeyCode::Left => {
+            KeyCode::Char('h') | KeyCode::Left if !is_repeat => {
                 self.debrief_tab = self.debrief_tab.prev();
+                self.debrief_scroll = 0;
             }
-            KeyCode::Char('i') => {
+            KeyCode::Char('i') if !is_repeat => {
                 if let Some(leg) = self.snapshot.legs.get(self.leg_idx) {
                     if matches!(leg.state.as_str(), "running" | "starting") {
                         self.anim.trigger_flash("debrief_guard");
@@ -1039,6 +1263,15 @@ impl App {
                             ToastKind::Danger,
                             "LEG_RUNNING",
                             format!("Debrief refused while {} is active (D63)", leg.id),
+                        );
+                    } else if !self.demo_mode {
+                        self.anim.push_toast(
+                            ToastKind::Warning,
+                            "Use hx leg debrief",
+                            format!(
+                                "Stub debrief disabled on real HX_HOME — run `hx leg debrief {}` instead",
+                                leg.id
+                            ),
                         );
                     } else {
                         self.debrief_tab = DebriefTab::Chat;
@@ -1052,7 +1285,7 @@ impl App {
         }
     }
 
-    fn handle_system_key(&mut self, key: KeyEvent) {
+    fn handle_system_key(&mut self, key: KeyEvent, is_repeat: bool) {
         let len = self.snapshot.doctor_rows.len();
         match key.code {
             KeyCode::Char('j') | KeyCode::Down if len > 0 => {
@@ -1061,22 +1294,68 @@ impl App {
             KeyCode::Char('k') | KeyCode::Up => {
                 self.doctor_scroll = self.doctor_scroll.saturating_sub(1);
             }
-            KeyCode::Char('L') => self.execute_extend_lease(),
-            KeyCode::Char('P') => self.execute_toggle_pause(),
-            KeyCode::Char('S') => {
+            KeyCode::PageDown if len > 0 => {
+                self.doctor_scroll = (self.doctor_scroll + 8).min(len - 1);
+            }
+            KeyCode::PageUp => {
+                self.doctor_scroll = self.doctor_scroll.saturating_sub(8);
+            }
+            KeyCode::Home => {
+                self.doctor_scroll = 0;
+            }
+            KeyCode::End if len > 0 => {
+                self.doctor_scroll = len - 1;
+            }
+            KeyCode::Char('L') if !is_repeat => {
+                if !self.guard_initialized() {
+                    return;
+                }
+                self.execute_extend_lease();
+            }
+            KeyCode::Char('P') if !is_repeat => {
+                if !self.guard_initialized() {
+                    return;
+                }
+                self.execute_toggle_pause();
+            }
+            KeyCode::Char('S') if !is_repeat => {
+                if !self.guard_initialized() {
+                    return;
+                }
                 self.input_mode = InputMode::StopConfirmModal;
             }
             _ => {}
         }
     }
 
-    /// Handles mouse clicks against registered UI hitboxes.
-    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
-        if mouse.kind != MouseEventKind::Down(MouseButton::Left) {
-            return;
+    fn guard_initialized(&mut self) -> bool {
+        if !self.snapshot.initialized {
+            self.anim.push_toast(
+                ToastKind::Warning,
+                "Not Initialized",
+                "Initialize HX_HOME first (e.g. `hx goal new`) or launch `hx tui --demo`",
+            );
+            return false;
         }
+        true
+    }
+
+    /// Handles mouse clicks and wheel scrolling against registered UI hitboxes.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
         if self.input_mode != InputMode::Normal {
             return;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                self.handle_mouse_scroll(mouse.column, mouse.row, -1);
+                return;
+            }
+            MouseEventKind::ScrollDown => {
+                self.handle_mouse_scroll(mouse.column, mouse.row, 1);
+                return;
+            }
+            MouseEventKind::Down(MouseButton::Left) => {}
+            _ => return,
         }
         let col = mouse.column;
         let row = mouse.row;
@@ -1100,13 +1379,123 @@ impl App {
                     self.feed_idx = 0;
                 }
                 ClickTarget::FeedRow(i) => self.feed_idx = i,
-                ClickTarget::DecisionSubTab(t) => self.decision_tab = t,
+                ClickTarget::DecisionSubTab(t) => {
+                    self.decision_tab = t;
+                    self.blind_card_scroll = 0;
+                }
                 ClickTarget::ProposalRow(i) => self.proposal_idx = i,
                 ClickTarget::ApprovalRow(i) => self.approval_idx = i,
-                ClickTarget::LegRow(i) => self.leg_idx = i,
-                ClickTarget::DebriefSubTab(t) => self.debrief_tab = t,
+                ClickTarget::LegRow(i) => {
+                    if self.leg_idx != i {
+                        self.leg_idx = i;
+                        self.debrief_scroll = 0;
+                    }
+                }
+                ClickTarget::DebriefSubTab(t) => {
+                    self.debrief_tab = t;
+                    self.debrief_scroll = 0;
+                }
                 ClickTarget::CockpitDecisionCard => self.switch_view(ViewId::Decisions),
                 ClickTarget::CockpitFeedRow(i) => self.cockpit_feed_idx = i,
+            }
+        }
+    }
+
+    fn handle_mouse_scroll(&mut self, col: u16, row: u16, dir: i32) {
+        match self.view {
+            ViewId::Cockpit => {
+                let len = self.snapshot.team_feed.items.len();
+                if dir > 0 && len > 0 {
+                    self.cockpit_feed_idx = (self.cockpit_feed_idx + 1).min(len - 1);
+                } else if dir < 0 {
+                    self.cockpit_feed_idx = self.cockpit_feed_idx.saturating_sub(1);
+                }
+            }
+            ViewId::Feed => {
+                let len = self.filtered_feed_items().len();
+                if dir > 0 && len > 0 {
+                    self.feed_idx = (self.feed_idx + 1).min(len - 1);
+                } else if dir < 0 {
+                    self.feed_idx = self.feed_idx.saturating_sub(1);
+                }
+            }
+            ViewId::Decisions => match self.decision_tab {
+                DecisionTab::Proposals => {
+                    let len = self.snapshot.waiting_proposals.len();
+                    if dir > 0 && len > 0 {
+                        self.proposal_idx = (self.proposal_idx + 1).min(len - 1);
+                    } else if dir < 0 {
+                        self.proposal_idx = self.proposal_idx.saturating_sub(1);
+                    }
+                }
+                DecisionTab::Approvals => {
+                    let len = self.snapshot.approvals.len();
+                    if dir > 0 && len > 0 {
+                        self.approval_idx = (self.approval_idx + 1).min(len - 1);
+                    } else if dir < 0 {
+                        self.approval_idx = self.approval_idx.saturating_sub(1);
+                    }
+                }
+                DecisionTab::BlindRate => {
+                    if dir > 0 {
+                        self.blind_card_scroll = self
+                            .blind_card_scroll
+                            .saturating_add(2)
+                            .min(self.blind_card_max_scroll);
+                    } else if dir < 0 {
+                        self.blind_card_scroll = self.blind_card_scroll.saturating_sub(2);
+                    }
+                }
+            },
+            ViewId::Strategist => {
+                self.strategist_follow_bottom = false;
+                if dir > 0 {
+                    self.strategist_scroll = self
+                        .strategist_scroll
+                        .saturating_add(2)
+                        .min(self.strategist_max_scroll);
+                } else if dir < 0 {
+                    self.strategist_scroll = self.strategist_scroll.saturating_sub(2);
+                }
+            }
+            ViewId::Legs => {
+                let over_roster = self.legs_roster_rect.is_some_and(|r| {
+                    col >= r.x
+                        && col < r.x.saturating_add(r.width)
+                        && row >= r.y
+                        && row < r.y.saturating_add(r.height)
+                });
+                if over_roster {
+                    let len = self.snapshot.legs.len();
+                    if dir > 0 && len > 0 {
+                        let next = (self.leg_idx + 1).min(len - 1);
+                        if next != self.leg_idx {
+                            self.leg_idx = next;
+                            self.debrief_scroll = 0;
+                        }
+                    } else if dir < 0 {
+                        let next = self.leg_idx.saturating_sub(1);
+                        if next != self.leg_idx {
+                            self.leg_idx = next;
+                            self.debrief_scroll = 0;
+                        }
+                    }
+                } else if dir > 0 {
+                    self.debrief_scroll = self
+                        .debrief_scroll
+                        .saturating_add(2)
+                        .min(self.debrief_max_scroll);
+                } else if dir < 0 {
+                    self.debrief_scroll = self.debrief_scroll.saturating_sub(2);
+                }
+            }
+            ViewId::System => {
+                let len = self.snapshot.doctor_rows.len();
+                if dir > 0 && len > 0 {
+                    self.doctor_scroll = (self.doctor_scroll + 1).min(len - 1);
+                } else if dir < 0 {
+                    self.doctor_scroll = self.doctor_scroll.saturating_sub(1);
+                }
             }
         }
     }
@@ -1128,13 +1517,41 @@ impl App {
                 self.anim
                     .push_toast(ToastKind::Info, "Refreshed", "Reloaded ledger truth");
             }
-            "lease_12h" => self.execute_extend_lease(),
-            "toggle_pause" => self.execute_toggle_pause(),
-            "toggle_stop" => self.input_mode = InputMode::StopConfirmModal,
-            "strat_mode" => self.execute_toggle_strategist_mode(),
-            "strat_enable" => self.execute_toggle_strategist_enabled(),
-            "strat_reset" => self.execute_reset_strategist_notebook(),
-            "demo_tick" if self.demo_mode => self.execute_demo_tick(),
+            "lease_12h" => {
+                if self.guard_initialized() {
+                    self.execute_extend_lease();
+                }
+            }
+            "toggle_pause" => {
+                if self.guard_initialized() {
+                    self.execute_toggle_pause();
+                }
+            }
+            "toggle_stop" => {
+                if self.guard_initialized() {
+                    self.input_mode = InputMode::StopConfirmModal;
+                }
+            }
+            "strat_mode" => {
+                if self.guard_initialized() {
+                    self.execute_toggle_strategist_mode();
+                }
+            }
+            "strat_enable" => {
+                if self.guard_initialized() {
+                    self.execute_toggle_strategist_enabled();
+                }
+            }
+            "strat_reset" => {
+                if self.guard_initialized() {
+                    self.execute_reset_strategist_notebook();
+                }
+            }
+            "demo_tick" if self.demo_mode => {
+                if self.guard_initialized() {
+                    self.execute_demo_tick();
+                }
+            }
             "demo_tick" => {
                 self.anim.push_toast(
                     ToastKind::Warning,
@@ -1211,6 +1628,20 @@ impl App {
     }
 
     pub fn execute_blind_vote(&mut self, pick: &str) {
+        if self.snapshot.owner_rating_minutes_budget > 0.0
+            && self.snapshot.owner_rating_minutes_used >= self.snapshot.owner_rating_minutes_budget
+        {
+            self.anim.push_toast(
+                ToastKind::Warning,
+                "Weekly Budget Cap Reached",
+                format!(
+                    "Used {:.1}/{:.0} min this week — rating paused until budget resets",
+                    self.snapshot.owner_rating_minutes_used,
+                    self.snapshot.owner_rating_minutes_budget
+                ),
+            );
+            return;
+        }
         let Some(pair) = self.current_blind_pair().cloned() else {
             self.anim.push_toast(
                 ToastKind::Info,
@@ -1221,6 +1652,7 @@ impl App {
         };
         match action_record_blind_rating(&self.home, &pair, pick) {
             Ok(msg) => {
+                self.blind_card_scroll = 0;
                 self.refresh();
                 self.anim.trigger_flash("blind_rate");
                 self.anim
@@ -1243,15 +1675,16 @@ impl App {
             return;
         };
         let provider = self.snapshot.strategist_provider.clone();
-        self.local_owner_bubbles.push(StrategistBubble {
-            role: "owner".to_string(),
-            ts: chrono::Utc::now().to_rfc3339(),
-            run_id: None,
-            text: prompt.to_string(),
-            cited_ids: extract_cited_ids(prompt),
-        });
-        match action_strategist_talk(&self.home, &goal_id, &provider, prompt) {
+        match action_strategist_talk(&self.home, &goal_id, &provider, prompt, self.demo_mode) {
             Ok(report) => {
+                self.local_owner_bubbles.push(StrategistBubble {
+                    role: "owner".to_string(),
+                    ts: chrono::Utc::now().to_rfc3339(),
+                    run_id: None,
+                    text: prompt.to_string(),
+                    cited_ids: extract_cited_ids(prompt),
+                });
+                self.strategist_follow_bottom = true;
                 self.refresh();
                 self.anim.trigger_flash("strategist");
                 let extra = if !report.proposal_outcomes.is_empty() {
@@ -1274,6 +1707,11 @@ impl App {
 
     pub fn execute_toggle_strategist_enabled(&mut self) {
         let Some(goal_id) = self.snapshot.active_goal_id.clone() else {
+            self.anim.push_toast(
+                ToastKind::Warning,
+                "No Active Goal",
+                "Record a goal charter first (hx goal new)",
+            );
             return;
         };
         match action_toggle_strategist_enabled(
@@ -1303,6 +1741,11 @@ impl App {
 
     pub fn execute_toggle_strategist_mode(&mut self) {
         let Some(goal_id) = self.snapshot.active_goal_id.clone() else {
+            self.anim.push_toast(
+                ToastKind::Warning,
+                "No Active Goal",
+                "Record a goal charter first (hx goal new)",
+            );
             return;
         };
         match action_toggle_strategist_mode(&self.home, &goal_id, self.snapshot.strategist_mode) {
@@ -1324,6 +1767,11 @@ impl App {
 
     pub fn execute_reset_strategist_notebook(&mut self) {
         let Some(goal_id) = self.snapshot.active_goal_id.clone() else {
+            self.anim.push_toast(
+                ToastKind::Warning,
+                "No Active Goal",
+                "Record a goal charter first (hx goal new)",
+            );
             return;
         };
         let provider = self.snapshot.strategist_provider.clone();
@@ -1334,7 +1782,7 @@ impl App {
                 self.anim.push_toast(
                     ToastKind::Info,
                     "Notebook Compacted",
-                    format!("Reset session ({})", &hash[..hash.len().min(10)]),
+                    format!("Reset session ({})", take_chars(&hash, 10)),
                 );
             }
             Err(err) => {
@@ -1348,7 +1796,7 @@ impl App {
         let Some(leg) = self.snapshot.legs.get(self.leg_idx).cloned() else {
             return;
         };
-        match action_run_leg_debrief(&self.home, &leg.id, prompt) {
+        match action_run_leg_debrief(&self.home, &leg.id, prompt, self.demo_mode) {
             Ok(res) => {
                 self.refresh();
                 self.anim.trigger_flash("legs");
@@ -1458,6 +1906,43 @@ impl App {
                     .push_toast(ToastKind::Danger, "Demo Tick Failed", err.to_string());
             }
         }
+    }
+}
+
+/// Applies text-editing keystrokes to a single-line composer buffer while rejecting `Ctrl+`/`Alt+`
+/// character chords (supporting `Ctrl+U` clear and `Ctrl+W` delete last word).
+fn apply_composer_key(input: &mut String, key: KeyEvent) -> bool {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        return match key.code {
+            KeyCode::Char('u') | KeyCode::Char('U') => {
+                input.clear();
+                true
+            }
+            KeyCode::Char('w') | KeyCode::Char('W') => {
+                while input.ends_with(char::is_whitespace) {
+                    input.pop();
+                }
+                while input.chars().last().is_some_and(|c| !c.is_whitespace()) {
+                    input.pop();
+                }
+                true
+            }
+            _ => false,
+        };
+    }
+    if key.modifiers.contains(KeyModifiers::ALT) {
+        return false;
+    }
+    match key.code {
+        KeyCode::Backspace => {
+            input.pop();
+            true
+        }
+        KeyCode::Char(ch) => {
+            input.push(ch);
+            true
+        }
+        _ => false,
     }
 }
 

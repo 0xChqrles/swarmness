@@ -13,8 +13,8 @@ use ratatui::Frame;
 use crate::app::{item_has_surprise, App, ClickTarget};
 use crate::theme::{
     card_block, muted_style, pill, precision_bar_spans, secondary_style, selected_style, soft_pill,
-    sparkline_string, state_pill, truncate_ellipsis, ACCENT_CYAN, SEM_AMBER, SEM_CRIMSON,
-    SEM_EMERALD, SEM_GOLD, SEM_VIOLET, TEXT_PRIMARY, TEXT_SECONDARY,
+    sparkline_string, state_pill, take_chars, truncate_ellipsis, ACCENT_CYAN, SEM_AMBER,
+    SEM_CRIMSON, SEM_EMERALD, SEM_GOLD, SEM_VIOLET, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
@@ -67,7 +67,7 @@ fn render_champion_and_stack(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 .fg(ACCENT_CYAN)
                 .add_modifier(Modifier::BOLD),
         )]),
-        true,
+        false,
         flash,
     );
     let inner = block.inner(area);
@@ -77,7 +77,7 @@ fn render_champion_and_stack(frame: &mut Frame<'_>, app: &App, area: Rect) {
     if let Some(ref status) = app.snapshot.status {
         if let Some(ref champ) = status.champion {
             let hash_len = if inner.width < 32 { 7 } else { 10 };
-            let short_commit = &champ.commit_hash[..champ.commit_hash.len().min(hash_len)];
+            let short_commit = take_chars(&champ.commit_hash, hash_len);
             let cal_pill = if champ.calibrated {
                 pill("CALIBRATED", SEM_EMERALD)
             } else {
@@ -233,10 +233,11 @@ fn render_chance_meter(frame: &mut Frame<'_>, app: &App, area: Rect) {
         }
 
         if let Some((ref rec, ref reason)) = app.snapshot.d39_recommendation {
-            let rec_color = if rec.eq_ignore_ascii_case("send") {
-                SEM_EMERALD
-            } else {
-                SEM_VIOLET
+            let rec_color = match rec.to_ascii_lowercase().as_str() {
+                "release" => SEM_EMERALD,
+                "wait" => SEM_VIOLET,
+                "never" => SEM_CRIMSON,
+                _ => SEM_AMBER,
             };
             lines.push(Line::from(""));
             lines.push(Line::from(vec![
@@ -284,7 +285,7 @@ fn render_cockpit_feed(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
 
     let block = card_block(
         Line::from(title_spans),
-        false,
+        true,
         app.anim.flash_intensity("cockpit"),
     );
     let inner = block.inner(area);
@@ -303,11 +304,16 @@ fn render_cockpit_feed(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
 
     let mut lines: Vec<Line<'static>> = Vec::new();
-    let max_rows = (inner.height as usize).saturating_sub(1).max(1);
+    let max_rows = (inner.height as usize).max(1);
+    let start = app
+        .cockpit_feed_idx
+        .saturating_sub(max_rows / 2)
+        .min(items.len().saturating_sub(max_rows));
     let mut y_cursor = inner.y;
 
-    for (idx, item) in items.iter().take(max_rows).enumerate() {
-        let is_sel = idx == app.cockpit_feed_idx;
+    for (rel_idx, item) in items.iter().skip(start).take(max_rows).enumerate() {
+        let abs_idx = start + rel_idx;
+        let is_sel = abs_idx == app.cockpit_feed_idx;
         let is_surprise = item_has_surprise(item);
         let tag = if is_surprise {
             pill("UNSTEERED", SEM_GOLD)
@@ -350,7 +356,7 @@ fn render_cockpit_feed(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         if y_cursor < inner.y + inner.height {
             app.hitboxes.push((
                 Rect::new(inner.x, y_cursor, inner.width, 1),
-                ClickTarget::CockpitFeedRow(idx),
+                ClickTarget::CockpitFeedRow(abs_idx),
             ));
             y_cursor += 1;
         }

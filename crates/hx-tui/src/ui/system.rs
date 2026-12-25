@@ -17,10 +17,17 @@ use crate::theme::{
 };
 
 pub fn render(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let top_h = if area.height >= 26 { 9 } else { 7 };
+    let top_h = if area.height >= 26 {
+        9
+    } else if area.height >= 16 {
+        7
+    } else {
+        5
+    };
+    let min_doc = if area.height < 16 { 3 } else { 8 };
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(top_h), Constraint::Min(8)])
+        .constraints([Constraint::Length(top_h), Constraint::Min(min_doc)])
         .split(area);
 
     let top_cols = Layout::default()

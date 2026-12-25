@@ -14,17 +14,24 @@ use serde_json::Value;
 use crate::app::{App, InputMode};
 use crate::theme::{
     accent_card_block, card_block, muted_style, pill, precision_bar_spans, secondary_style,
-    soft_pill, styled_citation_spans, truncate_ellipsis, ACCENT_CYAN, SEM_AMBER, SEM_CRIMSON,
-    SEM_EMERALD, SEM_GOLD, SEM_VIOLET, TEXT_PRIMARY, TEXT_SECONDARY,
+    soft_pill, styled_citation_spans, tail_window, truncate_ellipsis, ACCENT_CYAN, SEM_AMBER,
+    SEM_CRIMSON, SEM_EMERALD, SEM_GOLD, SEM_VIOLET, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
-pub fn render(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let header_h = if area.height >= 26 { 5 } else { 4 };
+pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    let header_h = if area.height >= 26 {
+        5
+    } else if area.height >= 14 {
+        4
+    } else {
+        3
+    };
+    let min_timeline = if area.height < 14 { 2 } else { 6 };
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(header_h), // Pinned Immutable LEDGER TRUTH Banner + Controls
-            Constraint::Min(6),           // Conversation Timeline + Inline Staged Proposals
+            Constraint::Min(min_timeline), // Conversation Timeline + Inline Staged Proposals
             Constraint::Length(3),        // Composer Bar
         ])
         .split(area);
@@ -96,10 +103,12 @@ fn render_hard_ledger_banner(frame: &mut Frame<'_>, app: &App, area: Rect) {
                     app.snapshot.strategist_mode.as_str().to_uppercase(),
                     SEM_VIOLET,
                 ),
-                Span::raw(" "),
-                soft_pill("UNSTEERED", SEM_GOLD),
-                Span::styled(" ", muted_style()),
             ];
+            if app.snapshot.strategist_unsteered_lane.is_some() {
+                ctrl.push(Span::raw(" "));
+                ctrl.push(soft_pill("UNSTEERED", SEM_GOLD));
+            }
+            ctrl.push(Span::styled(" ", muted_style()));
             ctrl.extend(precision_bar_spans(
                 share_ratio,
                 bar_w,
@@ -174,10 +183,12 @@ fn render_hard_ledger_banner(frame: &mut Frame<'_>, app: &App, area: Rect) {
                     ),
                     SEM_VIOLET,
                 ),
-                Span::raw(" "),
-                soft_pill("UNSTEERED LANE PROTECTED", SEM_GOLD),
-                Span::styled("  Share: ", muted_style()),
             ];
+            if app.snapshot.strategist_unsteered_lane.is_some() {
+                ctrl.push(Span::raw(" "));
+                ctrl.push(soft_pill("UNSTEERED LANE PROTECTED", SEM_GOLD));
+            }
+            ctrl.push(Span::styled("  Share: ", muted_style()));
             ctrl.extend(precision_bar_spans(
                 share_ratio,
                 bar_w,
@@ -222,7 +233,7 @@ fn render_hard_ledger_banner(frame: &mut Frame<'_>, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn render_timeline(frame: &mut Frame<'_>, app: &App, area: Rect) {
+fn render_timeline(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let split = if area.width >= 100 {
         Layout::default()
             .direction(Direction::Horizontal)
@@ -298,6 +309,24 @@ fn render_timeline(frame: &mut Frame<'_>, app: &App, area: Rect) {
             }
             lines.push(Line::from(""));
         }
+    }
+
+    let chat_w = chat_inner.width.max(1) as usize;
+    let total_wrapped_lines: usize = lines
+        .iter()
+        .map(|l| {
+            let char_len: usize = l.spans.iter().map(|s| s.content.chars().count()).sum();
+            char_len.div_ceil(chat_w).max(1)
+        })
+        .sum();
+    let max_scroll = total_wrapped_lines
+        .saturating_sub(chat_inner.height as usize)
+        .min(u16::MAX as usize) as u16;
+    app.strategist_max_scroll = max_scroll;
+    if app.strategist_follow_bottom {
+        app.strategist_scroll = max_scroll;
+    } else {
+        app.strategist_scroll = app.strategist_scroll.min(max_scroll);
     }
 
     frame.render_widget(
@@ -391,15 +420,16 @@ fn render_timeline(frame: &mut Frame<'_>, app: &App, area: Rect) {
 }
 
 fn render_composer(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let default_hint = if app.demo_mode {
+        "Press [i] to talk to strategist (tip: ask it to 'propose a follow-up')"
+    } else {
+        "Stub strategist disabled on real HX_HOME — run `hx talk` in your terminal"
+    };
     let (focused, text, title_badge) = match &app.input_mode {
         InputMode::StrategistCompose { input } => {
             (true, input.as_str(), pill("INSERT", ACCENT_CYAN))
         }
-        _ => (
-            false,
-            "Press [i] to talk to strategist (tip: ask it to 'propose a follow-up')",
-            soft_pill("NORMAL", TEXT_SECONDARY),
-        ),
+        _ => (false, default_hint, soft_pill("NORMAL", TEXT_SECONDARY)),
     };
 
     let block = card_block(
@@ -415,6 +445,7 @@ fn render_composer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     frame.render_widget(block, area);
 
     let line = if focused {
+        let visible_input = tail_window(text, inner.width.saturating_sub(5) as usize);
         Line::from(vec![
             Span::styled(
                 " > ",
@@ -422,11 +453,12 @@ fn render_composer(frame: &mut Frame<'_>, app: &App, area: Rect) {
                     .fg(ACCENT_CYAN)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(text.to_string(), Style::default().fg(TEXT_PRIMARY)),
+            Span::styled(visible_input, Style::default().fg(TEXT_PRIMARY)),
             Span::styled("█", Style::default().fg(ACCENT_CYAN)),
         ])
     } else {
-        Line::from(Span::styled(format!(" {text}"), muted_style()))
+        let hint = truncate_ellipsis(text, inner.width.saturating_sub(2) as usize);
+        Line::from(Span::styled(format!(" {hint}"), muted_style()))
     };
 
     frame.render_widget(Paragraph::new(line), inner);
