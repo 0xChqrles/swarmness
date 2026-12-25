@@ -418,6 +418,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "hx-release"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "hx-core",
+ "hx-judge",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
 name = "iana-time-zone"
 version = "0.1.65"
 source = "registry+https://github.com/rust-lang/crates.io-index"
