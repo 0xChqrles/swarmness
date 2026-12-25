@@ -1737,6 +1737,7 @@ fn run_final_block_race(
         null_jobs: 20,
         spread_provisional: false,
         blind_spot: None,
+        ..VerdictPlan::default_planned()
     };
 
     let mut trials: Vec<TrialInput> = Vec::new();
