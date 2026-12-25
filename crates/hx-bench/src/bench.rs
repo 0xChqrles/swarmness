@@ -150,6 +150,8 @@ pub struct BenchState {
     pub next_series_seq: u64,
     pub next_job_seq: u64,
     pub queue_held: bool,
+    #[serde(default)]
+    pub base_ids: BTreeMap<String, String>,
     pub artifacts: BTreeMap<String, ArtifactRecord>,
     pub series: BTreeMap<String, SeriesRecord>,
     pub jobs: BTreeMap<String, JobRecord>,
@@ -160,6 +162,93 @@ pub struct BenchState {
     pub never_exact_artifacts: BTreeSet<String>,
     /// Alerts emitted by the bench (e.g. non-reproducible build, consecutive voids, timed_output_wrong).
     pub alerts: Vec<String>,
+}
+
+/// Verdict evaluated by `hx_judge::judge` and recorded in `hx_core::Ledger`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvaluatedVerdict {
+    pub id: String,
+    pub series_id: String,
+    pub judge_lock: String,
+    pub verdict: hx_judge::Verdict,
+}
+
+/// Result of running a complete `hx measure --wait` series to its verdict / price / trace.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MeasureSeriesResult {
+    Refused {
+        job_id: String,
+        series_id: String,
+        reason: RefusalReason,
+        detail: String,
+    },
+    Candidate {
+        series_id: String,
+        artifact: String,
+        looks: Vec<EvaluatedVerdict>,
+        final_verdict: Box<EvaluatedVerdict>,
+    },
+    Ceiling {
+        series_id: String,
+        artifact: String,
+        claim_id: String,
+        mean: f64,
+        se: f64,
+        jobs: Vec<String>,
+        spread_provisional: bool,
+    },
+    Trace {
+        series_id: String,
+        job_id: String,
+        artifact: String,
+        trial_count: usize,
+    },
+    Voided {
+        series_id: String,
+        reason: String,
+    },
+}
+
+/// One item returned by the pack's `./official read` (`03-pack-interface.md` §5.4).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OfficialItem {
+    pub id: String,
+    pub tree: String,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub filed_at: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub score: Option<f64>,
+    #[serde(default)]
+    pub scored_at: Option<String>,
+    #[serde(default)]
+    pub ours: Option<bool>,
+    #[serde(default)]
+    pub mechanism: Option<String>,
+    #[serde(default)]
+    pub conditions: Option<serde_json::Value>,
+}
+
+/// Parsed response from the pack's `./official read` (`03-pack-interface.md` §5.4).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OfficialReadOutput {
+    pub v: u32,
+    #[serde(default)]
+    pub none: bool,
+    #[serde(default)]
+    pub bar: Option<f64>,
+    #[serde(default)]
+    pub step: Option<f64>,
+    #[serde(default)]
+    pub in_flight: Option<u64>,
+    #[serde(default)]
+    pub queue: Option<u64>,
+    #[serde(default)]
+    pub items: Vec<OfficialItem>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -188,33 +277,76 @@ struct CheckOutput {
     path: Option<String>,
 }
 
-/// Measuring service coordinating clean builds, pinning, exactness, queue, and recovery.
+/// Measuring service coordinating clean builds, pinning, exactness, queue, recovery,
+/// `hx_core::Ledger`, and `hx_judge`.
 pub struct BenchService {
     home_dir: PathBuf,
     pack_dir: PathBuf,
+    core_pack: hx_core::Pack,
     pack: PackConfig,
+    ledger: hx_core::Ledger,
     repo_dir: PathBuf,
     path_var: String,
     state: BenchState,
 }
 
 impl BenchService {
-    /// Open or initialize a `BenchService` at `$HX_HOME`, loading any persisted state.
+    /// Open or initialize a `BenchService` at `$HX_HOME`, loading `hx_core::Pack`,
+    /// opening `hx_core::Ledger`, and hydrating persisted state.
     pub fn open(
         home_dir: impl Into<PathBuf>,
         pack_dir: impl Into<PathBuf>,
         repo_dir: impl Into<PathBuf>,
     ) -> Result<Self> {
         let home_dir = home_dir.into();
-        let pack_dir = pack_dir.into();
+        let pack_dir_in = pack_dir.into();
         let repo_dir = repo_dir.into();
-        let pack = PackConfig::load_from_dir(&pack_dir)?;
+        let core_pack = hx_core::Pack::load(&pack_dir_in, None)
+            .map_err(|e| BenchError::InvalidPack(e.to_string()))?;
+        let pack_dir = core_pack.dir.clone();
+        let pack = PackConfig::from_core_pack(&core_pack)?;
 
         fs::create_dir_all(home_dir.join("artifacts"))?;
         fs::create_dir_all(home_dir.join("build"))?;
 
+        let mut ledger = hx_core::Ledger::open(&home_dir)?;
+        if ledger.get_state("ledger")?.is_none() {
+            ledger.append(
+                "ledger.opened",
+                "supervisor",
+                serde_json::json!({
+                    "pack": core_pack.manifest.pack.name,
+                    "schema": 1,
+                }),
+            )?;
+        }
+
+        let need_pack_loaded = match ledger.get_state("pack")? {
+            Some(prev) => {
+                prev.get("pack_hash").and_then(|v| v.as_str()) != Some(core_pack.pack_hash.as_str())
+                    || prev.get("judge_lock").and_then(|v| v.as_str())
+                        != Some(core_pack.judge_lock.as_str())
+            }
+            None => true,
+        };
+        if need_pack_loaded {
+            let raw_pack_toml = fs::read(pack_dir.join("pack.toml"))?;
+            let config_blob = ledger.store_blob(&raw_pack_toml)?;
+            ledger.append(
+                "pack.loaded",
+                "bench",
+                serde_json::json!({
+                    "pack_hash": core_pack.pack_hash,
+                    "protocol_version": core_pack.manifest.protocol.version as i64,
+                    "config": config_blob,
+                    "judge_kind": core_pack.judge_kind,
+                    "judge_lock": core_pack.judge_lock,
+                }),
+            )?;
+        }
+
         let state_path = home_dir.join("bench_state.json");
-        let state = if state_path.exists() {
+        let mut state = if state_path.exists() {
             serde_json::from_str(&fs::read_to_string(&state_path)?)?
         } else {
             BenchState {
@@ -224,10 +356,18 @@ impl BenchService {
             }
         };
 
+        // Hydrate permanent `never_exact` ceiling marks from Ledger (truth).
+        for (h, c) in ledger.never_exact_entries()? {
+            state.never_exact_artifacts.insert(h);
+            state.never_exact_commits.insert(c);
+        }
+
         Ok(Self {
             home_dir,
             pack_dir,
+            core_pack,
             pack,
+            ledger,
             repo_dir,
             path_var: default_safe_path(),
             state,
@@ -248,6 +388,18 @@ impl BenchService {
         &self.pack
     }
 
+    pub fn core_pack(&self) -> &hx_core::Pack {
+        &self.core_pack
+    }
+
+    pub fn ledger(&self) -> &hx_core::Ledger {
+        &self.ledger
+    }
+
+    pub fn ledger_mut(&mut self) -> &mut hx_core::Ledger {
+        &mut self.ledger
+    }
+
     pub fn state(&self) -> &BenchState {
         &self.state
     }
@@ -264,29 +416,45 @@ impl BenchService {
         atomic_write_json(&self.state_path(), &self.state)
     }
 
-    /// Enforce permanent `never_exact` ceiling mark for candidate, stack, or release inputs (M0-T05).
+    /// Enforce permanent `never_exact` ceiling mark for candidate, stack, or release inputs (M0-T05),
+    /// checking both in-memory state and `hx_core::Ledger` (truth) on commit and artifact hash.
     pub fn check_not_marked_ceiling(
         &self,
         commit: Option<&str>,
         artifact: Option<&str>,
     ) -> std::result::Result<(), RefusalReason> {
         if let Some(c) = commit {
-            if self.state.never_exact_commits.contains(c) {
+            if self.state.never_exact_commits.contains(c)
+                || self.ledger.is_never_exact(c).unwrap_or(false)
+            {
                 return Err(RefusalReason::MarkedCeiling);
             }
         }
         if let Some(a) = artifact {
-            if self.state.never_exact_artifacts.contains(a) {
+            if self.state.never_exact_artifacts.contains(a)
+                || self.ledger.is_never_exact(a).unwrap_or(false)
+            {
                 return Err(RefusalReason::MarkedCeiling);
             }
         }
         Ok(())
     }
 
-    /// Build, pin, and upload a base commit so series can reference it.
+    /// Build, pin, record in `Ledger`, and upload a base commit so series can reference it.
     pub fn prepare_base(
         &mut self,
         commit_hash: &str,
+        eval_agent: &EvalAgent,
+    ) -> Result<ArtifactRecord> {
+        self.prepare_base_with_lineage(commit_hash, "main", eval_agent)
+    }
+
+    /// Build, pin, record `artifact.built` + `artifact.checked` + `base.changed` in `Ledger`,
+    /// and upload a base commit with an explicit lineage label.
+    pub fn prepare_base_with_lineage(
+        &mut self,
+        commit_hash: &str,
+        lineage: &str,
         eval_agent: &EvalAgent,
     ) -> Result<ArtifactRecord> {
         verify_git_commit(&self.repo_dir, commit_hash)?;
@@ -308,6 +476,44 @@ impl BenchService {
             BenchError::PackContract("base build produced no artifact hash".to_string())
         })?;
         eval_agent.put_from_dir(&hash, &self.artifact_dir(&hash))?;
+
+        let mut built_data = serde_json::json!({
+            "hash": hash,
+            "commit": commit_hash,
+            "use": "base",
+            "toolchain": built.toolchain,
+            "flags": built.flags,
+        });
+        if let (Some(obj), Some(ref exp)) = (built_data.as_object_mut(), &built.expected_path) {
+            obj.insert("expected_path".to_string(), serde_json::json!(exp));
+        }
+        self.ledger.append("artifact.built", "bench", built_data)?;
+        self.ledger.append(
+            "artifact.checked",
+            "bench",
+            serde_json::json!({
+                "hash": hash,
+                "exact": true,
+                "checks": {"full": true},
+            }),
+        )?;
+
+        if !self.state.base_ids.contains_key(commit_hash) {
+            let base_id = self.ledger.next_id("b")?;
+            self.ledger.append(
+                "base.changed",
+                "bench",
+                serde_json::json!({
+                    "id": base_id,
+                    "commit": commit_hash,
+                    "artifact": hash,
+                    "origin": "public",
+                    "lineage": lineage,
+                    "class": "open",
+                }),
+            )?;
+            self.state.base_ids.insert(commit_hash.to_string(), base_id);
+        }
 
         let record = ArtifactRecord {
             hash: hash.clone(),
@@ -403,6 +609,7 @@ impl BenchService {
                     format!("unknown blind_spot '{bs}'"),
                 );
                 self.state.jobs.insert(job.id.clone(), job.clone());
+                self.record_refused_job_in_ledger(&job.id)?;
                 self.persist()?;
                 return Ok(job);
             }
@@ -423,6 +630,7 @@ impl BenchService {
                 format!("paths outside editable: {}", disallowed.join(", ")),
             );
             self.state.jobs.insert(job.id.clone(), job.clone());
+            self.record_refused_job_in_ledger(&job.id)?;
             self.persist()?;
             return Ok(job);
         }
@@ -579,12 +787,24 @@ impl BenchService {
             never_exact: is_ceiling
                 || self.state.never_exact_artifacts.contains(&artifact_hash)
                 || self.state.never_exact_commits.contains(&job.commit_hash),
-            toolchain: built.toolchain,
-            flags: built.flags,
+            toolchain: built.toolchain.clone(),
+            flags: built.flags.clone(),
             expected_path: built.expected_path.clone(),
             checks: None,
             built_at: Utc::now(),
         };
+        let mut built_ev = serde_json::json!({
+            "hash": artifact_hash,
+            "commit": job.commit_hash,
+            "use": job.use_kind.as_str(),
+            "toolchain": built.toolchain,
+            "flags": built.flags,
+        });
+        if let (Some(obj), Some(ref exp)) = (built_ev.as_object_mut(), &built.expected_path) {
+            obj.insert("expected_path".to_string(), serde_json::json!(exp));
+        }
+        self.ledger.append("artifact.built", "bench", built_ev)?;
+
         self.state
             .artifacts
             .insert(artifact_hash.clone(), artifact_rec);
@@ -597,6 +817,16 @@ impl BenchService {
         self.transition_job(job_id, JobState::Checking)?;
 
         let check_result = self.run_correctness_gate(&job, &series, &artifact_hash, eval_agent)?;
+
+        self.ledger.append(
+            "artifact.checked",
+            "bench",
+            serde_json::json!({
+                "hash": artifact_hash,
+                "exact": check_result.exact,
+                "checks": check_result.details,
+            }),
+        )?;
 
         if let Some(rec) = self.state.artifacts.get_mut(&artifact_hash) {
             rec.exact = Some(check_result.exact);
@@ -695,6 +925,7 @@ impl BenchService {
             job.arms = Some(arms);
             job.run_order = Some(run_order);
         }
+        self.ensure_series_and_job_in_ledger(job_id, Some(artifact_hash))?;
         self.transition_job(job_id, JobState::Ready)?;
         Ok(())
     }
@@ -936,20 +1167,38 @@ impl BenchService {
 
     /// Strict job state transition helper enforcing 02-data-model.md §10.1.
     pub fn transition_job(&mut self, job_id: &str, next: JobState) -> Result<()> {
-        let job = self
-            .state
-            .jobs
-            .get_mut(job_id)
-            .ok_or_else(|| BenchError::JobNotFound(job_id.to_string()))?;
-        if !job.state.can_transition_to(next) {
-            return Err(BenchError::InvalidTransition {
-                from: job.state,
-                to: next,
+        let (arms, run_order) = {
+            let job = self
+                .state
+                .jobs
+                .get_mut(job_id)
+                .ok_or_else(|| BenchError::JobNotFound(job_id.to_string()))?;
+            if !job.state.can_transition_to(next) {
+                return Err(BenchError::InvalidTransition {
+                    from: job.state,
+                    to: next,
+                });
+            }
+            job.state = next;
+            if next.is_terminal() {
+                job.ended_at = Some(Utc::now());
+            }
+            (job.arms.clone(), job.run_order.clone())
+        };
+        if self.ledger_has_job(job_id)? {
+            let mut ev = serde_json::json!({
+                "id": job_id,
+                "state": next.as_str(),
             });
-        }
-        job.state = next;
-        if next.is_terminal() {
-            job.ended_at = Some(Utc::now());
+            if let Some(obj) = ev.as_object_mut() {
+                if let Some(ref a) = arms {
+                    obj.insert("arms".to_string(), arms_to_ledger_json(a));
+                }
+                if let Some(ref o) = run_order {
+                    obj.insert("order".to_string(), serde_json::json!(o));
+                }
+            }
+            self.ledger.append("job.changed", "bench", ev)?;
         }
         self.persist()?;
         Ok(())
@@ -973,6 +1222,7 @@ impl BenchService {
             job.detail = Some(detail);
             job.ended_at = Some(Utc::now());
         }
+        self.record_refused_job_in_ledger(job_id)?;
         self.persist()?;
         Ok(())
     }
@@ -983,6 +1233,10 @@ impl BenchService {
         collected: EvalCollectResult,
         eval_agent: &EvalAgent,
     ) -> Result<()> {
+        let collected_trials = collected.trials.clone();
+        let raw_bytes = serde_json::to_vec(&collected)?;
+        let raw_blob_hash = self.ledger.store_blob(&raw_bytes)?;
+
         // Store every raw trial (D10), avoiding duplicates on repeated collect.
         let existing_keys: BTreeSet<(String, u32)> = self
             .state
@@ -990,9 +1244,52 @@ impl BenchService {
             .iter()
             .map(|t| (t.job.clone(), t.index))
             .collect();
-        for trial in collected.trials {
+        for trial in &collected_trials {
             if !existing_keys.contains(&(trial.job.clone(), trial.index)) {
-                self.state.trials.push(trial);
+                self.state.trials.push(trial.clone());
+            }
+        }
+
+        // Persist raw trials to Ledger (append-only truth).
+        if self.ledger_has_job(job_id)? {
+            for trial in &collected_trials {
+                if !self.ledger_has_trial(&trial.job, trial.index)? {
+                    let telemetry_blob = match &trial.telemetry {
+                        Some(tel) => Some(self.ledger.store_blob(&serde_json::to_vec(tel)?)?),
+                        None => None,
+                    };
+                    let t_id = self.ledger.next_id("t")?;
+                    let mut t_ev = serde_json::json!({
+                        "id": t_id,
+                        "job": trial.job,
+                        "index": trial.index as i64,
+                        "arm": trial.arm,
+                        "role": trial.role.as_str(),
+                        "artifact": trial.artifact,
+                        "lead_in": trial.lead_in,
+                        "interrupted": trial.interrupted,
+                        "score": trial.score,
+                        "process_age_s": trial.process_age_s,
+                        "setup_s": trial.setup_s,
+                        "path": trial.path,
+                        "started_at": trial.started_at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+                    });
+                    if let Some(obj) = t_ev.as_object_mut() {
+                        if let Some(temp) = trial.start_temp_c {
+                            obj.insert("start_temp_c".to_string(), serde_json::json!(temp));
+                        }
+                        if let Some(sec) = trial.seconds {
+                            obj.insert("seconds".to_string(), serde_json::json!(sec));
+                        }
+                        if let Some(ref c) = trial.counters {
+                            obj.insert("counters".to_string(), c.clone());
+                        }
+                        if let Some(ref tb) = telemetry_blob {
+                            obj.insert("telemetry".to_string(), serde_json::json!(tb));
+                        }
+                    }
+                    self.ledger.append("trial.recorded", "bench", t_ev)?;
+                }
             }
         }
 
@@ -1012,6 +1309,11 @@ impl BenchService {
             base_commit,
             use_kind,
             evaluator_id,
+            final_state,
+            final_void_reason,
+            final_wait_s,
+            final_held_s,
+            final_foreign,
         ) = {
             let job = self
                 .state
@@ -1055,11 +1357,36 @@ impl BenchService {
                 job.base_commit.clone(),
                 job.use_kind,
                 job.evaluator_id.clone(),
+                job.state,
+                job.void_reason,
+                job.wait_s,
+                job.held_s,
+                job.foreign_seen.clone(),
             )
         };
 
+        if self.ledger_has_job(job_id)? {
+            let mut j_ev = serde_json::json!({
+                "id": job_id,
+                "state": final_state.as_str(),
+                "wait_s": final_wait_s,
+                "held_s": final_held_s,
+                "foreign": final_foreign,
+                "raw": raw_blob_hash,
+            });
+            if let (Some(obj), Some(vr)) = (j_ev.as_object_mut(), final_void_reason) {
+                obj.insert("reason".to_string(), serde_json::json!(vr.as_str()));
+            }
+            self.ledger.append("job.changed", "bench", j_ev)?;
+        }
+
+        // Check D21 null freeze whenever a job finishes cleanly.
+        if final_state == JobState::Done {
+            self.update_null_freeze_state(&evaluator_id)?;
+        }
+
         // Handle consecutive void counter and automatic replacement (04-measuring-service.md §6.4).
-        let is_void = self.state.jobs[job_id].state == JobState::Void;
+        let is_void = final_state == JobState::Void;
         if is_void {
             let should_replace = if let Some(s) = self.state.series.get_mut(&series_id) {
                 s.consecutive_voids += 1;
@@ -1084,7 +1411,7 @@ impl BenchService {
                 let run_order = self.state.jobs[job_id].run_order.clone();
                 let replacement = JobRecord {
                     id: replacement_id.clone(),
-                    series: series_id,
+                    series: series_id.clone(),
                     state: JobState::Ready,
                     priority,
                     commit_hash,
@@ -1108,7 +1435,9 @@ impl BenchService {
                     foreign_pid_file,
                     poll_interval_ms: poll_ms,
                 };
-                self.state.jobs.insert(replacement_id, replacement);
+                self.state.jobs.insert(replacement_id.clone(), replacement);
+                let art_opt = self.state.series[&series_id].artifact.clone();
+                self.ensure_series_and_job_in_ledger(&replacement_id, art_opt.as_deref())?;
             }
         } else if let Some(s) = self.state.series.get_mut(&series_id) {
             s.consecutive_voids = 0;
@@ -1118,6 +1447,639 @@ impl BenchService {
         self.persist()?;
         let _ = eval_agent.forget(job_id);
         Ok(())
+    }
+
+    fn ledger_has_series(&self, series_id: &str) -> Result<bool> {
+        Ok(self.ledger.has_series(series_id)?)
+    }
+
+    fn ledger_has_job(&self, job_id: &str) -> Result<bool> {
+        Ok(self.ledger.has_job(job_id)?)
+    }
+
+    fn ledger_has_trial(&self, job_id: &str, idx: u32) -> Result<bool> {
+        Ok(self.ledger.has_trial(job_id, idx)?)
+    }
+
+    fn ensure_series_and_job_in_ledger(
+        &mut self,
+        job_id: &str,
+        artifact_hash: Option<&str>,
+    ) -> Result<()> {
+        let job = self
+            .state
+            .jobs
+            .get(job_id)
+            .cloned()
+            .ok_or_else(|| BenchError::JobNotFound(job_id.to_string()))?;
+        let series =
+            self.state.series.get(&job.series).cloned().ok_or_else(|| {
+                BenchError::InvalidJob(format!("missing series '{}'", job.series))
+            })?;
+
+        let Some(base_id) = self.state.base_ids.get(&series.base_commit).cloned() else {
+            return Ok(());
+        };
+        let art = artifact_hash
+            .or(series.artifact.as_deref())
+            .unwrap_or(&series.base_artifact);
+
+        if !self.ledger_has_series(&series.id)? {
+            let mut s_ev = serde_json::json!({
+                "id": series.id,
+                "use": series.use_kind.as_str(),
+                "base": base_id,
+                "base_artifact": series.base_artifact,
+                "artifact": art,
+                "evaluator_id": series.evaluator_id,
+                "protocol_version": series.protocol_version as i64,
+                "judge_lock": self.core_pack.judge_lock,
+            });
+            if let Some(obj) = s_ev.as_object_mut() {
+                if let Some(ref sw) = series.switch {
+                    obj.insert("switch".to_string(), serde_json::json!(sw));
+                }
+                if let Some(ref rem) = series.removes {
+                    obj.insert("removes".to_string(), serde_json::json!(rem));
+                }
+                if let Some(ref bs) = series.blind_spot {
+                    obj.insert("blind_spot".to_string(), serde_json::json!(bs));
+                }
+            }
+            self.ledger.append("series.opened", "bench", s_ev)?;
+        }
+
+        if !self.ledger_has_job(&job.id)? {
+            let mut j_ev = serde_json::json!({
+                "id": job.id,
+                "series": job.series,
+                "state": job.state.as_str(),
+                "priority": job.priority as i64,
+                "commit": job.commit_hash,
+            });
+            if let Some(obj) = j_ev.as_object_mut() {
+                if let Some(ref a) = job.arms {
+                    obj.insert("arms".to_string(), arms_to_ledger_json(a));
+                }
+                if let Some(ref o) = job.run_order {
+                    obj.insert("order".to_string(), serde_json::json!(o));
+                }
+                if let Some(r) = job.refusal {
+                    obj.insert("reason".to_string(), serde_json::json!(r.as_str()));
+                }
+                if let Some(ref d) = job.detail {
+                    obj.insert("detail".to_string(), serde_json::json!(d));
+                }
+            }
+            self.ledger.append("job.created", "bench", j_ev)?;
+        }
+        Ok(())
+    }
+
+    fn record_refused_job_in_ledger(&mut self, job_id: &str) -> Result<()> {
+        let Some(job) = self.state.jobs.get(job_id).cloned() else {
+            return Ok(());
+        };
+        // MarkedCeiling cannot open a `candidate` series against a never_exact artifact by epistemic rule;
+        // the `artifact` table already carries `never_exact = 1`.
+        if job.refusal == Some(RefusalReason::MarkedCeiling) {
+            return Ok(());
+        }
+        let series_art = self
+            .state
+            .series
+            .get(&job.series)
+            .and_then(|s| s.artifact.clone());
+        if self.ledger_has_job(job_id)? {
+            let mut j_ev = serde_json::json!({
+                "id": job.id,
+                "state": "refused",
+            });
+            if let Some(obj) = j_ev.as_object_mut() {
+                if let Some(r) = job.refusal {
+                    obj.insert("reason".to_string(), serde_json::json!(r.as_str()));
+                }
+                if let Some(ref d) = job.detail {
+                    obj.insert("detail".to_string(), serde_json::json!(d));
+                }
+            }
+            self.ledger.append("job.changed", "bench", j_ev)?;
+        } else {
+            self.ensure_series_and_job_in_ledger(job_id, series_art.as_deref())?;
+        }
+        Ok(())
+    }
+
+    fn update_null_freeze_state(&mut self, evaluator_id: &str) -> Result<()> {
+        let proto = self.pack.protocol.version as i64;
+        let null_diffs = self.ledger.null_history(evaluator_id, proto)?;
+        let freeze = hx_judge::check_null_freeze(&null_diffs, self.pack.verdict.planned_job_error);
+        let prev_frozen = self
+            .ledger
+            .get_state(&format!("freeze:{evaluator_id}"))?
+            .and_then(|v| v.get("frozen").and_then(|b| b.as_bool()))
+            .unwrap_or(false);
+
+        if freeze.frozen != prev_frozen {
+            let reason = if freeze.frozen {
+                freeze
+                    .reason
+                    .map(|r| r.as_str())
+                    .unwrap_or("spread")
+                    .to_string()
+            } else {
+                "recovered".to_string()
+            };
+            let mut ev = serde_json::json!({
+                "frozen": freeze.frozen,
+                "evaluator_id": evaluator_id,
+                "reason": reason,
+            });
+            if let Some(obj) = ev.as_object_mut() {
+                if let Some(m) = freeze.null_mean {
+                    obj.insert("null_mean".to_string(), serde_json::json!(m));
+                }
+                if let Some(se) = freeze.null_se {
+                    obj.insert("null_se".to_string(), serde_json::json!(se));
+                }
+                if let Some(sd) = freeze.null_spread {
+                    obj.insert("null_spread".to_string(), serde_json::json!(sd));
+                }
+            }
+            self.ledger.append("freeze.changed", "bench", ev)?;
+        }
+        Ok(())
+    }
+
+    /// Queue a follow-up job in an existing series whose artifact is already pinned (e.g. jobs 2..8).
+    pub fn queue_followup_job(&mut self, series_id: &str, priority: u8) -> Result<JobRecord> {
+        let first_job = self
+            .state
+            .jobs
+            .values()
+            .find(|j| j.series == series_id && j.arms.is_some() && j.run_order.is_some())
+            .cloned()
+            .ok_or_else(|| {
+                BenchError::InvalidJob(format!(
+                    "series '{series_id}' has no pinned job to follow up"
+                ))
+            })?;
+        let job_id = format!("j{}", self.state.next_job_seq);
+        self.state.next_job_seq += 1;
+        let now = Utc::now();
+        let job = JobRecord {
+            id: job_id.clone(),
+            series: series_id.to_string(),
+            state: JobState::Ready,
+            priority,
+            commit_hash: first_job.commit_hash,
+            base_commit: first_job.base_commit,
+            use_kind: first_job.use_kind,
+            arms: first_job.arms,
+            run_order: first_job.run_order,
+            evaluator_id: first_job.evaluator_id,
+            protocol_version: first_job.protocol_version,
+            created_at: now,
+            started_at: None,
+            ended_at: None,
+            wait_s: None,
+            held_s: None,
+            foreign_seen: Vec::new(),
+            refusal: None,
+            void_reason: None,
+            detail: None,
+            raw_hash: None,
+            device_file: first_job.device_file,
+            foreign_pid_file: first_job.foreign_pid_file,
+            poll_interval_ms: first_job.poll_interval_ms,
+        };
+        self.state.jobs.insert(job_id.clone(), job.clone());
+        let art_opt = self.state.series[series_id].artifact.clone();
+        self.ensure_series_and_job_in_ledger(&job_id, art_opt.as_deref())?;
+        self.persist()?;
+        Ok(job)
+    }
+
+    /// Evaluate a series through `hx_judge::judge` at the current look, recording `verdict.recorded`
+    /// with D57 `judge_lock` and `origin: "measured"` if a look is due.
+    pub fn evaluate_series_look(&mut self, series_id: &str) -> Result<Option<EvaluatedVerdict>> {
+        let series = self
+            .state
+            .series
+            .get(series_id)
+            .cloned()
+            .ok_or_else(|| BenchError::InvalidJob(format!("missing series '{series_id}'")))?;
+
+        // While acceptances are frozen on this evaluator, no look is computed (04-measuring-service.md §8.10).
+        let is_frozen = self
+            .ledger
+            .get_state(&format!("freeze:{}", series.evaluator_id))?
+            .and_then(|v| v.get("frozen").and_then(|b| b.as_bool()))
+            .unwrap_or(false);
+        if is_frozen {
+            return Ok(None);
+        }
+
+        let null_diffs = self
+            .ledger
+            .null_history(&series.evaluator_id, series.protocol_version as i64)?;
+        let plan = hx_judge::VerdictPlan::from_null_history(
+            &null_diffs,
+            self.pack.verdict.planned_job_error,
+            self.pack.verdict.smallest_gain,
+            series.blind_spot.clone(),
+        );
+        let trials = self.ledger.trials_for_series(series_id)?;
+        let verdict = hx_judge::judge(&trials, &plan);
+
+        let (Some(mean), Some(se)) = (verdict.mean, verdict.se) else {
+            return Ok(None);
+        };
+
+        let v_id = self.ledger.next_id("v")?;
+        let judge_lock = self.core_pack.judge_lock.clone();
+        self.ledger.append(
+            "verdict.recorded",
+            "bench",
+            serde_json::json!({
+                "id": v_id,
+                "series": series_id,
+                "outcome": verdict.outcome.as_str(),
+                "mean": mean,
+                "se": se,
+                "jobs": verdict.jobs,
+                "plan": verdict.plan,
+                "protocol_version": series.protocol_version as i64,
+                "judge_lock": judge_lock,
+                "origin": "measured",
+            }),
+        )?;
+
+        Ok(Some(EvaluatedVerdict {
+            id: v_id,
+            series_id: series_id.to_string(),
+            judge_lock,
+            verdict,
+        }))
+    }
+
+    /// Run a measurement request end-to-end (build -> check -> jobs -> judge/price/trace)
+    /// against `eval_agent`, recording all events and verdicts in `Ledger`.
+    pub fn measure_to_verdict(
+        &mut self,
+        req: MeasureRequest,
+        eval_agent: &EvalAgent,
+    ) -> Result<MeasureSeriesResult> {
+        let use_kind = req.use_kind;
+        let removes = req.removes.clone();
+        let evaluator_id = req.evaluator_id.clone();
+
+        let job1 = self.submit_measure(req)?;
+        if job1.state == JobState::Refused {
+            return Ok(MeasureSeriesResult::Refused {
+                job_id: job1.id,
+                series_id: job1.series,
+                reason: job1.refusal.unwrap_or(RefusalReason::Path),
+                detail: job1.detail.unwrap_or_default(),
+            });
+        }
+
+        let after_check = self.build_and_check_job(&job1.id, eval_agent)?;
+        if after_check.state == JobState::Refused {
+            return Ok(MeasureSeriesResult::Refused {
+                job_id: after_check.id,
+                series_id: after_check.series,
+                reason: after_check.refusal.unwrap_or(RefusalReason::Exactness),
+                detail: after_check.detail.unwrap_or_default(),
+            });
+        }
+
+        let series_id = after_check.series.clone();
+        let artifact = self.state.series[&series_id]
+            .artifact
+            .clone()
+            .unwrap_or_default();
+
+        match use_kind {
+            BuildUse::Trace => {
+                let done = self.run_ready_job_sync(&after_check.id, eval_agent)?;
+                if done.state == JobState::Void {
+                    return Ok(MeasureSeriesResult::Voided {
+                        series_id,
+                        reason: done
+                            .void_reason
+                            .map(|r| r.as_str().to_string())
+                            .unwrap_or_else(|| "void".to_string()),
+                    });
+                }
+                let trial_count = self.trials_for_job(&done.id).len();
+                Ok(MeasureSeriesResult::Trace {
+                    series_id,
+                    job_id: done.id,
+                    artifact,
+                    trial_count,
+                })
+            }
+            BuildUse::Ceiling => {
+                // Ceiling runs 2 jobs and records a measured `price` claim (04-measuring-service.md §10.1).
+                let done_jobs = self.run_series_to_done_count(&series_id, 2, 4, eval_agent)?;
+                if done_jobs.len() < 2 {
+                    return Ok(MeasureSeriesResult::Voided {
+                        series_id,
+                        reason: "consecutive_voids".to_string(),
+                    });
+                }
+                let trials = self.ledger.trials_for_series(&series_id)?;
+                let (summaries, _) = hx_judge::summarize_jobs(&trials);
+                let diffs: Vec<f64> = summaries.iter().map(|s| s.d).collect();
+                let mean = hx_judge::exact_mean(&diffs).unwrap_or(0.0);
+                let proto = self.pack.protocol.version as i64;
+                let null_diffs = self.ledger.null_history(&evaluator_id, proto)?;
+                let est =
+                    hx_judge::compute_job_error(&null_diffs, self.pack.verdict.planned_job_error);
+                let se = est.job_error / (diffs.len().max(1) as f64).sqrt();
+
+                let removed_name = removes.unwrap_or_else(|| "unspecified".to_string());
+                let base_id = self
+                    .state
+                    .base_ids
+                    .get(&self.state.series[&series_id].base_commit)
+                    .cloned();
+                let claim_id = self.ledger.next_id("c")?;
+                let mut claim_ev = serde_json::json!({
+                    "id": claim_id,
+                    "kind": "price",
+                    "statement": format!("Removing {removed_name} changes score by {mean:+.4} (se {se:.4})"),
+                    "origin": "measured",
+                    "evidence": [series_id],
+                    "class": "private",
+                    "scope": format!("removing {removed_name}, by this ceiling arm"),
+                    "removed": removed_name,
+                    "value": mean,
+                    "se": se,
+                    "jobs": diffs.len() as i64,
+                });
+                if let (Some(obj), Some(b_id)) = (claim_ev.as_object_mut(), base_id) {
+                    obj.insert("base".to_string(), serde_json::json!(b_id));
+                }
+                self.ledger.append("claim.added", "bench", claim_ev)?;
+
+                Ok(MeasureSeriesResult::Ceiling {
+                    series_id,
+                    artifact,
+                    claim_id,
+                    mean,
+                    se,
+                    jobs: done_jobs,
+                    spread_provisional: est.spread_provisional,
+                })
+            }
+            _ => {
+                // Candidate / Panel / Stack / Base: run looks [2, 4, 8] until terminal outcome.
+                let mut looks = Vec::new();
+                for target_jobs in [2usize, 4usize, 8usize] {
+                    let priority = if target_jobs == 2 { 5 } else { 2 };
+                    let done_jobs = self.run_series_to_done_count(
+                        &series_id,
+                        target_jobs,
+                        priority,
+                        eval_agent,
+                    )?;
+                    if done_jobs.len() < target_jobs {
+                        return Ok(MeasureSeriesResult::Voided {
+                            series_id,
+                            reason: "consecutive_voids".to_string(),
+                        });
+                    }
+                    if let Some(ev) = self.evaluate_series_look(&series_id)? {
+                        let is_term = ev.verdict.outcome.is_terminal();
+                        looks.push(ev.clone());
+                        if is_term {
+                            return Ok(MeasureSeriesResult::Candidate {
+                                series_id,
+                                artifact,
+                                looks,
+                                final_verdict: Box::new(ev),
+                            });
+                        }
+                    }
+                }
+                let final_verdict = looks.last().cloned().ok_or_else(|| {
+                    BenchError::InvalidJob(format!(
+                        "series '{series_id}' completed without producing a verdict (frozen?)"
+                    ))
+                })?;
+                Ok(MeasureSeriesResult::Candidate {
+                    series_id,
+                    artifact,
+                    looks,
+                    final_verdict: Box::new(final_verdict),
+                })
+            }
+        }
+    }
+
+    /// Run jobs in `series_id` until `target_done` jobs are `Done` (or consecutive voids stop replacement).
+    pub fn run_series_to_done_count(
+        &mut self,
+        series_id: &str,
+        target_done: usize,
+        priority: u8,
+        eval_agent: &EvalAgent,
+    ) -> Result<Vec<String>> {
+        loop {
+            let done_ids: Vec<String> = self
+                .state
+                .jobs
+                .values()
+                .filter(|j| j.series == series_id && j.state == JobState::Done)
+                .map(|j| j.id.clone())
+                .collect();
+            if done_ids.len() >= target_done {
+                return Ok(done_ids);
+            }
+
+            let ready_id = self
+                .state
+                .jobs
+                .values()
+                .find(|j| j.series == series_id && j.state == JobState::Ready)
+                .map(|j| j.id.clone());
+
+            let next_id = match ready_id {
+                Some(id) => id,
+                None => {
+                    if self.state.series[series_id].consecutive_voids >= 2 {
+                        return Ok(done_ids);
+                    }
+                    let j = self.queue_followup_job(series_id, priority)?;
+                    j.id
+                }
+            };
+
+            self.run_ready_job_sync(&next_id, eval_agent)?;
+        }
+    }
+
+    /// Invoke pack's `./official read` live and record `bar.read` in `Ledger` (never uses a stored bar).
+    pub fn read_official(&mut self) -> Result<OfficialReadOutput> {
+        let scratch = ScratchDir::new("official-read")?;
+        let env = build_step_env(&self.path_var, scratch.path(), &self.pack_dir, None)?;
+        let exe = self.pack_dir.join(&self.pack.official.cmd);
+        let mut cmd = Command::new(&exe);
+        cmd.arg("read")
+            .current_dir(scratch.path())
+            .env_clear()
+            .envs(&env)
+            .stdin(Stdio::null());
+        let output = run_command_with_timeout(cmd, Some(60))?;
+        if !output.status.success() {
+            return Err(BenchError::PackContract(format!(
+                "official read failed (status {:?}): {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        let parsed: OfficialReadOutput = serde_json::from_slice(&output.stdout).map_err(|e| {
+            BenchError::PackContract(format!(
+                "invalid official read JSON: {e}; stdout={}",
+                String::from_utf8_lossy(&output.stdout)
+            ))
+        })?;
+        if parsed.v != 1 {
+            return Err(BenchError::PackContract(format!(
+                "unsupported official read version {}",
+                parsed.v
+            )));
+        }
+
+        if !parsed.none {
+            if let (Some(bar), Some(step)) = (parsed.bar, parsed.step) {
+                let mut ev = serde_json::json!({
+                    "bar": bar,
+                    "step": step,
+                });
+                if let (Some(obj), Some(inflight)) = (ev.as_object_mut(), parsed.in_flight) {
+                    obj.insert("in_flight".to_string(), serde_json::json!(inflight));
+                }
+                self.ledger.append("bar.read", "watcher", ev)?;
+            }
+        }
+        Ok(parsed)
+    }
+
+    /// Fetch a public tree from `./official read --tree <item_id> <out_dir>`.
+    pub fn fetch_official_tree(&self, item_id: &str, out_dir: &Path) -> Result<()> {
+        let scratch = ScratchDir::new("official-tree")?;
+        let env = build_step_env(&self.path_var, scratch.path(), &self.pack_dir, None)?;
+        let exe = self.pack_dir.join(&self.pack.official.cmd);
+        let mut cmd = Command::new(&exe);
+        cmd.arg("read")
+            .arg("--tree")
+            .arg(item_id)
+            .arg(out_dir)
+            .current_dir(scratch.path())
+            .env_clear()
+            .envs(&env)
+            .stdin(Stdio::null());
+        let output = run_command_with_timeout(cmd, Some(60))?;
+        if !output.status.success() {
+            return Err(BenchError::PackContract(format!(
+                "official read --tree {item_id} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Compute and persist a lineage calibration record (`calibration.recorded`, M0-09 / M0-T11).
+    pub fn calibrate_lineage(
+        &mut self,
+        lineage: &str,
+        evaluator_id: &str,
+        trees: &[hx_judge::PanelTreeInput],
+        s_official: f64,
+        conditions: Option<serde_json::Value>,
+    ) -> Result<(String, hx_judge::CalibrationRecord)> {
+        let proto = self.pack.protocol.version as i64;
+        let null_diffs = self.ledger.null_history(evaluator_id, proto)?;
+        let est = hx_judge::compute_job_error(&null_diffs, self.pack.verdict.planned_job_error);
+        let rec =
+            hx_judge::compute_calibration(lineage, evaluator_id, trees, s_official, est.job_error)?;
+
+        let cal_id = self.ledger.next_id("x")?;
+        let tree_ids: Vec<&str> = rec.trees.iter().map(|t| t.tree_id.as_str()).collect();
+        let series_ids: Vec<&str> = rec
+            .trees
+            .iter()
+            .filter_map(|t| t.series_id.as_deref())
+            .collect();
+        let mut ev = serde_json::json!({
+            "id": cal_id,
+            "lineage": rec.lineage,
+            "evaluator_id": rec.evaluator_id,
+            "local_mean": rec.local_mean,
+            "official_mean": rec.official_mean,
+            "offset": rec.offset,
+            "error": rec.error,
+            "trees": tree_ids,
+            "series": series_ids,
+        });
+        if let (Some(obj), Some(cond)) = (ev.as_object_mut(), conditions) {
+            obj.insert("conditions".to_string(), cond);
+        }
+        self.ledger.append("calibration.recorded", "bench", ev)?;
+        Ok((cal_id, rec))
+    }
+
+    /// Evaluate `hx chance <tree>` using live `./official read`, stored calibration, and
+    /// `hx_judge::evaluate_chance_for_tree` (M0-T05, M0-T11).
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_chance(
+        &mut self,
+        tree_id: &str,
+        lineage: &str,
+        evaluator_id: &str,
+        predicted_mean: f64,
+        s_official: f64,
+        s_local: f64,
+        bad_draw_rate: f64,
+        exclusive_runs: usize,
+    ) -> Result<std::result::Result<hx_judge::TreeChanceReport, hx_judge::ChanceRefusal>> {
+        let marked_ceiling = self
+            .check_not_marked_ceiling(Some(tree_id), Some(tree_id))
+            .is_err();
+
+        let (has_official, live_bar) = match self.read_official() {
+            Ok(out) => {
+                if out.none {
+                    (false, None)
+                } else {
+                    let lb = match (out.bar, out.step) {
+                        (Some(bar), Some(step)) => Some(hx_judge::LiveBar { bar, step }),
+                        _ => None,
+                    };
+                    (true, lb)
+                }
+            }
+            Err(_) => (true, None),
+        };
+
+        let calibration = self.ledger.latest_calibration(lineage, evaluator_id)?;
+        let req = hx_judge::TreeChanceRequest {
+            tree_id: tree_id.to_string(),
+            lineage: lineage.to_string(),
+            marked_ceiling,
+            has_official_evaluator: has_official,
+            live_bar,
+            calibration,
+            predicted_mean,
+            s_official,
+            s_local,
+            bad_draw_rate,
+            exclusive_runs,
+        };
+        Ok(hx_judge::evaluate_chance_for_tree(&req))
     }
 
     fn run_clean_build(
@@ -1361,6 +2323,20 @@ struct CheckGateOutcome {
     exact: bool,
     summary: String,
     details: serde_json::Value,
+}
+
+fn arms_to_ledger_json(arms: &[ArmSpec]) -> serde_json::Value {
+    serde_json::Value::Array(
+        arms.iter()
+            .map(|a| {
+                serde_json::json!({
+                    "name": a.name,
+                    "role": a.role.as_str(),
+                    "artifact": a.artifact,
+                })
+            })
+            .collect(),
+    )
 }
 
 fn verify_git_commit(repo_dir: &Path, commit: &str) -> Result<()> {

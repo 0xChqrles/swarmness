@@ -922,3 +922,107 @@ pub fn format_doctor_report(report: &DoctorReport) -> String {
     }
     out
 }
+
+/// Persist every record of a `DoctorReport` into `hx_core::Ledger` as `doctor.recorded` events.
+pub fn record_doctor_report_to_ledger(
+    ledger: &mut hx_core::Ledger,
+    report: &DoctorReport,
+) -> Result<()> {
+    for rec in &report.records {
+        let checked_by = match rec.checked_by {
+            CheckedBy::Program => "program",
+            CheckedBy::Owner => "owner",
+        };
+        let mut payload = serde_json::json!({
+            "item": rec.item,
+            "tool": rec.tool.as_str(),
+            "answer": rec.answer.as_str(),
+            "checked_by": checked_by,
+        });
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(ref ver) = rec.tool_version {
+                obj.insert("tool_version".to_string(), serde_json::json!(ver));
+            }
+            if let Some(ref val) = rec.value {
+                obj.insert("value".to_string(), serde_json::json!(val));
+            }
+            if let Some(ref ev) = rec.evidence {
+                obj.insert("evidence".to_string(), serde_json::json!(ev));
+            }
+        }
+        ledger.append("doctor.recorded", "supervisor", payload)?;
+    }
+    Ok(())
+}
+
+/// Persist a validated owner attestation to `hx_core::Ledger` as an `attest.recorded` event.
+pub fn record_attest_to_ledger(
+    ledger: &mut hx_core::Ledger,
+    provider: Provider,
+    subject: AttestSubject,
+    value: &str,
+    note: Option<&str>,
+) -> Result<AttestRecord> {
+    let normalized = validate_attestation(provider, subject, value, note)?;
+    let mut payload = serde_json::json!({
+        "provider": provider.as_str(),
+        "subject": subject.as_str(),
+        "value": normalized,
+    });
+    if let Some(n) = note {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("note".to_string(), serde_json::json!(n));
+        }
+    }
+    let ev = ledger.append("attest.recorded", "owner", payload)?;
+    let recorded_at = chrono::DateTime::parse_from_rfc3339(&ev.ts)
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now());
+    Ok(AttestRecord {
+        provider,
+        subject,
+        value: normalized,
+        note: note.map(ToString::to_string),
+        recorded_at,
+    })
+}
+
+/// Load all owner attestations recorded in `hx_core::Ledger` into an `AttestStore`.
+pub fn load_attest_store_from_ledger(ledger: &hx_core::Ledger) -> Result<AttestStore> {
+    let mut store = AttestStore::new();
+    for (_key, val, since) in ledger.list_attestations()? {
+        let Some(provider_str) = val.get("provider").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(subject_str) = val.get("subject").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(value_str) = val.get("value").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Ok(provider) = Provider::from_str(provider_str) else {
+            continue;
+        };
+        let Ok(subject) = AttestSubject::from_str(subject_str) else {
+            continue;
+        };
+        let note = val
+            .get("note")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let recorded_at = chrono::DateTime::parse_from_rfc3339(&since)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+        let rec = AttestRecord {
+            provider,
+            subject,
+            value: value_str.to_string(),
+            note,
+            recorded_at,
+        };
+        store
+            .records
+            .insert(format!("{}:{}", provider.as_str(), subject.as_str()), rec);
+    }
+    Ok(store)
+}

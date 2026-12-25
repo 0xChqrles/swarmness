@@ -17,7 +17,9 @@ pub use fixtures::{
     LoadedStreamCase, LoadedTrialSet, PublicListItem, PublicListSnapshot, StreamCoverageGap,
     TrialSetMeta,
 };
-pub use ledger::{EventRecord, Ledger, RebuildReport, TornLineRepair, SCHEMA_VERSION};
+pub use ledger::{
+    EventRecord, Ledger, RebuildReport, TornLineRepair, VerdictReplayMismatch, SCHEMA_VERSION,
+};
 pub use pack::{
     compute_judge_lock, find_disallowed_paths, glob_matches, run_pack_conformance, BlindSpot,
     CheckStatus, ConformanceCheck, ConformanceReport, CountersConfig, ExportConfig, JudgeConfig,
