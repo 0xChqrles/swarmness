@@ -13,8 +13,8 @@ Done, in the owner's words: {done_text}
 Horizon: {horizon} [{goal}]
 Budget: {budget_lines}
 Actions allowed in the world: {actions}
-Never allowed: {forbidden}
-Limits that must not move: {limits}
+Never allowed: {forbidden} [{goal}]
+Limits that must not move: {limits} [{goal}]
 
 # Question
 

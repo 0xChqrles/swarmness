@@ -55,11 +55,11 @@ pub use ledger::{
     EventRecord, Ledger, RebuildReport, TornLineRepair, VerdictReplayMismatch, SCHEMA_VERSION,
 };
 pub use pack::{
-    compute_judge_lock, find_disallowed_paths, glob_matches, run_pack_conformance, ActConfig,
-    ActTypeInfo, BlindSpot, CheckStatus, ConformanceCheck, ConformanceReport, CountersConfig,
-    ExportConfig, JudgeConfig, ObserveConfig, OfficialConfig, Pack, PackManifest, PackMeta,
-    PackStageConfig, ProtocolConfig, StepConfig, VerdictConfig, ALLOWED_ACT_DOES,
-    FORBIDDEN_ACTION_CLASSES, RESERVED_ROOT_NAMES,
+    compute_judge_lock, find_disallowed_paths, find_disallowed_paths_for_leg_kind, glob_matches,
+    run_pack_conformance, ActConfig, ActTypeInfo, BlindSpot, CheckStatus, ConformanceCheck,
+    ConformanceReport, CountersConfig, ExportConfig, JudgeConfig, ObserveConfig, OfficialConfig,
+    Pack, PackManifest, PackMeta, PackStageConfig, ProtocolConfig, StepConfig, VerdictConfig,
+    ALLOWED_ACT_DOES, FORBIDDEN_ACTION_CLASSES, PROTECTED_EDITABLE_ROOTS, RESERVED_ROOT_NAMES,
 };
 pub use privacy::{
     change_record_class, compute_all_vendor_clearances, compute_derived_class,
@@ -76,8 +76,9 @@ pub use reopen::{
 pub use strategist::{
     accept_proposal, build_hard_ledger_header, build_team_feed, effective_strategist_mode,
     export_filtered_ledger_for_strategist, is_question_unsteered, is_strategist_enabled,
-    list_proposals, prepend_hard_ledger_header, record_strategist_notebook, reject_proposal,
-    requires_unsteered_lane, set_strategist_enabled, set_strategist_mode, stage_or_file_proposal,
+    list_proposals, prepend_hard_ledger_header, record_strategist_notebook,
+    record_strategist_notebook_with_clearance, reject_proposal, requires_unsteered_lane,
+    set_strategist_enabled, set_strategist_mode, stage_or_file_proposal,
     validate_strategist_notebook, validate_strategist_notebook_with_clearance, AcceptedProposal,
     FeedItem, HardLedgerHeader, ProposalAction, ProposalOutcome, ProposalRecord, ProposalRequest,
     SnapshotBase, SnapshotClaim, SnapshotLegOutcome, SnapshotNotebook, SnapshotObservation,

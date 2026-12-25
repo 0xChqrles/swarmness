@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -213,18 +213,32 @@ def compute_throughput_score(total_cycles: int) -> float:
 
 
 def artifact_hash(artifact_dir: Path) -> str:
-    """Matches hx_core::compute_artifact_hash (sorted relative file paths + SHA-256)."""
-    entries: list[dict[str, str]] = []
-    for dirpath, dirnames, filenames in os.walk(artifact_dir):
-        dirnames.sort()
-        for fname in sorted(filenames):
-            full = Path(dirpath) / fname
-            rel = full.relative_to(artifact_dir).as_posix()
-            digest = hashlib.sha256(full.read_bytes()).hexdigest()
-            entries.append({"path": rel, "sha256": digest})
-    entries.sort(key=lambda e: e["path"])
-    manifest = json.dumps({"files": entries, "v": 1}, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(manifest.encode("utf-8")).hexdigest()
+    """Matches hx_core::compute_artifact_hash (sorted `rel\\0exec_bit\\0sha256\\n`)."""
+    root_st = os.lstat(artifact_dir)
+    if not stat.S_ISDIR(root_st.st_mode):
+        raise ValueError(f"artifact path is not a directory: {artifact_dir}")
+
+    entries: list[tuple[str, bool, str]] = []
+
+    def _walk(current: Path) -> None:
+        for child in sorted(current.iterdir(), key=lambda p: p.name):
+            st = os.lstat(child)
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"symbolic link not allowed in artifact directory: {child}")
+            if stat.S_ISDIR(st.st_mode):
+                _walk(child)
+            elif stat.S_ISREG(st.st_mode):
+                rel = child.relative_to(artifact_dir).as_posix()
+                is_exec = bool(st.st_mode & 0o111)
+                digest = hashlib.sha256(child.read_bytes()).hexdigest()
+                entries.append((rel, is_exec, digest))
+            else:
+                raise ValueError(f"special file not allowed in artifact directory: {child}")
+
+    _walk(artifact_dir)
+    entries.sort(key=lambda e: e[0].encode("utf-8"))
+    parts = [f"{rel}\x00{'1' if is_exec else '0'}\x00{digest}\n" for rel, is_exec, digest in entries]
+    return hashlib.sha256("".join(parts).encode("utf-8")).hexdigest()
 
 
 def pack_dir_from_env(script_file: str) -> Path:

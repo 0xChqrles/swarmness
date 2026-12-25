@@ -38,16 +38,26 @@ pub fn exact_mean(values: &[f64]) -> Option<f64> {
 }
 
 /// Permutation-invariant sample standard deviation (divisor `n - 1`) about the sample mean.
-/// Returns `None` if `values.len() < 2`.
+/// Returns `None` if `values.len() < 2`, any value is non-finite, or intermediate sums overflow.
 pub fn exact_sample_sd(values: &[f64]) -> Option<f64> {
-    if values.len() < 2 {
+    if values.len() < 2 || values.iter().any(|v| !v.is_finite()) {
         return None;
     }
     let mean = exact_mean(values)?;
+    if !mean.is_finite() {
+        return None;
+    }
     let mut sq_diffs: Vec<f64> = values.iter().map(|&v| (v - mean) * (v - mean)).collect();
     sq_diffs.sort_by(f64::total_cmp);
     let ss = neumaier_sum(&sq_diffs);
-    Some((ss / ((values.len() - 1) as f64)).max(0.0).sqrt())
+    if !ss.is_finite() {
+        return None;
+    }
+    let var = ss / ((values.len() - 1) as f64);
+    if !var.is_finite() {
+        return None;
+    }
+    Some(var.max(0.0).sqrt())
 }
 
 /// Deterministic 64-bit SplitMix64 PRNG with Box-Muller Gaussian sampling.
@@ -224,4 +234,78 @@ pub fn expect_standard_normal<F: Fn(f64) -> f64>(f: F) -> f64 {
         sum = t;
     }
     (sum + c) * h
+}
+
+/// Composite 5-point Gauss-Legendre quadrature on `[a, b]` with `panels` uniform sub-panels.
+fn gauss_legendre_5_composite<F: Fn(f64) -> f64>(a: f64, b: f64, panels: usize, f: &F) -> f64 {
+    if !a.is_finite() || !b.is_finite() || b <= a || panels == 0 {
+        return 0.0;
+    }
+    // 5-point Gauss-Legendre nodes and weights on [-1, 1] (exact for degree <= 9 polynomials).
+    const NODES: [f64; 5] = [
+        -0.906_179_845_938_664,
+        -0.538_469_310_105_683_1,
+        0.0,
+        0.538_469_310_105_683_1,
+        0.906_179_845_938_664,
+    ];
+    const WEIGHTS: [f64; 5] = [
+        0.236_926_885_056_189_1,
+        0.478_628_670_499_366_5,
+        0.568_888_888_888_888_9,
+        0.478_628_670_499_366_5,
+        0.236_926_885_056_189_1,
+    ];
+
+    let panel_width = (b - a) / (panels as f64);
+    let half = 0.5 * panel_width;
+    let mut sum = 0.0_f64;
+    let mut c = 0.0_f64;
+    for p in 0..panels {
+        let mid = a + ((p as f64) + 0.5) * panel_width;
+        let mut panel_sum = 0.0_f64;
+        for idx in 0..5 {
+            let u = mid + half * NODES[idx];
+            panel_sum += WEIGHTS[idx] * normal_pdf(u) * f(u);
+        }
+        let val = half * panel_sum;
+        let t = sum + val;
+        if sum.abs() >= val.abs() {
+            c += (sum - t) + val;
+        } else {
+            c += (val - t) + sum;
+        }
+        sum = t;
+    }
+    sum + c
+}
+
+/// Computes `E_{u ~ N(0,1)}[ f(u) ]` with adaptive sub-panel refinement around a sharp
+/// transition centered at `center` with characteristic width `width`.
+///
+/// Splits `[-10, 10]` at `[center - 12 * width, center + 12 * width]` and applies
+/// composite 5-point Gauss-Legendre quadrature on each piece, maintaining `< 1e-13`
+/// accuracy even when `width << 0.05`.
+pub fn expect_standard_normal_refined<F: Fn(f64) -> f64>(center: f64, width: f64, f: F) -> f64 {
+    let limit = 10.0_f64;
+    if !center.is_finite() || !width.is_finite() || width <= 0.0 {
+        return expect_standard_normal(f);
+    }
+    let half_win = 12.0 * width;
+    let a = (center - half_win).clamp(-limit, limit);
+    let b = (center + half_win).clamp(-limit, limit);
+
+    let mut total = 0.0_f64;
+    if a > -limit {
+        let panels = (((a - (-limit)) / 0.5).ceil() as usize).max(8);
+        total += gauss_legendre_5_composite(-limit, a, panels, &f);
+    }
+    if b > a {
+        total += gauss_legendre_5_composite(a, b, 40, &f);
+    }
+    if limit > b {
+        let panels = (((limit - b) / 0.5).ceil() as usize).max(8);
+        total += gauss_legendre_5_composite(b, limit, panels, &f);
+    }
+    total
 }

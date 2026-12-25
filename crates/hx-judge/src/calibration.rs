@@ -1,7 +1,9 @@
 //! Calibration panel math (D23, Spec 04 §13) and `hx chance` probability math
 //! (Spec 04 §14, Spec 08 §6, M0-09, M0-T05, M0-T11).
 
-use crate::math::{exact_mean, exact_sample_sd, expect_standard_normal, normal_cdf};
+use crate::math::{
+    exact_mean, exact_sample_sd, expect_standard_normal, expect_standard_normal_refined, normal_cdf,
+};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -207,8 +209,18 @@ pub fn compute_calibration(
     let local_mean = exact_mean(&local_means).expect("len >= 2");
     let official_mean = exact_mean(&official_means).expect("len >= 2");
     let offset = exact_mean(&offsets).expect("len >= 2");
-    let offset_sd = exact_sample_sd(&offsets).expect("len >= 2");
-    let measurement_floor = exact_mean(&u_sq_values).expect("len >= 2").max(0.0).sqrt();
+    let Some(offset_sd) = exact_sample_sd(&offsets) else {
+        return Err(CalibrationError::InvalidParameter {
+            detail: "non-finite offset standard deviation".to_string(),
+        });
+    };
+    let mean_u_sq = exact_mean(&u_sq_values).expect("len >= 2");
+    if !mean_u_sq.is_finite() {
+        return Err(CalibrationError::InvalidParameter {
+            detail: "non-finite measurement variance".to_string(),
+        });
+    }
+    let measurement_floor = mean_u_sq.max(0.0).sqrt();
     let error = (1.0 + 1.0 / n_l).sqrt() * offset_sd.max(measurement_floor);
 
     if !error.is_finite() || error <= 0.0 {
@@ -228,6 +240,32 @@ pub fn compute_calibration(
     })
 }
 
+fn norm3(a: f64, b: f64, c: f64) -> f64 {
+    let m = a.abs().max(b.abs()).max(c.abs());
+    if m == 0.0 || !m.is_finite() {
+        return m;
+    }
+    let ra = a / m;
+    let rb = b / m;
+    let rc = c / m;
+    m * (ra * ra + rb * rb + rc * rc).sqrt()
+}
+
+fn pow_usize(base: f64, exp: usize) -> f64 {
+    if exp == 0 {
+        return 1.0;
+    }
+    if exp <= i32::MAX as usize {
+        base.powi(exp as i32)
+    } else if base == 0.0 {
+        0.0
+    } else if base == 1.0 {
+        1.0
+    } else {
+        base.powf(exp as f64)
+    }
+}
+
 /// 90% prediction interval for a tree's official mean (Spec 04 §13.2, M3-T01):
 /// `prediction +/- 1.645 * sqrt(error_L^2 + s_local^2 + s_official^2 / k)`.
 pub fn prediction_interval_90(
@@ -238,7 +276,7 @@ pub fn prediction_interval_90(
     official_runs_k: usize,
 ) -> (f64, f64) {
     let k = (official_runs_k.max(1)) as f64;
-    let total_sd = (s_offset * s_offset + s_local * s_local + (s_official * s_official) / k).sqrt();
+    let total_sd = norm3(s_offset, s_local, s_official / k.sqrt());
     let half = 1.645 * total_sd;
     (predicted_mean - half, predicted_mean + half)
 }
@@ -304,8 +342,7 @@ pub fn compute_chance(
     let pass_mark = bar + step;
     let margin = m - pass_mark;
     let k = exclusive_runs.max(1);
-    let combined_spread =
-        (s_official * s_official + s_offset * s_offset + s_local * s_local).sqrt();
+    let combined_spread = norm3(s_official, s_offset, s_local);
 
     let chance_one_run = chance_at_margin(margin, s_official, s_offset, s_local, b, 1);
     let chance = if k == 1 {
@@ -343,8 +380,8 @@ fn chance_at_margin(
     k: usize,
 ) -> f64 {
     let good = (1.0 - b).clamp(0.0, 1.0);
-    let s_shared = (s_offset * s_offset + s_local * s_local).sqrt();
-    let combined = (s_official * s_official + s_shared * s_shared).sqrt();
+    let s_shared = s_offset.hypot(s_local);
+    let combined = norm3(s_official, s_offset, s_local);
 
     if k == 1 {
         let p_norm = if combined == 0.0 {
@@ -361,23 +398,38 @@ fn chance_at_margin(
         } else {
             good * normal_cdf(margin / s_official)
         };
-        return (1.0 - (1.0 - p_single).powi(k as i32)).clamp(0.0, 1.0);
+        return (1.0 - pow_usize(1.0 - p_single, k)).clamp(0.0, 1.0);
     }
 
     if s_official == 0.0 {
         // Without official run noise, either all runs pass the bar (when margin + z > 0)
         // with per-run good probability (1 - b), or none pass.
         let p_above = normal_cdf(margin / s_shared);
-        let p_at_least_one_good = 1.0 - (1.0 - good).powi(k as i32);
+        let p_at_least_one_good = 1.0 - pow_usize(1.0 - good, k);
         return (p_above * p_at_least_one_good).clamp(0.0, 1.0);
     }
 
-    let kf = k as i32;
-    let val = expect_standard_normal(|u| {
+    let integrand = |u: f64| {
         let z = s_shared * u;
         let p_run = good * normal_cdf((margin + z) / s_official);
-        1.0 - (1.0 - p_run).powi(kf)
-    });
+        1.0 - pow_usize(1.0 - p_run, k)
+    };
+
+    let val = if s_official < 0.2 * s_shared {
+        let center = -margin / s_shared;
+        let width = s_official / s_shared;
+        let half_win = 12.0 * width;
+        if !center.is_finite() || (center - half_win) == (center + half_win) {
+            // Transition is narrower than f64 ULP at `center`: exact step-function limit.
+            let p_above = normal_cdf(margin / s_shared);
+            let p_at_least_one_good = 1.0 - pow_usize(1.0 - good, k);
+            p_above * p_at_least_one_good
+        } else {
+            expect_standard_normal_refined(center, width, integrand)
+        }
+    } else {
+        expect_standard_normal(integrand)
+    };
     val.clamp(0.0, 1.0)
 }
 
@@ -400,32 +452,64 @@ fn solve_margin_for_target(
     b: f64,
     k: usize,
 ) -> Option<f64> {
-    let max_achievable = 1.0 - b.clamp(0.0, 1.0).powi(k as i32);
+    if !target.is_finite()
+        || !s_official.is_finite()
+        || s_official < 0.0
+        || !s_offset.is_finite()
+        || s_offset < 0.0
+        || !s_local.is_finite()
+        || s_local < 0.0
+        || !b.is_finite()
+    {
+        return None;
+    }
+    let max_achievable = 1.0 - pow_usize(b.clamp(0.0, 1.0), k);
     if target <= 0.0 || target >= max_achievable {
         return None;
     }
-    let scale = (s_official * s_official + s_offset * s_offset + s_local * s_local).sqrt();
+    let scale = norm3(s_official, s_offset, s_local);
+    if !scale.is_finite() {
+        return None;
+    }
     if scale == 0.0 {
         return Some(0.0);
     }
 
+    const MAX_BRACKET_ITERS: usize = 64;
     let mut lo = -12.0 * scale;
     let mut hi = 12.0 * scale;
+    if !lo.is_finite() || !hi.is_finite() {
+        return None;
+    }
+    let mut iters = 0usize;
     while chance_at_margin(lo, s_official, s_offset, s_local, b, k) > target {
         lo *= 2.0;
+        iters += 1;
+        if !lo.is_finite() || iters >= MAX_BRACKET_ITERS {
+            return None;
+        }
     }
+    let mut iters = 0usize;
     while chance_at_margin(hi, s_official, s_offset, s_local, b, k) < target {
         hi *= 2.0;
+        iters += 1;
+        if !hi.is_finite() || iters >= MAX_BRACKET_ITERS {
+            return None;
+        }
     }
     for _ in 0..80 {
-        let mid = 0.5 * (lo + hi);
+        let mid = lo + 0.5 * (hi - lo);
+        if !mid.is_finite() {
+            return None;
+        }
         if chance_at_margin(mid, s_official, s_offset, s_local, b, k) < target {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    Some(0.5 * (lo + hi))
+    let ans = lo + 0.5 * (hi - lo);
+    ans.is_finite().then_some(ans)
 }
 
 // ---------------------------------------------------------------------------

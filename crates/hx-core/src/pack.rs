@@ -16,6 +16,12 @@ use crate::error::{HxCoreError, Result};
 /// Reserved root entries in a leg's clone (`docs/spec/01-architecture.md` §7.2).
 pub const RESERVED_ROOT_NAMES: &[&str] = &["ask", "brief.md", "result.json", "outbox", "inbox"];
 
+/// Protected roots that non-`judge-build` legs must never match in `editable` or edit at runtime
+/// (Spec 03 §12.3 rule 12, S1, M5-T10).
+pub const PROTECTED_EDITABLE_ROOTS: &[&str] = &["judge", "anchors", "audit", "act", "observe"];
+
+include!(concat!(env!("OUT_DIR"), "/verdict_rule_hashes.rs"));
+
 /// Allowed values for `<step>.needs` (`docs/spec/03-pack-interface.md` §3).
 const ALLOWED_NEEDS: &[&str] = &["none", "toolchain", "any_gpu", "evaluator"];
 
@@ -366,8 +372,8 @@ impl Pack {
             )));
         }
 
-        // Spec 03 §12.3 rule 8: validate stages when declared.
-        validate_pack_stages(&judge_kind, &manifest.stage)?;
+        // Spec 03 §12.3 rule 8: validate stages when declared (including stage `cmd` path safety).
+        validate_pack_stages(pack_dir, &judge_kind, &manifest.stage)?;
 
         // Spec 03 §12.3 rule 12: refuse `judge/**`, `anchors/**`, `audit/**`, `judge.editable`,
         // `act`, or `observe` in `editable` (M5-T10).
@@ -444,8 +450,14 @@ impl Pack {
         // Spec 03 §12.3 rule 11: verify `judge.lock` against files on disk (`lock_mismatch`, M5-T10).
         let judge_lock = verify_judge_lock_on_disk(
             pack_dir,
-            manifest.judge.as_ref().and_then(|j| j.lock.as_deref()),
+            &judge_kind,
+            &manifest,
             &computed_program_lock,
+            verdict_rule_paths,
+            &check_path,
+            &run_path,
+            act_path.as_deref(),
+            observe_path.as_deref(),
         )?;
 
         let pack_hash = compute_pack_hash(
@@ -689,27 +701,103 @@ fn resolve_relative_pack_path(pack_dir: &Path, field: &str, rel: &str) -> Result
     Ok(pack_dir.join(rel))
 }
 
-fn resolve_executable(pack_dir: &Path, step_name: &str, cmd: &str) -> Result<PathBuf> {
-    let field = format!("{step_name}.cmd");
-    let path = resolve_relative_pack_path(pack_dir, &field, cmd)?;
-    let meta = fs::metadata(&path).map_err(|_| {
-        HxCoreError::PackValidation(format!(
-            "{step_name} executable not found: {}",
-            path.display()
-        ))
+fn normalize_pack_rel_path(rel: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rel.trim().split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    parts.join("/")
+}
+
+/// Resolves `rel` strictly inside `pack_dir`, enforcing:
+/// - relative path only, no NUL, no backslash, no `..`, no root/prefix;
+/// - zero symbolic links on any intermediate or leaf component (`symlink_metadata`);
+/// - canonical path containment inside `pack_dir`;
+/// - regular file (and `0o111` executable bit when `require_executable` is true).
+pub(crate) fn resolve_safe_pack_file(
+    pack_dir: &Path,
+    field: &str,
+    rel: &str,
+    require_executable: bool,
+) -> Result<(PathBuf, fs::Metadata)> {
+    validate_relative_path_str(field, rel)?;
+    if rel.contains('\\') {
+        return Err(HxCoreError::PackValidation(format!(
+            "{field} must use forward slashes only: '{rel}'"
+        )));
+    }
+
+    let canon_pack = fs::canonicalize(pack_dir).map_err(|e| HxCoreError::io_path(pack_dir, e))?;
+
+    // Walk every component from `pack_dir` downward and refuse any symlink.
+    let mut cur = pack_dir.to_path_buf();
+    let mut comp_count = 0usize;
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::CurDir => continue,
+            Component::Normal(part) => {
+                comp_count += 1;
+                cur.push(part);
+                let lmeta = fs::symlink_metadata(&cur).map_err(|_| {
+                    HxCoreError::PackValidation(format!(
+                        "{field} path not found: {}",
+                        cur.display()
+                    ))
+                })?;
+                if lmeta.file_type().is_symlink() {
+                    return Err(HxCoreError::PackValidation(format!(
+                        "{field} must not traverse or point to a symlink: '{rel}'"
+                    )));
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(HxCoreError::PackValidation(format!(
+                    "{field} must not contain '..' or root prefix: '{rel}'"
+                )));
+            }
+        }
+    }
+    if comp_count == 0 {
+        return Err(HxCoreError::PackValidation(format!(
+            "{field} must point to a file inside pack_dir: '{rel}'"
+        )));
+    }
+
+    let meta = fs::symlink_metadata(&cur).map_err(|_| {
+        HxCoreError::PackValidation(format!("{field} file not found: {}", cur.display()))
     })?;
+    if meta.file_type().is_symlink() {
+        return Err(HxCoreError::PackValidation(format!(
+            "{field} must not be a symbolic link: '{rel}'"
+        )));
+    }
     if !meta.is_file() {
         return Err(HxCoreError::PackValidation(format!(
-            "{step_name} executable is not a regular file: {}",
-            path.display()
+            "{field} is not a regular file: {}",
+            cur.display()
         )));
     }
-    if !is_executable_metadata(&meta) {
+    let canon_target = fs::canonicalize(&cur).map_err(|e| HxCoreError::io_path(&cur, e))?;
+    if !canon_target.starts_with(&canon_pack) {
         return Err(HxCoreError::PackValidation(format!(
-            "{step_name} file is not executable (missing 0o111 permission): {}",
-            path.display()
+            "{field} escapes pack directory: '{rel}'"
         )));
     }
+    if require_executable && !is_executable_metadata(&meta) {
+        return Err(HxCoreError::PackValidation(format!(
+            "{field} file is not executable (missing 0o111 permission): {}",
+            cur.display()
+        )));
+    }
+    Ok((cur, meta))
+}
+
+fn resolve_executable(pack_dir: &Path, step_name: &str, cmd: &str) -> Result<PathBuf> {
+    let field = format!("{step_name}.cmd");
+    let (path, _) = resolve_safe_pack_file(pack_dir, &field, cmd, true)?;
     Ok(path)
 }
 
@@ -725,25 +813,38 @@ fn validate_glob_pattern(field: &str, pat: &str) -> Result<()> {
             "{field} pattern '{pat}' must be a relative forward-slash pattern"
         )));
     }
-    for seg in trimmed.split('/') {
-        if seg == ".." {
+    let normalized = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    let segments: Vec<&str> = normalized.split('/').collect();
+    for seg in &segments {
+        if *seg == ".." {
             return Err(HxCoreError::PackValidation(format!(
                 "{field} pattern '{pat}' must not contain '..'"
             )));
         }
     }
-    for reserved in RESERVED_ROOT_NAMES {
-        if glob_matches(trimmed, reserved) || glob_matches(trimmed, &format!("{reserved}/probe")) {
+    if let Some(&first) = segments.first() {
+        if first == "**" {
             return Err(HxCoreError::PackValidation(format!(
-                "{field} pattern '{pat}' matches reserved root name '{reserved}'"
+                "{field} pattern '{pat}' must not start with '**' (would match reserved/protected roots)"
             )));
+        }
+        for reserved in RESERVED_ROOT_NAMES {
+            if segment_matches(first, reserved) {
+                return Err(HxCoreError::PackValidation(format!(
+                    "{field} pattern '{pat}' matches reserved root name '{reserved}'"
+                )));
+            }
         }
     }
     Ok(())
 }
 
 /// Validates `[[stage]]` entries in `pack.toml` (`03-pack-interface.md` §12.3 rule 8).
-fn validate_pack_stages(judge_kind: &str, stages: &[PackStageConfig]) -> Result<()> {
+fn validate_pack_stages(
+    pack_dir: &Path,
+    judge_kind: &str,
+    stages: &[PackStageConfig],
+) -> Result<()> {
     if stages.is_empty() {
         return Ok(());
     }
@@ -782,6 +883,17 @@ fn validate_pack_stages(judge_kind: &str, stages: &[PackStageConfig]) -> Result<
                 st.needs, st.id
             )));
         }
+        if let Some(ref cmd) = st.cmd {
+            let trimmed = cmd.trim();
+            if trimmed.is_empty() {
+                return Err(HxCoreError::PackValidation(format!(
+                    "stage '{}' cmd must not be empty when specified",
+                    st.id
+                )));
+            }
+            let _ =
+                resolve_safe_pack_file(pack_dir, &format!("stage.{}.cmd", st.id), trimmed, true)?;
+        }
         if st.decides {
             if st.part != "working" || st.stage_type != "metric" {
                 return Err(HxCoreError::PackValidation(format!(
@@ -807,49 +919,84 @@ fn validate_pack_stages(judge_kind: &str, stages: &[PackStageConfig]) -> Result<
 }
 
 /// Validates rule 12 of `03-pack-interface.md` §12.3 (M5-T10):
-/// no path of `judge/**`, `anchors/**`, `audit/**`, `judge.editable`, `act`, or `observe`
-/// may be matched by `pack.toml`'s `editable`.
+/// no pattern in `pack.toml`'s `editable` may have a first segment matching any protected root
+/// (`judge`, `anchors`, `audit`, `act`, `observe`, `RESERVED_ROOT_NAMES`, `**`, or any root of
+/// `judge.editable`, `act.cmd`, or `observe.cmd`).
+pub(crate) fn editable_pattern_hits_protected_root(
+    pat: &str,
+    extra_protected_roots: &[String],
+) -> Option<String> {
+    let trimmed = pat.trim().trim_start_matches("./");
+    let first = trimmed.split('/').next().unwrap_or("");
+    if first == "**" {
+        return Some("**".to_string());
+    }
+    for root in PROTECTED_EDITABLE_ROOTS
+        .iter()
+        .chain(RESERVED_ROOT_NAMES.iter())
+    {
+        if segment_matches(first, root) {
+            return Some((*root).to_string());
+        }
+    }
+    for root in extra_protected_roots {
+        if !root.is_empty() && segment_matches(first, root) {
+            return Some(root.clone());
+        }
+    }
+    None
+}
+
 fn validate_editable_separation(m: &PackManifest) -> Result<()> {
-    let mut protected_probes: Vec<String> = vec![
-        "judge".to_string(),
-        "judge/probe".to_string(),
-        "judge/criteria.md".to_string(),
-        "anchors".to_string(),
-        "anchors/probe".to_string(),
-        "audit".to_string(),
-        "audit/probe".to_string(),
-    ];
+    let mut extra_protected_roots: Vec<String> = Vec::new();
+    let mut extra_protected_paths: Vec<String> = Vec::new();
 
     if let Some(ref j) = m.judge {
         for jp in &j.editable {
-            let norm = jp.trim().trim_start_matches("./");
+            let norm = normalize_pack_rel_path(jp);
+            if let Some(first) = norm.split('/').next() {
+                if !first.is_empty() && !first.contains('*') && !first.contains('?') {
+                    extra_protected_roots.push(first.to_string());
+                }
+            }
             if !norm.is_empty() {
-                let probe = norm
-                    .replace("/**", "/probe")
-                    .replace('*', "probe")
-                    .replace('?', "x");
-                protected_probes.push(probe);
+                extra_protected_paths.push(norm);
             }
         }
     }
     if let Some(ref a) = m.act {
-        let norm = a.cmd.trim().trim_start_matches("./");
+        let norm = normalize_pack_rel_path(&a.cmd);
+        if let Some(first) = norm.split('/').next() {
+            if !first.is_empty() {
+                extra_protected_roots.push(first.to_string());
+            }
+        }
         if !norm.is_empty() {
-            protected_probes.push(norm.to_string());
+            extra_protected_paths.push(norm);
         }
     }
     if let Some(ref o) = m.observe {
-        let norm = o.cmd.trim().trim_start_matches("./");
+        let norm = normalize_pack_rel_path(&o.cmd);
+        if let Some(first) = norm.split('/').next() {
+            if !first.is_empty() {
+                extra_protected_roots.push(first.to_string());
+            }
+        }
         if !norm.is_empty() {
-            protected_probes.push(norm.to_string());
+            extra_protected_paths.push(norm);
         }
     }
 
     for pat in &m.editable {
-        for probe in &protected_probes {
-            if glob_matches(pat, probe) {
+        if let Some(hit) = editable_pattern_hits_protected_root(pat, &extra_protected_roots) {
+            return Err(HxCoreError::PackValidation(format!(
+                "editable pattern '{pat}' matches protected judge/anchor/audit/actuator root '{hit}' (Spec 03 §12.3 rule 12, M5-T10)"
+            )));
+        }
+        for protected_path in &extra_protected_paths {
+            if glob_matches(pat, protected_path) {
                 return Err(HxCoreError::PackValidation(format!(
-                    "editable pattern '{pat}' matches protected judge/anchor/audit/actuator path '{probe}' (Spec 03 §12.3 rule 12, M5-T10)"
+                    "editable pattern '{pat}' matches protected path '{protected_path}' (Spec 03 §12.3 rule 12, M5-T10)"
                 )));
             }
         }
@@ -857,7 +1004,8 @@ fn validate_editable_separation(m: &PackManifest) -> Result<()> {
     Ok(())
 }
 
-/// Executes `./act types` and enforces Spec 03 §12.3 rule 10 & Spec 11 §11.5 (M5-T19):
+/// Executes `./act types` with a stripped environment (`.env_clear()` + allow-list)
+/// and enforces Spec 03 §12.3 rule 10 & Spec 11 §11.5 (M5-T19):
 /// every action type must declare a `does` value from `ALLOWED_ACT_DOES`, never missing
 /// and never a forbidden class.
 fn load_and_validate_act_types(act_path: &Path, pack_dir: &Path) -> Result<Vec<ActTypeInfo>> {
@@ -867,6 +1015,14 @@ fn load_and_validate_act_types(act_path: &Path, pack_dir: &Path) -> Result<Vec<A
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+        )
+        .env("LANG", "C.UTF-8")
+        .env("TZ", "UTC")
+        .env("HX_PACK_DIR", pack_dir)
         .output()
         .map_err(|e| HxCoreError::io_path(act_path, e))?;
     if !out.status.success() {
@@ -936,22 +1092,133 @@ fn load_and_validate_act_types(act_path: &Path, pack_dir: &Path) -> Result<Vec<A
 }
 
 /// Verifies `judge.lock` against files on disk (`03-pack-interface.md` §12.3 rule 11, M5-T10).
+#[allow(clippy::too_many_arguments)]
 fn verify_judge_lock_on_disk(
     pack_dir: &Path,
-    declared_lock: Option<&str>,
+    judge_kind: &str,
+    manifest: &PackManifest,
     computed_program_lock: &str,
+    verdict_rule_paths: Option<&[PathBuf]>,
+    check_path: &Path,
+    run_path: &Path,
+    act_path: Option<&Path>,
+    observe_path: Option<&Path>,
 ) -> Result<String> {
+    let declared_lock = manifest.judge.as_ref().and_then(|j| j.lock.as_deref());
+
+    // Compute default lock covering `judge_kind`, `check`, `run`, `act`, `observe`, and `[[stage]]`
+    // for non-program packs (keeping M0-M4 `program` packs bit-identical to `computed_program_lock`).
+    let default_lock = if judge_kind == "program"
+        && act_path.is_none()
+        && observe_path.is_none()
+        && manifest.stage.is_empty()
+    {
+        computed_program_lock.to_string()
+    } else {
+        let rule_hashes = hash_verdict_rule_sources(verdict_rule_paths)?;
+        let check_bytes = fs::read(check_path).map_err(|e| HxCoreError::io_path(check_path, e))?;
+        let run_bytes = fs::read(run_path).map_err(|e| HxCoreError::io_path(run_path, e))?;
+        let act_hash = match act_path {
+            Some(p) => Some(sha256_hex(
+                &fs::read(p).map_err(|e| HxCoreError::io_path(p, e))?,
+            )),
+            None => None,
+        };
+        let observe_hash = match observe_path {
+            Some(p) => Some(sha256_hex(
+                &fs::read(p).map_err(|e| HxCoreError::io_path(p, e))?,
+            )),
+            None => None,
+        };
+        let mut stage_hashes: BTreeMap<String, String> = BTreeMap::new();
+        for st in &manifest.stage {
+            if let Some(ref cmd) = st.cmd {
+                let (full, _) = resolve_safe_pack_file(
+                    pack_dir,
+                    &format!("stage.{}.cmd", st.id),
+                    cmd.trim(),
+                    true,
+                )?;
+                let bytes = fs::read(&full).map_err(|e| HxCoreError::io_path(&full, e))?;
+                stage_hashes.insert(st.id.clone(), sha256_hex(&bytes));
+            }
+        }
+        let lock_object = json!({
+            "v": 1,
+            "judge_kind": judge_kind,
+            "verdict_rule_hashes": rule_hashes,
+            "protocol": serde_json::to_value(&manifest.protocol)?,
+            "verdict": serde_json::to_value(&manifest.verdict)?,
+            "check_sha256": sha256_hex(&check_bytes),
+            "run_sha256": sha256_hex(&run_bytes),
+            "act_sha256": act_hash,
+            "observe_sha256": observe_hash,
+            "stage_hashes": stage_hashes,
+        });
+        sha256_hex(to_canonical_json(&lock_object)?.as_bytes())
+    };
+
     let Some(expected) = declared_lock.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(computed_program_lock.to_string());
+        return Ok(default_lock);
     };
 
     let lock_file = pack_dir.join("judge.lock.json");
     if lock_file.exists() {
-        let raw =
-            fs::read_to_string(&lock_file).map_err(|e| HxCoreError::io_path(&lock_file, e))?;
+        let (safe_lock_file, _) =
+            resolve_safe_pack_file(pack_dir, "judge.lock.json", "judge.lock.json", false)?;
+        let raw = fs::read_to_string(&safe_lock_file)
+            .map_err(|e| HxCoreError::io_path(&safe_lock_file, e))?;
         let lock_obj: crate::judge_plan::JudgeLock = serde_json::from_str(&raw).map_err(|e| {
             HxCoreError::PackValidation(format!("lock_mismatch: invalid judge.lock.json: {e}"))
         })?;
+        if lock_obj.kind.as_str() != judge_kind {
+            return Err(HxCoreError::PackValidation(format!(
+                "lock_mismatch: judge.lock.json kind '{}' does not match pack.toml judge.kind '{judge_kind}'",
+                lock_obj.kind.as_str()
+            )));
+        }
+        if lock_obj.locked_by != "owner" {
+            return Err(HxCoreError::PackValidation(format!(
+                "lock_mismatch: judge.lock.json locked_by must be 'owner', got '{}'",
+                lock_obj.locked_by
+            )));
+        }
+        if lock_obj.files.is_empty() {
+            return Err(HxCoreError::PackValidation(
+                "lock_mismatch: judge.lock.json files list must not be empty".to_string(),
+            ));
+        }
+
+        // Verify required executable files (`check`, `run`, `act`, `observe`, `[[stage]]` cmds)
+        // are covered by `lock_obj.files`.
+        let locked_paths: std::collections::BTreeSet<String> = lock_obj
+            .files
+            .iter()
+            .map(|f| normalize_pack_rel_path(&f.path))
+            .collect();
+        let mut required_paths: Vec<String> = vec![
+            normalize_pack_rel_path(&manifest.check.cmd),
+            normalize_pack_rel_path(&manifest.run.cmd),
+        ];
+        if let Some(ref a) = manifest.act {
+            required_paths.push(normalize_pack_rel_path(&a.cmd));
+        }
+        if let Some(ref o) = manifest.observe {
+            required_paths.push(normalize_pack_rel_path(&o.cmd));
+        }
+        for st in &manifest.stage {
+            if let Some(ref cmd) = st.cmd {
+                required_paths.push(normalize_pack_rel_path(cmd));
+            }
+        }
+        for req in required_paths {
+            if !req.is_empty() && !locked_paths.contains(&req) {
+                return Err(HxCoreError::PackValidation(format!(
+                    "lock_mismatch: judge.lock.json does not cover required executable '{req}'"
+                )));
+            }
+        }
+
         let actual_hash = lock_obj.lock_hash()?;
         if actual_hash != expected {
             return Err(HxCoreError::PackValidation(format!(
@@ -962,12 +1229,12 @@ fn verify_judge_lock_on_disk(
         return Ok(actual_hash);
     }
 
-    if computed_program_lock != expected {
+    if default_lock != expected {
         return Err(HxCoreError::PackValidation(format!(
-            "lock_mismatch: computed lock hash '{computed_program_lock}' does not match pack.toml judge.lock '{expected}'"
+            "lock_mismatch: computed lock hash '{default_lock}' does not match pack.toml judge.lock '{expected}'"
         )));
     }
-    Ok(computed_program_lock.to_string())
+    Ok(default_lock)
 }
 
 /// Computes the deterministic D57 `judge_lock` SHA-256 hash (`04-measuring-service.md` §17.4).
@@ -1020,37 +1287,16 @@ fn hash_verdict_rule_sources(explicit: Option<&[PathBuf]>) -> Result<Vec<String>
         return Ok(items.into_iter().map(|(_, b)| sha256_hex(&b)).collect());
     }
 
-    // Default: hash all `.rs` source files in `crates/hx-judge/src/` sorted by relative path.
-    let judge_src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../hx-judge/src");
-    if judge_src_dir.is_dir() {
-        let mut files: Vec<PathBuf> = Vec::new();
-        collect_rs_files(&judge_src_dir, &mut files)?;
-        files.sort();
-        if !files.is_empty() {
-            let mut hashes = Vec::with_capacity(files.len());
-            for f in files {
-                let bytes = fs::read(&f).map_err(|e| HxCoreError::io_path(&f, e))?;
-                hashes.push(sha256_hex(&bytes));
-            }
-            return Ok(hashes);
-        }
+    // Use compile-time SHA-256 hashes of `crates/hx-judge/src/**/*.rs` embedded by `build.rs`
+    // (zero runtime `CARGO_MANIFEST_DIR` reads; portable off the build host).
+    if !COMPILED_VERDICT_RULE_HASHES.is_empty() {
+        return Ok(COMPILED_VERDICT_RULE_HASHES
+            .iter()
+            .map(|&s| s.to_string())
+            .collect());
     }
 
-    // Fallback when running outside a source checkout: bind to `hx-judge` crate version.
     Ok(vec![sha256_hex(hx_judge::crate_version().as_bytes())])
-}
-
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    for entry in fs::read_dir(dir).map_err(|e| HxCoreError::io_path(dir, e))? {
-        let entry = entry.map_err(|e| HxCoreError::io_path(dir, e))?;
-        let path = entry.path();
-        if path.is_dir() {
-            collect_rs_files(&path, out)?;
-        } else if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("rs") {
-            out.push(path);
-        }
-    }
-    Ok(())
 }
 
 fn compute_pack_hash(
@@ -1071,7 +1317,8 @@ fn compute_pack_hash(
     Ok(sha256_hex(to_canonical_json(&payload)?.as_bytes()))
 }
 
-/// Checks `paths` against an allow-list of glob patterns and path-safety rules.
+/// Checks `paths` against an allow-list of glob patterns and path-safety rules
+/// (rejecting reserved root names and protected judge/anchor/audit/actuator prefixes).
 /// Returns the disallowed paths in their original order.
 pub fn find_disallowed_paths(paths: &[String], patterns: &[String]) -> Vec<String> {
     let mut disallowed = Vec::new();
@@ -1083,7 +1330,28 @@ pub fn find_disallowed_paths(paths: &[String], patterns: &[String]) -> Vec<Strin
     disallowed
 }
 
+/// Checks `paths` against `patterns` with leg-kind awareness:
+/// `judge-build` legs may edit `judge/**` (when matched by `patterns`), while all other
+/// leg kinds are unconditionally blocked from `judge/`, `anchors/`, `audit/`, `act`, `observe`.
+pub fn find_disallowed_paths_for_leg_kind(
+    paths: &[String],
+    patterns: &[String],
+    leg_kind: &str,
+) -> Vec<String> {
+    let mut disallowed = Vec::new();
+    for raw in paths {
+        if !is_path_allowed_for_leg_kind(raw, patterns, leg_kind) {
+            disallowed.push(raw.clone());
+        }
+    }
+    disallowed
+}
+
 fn is_path_allowed(raw: &str, patterns: &[String]) -> bool {
+    is_path_allowed_for_leg_kind(raw, patterns, "build")
+}
+
+fn is_path_allowed_for_leg_kind(raw: &str, patterns: &[String], leg_kind: &str) -> bool {
     if raw.is_empty() || raw.starts_with('/') || raw.contains('\0') || raw.contains('\\') {
         return false;
     }
@@ -1098,8 +1366,13 @@ fn is_path_allowed(raw: &str, patterns: &[String]) -> bool {
     {
         return false;
     }
-    if let Some(first) = segments.first() {
-        if RESERVED_ROOT_NAMES.contains(first) {
+    if let Some(&first) = segments.first() {
+        if RESERVED_ROOT_NAMES.contains(&first) {
+            return false;
+        }
+        if PROTECTED_EDITABLE_ROOTS.contains(&first)
+            && !(leg_kind == "judge-build" && first == "judge")
+        {
             return false;
         }
     }
@@ -1117,15 +1390,26 @@ pub fn glob_matches(pattern: &str, path: &str) -> bool {
 }
 
 fn match_segments(pat: &[&str], path: &[&str]) -> bool {
-    match (pat.first(), path.first()) {
-        (None, None) => true,
-        (Some(&"**"), _) => {
-            // `**` matches 0 segments OR consumes 1 segment and continues.
-            match_segments(&pat[1..], path) || (!path.is_empty() && match_segments(pat, &path[1..]))
+    let m = pat.len();
+    let n = path.len();
+    // Bottom-up DP over `(i, j)` in `(0..=m) x (0..=n)` avoids exponential blowup on repeated `**`.
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[m][n] = true;
+    for i in (0..m).rev() {
+        if pat[i] == "**" {
+            dp[i][n] = dp[i + 1][n];
         }
-        (Some(p), Some(s)) => segment_matches(p, s) && match_segments(&pat[1..], &path[1..]),
-        _ => false,
     }
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            if pat[i] == "**" {
+                dp[i][j] = dp[i + 1][j] || dp[i][j + 1];
+            } else {
+                dp[i][j] = segment_matches(pat[i], path[j]) && dp[i + 1][j + 1];
+            }
+        }
+    }
+    dp[0][0]
 }
 
 fn segment_matches(pat: &str, text: &str) -> bool {

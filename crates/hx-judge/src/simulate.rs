@@ -353,6 +353,16 @@ pub fn resample_null_diffs(
             required: 2,
         });
     }
+    if null_diffs.iter().any(|v| !v.is_finite()) {
+        return Err(JudgeError::InvalidPlan {
+            detail: "null_diffs must contain only finite values".to_string(),
+        });
+    }
+    if !config.planned_per_job_spread.is_finite() || config.planned_per_job_spread < 0.0 {
+        return Err(JudgeError::InvalidPlan {
+            detail: "planned_per_job_spread must be finite and >= 0".to_string(),
+        });
+    }
     let mut looks = config.looks.clone();
     looks.sort_unstable();
     looks.dedup();
@@ -363,8 +373,16 @@ pub fn resample_null_diffs(
     }
 
     let null_jobs = null_diffs.len();
-    let mean_null_diff = exact_mean(null_diffs).expect("len >= 2");
-    let per_job_spread = exact_sample_sd(null_diffs).expect("len >= 2");
+    let Some(mean_null_diff) = exact_mean(null_diffs).filter(|v| v.is_finite()) else {
+        return Err(JudgeError::InvalidPlan {
+            detail: "null_diffs mean is non-finite".to_string(),
+        });
+    };
+    let Some(per_job_spread) = exact_sample_sd(null_diffs) else {
+        return Err(JudgeError::InvalidPlan {
+            detail: "null_diffs sample SD is non-finite".to_string(),
+        });
+    };
     let mean_null_se = per_job_spread / (null_jobs as f64).sqrt();
 
     let est = compute_job_error(null_diffs, config.planned_per_job_spread);
@@ -586,9 +604,21 @@ pub fn backtest_identical_pairs(trials: &[TrialInput], plan: &VerdictPlan) -> Ba
             .to_string();
 
         // Group counted trials by neutral arm name, recording artifact hashes and roles.
+        // Align job-level exclusions with `summarize_jobs`: any non-lead-in trial with a
+        // non-finite score or `ArmRole::Trace` excludes the entire job.
         let mut by_arm: BTreeMap<&str, ArmBucket<'_>> = BTreeMap::new();
+        let mut has_non_finite = false;
+        let mut has_trace = false;
         for t in &job_trials {
-            if t.lead_in || !t.score.is_finite() {
+            if t.lead_in {
+                continue;
+            }
+            if !t.score.is_finite() {
+                has_non_finite = true;
+                break;
+            }
+            if t.role == ArmRole::Trace {
+                has_trace = true;
                 continue;
             }
             let art = t.artifact.as_deref().filter(|s| !s.is_empty());
@@ -602,6 +632,9 @@ pub fn backtest_identical_pairs(trials: &[TrialInput], plan: &VerdictPlan) -> Ba
                 entry.consistent = false; // inconsistent hash within same arm
             }
             entry.scores.push(t.score);
+        }
+        if has_non_finite || has_trace {
+            continue;
         }
 
         // Group consistent, non-null artifact arms by their artifact hash.

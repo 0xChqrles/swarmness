@@ -23,11 +23,17 @@ pub fn compute_job_error(null_diffs: &[f64], planned_job_error: f64) -> JobError
             null_jobs,
             spread_provisional,
         }
-    } else {
-        let sd = exact_sample_sd(null_diffs).unwrap_or(planned_job_error);
+    } else if let Some(sd) = exact_sample_sd(null_diffs) {
         JobErrorEstimate {
             job_error: sd,
             source: JobErrorSource::History,
+            null_jobs,
+            spread_provisional,
+        }
+    } else {
+        JobErrorEstimate {
+            job_error: planned_job_error,
+            source: JobErrorSource::Planned,
             null_jobs,
             spread_provisional,
         }
@@ -269,14 +275,15 @@ fn evaluate_tripwires(tripwires: &[TripwireSpec]) -> (Option<String>, bool) {
 
     for tw in tripwires {
         if tw.observed.is_empty() {
-            if tw.noisy {
-                blocks_accept = true;
-            }
+            // Missing tripwire observations must never clear row 1 (Accepted),
+            // for both deterministic and noisy tripwires.
+            blocks_accept = true;
             continue;
         }
         if tw.observed.iter().any(|v| !v.is_finite())
             || !tw.reference.is_finite()
             || !tw.max_loss.is_finite()
+            || (tw.noisy && (!tw.null_error.is_finite() || tw.null_error < 0.0))
         {
             return (Some(tw.id.clone()), true);
         }
@@ -384,6 +391,18 @@ pub(crate) fn decide_from_diffs_with_tripwires(
         return (Outcome::Continue, None, None, None);
     }
 
+    // Fail closed if plan parameters or diff inputs are invalid (non-finite or negative spreads/thresholds).
+    if !plan.job_error.is_finite()
+        || plan.job_error < 0.0
+        || !plan.accept_se.is_finite()
+        || plan.accept_se < 0.0
+        || !plan.worse_se.is_finite()
+        || plan.worse_se < 0.0
+        || diffs.iter().any(|v| !v.is_finite())
+    {
+        return (Outcome::Unresolved, None, None, None);
+    }
+
     let mean = exact_mean(diffs).expect("n > 0");
     let raw_se = plan.job_error / (n as f64).sqrt();
     let floor = if plan.se_floor.is_finite() && plan.se_floor > 0.0 {
@@ -392,6 +411,9 @@ pub(crate) fn decide_from_diffs_with_tripwires(
         0.0
     };
     let se = raw_se.max(floor);
+    if !mean.is_finite() || !se.is_finite() {
+        return (Outcome::Unresolved, None, None, None);
+    }
     let floor_binds = floor > 0.0 && floor >= raw_se;
     let is_final_look = n >= max_look || floor_binds;
 
@@ -407,7 +429,7 @@ pub(crate) fn decide_from_diffs_with_tripwires(
 
     let raw_outcome = if se == 0.0 {
         // Zero-spread deterministic rule (Spec 04 §8.4, M0-06):
-        // mean > 0 -> Accepted (unless blocked by noisy tripwire), mean < 0 -> Worse, mean == 0 -> Level.
+        // mean > 0 -> Accepted (unless blocked by tripwire), mean < 0 -> Worse, mean == 0 -> Level.
         if mean > 0.0 {
             if !blocks_accept {
                 Outcome::Accepted
@@ -431,7 +453,10 @@ pub(crate) fn decide_from_diffs_with_tripwires(
         } else {
             Outcome::Continue
         }
-    } else if mean + plan.accept_se * se < plan.smallest_gain {
+    } else if blocks_accept && mean >= plan.accept_se * se {
+        // Blocked from acceptance solely by an uncleared tripwire: never emit closure-supporting Level.
+        Outcome::Unresolved
+    } else if plan.smallest_gain.is_finite() && mean + plan.accept_se * se < plan.smallest_gain {
         Outcome::Level
     } else {
         Outcome::Unresolved
@@ -496,14 +521,46 @@ pub fn judge(trials: &[TrialInput], plan: &VerdictPlan) -> Verdict {
 /// - (b) sample `sd(c) > 1.5 * planned_job_error`.
 pub fn check_null_freeze(null_diffs: &[f64], planned_job_error: f64) -> FreezeCheck {
     const WINDOW: usize = 10;
+
+    // Fail closed on any non-finite input or negative planned_job_error (D21).
+    if !planned_job_error.is_finite()
+        || planned_job_error < 0.0
+        || null_diffs.iter().any(|v| !v.is_finite())
+    {
+        return FreezeCheck {
+            frozen: true,
+            reason: Some(FreezeReason::MeanAndSpread),
+            window_len: null_diffs.len().min(WINDOW),
+            null_mean: None,
+            null_se: None,
+            null_spread: None,
+            mean_threshold: None,
+            spread_threshold: None,
+        };
+    }
+
     if null_diffs.len() < WINDOW {
-        let null_mean = exact_mean(null_diffs);
+        let null_mean = exact_mean(null_diffs).filter(|v| v.is_finite());
         let null_spread = exact_sample_sd(null_diffs);
         let null_se = if null_diffs.is_empty() {
             None
         } else {
             Some(planned_job_error / (null_diffs.len() as f64).sqrt())
         };
+        if !null_diffs.is_empty() && null_mean.is_none()
+            || (null_diffs.len() >= 2 && null_spread.is_none())
+        {
+            return FreezeCheck {
+                frozen: true,
+                reason: Some(FreezeReason::MeanAndSpread),
+                window_len: null_diffs.len(),
+                null_mean,
+                null_se,
+                null_spread,
+                mean_threshold: None,
+                spread_threshold: None,
+            };
+        }
         return FreezeCheck {
             frozen: false,
             reason: None,
@@ -517,11 +574,45 @@ pub fn check_null_freeze(null_diffs: &[f64], planned_job_error: f64) -> FreezeCh
     }
 
     let window = &null_diffs[null_diffs.len() - WINDOW..];
-    let null_mean = exact_mean(window).expect("window has 10 elements");
-    let null_spread = exact_sample_sd(window).expect("window has 10 elements");
+    let Some(null_mean) = exact_mean(window).filter(|v| v.is_finite()) else {
+        return FreezeCheck {
+            frozen: true,
+            reason: Some(FreezeReason::MeanAndSpread),
+            window_len: WINDOW,
+            null_mean: None,
+            null_se: None,
+            null_spread: None,
+            mean_threshold: None,
+            spread_threshold: None,
+        };
+    };
+    let Some(null_spread) = exact_sample_sd(window) else {
+        return FreezeCheck {
+            frozen: true,
+            reason: Some(FreezeReason::MeanAndSpread),
+            window_len: WINDOW,
+            null_mean: Some(null_mean),
+            null_se: None,
+            null_spread: None,
+            mean_threshold: None,
+            spread_threshold: None,
+        };
+    };
     let null_se = planned_job_error / (WINDOW as f64).sqrt();
     let mean_threshold = 2.0 * null_se;
     let spread_threshold = 1.5 * planned_job_error;
+    if !null_se.is_finite() || !mean_threshold.is_finite() || !spread_threshold.is_finite() {
+        return FreezeCheck {
+            frozen: true,
+            reason: Some(FreezeReason::MeanAndSpread),
+            window_len: WINDOW,
+            null_mean: Some(null_mean),
+            null_se: None,
+            null_spread: Some(null_spread),
+            mean_threshold: None,
+            spread_threshold: None,
+        };
+    }
 
     let mean_tripped = null_mean.abs() > mean_threshold;
     let spread_tripped = null_spread > spread_threshold;

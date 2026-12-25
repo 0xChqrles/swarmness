@@ -45,7 +45,7 @@ def cmd_types(pack_dir: Path, world_cfg: dict[str, Any]) -> int:
     return 0
 
 
-def cmd_prepare(argv: list[str]) -> int:
+def cmd_prepare(argv: list[str], world_cfg: dict[str, Any]) -> int:
     positional: list[str] = []
     action_type: str | None = None
     slot: int | None = None
@@ -90,7 +90,9 @@ def cmd_prepare(argv: list[str]) -> int:
         emit_json({"v": 1, "ok": False, "error": msg})
         return 1
 
-    files_map = build_slot_payload(policy, slot=slot, action_type=effective_type)
+    files_map = build_slot_payload(
+        policy, slot=slot, action_type=effective_type, world_cfg=world_cfg
+    )
     payload_dir.mkdir(parents=True, exist_ok=True)
     for fname in sorted(files_map.keys()):
         (payload_dir / fname).write_text(files_map[fname], encoding="utf-8")
@@ -193,7 +195,7 @@ def main(argv: list[str]) -> int:
                 raise ValueError("usage: ./act types")
             return cmd_types(pack_dir, world_cfg)
         if sub == "prepare":
-            return cmd_prepare(rest)
+            return cmd_prepare(rest, world_cfg)
         if sub == "send":
             return cmd_send(rest, pack_dir, world_cfg)
         raise ValueError(f"unknown subcommand: {sub}")

@@ -268,6 +268,7 @@ provider = "unknown_vendor"
 fn m6_t04_ledger_anchored_notebook_and_anti_sycophancy_header() {
     let dir = TempDir::new().unwrap();
     let mut ledger = Ledger::open(dir.path()).unwrap();
+    attest_claude_private(&mut ledger);
     record_charter(&mut ledger, "g1", PRIVATE_CHARTER_ENABLED_PROPOSE, "owner").unwrap();
     let (base_art, _) = setup_base_and_judge(&mut ledger, "g1");
 
