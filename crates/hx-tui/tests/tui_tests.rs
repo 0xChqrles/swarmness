@@ -56,18 +56,23 @@ fn renders_all_views_and_overlays_across_three_sizes_without_panics() {
         // [1] Cockpit
         app.switch_view(ViewId::Cockpit);
         let frame = render_to_string(&mut app, w, h);
-        assert!(
-            frame.contains("MISSION CONTROL"),
-            "Cockpit header at {w}x{h}"
-        );
+        assert!(frame.contains("HX"), "Cockpit brand at {w}x{h}");
         assert!(
             frame.contains("CHAMPION & STACK"),
             "Cockpit stack at {w}x{h}"
         );
-        assert!(frame.contains("QUOTA PACING"), "Cockpit quota at {w}x{h}");
+        assert!(frame.contains("QUOTA"), "Cockpit quota at {w}x{h}");
+        assert!(
+            frame.contains("│=Q"),
+            "Cockpit quota reserve marker at {w}x{h}"
+        );
         assert!(
             frame.contains("NEEDS YOUR DECISION"),
             "Cockpit decisions at {w}x{h}"
+        );
+        assert!(
+            frame.contains("6:Sys") || frame.contains("[6] System"),
+            "All 6 nav tabs fit cleanly at {w}x{h}"
         );
 
         // [2] Feed
@@ -77,7 +82,10 @@ fn renders_all_views_and_overlays_across_three_sizes_without_panics() {
             frame.contains("CHRONOLOGICAL STREAM"),
             "Feed list at {w}x{h}"
         );
-        assert!(frame.contains("EMBARGO"), "Embargo shield at {w}x{h}");
+        assert!(
+            frame.contains("EMB:2") || frame.contains("EMBARGO SHIELD: 2"),
+            "Embargo shield count visible at {w}x{h}"
+        );
 
         // [3] Decisions — all 3 sub-tabs
         app.switch_view(ViewId::Decisions);
@@ -93,6 +101,10 @@ fn renders_all_views_and_overlays_across_three_sizes_without_panics() {
         let frame = render_to_string(&mut app, w, h);
         assert!(frame.contains("Candidate A (Left)"), "Blind A at {w}x{h}");
         assert!(frame.contains("Candidate B (Right)"), "Blind B at {w}x{h}");
+        assert!(
+            !frame.contains("Summary A:") && !frame.contains("Summary B:"),
+            "No conflicting Summary A/B prefixes at {w}x{h}"
+        );
 
         // [4] Strategist
         app.switch_view(ViewId::Strategist);
@@ -101,12 +113,24 @@ fn renders_all_views_and_overlays_across_three_sizes_without_panics() {
             frame.contains("LEDGER TRUTH"),
             "Immutable banner at {w}x{h}"
         );
+        assert!(
+            frame.contains("UNFROZEN"),
+            "Freeze status visible at {w}x{h}"
+        );
+        assert!(
+            frame.contains("/0.05"),
+            "Share denominator visible at {w}x{h}"
+        );
         assert!(frame.contains("STRATEGIST TIMELINE"), "Timeline at {w}x{h}");
 
         // [5] Legs & Debrief
         app.switch_view(ViewId::Legs);
         let frame = render_to_string(&mut app, w, h);
         assert!(frame.contains("FLEET ROSTER"), "Fleet roster at {w}x{h}");
+        assert!(
+            frame.contains("+0.68"),
+            "Unsteered leg delta visible at {w}x{h}"
+        );
 
         // [6] System
         app.switch_view(ViewId::System);
@@ -115,6 +139,10 @@ fn renders_all_views_and_overlays_across_three_sizes_without_panics() {
         assert!(
             frame.contains("OWNER CONTROLS"),
             "Owner controls at {w}x{h}"
+        );
+        assert!(
+            frame.contains("Refresh"),
+            "Refresh control visible at {w}x{h}"
         );
 
         // Command Palette overlay
@@ -132,6 +160,14 @@ fn renders_all_views_and_overlays_across_three_sizes_without_panics() {
         app.input_mode = InputMode::HelpOverlay;
         let frame = render_to_string(&mut app, w, h);
         assert!(frame.contains("HELP"), "Help overlay at {w}x{h}");
+        assert!(
+            frame.contains("Blind A/B"),
+            "Help Blind A/B fits at {w}x{h}"
+        );
+        assert!(
+            frame.contains("System:"),
+            "Help System section fits at {w}x{h}"
+        );
 
         // STOP Modal
         app.input_mode = InputMode::StopConfirmModal;
@@ -308,6 +344,14 @@ fn running_leg_refuses_debrief_and_closed_leg_records_isolated_debrief() {
         "debrief transcript must NEVER leak into team feed"
     );
 
+    // Verify no fabricated diff_preview exists in leg metadata.
+    for leg in &app.snapshot.legs {
+        assert!(
+            !leg.diff_preview.contains("src/kernel.rs"),
+            "diff_preview must use real ledger metadata, never fabricated diffs"
+        );
+    }
+
     // Verify rendered studio shows the recorded turn.
     let frame_after = render_to_string(&mut app, 140, 38);
     assert!(frame_after.contains(sentinel));
@@ -469,6 +513,13 @@ fn system_controls_palette_and_mouse_navigation_work() {
             .stop_file_present
     );
     assert!(demo.home.join("STOP").exists());
+
+    // Check STOP badge stays visible even at compact 80x24 telemetry strip!
+    let narrow_stop_frame = render_to_string(&mut app, 80, 24);
+    assert!(
+        narrow_stop_frame.contains(" STOP "),
+        "STOP pill must remain visible at 80x24"
+    );
 
     app.handle_key(key(KeyCode::Char('S')));
     app.handle_key(key(KeyCode::Char('y')));

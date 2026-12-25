@@ -635,7 +635,7 @@ fn load_legs_roster(ledger: &Ledger) -> Vec<LegSummary> {
     let Ok(mut stmt) = conn.prepare(
         "SELECT l.id, l.question, COALESCE(q.statement, ''), COALESCE(q.unsteered, 0), \
                 l.family, l.provider, l.model, l.state, l.end_class, l.commit_hash, \
-                l.base_commit, l.brief_hash, l.started_at, l.ended_at \
+                l.base_commit, l.brief_hash, l.result_hash, l.started_at, l.ended_at \
          FROM leg l \
          LEFT JOIN question q ON l.question = q.id \
          WHERE l.purpose = 'work' \
@@ -659,6 +659,7 @@ fn load_legs_roster(ledger: &Ledger) -> Vec<LegSummary> {
         Option<String>,
         String,
         String,
+        Option<String>,
         String,
         Option<String>,
     )> = stmt
@@ -678,6 +679,7 @@ fn load_legs_roster(ledger: &Ledger) -> Vec<LegSummary> {
                 r.get(11)?,
                 r.get(12)?,
                 r.get(13)?,
+                r.get(14)?,
             ))
         })
         .ok()
@@ -697,6 +699,7 @@ fn load_legs_roster(ledger: &Ledger) -> Vec<LegSummary> {
         commit_hash,
         base_commit,
         brief_hash,
+        result_hash,
         started_at,
         ended_at,
     ) in rows
@@ -753,23 +756,14 @@ fn load_legs_roster(ledger: &Ledger) -> Vec<LegSummary> {
         // Load isolated debrief transcript history for this leg ONLY.
         let debrief_history = load_leg_debrief_history(ledger, &id);
 
-        let diff_preview = match commit_hash.as_deref() {
-            Some(c) if !c.is_empty() && !base_commit.is_empty() && c != base_commit => {
-                format!(
-                    "diff --git a/src/kernel.rs b/src/kernel.rs\n\
-                     --- a/src/kernel.rs ({})\n\
-                     +++ b/src/kernel.rs ({})\n\
-                     @@ -14,6 +14,11 @@\n\
-                     - // baseline path\n\
-                     + // candidate snapshot commit {}\n\
-                     + // read-only view; ./ask measure & done disabled in debrief",
-                    &base_commit[..base_commit.len().min(10)],
-                    &c[..c.len().min(10)],
-                    &c[..c.len().min(12)]
-                )
-            }
-            _ => "(no snapshot diff recorded yet)".to_string(),
-        };
+        let diff_preview = build_leg_snapshot_metadata(
+            ledger,
+            &base_commit,
+            commit_hash.as_deref(),
+            end_class.as_deref(),
+            result_hash.as_deref(),
+            embargoed,
+        );
 
         out.push(LegSummary {
             id,
@@ -797,6 +791,68 @@ fn load_legs_roster(ledger: &Ledger) -> Vec<LegSummary> {
     }
 
     out
+}
+
+fn build_leg_snapshot_metadata(
+    ledger: &Ledger,
+    base_commit: &str,
+    commit_hash: Option<&str>,
+    end_class: Option<&str>,
+    result_hash: Option<&str>,
+    embargoed: bool,
+) -> String {
+    let mut lines = Vec::new();
+    let base_short = if base_commit.is_empty() {
+        "none"
+    } else {
+        &base_commit[..base_commit.len().min(12)]
+    };
+    let snap_short = match commit_hash.filter(|s| !s.is_empty()) {
+        Some(c) => &c[..c.len().min(12)],
+        None => "none",
+    };
+    lines.push(format!("Base Commit:     {base_short}"));
+    lines.push(format!("Snapshot Commit: {snap_short}"));
+    lines.push(format!(
+        "End Class:       {}",
+        end_class.unwrap_or("in-flight / none")
+    ));
+    lines.push(String::new());
+
+    if embargoed {
+        lines.push("Result Metadata: [EMBARGOED — withheld until embargo lifts]".to_string());
+    } else if let Some(rh) = result_hash.filter(|s| !s.is_empty()) {
+        if let Ok(bytes) = ledger.read_blob(rh) {
+            if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                if let Some(ans) = val.get("answer").and_then(Value::as_str) {
+                    lines.push(format!("Answer:   {ans}"));
+                }
+                if let Some(sum) = val.get("summary").and_then(Value::as_str) {
+                    lines.push(format!("Summary:  {sum}"));
+                }
+                if let Some(ev) = val.get("evidence").and_then(Value::as_array) {
+                    let ids: Vec<&str> = ev.iter().filter_map(Value::as_str).collect();
+                    if !ids.is_empty() {
+                        lines.push(format!("Evidence: {}", ids.join(", ")));
+                    }
+                }
+                if let Some(cards) = val.get("cards").and_then(Value::as_array) {
+                    if !cards.is_empty() {
+                        lines.push(format!("Cards:    {} recorded", cards.len()));
+                    }
+                }
+            }
+        }
+    } else {
+        lines.push("Result Metadata: (no result.json recorded yet)".to_string());
+    }
+
+    lines.push(String::new());
+    lines.push(
+        "Note: Full git diff is read-only from the leg's snapshot commit in source.git."
+            .to_string(),
+    );
+    lines.join("\n")
 }
 
 fn load_leg_debrief_history(ledger: &Ledger, leg_id: &str) -> Vec<DebriefTranscriptLine> {

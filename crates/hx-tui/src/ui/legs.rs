@@ -56,6 +56,7 @@ fn render_fleet_roster(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     }
 
     let spinner = app.anim.spinner_glyph();
+    let narrow_roster = inner.width < 42;
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut y = inner.y;
 
@@ -86,18 +87,36 @@ fn render_fleet_roster(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         ];
 
         if is_running {
-            spans.push(pill(format!("{spinner} RUNNING"), ACCENT_CYAN));
+            let lbl = if narrow_roster {
+                format!("{spinner} RUN")
+            } else {
+                format!("{spinner} RUNNING")
+            };
+            spans.push(pill(lbl, ACCENT_CYAN));
+        } else if narrow_roster {
+            spans.push(soft_pill(
+                leg.state[..leg.state.len().min(4)].to_uppercase(),
+                TEXT_SECONDARY,
+            ));
         } else {
             spans.push(state_pill(&leg.state));
         }
 
         if leg.unsteered {
             spans.push(Span::raw(" "));
-            spans.push(pill("UNSTEERED", SEM_GOLD));
+            if narrow_roster {
+                spans.push(pill("★", SEM_GOLD));
+            } else {
+                spans.push(pill("UNSTEERED", SEM_GOLD));
+            }
         }
         if leg.embargoed {
             spans.push(Span::raw(" "));
-            spans.push(soft_pill("EMBARGOED", SEM_AMBER));
+            if narrow_roster {
+                spans.push(soft_pill("EMB", SEM_AMBER));
+            } else {
+                spans.push(soft_pill("EMBARGOED", SEM_AMBER));
+            }
         }
 
         if let Some(delta) = leg.latest_delta {
@@ -106,8 +125,13 @@ fn render_fleet_roster(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             } else {
                 SEM_CRIMSON
             };
+            let fmt = if narrow_roster {
+                format!(" Δ{:+.2}", delta)
+            } else {
+                format!("  Δ {:+.2}", delta)
+            };
             spans.push(Span::styled(
-                format!("  Δ {:+.2}", delta),
+                fmt,
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             ));
         }
@@ -191,9 +215,16 @@ fn render_debrief_studio(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     );
     let shield_inner = shield_block.inner(rows[0]);
     frame.render_widget(shield_block, rows[0]);
+    let shield_txt = if shield_inner.width >= 64 {
+        " ISOLATED • ./ask measure & done disabled • canary-walled"
+    } else if shield_inner.width >= 44 {
+        " ISOLATED • ./ask measure/done off • walled"
+    } else {
+        " ISOLATED • read-only • walled"
+    };
     frame.render_widget(
         Paragraph::new(Line::from(vec![Span::styled(
-            " ISOLATED • ./ask measure & done disabled • canary-walled • read-only snapshot",
+            truncate_ellipsis(shield_txt, shield_inner.width as usize),
             Style::default().fg(SEM_EMERALD),
         )])),
         shield_inner,
@@ -329,7 +360,8 @@ fn render_debrief_studio(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             Span::styled("█", Style::default().fg(ACCENT_CYAN)),
         ])
     } else {
-        Line::from(Span::styled(format!(" {text}"), muted_style()))
+        let hint = truncate_ellipsis(text, comp_inner.width.saturating_sub(2) as usize);
+        Line::from(Span::styled(format!(" {hint}"), muted_style()))
     };
     frame.render_widget(Paragraph::new(line), comp_inner);
 }
@@ -383,15 +415,7 @@ fn render_running_leg_guard(frame: &mut Frame<'_>, app: &App, leg: &LegSummary, 
         ]),
         Line::from(""),
         Line::from(Span::styled(
-            "  Direct owner debriefs are strictly blocked on in-flight legs so live timing,",
-            secondary_style(),
-        )),
-        Line::from(Span::styled(
-            "  allowances, and blind pairs are never disturbed. Select any closed, waiting,",
-            secondary_style(),
-        )),
-        Line::from(Span::styled(
-            "  or lost leg from the roster on the left to open an isolated 1-on-1 debrief.",
+            "  Direct owner debriefs are strictly blocked on in-flight legs so live timing, allowances, and blind pairs are never disturbed. Select any closed, waiting, or lost leg from the roster on the left to open an isolated 1-on-1 debrief.",
             secondary_style(),
         )),
         Line::from(""),
@@ -408,10 +432,21 @@ fn render_running_leg_guard(frame: &mut Frame<'_>, app: &App, leg: &LegSummary, 
 }
 
 fn render_debrief_tabs(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    let compact = area.width < 46;
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut x = area.x;
     for tab in DebriefTab::ALL {
-        let label = format!(" {} ", tab.label());
+        let name = if compact {
+            match tab {
+                DebriefTab::Chat => "Chat",
+                DebriefTab::Brief => "Brief",
+                DebriefTab::Diff => "Diff",
+                DebriefTab::Verdicts => "Verd",
+            }
+        } else {
+            tab.label()
+        };
+        let label = format!(" {name} ");
         let w = label.chars().count() as u16;
         let rect = Rect::new(
             x,
@@ -435,7 +470,9 @@ fn render_debrief_tabs(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         spans.push(Span::styled(label, style));
         spans.push(Span::raw(" "));
     }
-    spans.push(Span::styled(" h/l Tab", muted_style()));
+    if x.saturating_add(9) <= area.x.saturating_add(area.width) {
+        spans.push(Span::styled(" h/l Tab", muted_style()));
+    }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 

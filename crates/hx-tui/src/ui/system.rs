@@ -48,6 +48,7 @@ fn render_bench_metrics(frame: &mut Frame<'_>, app: &App, area: Rect) {
     frame.render_widget(block, area);
 
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let compact = inner.width < 46;
     if let Some(ref status) = app.snapshot.status {
         let wait_s = status
             .card
@@ -59,64 +60,113 @@ fn render_bench_metrics(frame: &mut Frame<'_>, app: &App, area: Rect) {
         } else {
             pill("OPEN", SEM_EMERALD)
         };
-        lines.push(Line::from(vec![
-            Span::styled(" Queue: ", muted_style()),
-            Span::styled(
-                format!("{} queued", status.card.queued_jobs),
-                Style::default().fg(TEXT_PRIMARY),
-            ),
-            Span::styled("  │  ", muted_style()),
-            Span::styled(
-                format!("{} running", status.card.running_jobs),
-                Style::default().fg(ACCENT_CYAN),
-            ),
-            Span::styled("  │  Wait: ", muted_style()),
-            Span::styled(wait_s, secondary_style()),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled(" Hours: ", muted_style()),
-            Span::styled(
-                format!("{:.2}h worked", status.card.hours_worked),
-                Style::default().fg(SEM_EMERALD),
-            ),
-            Span::styled("  │  ", muted_style()),
-            Span::styled(
-                format!("{:.2}h lost", status.card.hours_lost),
-                Style::default().fg(if status.card.hours_lost > 0.0 {
-                    SEM_AMBER
-                } else {
-                    TEXT_SECONDARY
-                }),
-            ),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled(" Acceptances: ", muted_style()),
-            freeze_pill,
-            Span::styled(
-                status
-                    .card
-                    .freeze_reason
-                    .as_deref()
-                    .map(|r| format!(" ({r})"))
-                    .unwrap_or_default(),
-                Style::default().fg(SEM_CRIMSON),
-            ),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled(" Attestations: ", muted_style()),
-            Span::styled(
-                format!("{} recorded", status.attestations.len()),
-                Style::default().fg(SEM_VIOLET),
-            ),
-            Span::styled("  │  Legs: ", muted_style()),
-            Span::styled(
-                format!(
-                    "{} active / {} waiting",
-                    status.active_legs, status.waiting_legs
+        if compact {
+            lines.push(Line::from(vec![
+                Span::styled(" Q:", muted_style()),
+                Span::styled(
+                    format!("{}", status.card.queued_jobs),
+                    Style::default().fg(TEXT_PRIMARY),
                 ),
-                secondary_style(),
-            ),
-        ]));
+                Span::styled(" R:", muted_style()),
+                Span::styled(
+                    format!("{}", status.card.running_jobs),
+                    Style::default().fg(ACCENT_CYAN),
+                ),
+                Span::styled(" │ Wait:", muted_style()),
+                Span::styled(wait_s, secondary_style()),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled(" Hrs:", muted_style()),
+                Span::styled(
+                    format!("{:.1}h", status.card.hours_worked),
+                    Style::default().fg(SEM_EMERALD),
+                ),
+                Span::styled(" │ Lost:", muted_style()),
+                Span::styled(
+                    format!("{:.1}h", status.card.hours_lost),
+                    Style::default().fg(if status.card.hours_lost > 0.0 {
+                        SEM_AMBER
+                    } else {
+                        TEXT_SECONDARY
+                    }),
+                ),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled(" Accept: ", muted_style()),
+                freeze_pill,
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled(" Attest:", muted_style()),
+                Span::styled(
+                    format!("{}", status.attestations.len()),
+                    Style::default().fg(SEM_VIOLET),
+                ),
+                Span::styled(" │ Legs:", muted_style()),
+                Span::styled(
+                    format!("{}a/{}w", status.active_legs, status.waiting_legs),
+                    secondary_style(),
+                ),
+            ]));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled(" Queue: ", muted_style()),
+                Span::styled(
+                    format!("{} queued", status.card.queued_jobs),
+                    Style::default().fg(TEXT_PRIMARY),
+                ),
+                Span::styled("  │  ", muted_style()),
+                Span::styled(
+                    format!("{} running", status.card.running_jobs),
+                    Style::default().fg(ACCENT_CYAN),
+                ),
+                Span::styled("  │  Wait: ", muted_style()),
+                Span::styled(wait_s, secondary_style()),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled(" Hours: ", muted_style()),
+                Span::styled(
+                    format!("{:.2}h worked", status.card.hours_worked),
+                    Style::default().fg(SEM_EMERALD),
+                ),
+                Span::styled("  │  ", muted_style()),
+                Span::styled(
+                    format!("{:.2}h lost", status.card.hours_lost),
+                    Style::default().fg(if status.card.hours_lost > 0.0 {
+                        SEM_AMBER
+                    } else {
+                        TEXT_SECONDARY
+                    }),
+                ),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled(" Acceptances: ", muted_style()),
+                freeze_pill,
+                Span::styled(
+                    status
+                        .card
+                        .freeze_reason
+                        .as_deref()
+                        .map(|r| format!(" ({r})"))
+                        .unwrap_or_default(),
+                    Style::default().fg(SEM_CRIMSON),
+                ),
+            ]));
+            lines.push(Line::from(vec![
+                Span::styled(" Attestations: ", muted_style()),
+                Span::styled(
+                    format!("{} recorded", status.attestations.len()),
+                    Style::default().fg(SEM_VIOLET),
+                ),
+                Span::styled("  │  Legs: ", muted_style()),
+                Span::styled(
+                    format!(
+                        "{} active / {} waiting",
+                        status.active_legs, status.waiting_legs
+                    ),
+                    secondary_style(),
+                ),
+            ]));
+        }
     }
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
@@ -147,49 +197,96 @@ fn render_owner_controls(frame: &mut Frame<'_>, app: &App, area: Rect) {
         })
         .unwrap_or_else(|| ("none".to_string(), false, false));
 
-    let lines = vec![
-        Line::from(vec![
-            Span::raw(" "),
-            pill("L", SEM_EMERALD),
-            Span::styled(
-                format!(" Extend Lease +12h   (current: {lease_s})"),
-                Style::default().fg(TEXT_PRIMARY),
-            ),
-        ]),
-        Line::from(vec![
-            Span::raw(" "),
-            pill("P", SEM_AMBER),
-            Span::styled(
-                if paused {
-                    " Resume Dispatching  (currently PAUSED)"
-                } else {
-                    " Pause Dispatching   (currently ACTIVE)"
-                },
-                Style::default().fg(TEXT_PRIMARY),
-            ),
-        ]),
-        Line::from(vec![
-            Span::raw(" "),
-            pill("S", SEM_CRIMSON),
-            Span::styled(
-                if stop_present {
-                    " Clear STOP File     (STOP ENGAGED!)"
-                } else {
-                    " Engage STOP File    (opens safety modal)"
-                },
-                Style::default().fg(if stop_present {
-                    SEM_CRIMSON
-                } else {
-                    TEXT_PRIMARY
-                }),
-            ),
-        ]),
-        Line::from(vec![
-            Span::raw(" "),
-            soft_pill("r", ACCENT_CYAN),
-            Span::styled(" Refresh Snapshot from Ledger Now", secondary_style()),
-        ]),
-    ];
+    let compact = inner.width < 46;
+    let lines = if compact {
+        vec![
+            Line::from(vec![
+                Span::raw(" "),
+                pill("L", SEM_EMERALD),
+                Span::styled(
+                    format!(" Lease +12h ({lease_s})"),
+                    Style::default().fg(TEXT_PRIMARY),
+                ),
+            ]),
+            Line::from(vec![
+                Span::raw(" "),
+                pill("P", SEM_AMBER),
+                Span::styled(
+                    if paused {
+                        " Resume (PAUSED)"
+                    } else {
+                        " Pause (ACTIVE)"
+                    },
+                    Style::default().fg(TEXT_PRIMARY),
+                ),
+            ]),
+            Line::from(vec![
+                Span::raw(" "),
+                pill("S", SEM_CRIMSON),
+                Span::styled(
+                    if stop_present {
+                        " Clear STOP (ACTIVE!)"
+                    } else {
+                        " Engage STOP (modal)"
+                    },
+                    Style::default().fg(if stop_present {
+                        SEM_CRIMSON
+                    } else {
+                        TEXT_PRIMARY
+                    }),
+                ),
+            ]),
+            Line::from(vec![
+                Span::raw(" "),
+                soft_pill("r", ACCENT_CYAN),
+                Span::styled(" Refresh from ledger", secondary_style()),
+            ]),
+        ]
+    } else {
+        vec![
+            Line::from(vec![
+                Span::raw(" "),
+                pill("L", SEM_EMERALD),
+                Span::styled(
+                    format!(" Extend Lease +12h   (current: {lease_s})"),
+                    Style::default().fg(TEXT_PRIMARY),
+                ),
+            ]),
+            Line::from(vec![
+                Span::raw(" "),
+                pill("P", SEM_AMBER),
+                Span::styled(
+                    if paused {
+                        " Resume Dispatching  (currently PAUSED)"
+                    } else {
+                        " Pause Dispatching   (currently ACTIVE)"
+                    },
+                    Style::default().fg(TEXT_PRIMARY),
+                ),
+            ]),
+            Line::from(vec![
+                Span::raw(" "),
+                pill("S", SEM_CRIMSON),
+                Span::styled(
+                    if stop_present {
+                        " Clear STOP File     (STOP ENGAGED!)"
+                    } else {
+                        " Engage STOP File    (opens safety modal)"
+                    },
+                    Style::default().fg(if stop_present {
+                        SEM_CRIMSON
+                    } else {
+                        TEXT_PRIMARY
+                    }),
+                ),
+            ]),
+            Line::from(vec![
+                Span::raw(" "),
+                soft_pill("r", ACCENT_CYAN),
+                Span::styled(" Refresh Snapshot from Ledger Now", secondary_style()),
+            ]),
+        ]
+    };
 
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }

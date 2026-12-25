@@ -53,88 +53,151 @@ fn render_hard_ledger_banner(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     if let Some(ref hdr) = app.snapshot.hard_header {
-        let base_s = match (&hdr.confirmed_base, hdr.base_owner_confirmed) {
-            (Some(b), true) => format!("{b} (owner-confirmed)"),
-            (Some(b), false) => b.clone(),
-            (None, _) => "none".to_string(),
-        };
+        let compact = inner.width < 100;
         let freeze_pill = if hdr.judge_frozen {
             pill("FROZEN", SEM_CRIMSON)
         } else {
             soft_pill("UNFROZEN", SEM_EMERALD)
         };
-        let rel_s = match hdr.relation_points {
-            Some(pts) => format!("{} ({pts} pts)", hdr.relation_state),
-            None => hdr.relation_state.clone(),
-        };
-        let audit_s = match hdr.audit_uses_max {
-            Some(max) => format!("{}/{max}", hdr.audit_uses),
-            None => format!("{}", hdr.audit_uses),
-        };
-        lines.push(Line::from(vec![
-            Span::styled(" Goal: ", muted_style()),
-            Span::styled(
-                hdr.goal_id.clone(),
-                Style::default()
-                    .fg(ACCENT_CYAN)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("  │  Base: ", muted_style()),
-            Span::styled(base_s, Style::default().fg(TEXT_PRIMARY)),
-            Span::styled("  │  Prov: ", muted_style()),
-            Span::styled(
-                format!("{}", hdr.provisional_pieces),
-                Style::default().fg(SEM_VIOLET),
-            ),
-            Span::styled("  │  Rel: ", muted_style()),
-            Span::styled(rel_s, Style::default().fg(SEM_EMERALD)),
-            Span::styled("  │  Audit: ", muted_style()),
-            Span::styled(audit_s, secondary_style()),
-            Span::raw("  "),
-            freeze_pill,
-        ]));
 
-        // Strategist controls & budget share gauge
-        let share_ratio = app.anim.spring_value("strategist_share", 0.0);
-        let bar_w = inner.width.saturating_sub(68).clamp(6, 18) as usize;
-        let mut ctrl = vec![
-            Span::raw(" "),
-            if app.snapshot.strategist_enabled {
-                pill("ENABLED", SEM_EMERALD)
-            } else {
-                pill("DISABLED", SEM_CRIMSON)
-            },
-            Span::raw(" "),
-            soft_pill(
-                format!(
-                    "MODE: {}",
-                    app.snapshot.strategist_mode.as_str().to_uppercase()
+        if compact {
+            let base_short = hdr.confirmed_base.as_deref().unwrap_or("none").to_string();
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(" {} ", hdr.goal_id),
+                    Style::default()
+                        .fg(ACCENT_CYAN)
+                        .add_modifier(Modifier::BOLD),
                 ),
-                SEM_VIOLET,
-            ),
-            Span::raw(" "),
-            soft_pill("UNSTEERED LANE PROTECTED", SEM_GOLD),
-            Span::styled("  Share: ", muted_style()),
-        ];
-        ctrl.extend(precision_bar_spans(
-            share_ratio,
-            bar_w,
-            if share_ratio > 0.85 {
-                SEM_AMBER
-            } else {
-                ACCENT_CYAN
-            },
-            None,
-            SEM_GOLD,
-        ));
-        ctrl.push(Span::styled(
-            format!(
-                " {:.3}/{:.2}",
-                hdr.strategist_share_used, hdr.strategist_share_limit
-            ),
-            secondary_style(),
-        ));
-        lines.push(Line::from(ctrl));
+                Span::styled("│ Base:", muted_style()),
+                Span::styled(base_short, Style::default().fg(TEXT_PRIMARY)),
+                Span::styled(" │ Prov:", muted_style()),
+                Span::styled(
+                    format!("{}", hdr.provisional_pieces),
+                    Style::default().fg(SEM_VIOLET),
+                ),
+                Span::styled(" │ Rel:", muted_style()),
+                Span::styled(hdr.relation_state.clone(), Style::default().fg(SEM_EMERALD)),
+                Span::raw(" "),
+                freeze_pill,
+            ]));
+
+            let share_ratio = app.anim.spring_value("strategist_share", 0.0);
+            let bar_w = inner.width.saturating_sub(54).clamp(4, 14) as usize;
+            let mut ctrl = vec![
+                Span::raw(" "),
+                if app.snapshot.strategist_enabled {
+                    pill("ON", SEM_EMERALD)
+                } else {
+                    pill("OFF", SEM_CRIMSON)
+                },
+                Span::raw(" "),
+                soft_pill(
+                    app.snapshot.strategist_mode.as_str().to_uppercase(),
+                    SEM_VIOLET,
+                ),
+                Span::raw(" "),
+                soft_pill("UNSTEERED", SEM_GOLD),
+                Span::styled(" ", muted_style()),
+            ];
+            ctrl.extend(precision_bar_spans(
+                share_ratio,
+                bar_w,
+                if share_ratio > 0.85 {
+                    SEM_AMBER
+                } else {
+                    ACCENT_CYAN
+                },
+                None,
+                SEM_GOLD,
+            ));
+            ctrl.push(Span::styled(
+                format!(
+                    " {:.3}/{:.2}",
+                    hdr.strategist_share_used, hdr.strategist_share_limit
+                ),
+                secondary_style(),
+            ));
+            lines.push(Line::from(ctrl));
+        } else {
+            let base_s = match (&hdr.confirmed_base, hdr.base_owner_confirmed) {
+                (Some(b), true) => format!("{b} (owner-confirmed)"),
+                (Some(b), false) => b.clone(),
+                (None, _) => "none".to_string(),
+            };
+            let rel_s = match hdr.relation_points {
+                Some(pts) => format!("{} ({pts} pts)", hdr.relation_state),
+                None => hdr.relation_state.clone(),
+            };
+            let audit_s = match hdr.audit_uses_max {
+                Some(max) => format!("{}/{max}", hdr.audit_uses),
+                None => format!("{}", hdr.audit_uses),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(" Goal: ", muted_style()),
+                Span::styled(
+                    hdr.goal_id.clone(),
+                    Style::default()
+                        .fg(ACCENT_CYAN)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("  │  Base: ", muted_style()),
+                Span::styled(base_s, Style::default().fg(TEXT_PRIMARY)),
+                Span::styled("  │  Prov: ", muted_style()),
+                Span::styled(
+                    format!("{}", hdr.provisional_pieces),
+                    Style::default().fg(SEM_VIOLET),
+                ),
+                Span::styled("  │  Rel: ", muted_style()),
+                Span::styled(rel_s, Style::default().fg(SEM_EMERALD)),
+                Span::styled("  │  Audit: ", muted_style()),
+                Span::styled(audit_s, secondary_style()),
+                Span::raw("  "),
+                freeze_pill,
+            ]));
+
+            // Strategist controls & budget share gauge
+            let share_ratio = app.anim.spring_value("strategist_share", 0.0);
+            let bar_w = inner.width.saturating_sub(68).clamp(6, 18) as usize;
+            let mut ctrl = vec![
+                Span::raw(" "),
+                if app.snapshot.strategist_enabled {
+                    pill("ENABLED", SEM_EMERALD)
+                } else {
+                    pill("DISABLED", SEM_CRIMSON)
+                },
+                Span::raw(" "),
+                soft_pill(
+                    format!(
+                        "MODE: {}",
+                        app.snapshot.strategist_mode.as_str().to_uppercase()
+                    ),
+                    SEM_VIOLET,
+                ),
+                Span::raw(" "),
+                soft_pill("UNSTEERED LANE PROTECTED", SEM_GOLD),
+                Span::styled("  Share: ", muted_style()),
+            ];
+            ctrl.extend(precision_bar_spans(
+                share_ratio,
+                bar_w,
+                if share_ratio > 0.85 {
+                    SEM_AMBER
+                } else {
+                    ACCENT_CYAN
+                },
+                None,
+                SEM_GOLD,
+            ));
+            ctrl.push(Span::styled(
+                format!(
+                    " {:.3}/{:.2}",
+                    hdr.strategist_share_used, hdr.strategist_share_limit
+                ),
+                secondary_style(),
+            ));
+            lines.push(Line::from(ctrl));
+        }
 
         if inner.height >= 3 {
             lines.push(Line::from(vec![
@@ -142,11 +205,11 @@ fn render_hard_ledger_banner(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 soft_pill("i", ACCENT_CYAN),
                 Span::styled(" Talk  ", secondary_style()),
                 soft_pill("m", SEM_VIOLET),
-                Span::styled(" Toggle propose/file  ", secondary_style()),
+                Span::styled(" propose/file  ", secondary_style()),
                 soft_pill("e", SEM_EMERALD),
-                Span::styled(" Enable/Disable  ", secondary_style()),
+                Span::styled(" On/Off  ", secondary_style()),
                 soft_pill("R", SEM_GOLD),
-                Span::styled(" Compact/Reset Notebook", secondary_style()),
+                Span::styled(" Reset NB", secondary_style()),
             ]));
         }
     } else {
@@ -245,12 +308,20 @@ fn render_timeline(frame: &mut Frame<'_>, app: &App, area: Rect) {
     );
 
     // Right: Inline Staged Proposals & Latest Ledger Notebook
+    let side_title = if split[1].width < 36 {
+        format!(
+            " PROPOSALS ({}) & NB ",
+            app.snapshot.waiting_proposals.len()
+        )
+    } else {
+        format!(
+            " STAGED PROPOSALS ({}) & NOTEBOOK ",
+            app.snapshot.waiting_proposals.len()
+        )
+    };
     let side_block = card_block(
         Line::from(vec![Span::styled(
-            format!(
-                " STAGED PROPOSALS ({}) & NOTEBOOK ",
-                app.snapshot.waiting_proposals.len()
-            ),
+            side_title,
             Style::default().fg(SEM_VIOLET).add_modifier(Modifier::BOLD),
         )]),
         false,

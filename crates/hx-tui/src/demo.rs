@@ -672,25 +672,25 @@ provider = "claude"
         "items": [
             {
                 "id": "it-1",
-                "text": "Summary A:\nCompact branchless prefetch loop cuts L2 stall cycles without adding register pressure. All 12 deterministic verification seeds pass cleanly with flat peak RSS.",
+                "text": "Compact branchless prefetch loop cuts L2 stall cycles without adding register pressure. All 12 deterministic verification seeds pass cleanly with flat peak RSS.",
                 "source": "secret_lineage_alpha",
                 "lineage": "claude-hidden-lineage"
             },
             {
                 "id": "it-2",
-                "text": "Summary B:\nTwo-stage tiled reduction improves throughput by batching boundary lanes into 64-byte aligned segments. Minor setup overhead is amortized over medium and large batches.",
+                "text": "Two-stage tiled reduction improves throughput by batching boundary lanes into 64-byte aligned segments. Minor setup overhead is amortized over medium and large batches.",
                 "source": "secret_lineage_beta",
                 "lineage": "gpt-hidden-lineage"
             },
             {
                 "id": "it-3",
-                "text": "Summary C:\nZero-copy ring accumulator reuses aligned scratch buffers across sequential invocations, keeping tail latency tight under burst workloads.",
+                "text": "Zero-copy ring accumulator reuses aligned scratch buffers across sequential invocations, keeping tail latency tight under burst workloads.",
                 "source": "secret_lineage_gamma",
                 "lineage": "gemini-hidden-lineage"
             },
             {
                 "id": "it-4",
-                "text": "Summary D:\nAdaptive lane shuffle dynamically switches between scalar and 4-wide vector paths depending on remaining tail length, simplifying edge-case handling.",
+                "text": "Adaptive lane shuffle dynamically switches between scalar and 4-wide vector paths depending on remaining tail length, simplifying edge-case handling.",
                 "source": "secret_lineage_delta",
                 "lineage": "claude-hidden-lineage-2"
             }

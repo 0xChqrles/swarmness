@@ -34,11 +34,24 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
 }
 
 fn render_filter_chips(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    let compact = area.width < 95;
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut x = area.x;
 
     for chip in FeedFilter::ALL {
-        let label = format!(" {} ", chip.label());
+        let name = if compact {
+            match chip {
+                FeedFilter::All => "All",
+                FeedFilter::Outcomes => "Out",
+                FeedFilter::Verdicts => "Verd",
+                FeedFilter::Surprises => "Surp",
+                FeedFilter::Proposals => "Prop",
+                FeedFilter::Promotions => "Prom",
+            }
+        } else {
+            chip.label()
+        };
+        let label = format!(" {name} ");
         let w = label.chars().count() as u16;
         let rect = Rect::new(
             x,
@@ -65,11 +78,12 @@ fn render_filter_chips(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
 
     let withheld = app.snapshot.team_feed.withheld_embargoed;
     if withheld > 0 {
-        spans.push(Span::raw(" "));
-        spans.push(pill(
-            format!("EMBARGO SHIELD: {withheld} WITHHELD"),
-            SEM_GOLD,
-        ));
+        let shield = if compact {
+            format!("EMB:{withheld} HIDDEN")
+        } else {
+            format!("EMBARGO SHIELD: {withheld} WITHHELD")
+        };
+        spans.push(pill(shield, SEM_GOLD));
     }
 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);

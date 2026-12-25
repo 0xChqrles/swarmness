@@ -76,22 +76,38 @@ fn render_champion_and_stack(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     if let Some(ref status) = app.snapshot.status {
         if let Some(ref champ) = status.champion {
-            let short_commit = &champ.commit_hash[..champ.commit_hash.len().min(10)];
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!(" {} ", champ.base_id),
-                    Style::default()
-                        .fg(TEXT_PRIMARY)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!("{short_commit} "), Style::default().fg(ACCENT_CYAN)),
-                Span::styled(format!("({}) ", champ.lineage), secondary_style()),
-                if champ.calibrated {
-                    pill("CALIBRATED", SEM_EMERALD)
-                } else {
-                    pill("UNCALIBRATED", SEM_AMBER)
-                },
-            ]));
+            let hash_len = if inner.width < 32 { 7 } else { 10 };
+            let short_commit = &champ.commit_hash[..champ.commit_hash.len().min(hash_len)];
+            let cal_pill = if champ.calibrated {
+                pill("CALIBRATED", SEM_EMERALD)
+            } else {
+                pill("UNCALIBRATED", SEM_AMBER)
+            };
+            if inner.width < 34 {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!(" {} ", champ.base_id),
+                        Style::default()
+                            .fg(TEXT_PRIMARY)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("{short_commit} "), Style::default().fg(ACCENT_CYAN)),
+                    Span::styled(format!("({})", champ.lineage), secondary_style()),
+                ]));
+                lines.push(Line::from(vec![Span::raw(" "), cal_pill]));
+            } else {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!(" {} ", champ.base_id),
+                        Style::default()
+                            .fg(TEXT_PRIMARY)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!("{short_commit} "), Style::default().fg(ACCENT_CYAN)),
+                    Span::styled(format!("({}) ", champ.lineage), secondary_style()),
+                    cal_pill,
+                ]));
+            }
         } else {
             lines.push(Line::from(Span::styled(
                 " No champion base recorded yet",
@@ -181,7 +197,7 @@ fn render_chance_meter(frame: &mut Frame<'_>, app: &App, area: Rect) {
         } else {
             SEM_AMBER
         };
-        let bar_w = inner.width.saturating_sub(14).clamp(8, 28) as usize;
+        let bar_w = inner.width.saturating_sub(16).clamp(6, 28) as usize;
         let mut bar_spans = vec![Span::styled(" P(now) ", muted_style())];
         bar_spans.extend(precision_bar_spans(
             animated_p,
@@ -200,12 +216,21 @@ fn render_chance_meter(frame: &mut Frame<'_>, app: &App, area: Rect) {
             .pass_mark
             .map(|m| format!("{m:.1}"))
             .unwrap_or_else(|| "—".to_string());
-        lines.push(Line::from(vec![
-            Span::styled(" Pass Mark: ", muted_style()),
-            Span::styled(pm, Style::default().fg(TEXT_PRIMARY)),
-            Span::styled("  │  Target: ", muted_style()),
-            Span::styled("80%", Style::default().fg(ACCENT_CYAN)),
-        ]));
+        if inner.width < 34 {
+            lines.push(Line::from(vec![
+                Span::styled(" Mark:", muted_style()),
+                Span::styled(pm, Style::default().fg(TEXT_PRIMARY)),
+                Span::styled(" │ Tgt:", muted_style()),
+                Span::styled("80%", Style::default().fg(ACCENT_CYAN)),
+            ]));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled(" Pass Mark: ", muted_style()),
+                Span::styled(pm, Style::default().fg(TEXT_PRIMARY)),
+                Span::styled("  │  Target: ", muted_style()),
+                Span::styled("80%", Style::default().fg(ACCENT_CYAN)),
+            ]));
+        }
 
         if let Some((ref rec, ref reason)) = app.snapshot.d39_recommendation {
             let rec_color = if rec.eq_ignore_ascii_case("send") {
@@ -236,14 +261,24 @@ fn render_chance_meter(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
 fn render_cockpit_feed(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let withheld = app.snapshot.team_feed.withheld_embargoed;
+    let narrow = area.width < 42;
     let mut title_spans = vec![Span::styled(
-        " LIVE CURATED TEAM FEED ",
+        if narrow {
+            " FEED "
+        } else {
+            " LIVE CURATED TEAM FEED "
+        },
         Style::default()
             .fg(ACCENT_CYAN)
             .add_modifier(Modifier::BOLD),
     )];
     if withheld > 0 {
-        title_spans.push(pill(format!("EMBARGOED: {withheld} HIDDEN"), SEM_GOLD));
+        let label = if narrow {
+            format!("EMB:{withheld}")
+        } else {
+            format!("EMBARGOED: {withheld} HIDDEN")
+        };
+        title_spans.push(pill(label, SEM_GOLD));
         title_spans.push(Span::raw(" "));
     }
 
@@ -325,10 +360,15 @@ fn render_cockpit_feed(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
 }
 
 fn render_quota_pacing(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let title = if area.width < 32 {
+        " QUOTA "
+    } else {
+        " 3-FAMILY QUOTA PACING "
+    };
     let block = card_block(
         Line::from(vec![
             Span::styled(
-                " 3-FAMILY QUOTA PACING ",
+                title,
                 Style::default()
                     .fg(ACCENT_CYAN)
                     .add_modifier(Modifier::BOLD),

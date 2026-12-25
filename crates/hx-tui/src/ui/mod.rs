@@ -57,7 +57,14 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     }
 
     render_footer(frame, app, chunks[3]);
-    render_toasts(frame, app, area);
+
+    let modal_open = matches!(
+        app.input_mode,
+        InputMode::CommandPalette { .. } | InputMode::HelpOverlay | InputMode::StopConfirmModal
+    );
+    if !modal_open {
+        render_toasts(frame, app, area);
+    }
 
     match &app.input_mode {
         InputMode::CommandPalette { query, selected } => {
@@ -70,9 +77,15 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
 }
 
 fn render_telemetry_strip(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let compact = area.width < 115;
+    let brand = if compact {
+        " ◆ HX "
+    } else {
+        " ◆ HX // MISSION CONTROL "
+    };
     let mut spans: Vec<Span<'static>> = vec![
         Span::styled(
-            " ◆ HX // MISSION CONTROL ",
+            brand,
             Style::default()
                 .bg(BG_HEADER)
                 .fg(ACCENT_CYAN)
@@ -111,49 +124,7 @@ fn render_telemetry_strip(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 .add_modifier(Modifier::BOLD),
         ));
 
-        // Lease countdown
-        let lease_txt = match status.controls.lease_remaining_secs {
-            Some(rem) if rem > 0 => {
-                format!(" LEASE {} ", format_duration_short(Duration::seconds(rem)))
-            }
-            Some(_) => " LEASE EXPIRED ".to_string(),
-            None => " NO LEASE ".to_string(),
-        };
-        let lease_color = match status.controls.lease_remaining_secs {
-            Some(rem) if rem > 3600 => SEM_EMERALD,
-            Some(rem) if rem > 0 => SEM_AMBER,
-            _ => TEXT_MUTED,
-        };
-        spans.push(Span::styled(
-            " │ ",
-            Style::default().bg(BG_HEADER).fg(BORDER_DIM),
-        ));
-        spans.push(Span::styled(
-            lease_txt,
-            Style::default().bg(BG_HEADER).fg(lease_color),
-        ));
-
-        // Active goal & strategist badge
-        if let Some(ref gid) = app.snapshot.active_goal_id {
-            let mode_s = if app.snapshot.strategist_enabled {
-                format!("{}:{}", gid, app.snapshot.strategist_mode.as_str())
-            } else {
-                format!("{gid}:strat-off")
-            };
-            spans.push(Span::styled(
-                " │ ",
-                Style::default().bg(BG_HEADER).fg(BORDER_DIM),
-            ));
-            spans.push(soft_pill(mode_s, SEM_VIOLET));
-        }
-
-        // Unsteered lane protected badge
-        if app.snapshot.strategist_unsteered_lane.is_some() || app.snapshot.strategist_enabled {
-            spans.push(Span::styled(" ", header_style()));
-            spans.push(soft_pill("UNSTEERED LANE PROTECTED", SEM_GOLD));
-        }
-
-        // Critical control flags
+        // Critical control flags FIRST so they are NEVER pushed off-screen on narrow terminals!
         if status.controls.stop_file_present {
             spans.push(Span::styled(" ", header_style()));
             spans.push(pill("STOP", SEM_CRIMSON));
@@ -171,6 +142,70 @@ fn render_telemetry_strip(frame: &mut Frame<'_>, app: &App, area: Rect) {
         {
             spans.push(Span::styled(" ", header_style()));
             spans.push(pill("FROZEN", SEM_CRIMSON));
+        }
+
+        // Lease countdown
+        let lease_txt = match status.controls.lease_remaining_secs {
+            Some(rem) if rem > 0 => {
+                let d = format_duration_short(Duration::seconds(rem));
+                if compact {
+                    format!(" {d} ")
+                } else {
+                    format!(" LEASE {d} ")
+                }
+            }
+            Some(_) => {
+                if compact {
+                    " EXP ".to_string()
+                } else {
+                    " LEASE EXPIRED ".to_string()
+                }
+            }
+            None => {
+                if compact {
+                    " NO-L ".to_string()
+                } else {
+                    " NO LEASE ".to_string()
+                }
+            }
+        };
+        let lease_color = match status.controls.lease_remaining_secs {
+            Some(rem) if rem > 3600 => SEM_EMERALD,
+            Some(rem) if rem > 0 => SEM_AMBER,
+            _ => TEXT_MUTED,
+        };
+        spans.push(Span::styled(
+            if compact { "│" } else { " │ " },
+            Style::default().bg(BG_HEADER).fg(BORDER_DIM),
+        ));
+        spans.push(Span::styled(
+            lease_txt,
+            Style::default().bg(BG_HEADER).fg(lease_color),
+        ));
+
+        // Active goal & strategist badge
+        if let Some(ref gid) = app.snapshot.active_goal_id {
+            let mode_s = if app.snapshot.strategist_enabled {
+                format!("{}:{}", gid, app.snapshot.strategist_mode.as_str())
+            } else {
+                format!("{gid}:off")
+            };
+            spans.push(Span::styled(
+                if compact { "│" } else { " │ " },
+                Style::default().bg(BG_HEADER).fg(BORDER_DIM),
+            ));
+            spans.push(soft_pill(mode_s, SEM_VIOLET));
+        }
+
+        // Unsteered lane protected badge (compact on narrow viewports so it never clips)
+        if app.snapshot.strategist_unsteered_lane.is_some() || app.snapshot.strategist_enabled {
+            spans.push(Span::styled(" ", header_style()));
+            let badge = if compact {
+                "UNSTEERED"
+            } else {
+                "UNSTEERED LANE PROTECTED"
+            };
+            spans.push(soft_pill(badge, SEM_GOLD));
         }
     } else {
         spans.push(soft_pill("UNINITIALIZED", SEM_AMBER));
@@ -192,17 +227,35 @@ fn render_nav_bar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         .iter()
         .filter(|l| matches!(l.state.as_str(), "running" | "starting"))
         .count();
+    let compact = area.width < 102;
 
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut cursor_x = area.x;
 
     for v in ViewId::ALL {
-        let badge = match v {
-            ViewId::Decisions if pending_decisions > 0 => format!(" ({pending_decisions})"),
-            ViewId::Legs if running_legs > 0 => format!(" {}", app.anim.spinner_glyph()),
-            _ => String::new(),
+        let label = if compact {
+            let short = match v {
+                ViewId::Cockpit => "Cockpit",
+                ViewId::Feed => "Feed",
+                ViewId::Decisions => "Dec",
+                ViewId::Strategist => "Strat",
+                ViewId::Legs => "Legs",
+                ViewId::System => "Sys",
+            };
+            let badge = match v {
+                ViewId::Decisions if pending_decisions > 0 => format!("({pending_decisions})"),
+                ViewId::Legs if running_legs > 0 => app.anim.spinner_glyph().to_string(),
+                _ => String::new(),
+            };
+            format!(" {}:{short}{badge} ", v.number())
+        } else {
+            let badge = match v {
+                ViewId::Decisions if pending_decisions > 0 => format!(" ({pending_decisions})"),
+                ViewId::Legs if running_legs > 0 => format!(" {}", app.anim.spinner_glyph()),
+                _ => String::new(),
+            };
+            format!(" [{}] {}{} ", v.number(), v.label(), badge)
         };
-        let label = format!(" [{}] {}{} ", v.number(), v.label(), badge);
         let width = label.chars().count() as u16;
         let tab_rect = Rect::new(
             cursor_x,
@@ -445,12 +498,17 @@ fn render_command_palette(frame: &mut Frame<'_>, area: Rect, query: &str, select
     frame.render_widget(Paragraph::new(prompt).style(header_style()), chunks[0]);
 
     let cmds = App::filtered_palette_commands(query);
+    let inner_w = chunks[1].width as usize;
     let items: Vec<ListItem<'_>> = cmds
         .iter()
         .enumerate()
         .map(|(idx, cmd)| {
             let is_sel = idx == selected;
             let prefix = if is_sel { " ▸ " } else { "   " };
+            let hint_str = format!(" [{}]", cmd.hint);
+            let reserved = 3 + hint_str.chars().count() + 1;
+            let max_label = inner_w.saturating_sub(reserved).max(8);
+            let label = truncate_ellipsis(cmd.label, max_label);
             let line = Line::from(vec![
                 Span::styled(
                     prefix,
@@ -459,14 +517,14 @@ fn render_command_palette(frame: &mut Frame<'_>, area: Rect, query: &str, select
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    cmd.label,
+                    label,
                     if is_sel {
                         selected_style()
                     } else {
                         Style::default().fg(TEXT_PRIMARY)
                     },
                 ),
-                Span::styled(format!("  [{}]", cmd.hint), muted_style()),
+                Span::styled(hint_str, muted_style()),
             ]);
             ListItem::new(line).style(if is_sel {
                 selected_style()
@@ -483,7 +541,11 @@ fn render_command_palette(frame: &mut Frame<'_>, area: Rect, query: &str, select
 }
 
 fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
-    let rect = centered_rect(74, 72, area);
+    let rect = if area.width < 100 || area.height < 30 {
+        centered_rect(94, 92, area)
+    } else {
+        centered_rect(74, 72, area)
+    };
     frame.render_widget(Clear, rect);
 
     let block = accent_card_block(
@@ -491,7 +553,7 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
             Span::raw(" "),
             pill("HELP", ACCENT_CYAN),
             Span::styled(
-                " Precision Mission Control Keybinds ",
+                " Mission Control Keybinds ",
                 Style::default()
                     .fg(TEXT_PRIMARY)
                     .add_modifier(Modifier::BOLD),
@@ -502,34 +564,34 @@ fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
 
     let lines = vec![
         Line::from(Span::styled(
-            " Navigation & Global",
-            Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD),
+            " Global Navigation",
+            Style::default()
+                .fg(ACCENT_CYAN)
+                .add_modifier(Modifier::BOLD),
         )),
-        Line::from("  1–6 / Tab / Shift+Tab   Switch views (or click tabs with mouse)"),
-        Line::from("  Ctrl+P  or  :           Open Fuzzy Command Palette"),
-        Line::from("  r                       Reload live snapshot from ledger"),
-        Line::from("  Space (in --demo)       Simulate live telemetry update tick"),
-        Line::from("  ?                       Toggle this Help Overlay   •   q / Ctrl+C   Quit"),
+        Line::from("  1–6 / Tab / Click  Switch views • Ctrl+P or :  Command Palette"),
+        Line::from("  r Refresh • Space Demo tick • ? Help • q / Ctrl+C Quit"),
         Line::from(""),
         Line::from(Span::styled(
             " [2] Feed & [3] Decisions",
             Style::default().fg(SEM_VIOLET).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  Feed: h/l Filter Chips • j/k Select • d Jump to 1-on-1 Leg Debrief"),
-        Line::from("  Proposals: a Accept (real ledger) • x Reject (inline reason)"),
-        Line::from("  Approvals: a Approve (+24h) • x Decline / Revoke"),
-        Line::from("  Blind A/B: 1/← Left • 2/→ Right • = Tie • s Skip (ZERO lineage labels!)"),
+        Line::from("  Feed: h/l Filter • j/k Select • d Jump to 1-on-1 Leg Debrief"),
+        Line::from("  Proposals: a Accept • x Reject (reason) │ Approvals: a/x"),
+        Line::from("  Blind A/B: 1/← Left • 2/→ Right • = Tie • s Skip (0 lineage)"),
         Line::from(""),
         Line::from(Span::styled(
             " [4] Strategist, [5] Legs & Debrief, [6] System",
-            Style::default().fg(SEM_EMERALD).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(SEM_EMERALD)
+                .add_modifier(Modifier::BOLD),
         )),
-        Line::from("  Strategist: i Talk • m Mode (propose/file) • e Enable/Disable • R Reset"),
-        Line::from("  Debrief:    h/l Studio Tab • i Isolated Chat (running legs refused!)"),
-        Line::from("  System:     L Extend Lease +12h • P Pause/Resume • S Toggle STOP Modal"),
+        Line::from("  Strategist: i Talk • m propose/file • e On/Off • R Reset NB"),
+        Line::from("  Legs/Debrief: h/l Tab • i Isolated Chat (running refused)"),
+        Line::from("  System: L Lease +12h • P Pause/Resume • S STOP Modal"),
         Line::from(""),
         Line::from(Span::styled(
-            " Safety Invariants: Pure deterministic judge • Embargoes honored • No unattended live calls",
+            " Pure judge • Embargoes honored • No unattended live calls",
             muted_style(),
         )),
     ];
