@@ -12,12 +12,18 @@ mod m2_tests;
 mod m3_tests;
 mod m4_tests;
 mod m5_tests;
+mod m6_tests;
 
 use chrono::{DateTime, Duration, Utc};
 use clap::{Parser, Subcommand};
+use hx_adapters::clock::SystemClock;
 use hx_bench::audit::{AuditCaseSource, AuditEntryCase, AuditOwnerPair, AuditVault};
 use hx_bench::bench::{BenchService, MeasureRequest, MeasureSeriesResult};
 use hx_bench::common::{BenchError, BuildUse};
+use hx_bench::debrief::{
+    run_leg_debrief, DebriefLaunchContext, DebriefProviderRunner, DebriefSessionOutput,
+    DebriefTurn, StubDebriefRunner,
+};
 use hx_bench::doctor::{
     format_doctor_report, load_attest_store_from_ledger, record_attest_to_ledger,
     record_doctor_report_to_ledger, run_doctor, AttestSubject, DoctorConfig, Provider,
@@ -36,12 +42,18 @@ use hx_bench::pairwise::{
     load_toy_taste_anchors, normalize_item_text, run_blind_rate_session, AnchorItem, AnchorPair,
     AnchorSet, NormalizedItem, OwnerRatingBudget,
 };
+use hx_bench::strategist_runner::{
+    StrategistRunner, StrategistRunnerConfig, StrategistSessionContext, StrategistSessionResponse,
+    StrategistSessionRunner,
+};
 use hx_bench::supervisor::{send_owner_command, OwnerCommand, SupervisorLock};
 use hx_core::{
-    adopt_measurement_plan, amend_charter, charter_from_pack, close_charter, import_notes,
-    load_charter, record_charter, run_pack_conformance, sha256_hex, validate_measurement_plan,
-    Charter, CharterState, CheckStatus, DoneEvidence, JudgeKind, JudgeState, Ledger, LockedAnchors,
-    LockedExploit, Pack, PrivacyClass,
+    accept_proposal, adopt_measurement_plan, amend_charter, build_hard_ledger_header,
+    build_team_feed, charter_from_pack, close_charter, effective_strategist_mode, import_notes,
+    is_strategist_enabled, list_proposals, load_charter, record_charter, reject_proposal,
+    run_pack_conformance, set_strategist_enabled, set_strategist_mode, sha256_hex,
+    validate_measurement_plan, Charter, CharterState, CheckStatus, DoneEvidence, JudgeKind,
+    JudgeState, Ledger, LockedAnchors, LockedExploit, Pack, PrivacyClass, StrategistMode,
 };
 use hx_judge::PairChoice;
 use hx_release::actuator::{
@@ -62,13 +74,15 @@ use m2_tests::{run_m2_suite, M2RunOptions};
 use m3_tests::{run_m3_suite, M3RunOptions};
 use m4_tests::{run_m4_suite, M4RunOptions};
 use m5_tests::{run_m5_suite, M5RunOptions};
+use m6_tests::{run_m6_suite, M6RunOptions};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration as StdDuration;
 use thiserror::Error;
 
@@ -387,10 +401,138 @@ enum SubCommand {
         action: ObserveCommand,
     },
 
+    /// Chronological read-only stream of leg outcomes, verdicts, unembargoed cards, surprises,
+    /// base promotions, closures, and waiting proposals (works with supervisor down; D63, M6).
+    Feed {
+        /// Optional goal ID filter.
+        #[arg(long)]
+        goal: Option<String>,
+        /// Optional RFC3339 lower-bound timestamp filter.
+        #[arg(long)]
+        since: Option<String>,
+        /// Keep polling the ledger view for new items.
+        #[arg(long)]
+        follow: bool,
+        /// Optional poll limit when `--follow` is active (for non-blocking tests).
+        #[arg(long = "max-polls", hide = true)]
+        max_polls: Option<usize>,
+    },
+
+    /// Direct owner 1-on-1 controls on legs (`debrief`; D63, M6).
+    Leg {
+        #[command(subcommand)]
+        action: LegCommand,
+    },
+
+    /// Interactive conversation with a goal's persistent strategist (D59–D64, M6).
+    Talk {
+        /// Goal ID (defaults to latest recorded goal).
+        goal: Option<String>,
+        /// Owner message for a non-interactive/single-turn talk invocation.
+        #[arg(long)]
+        message: Option<String>,
+        /// Override cleared provider (defaults to charter strategist provider or `claude`).
+        #[arg(long)]
+        provider: Option<String>,
+        /// Run offline deterministic stub session (zero real model calls).
+        #[arg(long)]
+        stub: bool,
+    },
+
+    /// Inspect, accept, or reject staged strategist proposals (`list`, `accept`, `reject`; D61, M6).
+    Proposal {
+        #[command(subcommand)]
+        action: ProposalCommand,
+    },
+
+    /// Inspect or configure the optional per-goal strategist (`status`, `enable`, `disable`, `mode`, `reset`; D59–D64, M6).
+    Strategist {
+        #[command(subcommand)]
+        action: StrategistCommand,
+    },
+
     /// Run pack conformance checks or milestone acceptance tests.
     Test {
         #[command(subcommand)]
         target: TestCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum LegCommand {
+    /// Open a direct one-way isolated 1-on-1 debrief with a `closed`, `waiting`, or `lost` leg.
+    Debrief {
+        /// Leg ID (e.g. `l9`). Refuses `running` legs with `leg_running`.
+        leg: String,
+        /// Owner prompt turn(s) (repeatable; reads stdin or uses default prompt in `--stub` mode).
+        #[arg(long)]
+        prompt: Vec<String>,
+        /// Run offline deterministic stub session (zero real model calls).
+        #[arg(long)]
+        stub: bool,
+        /// Simulate a tool without interactive resume support (exercises read-only fallback).
+        #[arg(long = "no-resume")]
+        no_resume: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProposalCommand {
+    /// List strategist proposals waiting for owner confirmation.
+    List {
+        /// Optional goal ID filter.
+        #[arg(long)]
+        goal: Option<String>,
+        /// Show all proposals (including accepted/rejected), not only waiting (`staged`).
+        #[arg(long)]
+        all: bool,
+    },
+    /// Accept a staged strategist proposal (applies as owner-confirmed).
+    Accept {
+        /// Proposal ID (e.g. `pr1`).
+        id: String,
+    },
+    /// Reject a staged strategist proposal.
+    Reject {
+        /// Proposal ID (e.g. `pr1`).
+        id: String,
+        /// Optional reason for rejecting.
+        #[arg(long)]
+        reason: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum StrategistCommand {
+    /// Print enabled state, mode, provider, strategist_share used, last wake-up, notebook hash, and unsteered lane.
+    Status {
+        /// Goal ID (defaults to latest recorded goal).
+        goal: Option<String>,
+    },
+    /// Enable the optional strategist for one goal (owner only).
+    Enable {
+        /// Goal ID.
+        goal: String,
+    },
+    /// Disable the optional strategist for one goal (owner only).
+    Disable {
+        /// Goal ID.
+        goal: String,
+    },
+    /// Set strategist authority mode (`propose` or `file`) for one goal (owner only).
+    Mode {
+        /// Goal ID.
+        goal: String,
+        /// Mode: `propose` or `file`.
+        mode: String,
+    },
+    /// Compact and restart the strategist's rolling session from its ledger-anchored notebook.
+    Reset {
+        /// Goal ID.
+        goal: String,
+        /// Optional cleared provider override (defaults to charter strategist provider or `claude`).
+        #[arg(long)]
+        provider: Option<String>,
     },
 }
 
@@ -601,6 +743,20 @@ enum TestCommand {
     /// Run M5 acceptance tests (M5-T01..M5-T22) on toy, toy-taste, and toy-world packs.
     M5 {
         /// Optional test id or prefix (e.g. `M5-T01` .. `M5-T22`).
+        test_id: Option<String>,
+        /// Explicit path to `packs/toy`.
+        #[arg(long = "toy-pack")]
+        toy_pack: Option<PathBuf>,
+        /// Explicit path to `packs/toy-taste`.
+        #[arg(long = "toy-taste-pack")]
+        toy_taste_pack: Option<PathBuf>,
+        /// Explicit path to `packs/toy-world`.
+        #[arg(long = "toy-world-pack")]
+        toy_world_pack: Option<PathBuf>,
+    },
+    /// Run M6 acceptance tests (M6-T01..M6-T10) on toy, toy-taste, and toy-world packs with stub sessions.
+    M6 {
+        /// Optional test id or prefix (e.g. `M6-T01` .. `M6-T10`).
         test_id: Option<String>,
         /// Explicit path to `packs/toy`.
         #[arg(long = "toy-pack")]
@@ -1617,6 +1773,42 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
 
         SubCommand::Observe { ref action } => handle_observe_command(&home, action, json_mode),
 
+        SubCommand::Feed {
+            ref goal,
+            ref since,
+            follow,
+            max_polls,
+        } => handle_feed_command(
+            &home,
+            goal.as_deref(),
+            since.as_deref(),
+            follow,
+            max_polls,
+            json_mode,
+        ),
+
+        SubCommand::Leg { ref action } => handle_leg_command(&home, action, json_mode),
+
+        SubCommand::Talk {
+            ref goal,
+            ref message,
+            ref provider,
+            stub,
+        } => handle_talk_command(
+            &home,
+            goal.as_deref(),
+            message.as_deref(),
+            provider.as_deref(),
+            stub,
+            json_mode,
+        ),
+
+        SubCommand::Proposal { ref action } => handle_proposal_command(&home, action, json_mode),
+
+        SubCommand::Strategist { ref action } => {
+            handle_strategist_command(&home, action, json_mode)
+        }
+
         SubCommand::Test { ref target } => match target {
             TestCommand::Pack { directory } => {
                 let report =
@@ -1819,6 +2011,44 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
                     toy_world_pack_dir: std::fs::canonicalize(&world_raw).unwrap_or(world_raw),
                 };
                 let results = run_m5_suite(test_id.as_deref(), &opts).map_err(CliError::BadArgs)?;
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&results)
+                            .map_err(|e| CliError::Failed(e.to_string()))?
+                    );
+                } else {
+                    for r in &results {
+                        println!("{} {:<7} {}", r.id, r.status.as_str(), r.reason);
+                    }
+                }
+                let all_pass = results.iter().all(|r| r.status == TestStatus::Pass);
+                Ok(if all_pass { 0 } else { 1 })
+            }
+            TestCommand::M6 {
+                test_id,
+                toy_pack,
+                toy_taste_pack,
+                toy_world_pack,
+            } => {
+                let toy_raw = match toy_pack {
+                    Some(p) => p.clone(),
+                    None => resolve_pack(&cli, &home)?,
+                };
+                let taste_raw = match toy_taste_pack {
+                    Some(p) => p.clone(),
+                    None => resolve_named_pack("toy-taste")?,
+                };
+                let world_raw = match toy_world_pack {
+                    Some(p) => p.clone(),
+                    None => resolve_named_pack("toy-world")?,
+                };
+                let opts = M6RunOptions {
+                    toy_pack_dir: std::fs::canonicalize(&toy_raw).unwrap_or(toy_raw),
+                    toy_taste_pack_dir: std::fs::canonicalize(&taste_raw).unwrap_or(taste_raw),
+                    toy_world_pack_dir: std::fs::canonicalize(&world_raw).unwrap_or(world_raw),
+                };
+                let results = run_m6_suite(test_id.as_deref(), &opts).map_err(CliError::BadArgs)?;
                 if json_mode {
                     println!(
                         "{}",
@@ -4316,6 +4546,680 @@ fn handle_observe_command(
     }
 }
 
+// ---------------------------------------------------------------------------
+// M6 Owner Commands: `hx feed`, `hx leg debrief`, `hx talk`, `hx proposal`, `hx strategist`
+// ---------------------------------------------------------------------------
+
+fn handle_feed_command(
+    home: &Path,
+    goal: Option<&str>,
+    since: Option<&str>,
+    follow: bool,
+    max_polls: Option<usize>,
+    json_mode: bool,
+) -> Result<i32, CliError> {
+    if let Some(s) = since {
+        DateTime::parse_from_rfc3339(s.trim()).map_err(|e| {
+            CliError::BadArgs(format!("invalid RFC3339 timestamp '{s}' for --since: {e}"))
+        })?;
+    }
+
+    let ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+    let feed =
+        build_team_feed(&ledger, goal, since).map_err(|e| CliError::Failed(e.to_string()))?;
+
+    if !follow {
+        if json_mode {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&feed).map_err(|e| CliError::Failed(e.to_string()))?
+            );
+        } else {
+            println!("{}", feed.format_plain_text());
+        }
+        return Ok(0);
+    }
+
+    let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let emit_items = |items: &[hx_core::FeedItem],
+                      seen_set: &mut BTreeSet<(String, String, String)>|
+     -> Result<(), CliError> {
+        for item in items {
+            let key = (item.ts.clone(), item.kind.clone(), item.record_id.clone());
+            if seen_set.insert(key) {
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string(item).map_err(|e| CliError::Failed(e.to_string()))?
+                    );
+                } else {
+                    println!(
+                        "[{}] {:<16} {} — {}",
+                        item.ts, item.kind, item.record_id, item.summary
+                    );
+                }
+                let _ = io::stdout().flush();
+            }
+        }
+        Ok(())
+    };
+
+    emit_items(&feed.items, &mut seen)?;
+    drop(ledger);
+
+    let mut polls = 0usize;
+    loop {
+        if let Some(limit) = max_polls {
+            if polls >= limit {
+                break;
+            }
+        }
+        std::thread::sleep(StdDuration::from_millis(250));
+        polls += 1;
+        let ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+        let next =
+            build_team_feed(&ledger, goal, since).map_err(|e| CliError::Failed(e.to_string()))?;
+        emit_items(&next.items, &mut seen)?;
+    }
+    Ok(0)
+}
+
+struct LiveDebriefGuardRunner;
+
+impl DebriefProviderRunner for LiveDebriefGuardRunner {
+    fn supports_resume(&self, _provider: &str) -> bool {
+        false
+    }
+
+    fn run_debrief_session(
+        &self,
+        ctx: &DebriefLaunchContext,
+        _owner_turns: &[DebriefTurn],
+    ) -> hx_bench::common::Result<DebriefSessionOutput> {
+        Err(BenchError::Refused(format!(
+            "live_debrief_requires_stub_or_tty: refusing unattended live vendor call on provider '{}' for leg '{}' (pass --stub for offline rehearsal; D30/AGENTS.md)",
+            ctx.provider, ctx.leg_id
+        )))
+    }
+}
+
+fn handle_leg_command(home: &Path, action: &LegCommand, json_mode: bool) -> Result<i32, CliError> {
+    match action {
+        LegCommand::Debrief {
+            leg,
+            prompt,
+            stub,
+            no_resume,
+        } => {
+            let mut turns: Vec<DebriefTurn> = prompt
+                .iter()
+                .filter(|p| !p.trim().is_empty())
+                .map(|p| DebriefTurn::with_minutes(p.trim(), 1.5))
+                .collect();
+
+            if turns.is_empty() && !io::stdin().is_terminal() {
+                for line in io::stdin().lock().lines() {
+                    let line = line.map_err(|e| CliError::Failed(e.to_string()))?;
+                    let t = line.trim();
+                    if !t.is_empty() {
+                        turns.push(DebriefTurn::with_minutes(t, 1.5));
+                    }
+                }
+            }
+            if turns.is_empty() {
+                turns.push(DebriefTurn::with_minutes(
+                    "Summarize key observations and surprises from this leg.",
+                    1.5,
+                ));
+            }
+
+            let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+            let result = if *stub {
+                let runner = if *no_resume {
+                    StubDebriefRunner::new(Vec::<String>::new())
+                } else {
+                    StubDebriefRunner::new(["claude", "codex", "agy"])
+                };
+                run_leg_debrief(home, &mut ledger, leg, &runner, &turns)
+            } else {
+                let guard = LiveDebriefGuardRunner;
+                run_leg_debrief(home, &mut ledger, leg, &guard, &turns)
+            }
+            .map_err(|e| CliError::Failed(e.to_string()))?;
+
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&result)
+                        .map_err(|e| CliError::Failed(e.to_string()))?
+                );
+            } else {
+                println!(
+                    "debrief {} leg={} mode={} provider={}",
+                    result.debrief_id,
+                    result.leg_id,
+                    result.mode.as_str(),
+                    result.provider
+                );
+                println!(
+                    "isolation: read_only_snapshot={} disabled_ask={:?} web_search_disabled={}",
+                    result.launch_context.read_only_snapshot,
+                    result.launch_context.disabled_ask_verbs,
+                    result.launch_context.web_search_disabled
+                );
+                println!("transcript: {}", result.transcript_path.display());
+                for line in &result.turns {
+                    println!("  [turn {} {}] {}", line.turn, line.role, line.content);
+                }
+            }
+            Ok(0)
+        }
+    }
+}
+
+struct CliStubStrategistRunner;
+
+impl StrategistSessionRunner for CliStubStrategistRunner {
+    fn run_session(
+        &self,
+        ctx: &StrategistSessionContext,
+    ) -> hx_bench::common::Result<StrategistSessionResponse> {
+        let prompt = ctx
+            .owner_prompt
+            .as_deref()
+            .unwrap_or("Provide strategic summary.");
+        let mut reply_lines = vec![format!(
+            "Strategist ({}) on goal {}: acknowledged \"{}\".",
+            ctx.provider, ctx.goal_id, prompt
+        )];
+        let mut nb_lines = vec![format!("# Strategist Notebook ({})", ctx.goal_id)];
+
+        if let Some(base) = ctx.snapshot.bases.last() {
+            reply_lines.push(format!("Current base: {} ({}).", base.id, base.lineage));
+            nb_lines.push(format!("- Base {} on lineage {}.", base.id, base.lineage));
+        }
+        if let Some(v) = ctx.snapshot.verdicts.last() {
+            reply_lines.push(format!(
+                "Latest verdict: {} ({}) [{}].",
+                v.id, v.outcome, v.id
+            ));
+            nb_lines.push(format!(
+                "- Verdict {} outcome={} mean={} [{}].",
+                v.id, v.outcome, v.mean, v.id
+            ));
+        }
+        for leg in &ctx.snapshot.leg_outcomes {
+            if !leg.surprises.is_empty() {
+                reply_lines.push(format!(
+                    "Surprise from leg {} (unsteered={}): {}",
+                    leg.leg_id,
+                    leg.unsteered,
+                    leg.surprises.join("; ")
+                ));
+            }
+        }
+        let staged: Vec<&str> = ctx
+            .snapshot
+            .proposals
+            .iter()
+            .filter(|p| p.state == "staged")
+            .map(|p| p.id.as_str())
+            .collect();
+        if !staged.is_empty() {
+            reply_lines.push(format!("Waiting proposals: {}.", staged.join(", ")));
+        }
+
+        let digest_body = reply_lines.join("\n");
+        let notebook = nb_lines.join("\n") + "\n";
+
+        Ok(StrategistSessionResponse {
+            reply: Some(digest_body.clone()),
+            notebook: Some(notebook),
+            digest_body: Some(digest_body),
+            proposals: Vec::new(),
+            attempted_actions: Vec::new(),
+            quota_used_delta: 0.002,
+            owner_minutes: 2.0,
+            tokens: None,
+            flagged_discovery_record: None,
+        })
+    }
+}
+
+struct LiveStrategistGuardRunner;
+
+impl StrategistSessionRunner for LiveStrategistGuardRunner {
+    fn run_session(
+        &self,
+        ctx: &StrategistSessionContext,
+    ) -> hx_bench::common::Result<StrategistSessionResponse> {
+        Err(BenchError::Refused(format!(
+            "live_talk_requires_stub_or_tty: refusing unattended live vendor call on provider '{}' for goal '{}' (pass --stub for offline rehearsal; D30/AGENTS.md)",
+            ctx.provider, ctx.goal_id
+        )))
+    }
+}
+
+fn handle_talk_command(
+    home: &Path,
+    goal: Option<&str>,
+    message: Option<&str>,
+    provider_override: Option<&str>,
+    stub: bool,
+    json_mode: bool,
+) -> Result<i32, CliError> {
+    if let Some(p) = provider_override {
+        Provider::from_str(p).map_err(|e| CliError::BadArgs(e.to_string()))?;
+    }
+
+    let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+    let goal_id = match goal {
+        Some(g) => g.to_string(),
+        None => latest_goal_id(&ledger)?,
+    };
+    let (_, charter, _, _) =
+        load_charter(&ledger, &goal_id).map_err(|e| CliError::Failed(e.to_string()))?;
+    let provider = provider_override
+        .map(ToString::to_string)
+        .or_else(|| charter.strategist.provider.clone())
+        .unwrap_or_else(|| "claude".to_string());
+
+    let owner_prompt = if let Some(msg) = message {
+        msg.to_string()
+    } else if !io::stdin().is_terminal() {
+        let mut buf = String::new();
+        io::stdin()
+            .read_line(&mut buf)
+            .map_err(|e| CliError::Failed(e.to_string()))?;
+        let trimmed = buf.trim();
+        if trimmed.is_empty() {
+            "Give me the latest strategic update.".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        "Give me the latest strategic update.".to_string()
+    };
+
+    let clock = Arc::new(SystemClock);
+    let mut runner = StrategistRunner::new(StrategistRunnerConfig::default(), clock);
+    let report = if stub {
+        let s = CliStubStrategistRunner;
+        runner.run_talk(
+            home,
+            &mut ledger,
+            &goal_id,
+            &provider,
+            "stub-strategist",
+            "0.0.0-stub",
+            &owner_prompt,
+            &s,
+            None,
+        )
+    } else {
+        let g = LiveStrategistGuardRunner;
+        runner.run_talk(
+            home,
+            &mut ledger,
+            &goal_id,
+            &provider,
+            "live",
+            "0.0.0",
+            &owner_prompt,
+            &g,
+            None,
+        )
+    }
+    .map_err(|e| CliError::Failed(e.to_string()))?;
+
+    let hard_header =
+        build_hard_ledger_header(&ledger, &goal_id).map_err(|e| CliError::Failed(e.to_string()))?;
+    let waiting_proposals = list_proposals(&ledger, Some(&goal_id), Some("staged"))
+        .map_err(|e| CliError::Failed(e.to_string()))?;
+
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "hard_header": hard_header,
+                "report": report,
+                "waiting_proposals": waiting_proposals,
+            }))
+            .map_err(|e| CliError::Failed(e.to_string()))?
+        );
+    } else {
+        println!("{}", hard_header.render_markdown());
+        if let Some(ref warn) = report.budget_warning {
+            println!("{warn}");
+        }
+        if let Some(ref reply) = report.reply {
+            println!("\n{reply}");
+        }
+        if let Some(ref nb) = report.notebook_hash {
+            println!("\nnotebook: {nb}");
+        }
+        if !waiting_proposals.is_empty() {
+            println!("\nstaged proposals awaiting confirmation:");
+            for p in &waiting_proposals {
+                let desc = p
+                    .payload
+                    .get("statement")
+                    .and_then(Value::as_str)
+                    .or(p.question.as_deref())
+                    .unwrap_or("");
+                println!("  {} action={} {}", p.id, p.action, desc);
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn handle_proposal_command(
+    home: &Path,
+    action: &ProposalCommand,
+    json_mode: bool,
+) -> Result<i32, CliError> {
+    match action {
+        ProposalCommand::List { goal, all } => {
+            let ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+            let state_filter = if *all { None } else { Some("staged") };
+            let proposals = list_proposals(&ledger, goal.as_deref(), state_filter)
+                .map_err(|e| CliError::Failed(e.to_string()))?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&proposals)
+                        .map_err(|e| CliError::Failed(e.to_string()))?
+                );
+            } else if proposals.is_empty() {
+                println!("proposals: none");
+            } else {
+                for p in &proposals {
+                    let summary = p
+                        .payload
+                        .get("statement")
+                        .and_then(Value::as_str)
+                        .or(p.question.as_deref())
+                        .unwrap_or("");
+                    println!(
+                        "{} goal={} action={} state={} {}",
+                        p.id, p.goal, p.action, p.state, summary
+                    );
+                }
+            }
+            Ok(0)
+        }
+        ProposalCommand::Accept { id } => {
+            let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+            let accepted = accept_proposal(&mut ledger, id, "owner")
+                .map_err(|e| CliError::Failed(e.to_string()))?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&accepted)
+                        .map_err(|e| CliError::Failed(e.to_string()))?
+                );
+            } else {
+                println!(
+                    "accepted proposal {} (action={}, question={}, seq={})",
+                    accepted.proposal_id,
+                    accepted.action.as_str(),
+                    accepted.question_id,
+                    accepted.event_seq
+                );
+            }
+            Ok(0)
+        }
+        ProposalCommand::Reject { id, reason } => {
+            let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+            let ev = reject_proposal(&mut ledger, id, reason.as_deref(), "owner")
+                .map_err(|e| CliError::Failed(e.to_string()))?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "proposal_id": id,
+                        "state": "rejected",
+                        "reason": reason,
+                        "event_seq": ev.seq,
+                    }))
+                    .map_err(|e| CliError::Failed(e.to_string()))?
+                );
+            } else {
+                println!(
+                    "rejected proposal {} (reason={}, seq={})",
+                    id,
+                    reason.as_deref().unwrap_or("none"),
+                    ev.seq
+                );
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn handle_strategist_command(
+    home: &Path,
+    action: &StrategistCommand,
+    json_mode: bool,
+) -> Result<i32, CliError> {
+    match action {
+        StrategistCommand::Status { goal } => {
+            let ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+            let goal_id = match goal {
+                Some(g) => g.clone(),
+                None => latest_goal_id(&ledger)?,
+            };
+            let (_, charter, _, _) =
+                load_charter(&ledger, &goal_id).map_err(|e| CliError::Failed(e.to_string()))?;
+            let enabled = is_strategist_enabled(&ledger, &goal_id)
+                .map_err(|e| CliError::Failed(e.to_string()))?;
+            let mode = effective_strategist_mode(&ledger, &goal_id, &charter)
+                .map_err(|e| CliError::Failed(e.to_string()))?;
+            let hard_header = build_hard_ledger_header(&ledger, &goal_id)
+                .map_err(|e| CliError::Failed(e.to_string()))?;
+            let notebook_hash = ledger
+                .get_state(&format!("strategist_note:{goal_id}"))
+                .map_err(|e| CliError::Failed(e.to_string()))?
+                .and_then(|v| {
+                    v.get("notebook")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                });
+            let unsteered_lane = ledger
+                .get_state(&format!("unsteered_lane:{goal_id}"))
+                .map_err(|e| CliError::Failed(e.to_string()))?;
+            let waiting_proposals = list_proposals(&ledger, Some(&goal_id), Some("staged"))
+                .map_err(|e| CliError::Failed(e.to_string()))?
+                .len();
+
+            let last_wakeup: Option<Value> = {
+                let mut stmt = ledger
+                    .connection()
+                    .prepare(
+                        "SELECT id, trigger, provider, model, started_at, ended_at \
+                         FROM strategist_run WHERE goal = ?1 \
+                         ORDER BY started_at DESC, id DESC LIMIT 1",
+                    )
+                    .map_err(|e| CliError::Failed(e.to_string()))?;
+                let rows = stmt
+                    .query_map([goal_id.as_str()], |r| {
+                        Ok(json!({
+                            "id": r.get::<_, String>(0)?,
+                            "trigger": r.get::<_, String>(1)?,
+                            "provider": r.get::<_, String>(2)?,
+                            "model": r.get::<_, String>(3)?,
+                            "started_at": r.get::<_, String>(4)?,
+                            "ended_at": r.get::<_, Option<String>>(5)?,
+                        }))
+                    })
+                    .map_err(|e| CliError::Failed(e.to_string()))?
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| CliError::Failed(e.to_string()))?;
+                rows.into_iter().next()
+            };
+
+            let status_json = json!({
+                "goal": goal_id,
+                "enabled": enabled,
+                "mode": mode.as_str(),
+                "provider": charter.strategist.provider,
+                "strategist_share_used": hard_header.strategist_share_used,
+                "strategist_share_limit": hard_header.strategist_share_limit,
+                "last_wakeup": last_wakeup,
+                "notebook_hash": notebook_hash,
+                "unsteered_lane": unsteered_lane,
+                "waiting_proposals": waiting_proposals,
+            });
+
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&status_json)
+                        .map_err(|e| CliError::Failed(e.to_string()))?
+                );
+            } else {
+                println!("goal: {goal_id}");
+                println!("enabled: {enabled}");
+                println!("mode: {}", mode.as_str());
+                println!(
+                    "provider: {}",
+                    charter.strategist.provider.as_deref().unwrap_or("unset")
+                );
+                println!(
+                    "strategist_share: {:.4}/{:.4}",
+                    hard_header.strategist_share_used, hard_header.strategist_share_limit
+                );
+                if let Some(ref lw) = last_wakeup {
+                    println!(
+                        "last_wakeup: {} ({}, {}, {})",
+                        lw["id"].as_str().unwrap_or(""),
+                        lw["trigger"].as_str().unwrap_or(""),
+                        lw["provider"].as_str().unwrap_or(""),
+                        lw["started_at"].as_str().unwrap_or("")
+                    );
+                } else {
+                    println!("last_wakeup: none");
+                }
+                println!(
+                    "notebook_hash: {}",
+                    notebook_hash.as_deref().unwrap_or("none")
+                );
+                let lane_str = unsteered_lane
+                    .as_ref()
+                    .and_then(|v| v.get("lane_id").and_then(Value::as_str))
+                    .unwrap_or("none");
+                println!("unsteered_lane: {lane_str}");
+                println!("waiting_proposals: {waiting_proposals}");
+            }
+            Ok(0)
+        }
+        StrategistCommand::Enable { goal } => {
+            let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+            let ev = set_strategist_enabled(&mut ledger, goal, true, "owner")
+                .map_err(|e| CliError::Failed(e.to_string()))?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "goal": goal,
+                        "enabled": true,
+                        "event_seq": ev.seq,
+                    }))
+                    .map_err(|e| CliError::Failed(e.to_string()))?
+                );
+            } else {
+                println!("strategist enabled for goal {goal} (seq={})", ev.seq);
+            }
+            Ok(0)
+        }
+        StrategistCommand::Disable { goal } => {
+            let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+            let ev = set_strategist_enabled(&mut ledger, goal, false, "owner")
+                .map_err(|e| CliError::Failed(e.to_string()))?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "goal": goal,
+                        "enabled": false,
+                        "event_seq": ev.seq,
+                    }))
+                    .map_err(|e| CliError::Failed(e.to_string()))?
+                );
+            } else {
+                println!("strategist disabled for goal {goal} (seq={})", ev.seq);
+            }
+            Ok(0)
+        }
+        StrategistCommand::Mode { goal, mode } => {
+            let parsed =
+                StrategistMode::parse(mode).map_err(|e| CliError::BadArgs(e.to_string()))?;
+            let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+            let ev = set_strategist_mode(&mut ledger, goal, parsed, "owner")
+                .map_err(|e| CliError::Failed(e.to_string()))?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "goal": goal,
+                        "mode": parsed.as_str(),
+                        "event_seq": ev.seq,
+                    }))
+                    .map_err(|e| CliError::Failed(e.to_string()))?
+                );
+            } else {
+                println!(
+                    "strategist mode for goal {goal} set to {} (seq={})",
+                    parsed.as_str(),
+                    ev.seq
+                );
+            }
+            Ok(0)
+        }
+        StrategistCommand::Reset { goal, provider } => {
+            if let Some(p) = provider {
+                Provider::from_str(p).map_err(|e| CliError::BadArgs(e.to_string()))?;
+            }
+            let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+            let (_, charter, _, _) =
+                load_charter(&ledger, goal).map_err(|e| CliError::Failed(e.to_string()))?;
+            let eff_provider = provider
+                .clone()
+                .or_else(|| charter.strategist.provider.clone())
+                .unwrap_or_else(|| "claude".to_string());
+            let mut runner =
+                StrategistRunner::new(StrategistRunnerConfig::default(), Arc::new(SystemClock));
+            let nb_hash = runner
+                .reset_strategist_session(
+                    &mut ledger,
+                    goal,
+                    &eff_provider,
+                    "stub-strategist",
+                    "0.0.0-stub",
+                )
+                .map_err(|e| CliError::Failed(e.to_string()))?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "goal": goal,
+                        "provider": eff_provider,
+                        "notebook_hash": nb_hash,
+                        "compacted": true,
+                    }))
+                    .map_err(|e| CliError::Failed(e.to_string()))?
+                );
+            } else {
+                println!(
+                    "strategist session reset for goal {goal} (provider={eff_provider}, notebook={nb_hash})"
+                );
+            }
+            Ok(0)
+        }
+    }
+}
+
 fn parse_rfc3339_utc(s: &str) -> Result<DateTime<Utc>, CliError> {
     DateTime::parse_from_rfc3339(s.trim())
         .map(|dt| dt.with_timezone(&Utc))
@@ -4684,6 +5588,98 @@ mod tests {
                 .command,
             SubCommand::Observe {
                 action: ObserveCommand::Import { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "feed", "--goal", "g3", "--follow"])
+                .unwrap()
+                .command,
+            SubCommand::Feed { follow: true, .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "leg", "debrief", "l9", "--prompt", "hi", "--stub"])
+                .unwrap()
+                .command,
+            SubCommand::Leg {
+                action: LegCommand::Debrief { stub: true, .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "talk", "g3", "--message", "status", "--stub"])
+                .unwrap()
+                .command,
+            SubCommand::Talk { stub: true, .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "proposal", "list", "--goal", "g3"])
+                .unwrap()
+                .command,
+            SubCommand::Proposal {
+                action: ProposalCommand::List { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "proposal", "accept", "pr1"])
+                .unwrap()
+                .command,
+            SubCommand::Proposal {
+                action: ProposalCommand::Accept { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "proposal", "reject", "pr2", "--reason", "not now"])
+                .unwrap()
+                .command,
+            SubCommand::Proposal {
+                action: ProposalCommand::Reject { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "strategist", "status", "g3"])
+                .unwrap()
+                .command,
+            SubCommand::Strategist {
+                action: StrategistCommand::Status { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "strategist", "enable", "g3"])
+                .unwrap()
+                .command,
+            SubCommand::Strategist {
+                action: StrategistCommand::Enable { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "strategist", "disable", "g3"])
+                .unwrap()
+                .command,
+            SubCommand::Strategist {
+                action: StrategistCommand::Disable { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "strategist", "mode", "g3", "file"])
+                .unwrap()
+                .command,
+            SubCommand::Strategist {
+                action: StrategistCommand::Mode { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "strategist", "reset", "g3"])
+                .unwrap()
+                .command,
+            SubCommand::Strategist {
+                action: StrategistCommand::Reset { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["hx", "test", "m6", "M6-T01"])
+                .unwrap()
+                .command,
+            SubCommand::Test {
+                target: TestCommand::M6 { .. }
             }
         ));
     }
