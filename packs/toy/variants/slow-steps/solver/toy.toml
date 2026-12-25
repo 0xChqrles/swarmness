@@ -1,0 +1,9 @@
+lineage = "main"
+base_gain = 0.0
+setup_s = 1.0
+wrong_output = -1
+wrong_all = false
+fail_build = false
+build_seconds = 1.0
+run_seconds = 0.5
+crash_at_trial = -1
