@@ -16,19 +16,22 @@
 //!   containing zero free text, zero stderr, and zero leaked error strings for Zone W.
 
 use crate::common::{
-    copy_dir_readonly, default_safe_path, is_api_key_var, validate_no_api_keys, BenchError, Result,
-    ScratchDir,
+    copy_dir_readonly, default_safe_path, is_api_key_var, terminate_own_process_group,
+    validate_no_api_keys, BenchError, Result, ScratchDir,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 
 /// Maximum stdout bytes accepted from a judge stage before refusal.
 pub const MAX_STAGE_STDOUT_BYTES: usize = 64 * 1024;
@@ -51,6 +54,9 @@ pub struct StepIsolationPolicy {
     pub timeout: Duration,
     /// Optional explicit `PATH` override (defaults to `default_safe_path()`).
     pub path_var: Option<String>,
+    /// Opt-in escape hatch ONLY for non-macOS CI environments lacking OS sandboxing.
+    /// Defaults to `false` (fail-closed per D58/S7).
+    pub allow_unsandboxed_for_tests: bool,
 }
 
 impl Default for StepIsolationPolicy {
@@ -61,6 +67,7 @@ impl Default for StepIsolationPolicy {
             deny_network: true,
             timeout: Duration::from_secs(DEFAULT_STAGE_TIMEOUT_SECS),
             path_var: None,
+            allow_unsandboxed_for_tests: false,
         }
     }
 }
@@ -78,6 +85,11 @@ impl StepIsolationPolicy {
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    pub fn with_allow_unsandboxed_for_tests(mut self, allow: bool) -> Self {
+        self.allow_unsandboxed_for_tests = allow;
         self
     }
 }
@@ -242,24 +254,92 @@ pub fn build_isolated_stage_env(
     Ok(env)
 }
 
-/// Build a macOS Seatbelt profile that denies all network operations and blocks read/write
-/// access to every path in `forbidden_paths`.
+/// Build a default-deny macOS Seatbelt profile that allow-lists ONLY:
+/// - read+write inside `scratch_dir` (except read-only `staged_input`)
+/// - read-only inside `allowed_root`, `staged_input`, and optional `pack_dir`
+/// - minimal system libraries/interpreters (`/usr`, `/bin`, `/sbin`, `/System`, `/Library`,
+///   `/opt/homebrew`, `/private/etc`, `/private/var/db`, `/dev`)
+/// - and explicitly denies every `forbidden_paths` entry and all network access last so
+///   explicit denials always take precedence.
 #[cfg(target_os = "macos")]
-fn build_macos_seatbelt_profile(policy: &StepIsolationPolicy) -> String {
-    let mut profile = String::from("(version 1)\n(allow default)\n");
+fn build_macos_seatbelt_profile(
+    scratch_dir: &Path,
+    staged_input: &Path,
+    allowed_root: &Path,
+    policy: &StepIsolationPolicy,
+) -> String {
+    let mut profile = String::from(
+        "(version 1)\n\
+         (deny default)\n\
+         (allow process-exec)\n\
+         (allow process-fork)\n\
+         (allow process-info*)\n\
+         (allow signal (target self))\n\
+         (allow sysctl-read)\n\
+         (allow mach-lookup)\n\
+         (allow file-read-metadata)\n\
+         (allow file-map-executable)\n\
+         (allow file-read*\n\
+           (literal \"/\")\n\
+           (subpath \"/usr\")\n\
+           (subpath \"/bin\")\n\
+           (subpath \"/sbin\")\n\
+           (subpath \"/System\")\n\
+           (subpath \"/Library\")\n\
+           (subpath \"/opt/homebrew\")\n\
+           (subpath \"/private/etc\")\n\
+           (subpath \"/private/var/db\")\n\
+           (subpath \"/dev\")\n",
+    );
+
+    let add_path_variants = |p: &Path, out: &mut Vec<String>| {
+        let raw = escape_seatbelt_str(&p.display().to_string());
+        if !out.contains(&raw) {
+            out.push(raw);
+        }
+        if let Ok(canon) = fs::canonicalize(p) {
+            let cs = escape_seatbelt_str(&canon.display().to_string());
+            if !out.contains(&cs) {
+                out.push(cs);
+            }
+        }
+    };
+
+    let mut ro_paths = Vec::new();
+    add_path_variants(scratch_dir, &mut ro_paths);
+    add_path_variants(staged_input, &mut ro_paths);
+    add_path_variants(allowed_root, &mut ro_paths);
+    if let Some(ref pack_dir) = policy.pack_dir {
+        add_path_variants(pack_dir, &mut ro_paths);
+    }
+    for p in &ro_paths {
+        profile.push_str(&format!("  (subpath \"{p}\")\n"));
+    }
+    profile.push_str(")\n");
+
+    let mut rw_paths = Vec::new();
+    add_path_variants(scratch_dir, &mut rw_paths);
+    profile.push_str("(allow file-write*\n  (literal \"/dev/null\")\n");
+    for p in &rw_paths {
+        profile.push_str(&format!("  (subpath \"{p}\")\n"));
+    }
+    profile.push_str(")\n");
+
+    // Keep staged input read-only even inside scratch_dir.
+    let mut input_paths = Vec::new();
+    add_path_variants(staged_input, &mut input_paths);
+    for p in &input_paths {
+        profile.push_str(&format!("(deny file-write* (subpath \"{p}\"))\n"));
+    }
+
+    // Explicit denials come last so they override any broader allow rule.
     if policy.deny_network {
         profile.push_str("(deny network*)\n");
     }
     for path in &policy.forbidden_paths {
         let mut variants = Vec::new();
-        variants.push(path.clone());
-        if let Ok(canon) = fs::canonicalize(path) {
-            if canon != *path {
-                variants.push(canon);
-            }
-        }
-        for p in variants {
-            let escaped = escape_seatbelt_str(&p.display().to_string());
+        add_path_variants(path, &mut variants);
+        for escaped in variants {
             profile.push_str(&format!(
                 "(deny file-read* (subpath \"{escaped}\"))\n\
                  (deny file-write* (subpath \"{escaped}\"))\n\
@@ -368,7 +448,14 @@ pub fn run_isolated_stage(
     let mut args: Vec<String> = vec![staged_input.display().to_string()];
     args.extend(extra_args.iter().cloned());
 
-    let (mut cmd, sandbox_applied) = build_sandboxed_command(&canonical_exe, &args, policy);
+    let (mut cmd, sandbox_applied) = build_sandboxed_command(
+        &canonical_exe,
+        &args,
+        scratch.path(),
+        &staged_input,
+        allowed_root,
+        policy,
+    )?;
     cmd.current_dir(scratch.path())
         .env_clear()
         .envs(&env)
@@ -376,26 +463,53 @@ pub fn run_isolated_stage(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+
     let mut child = cmd.spawn()?;
+    let child_pid = child.id();
+
+    // Drain stdout and stderr concurrently with bounded readers so >64 KiB output never deadlocks.
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let max_cap = (MAX_STAGE_STDOUT_BYTES as u64).saturating_add(1);
+    let stdout_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(out) = stdout_pipe {
+            let _ = out.take(max_cap).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(err) = stderr_pipe {
+            let _ = err.take(max_cap).read_to_end(&mut buf);
+        }
+        buf
+    });
+
     let deadline = Instant::now() + policy.timeout;
     let mut timed_out = false;
 
-    loop {
-        if child.try_wait()?.is_some() {
-            break;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
         }
         if Instant::now() >= deadline {
             timed_out = true;
-            let _ = child.kill();
-            break;
+            terminate_own_process_group(child_pid, 200);
+            break child.wait()?;
         }
         std::thread::sleep(Duration::from_millis(10));
-    }
+    };
 
-    let output = child.wait_with_output()?;
-    let exit_code = output.status.code().unwrap_or(-1);
+    let stdout_bytes = stdout_handle.join().unwrap_or_default();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    let exit_code = status.code().unwrap_or(-1);
 
-    if output.stdout.len() > MAX_STAGE_STDOUT_BYTES {
+    if stdout_bytes.len() > MAX_STAGE_STDOUT_BYTES {
         return Ok(StepRunResult {
             worker_view: StepWorkerView {
                 stage_id: stage_id.to_string(),
@@ -408,15 +522,15 @@ pub fn run_isolated_stage(
             timed_out,
             sandbox_applied,
             parsed_json: None,
-            audit_stdout: String::from_utf8_lossy(&output.stdout[..MAX_STAGE_STDOUT_BYTES])
+            audit_stdout: String::from_utf8_lossy(&stdout_bytes[..MAX_STAGE_STDOUT_BYTES])
                 .into_owned(),
-            audit_stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            audit_stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
             matched_items: Vec::new(),
         });
     }
 
-    let stdout_str = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr_str = String::from_utf8_lossy(&output.stderr).into_owned();
+    let stdout_str = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr_str = String::from_utf8_lossy(&stderr_bytes).into_owned();
 
     if timed_out {
         return Ok(StepRunResult {
@@ -505,22 +619,32 @@ pub fn run_isolated_stage(
 fn build_sandboxed_command(
     canonical_exe: &Path,
     args: &[String],
+    scratch_dir: &Path,
+    staged_input: &Path,
+    allowed_root: &Path,
     policy: &StepIsolationPolicy,
-) -> (Command, bool) {
+) -> Result<(Command, bool)> {
     #[cfg(target_os = "macos")]
     {
         let sandbox_exec = Path::new("/usr/bin/sandbox-exec");
         if sandbox_exec.is_file() {
-            let profile = build_macos_seatbelt_profile(policy);
+            let profile =
+                build_macos_seatbelt_profile(scratch_dir, staged_input, allowed_root, policy);
             let mut cmd = Command::new(sandbox_exec);
             cmd.arg("-p").arg(profile).arg(canonical_exe).args(args);
-            return (cmd, true);
+            return Ok((cmd, true));
         }
     }
-    let _ = policy;
+    let _ = (scratch_dir, staged_input, allowed_root);
+    if !policy.allow_unsandboxed_for_tests {
+        return Err(BenchError::Refused(
+            "sandbox_unavailable: OS sandbox is required to execute leg-written judge stages (D58/S7)"
+                .to_string(),
+        ));
+    }
     let mut cmd = Command::new(canonical_exe);
     cmd.args(args);
-    (cmd, false)
+    Ok((cmd, false))
 }
 
 #[cfg(test)]

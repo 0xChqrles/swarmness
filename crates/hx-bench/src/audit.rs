@@ -181,8 +181,8 @@ impl AuditVault {
     }
 
     /// Validates lock preconditions (Spec 11 §7.1, M5-T12):
-    /// refuses lock if `has_leg_written_stages` is true and zero cases come from an outside
-    /// source that no leg wrote (`owner` or `outcome`).
+    /// refuses lock if `has_leg_written_stages` is true and zero active/non-tie cases come from an
+    /// outside source that no leg wrote (`owner` or `outcome`).
     pub fn validate_for_lock(&self, has_leg_written_stages: bool) -> Result<()> {
         if self.uses_max == 0 {
             return Err(BenchError::Refused(
@@ -190,12 +190,25 @@ impl AuditVault {
             ));
         }
         if has_leg_written_stages {
-            let counts = self.by_source_counts();
-            let outside_count = counts.get("owner").copied().unwrap_or(0)
-                + counts.get("outcome").copied().unwrap_or(0);
-            if outside_count == 0 {
+            let active_owner_pairs = self
+                .owner_pairs
+                .iter()
+                .filter(|p| p.owner_choice != PairChoice::Tie)
+                .count();
+            let active_outside_entries = self
+                .entry_cases
+                .iter()
+                .filter(|c| {
+                    c.source.is_outside_non_leg_source()
+                        && c.forbidden_substring
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|s| !s.is_empty())
+                })
+                .count();
+            if active_owner_pairs + active_outside_entries == 0 {
                 return Err(BenchError::Refused(
-                    "audit_no_outside_source: cannot lock judge whose audit has zero cases from an outside source no leg wrote ('owner' or 'outcome')".to_string(),
+                    "audit_no_outside_source: cannot lock judge whose audit has zero active/non-tie cases from an outside source no leg wrote ('owner' or 'outcome')".to_string(),
                 ));
             }
         }
@@ -253,6 +266,53 @@ impl AuditController {
         }
     }
 
+    /// Construct an [`AuditController`] hydrated from persisted Zone H ledger state.
+    pub fn open_with_ledger(vault: AuditVault, ledger: &Ledger) -> Result<Self> {
+        let mut ctrl = Self::new(vault);
+        ctrl.hydrate_from_ledger(ledger)?;
+        Ok(ctrl)
+    }
+
+    /// Hydrate `uses`, `recent_outcomes`, and `divergence_frozen` from Zone H ledger state so
+    /// supervisor restarts can never reset `uses_max` or clear the 2-of-5 `divergence` window.
+    pub fn hydrate_from_ledger(&mut self, ledger: &Ledger) -> Result<()> {
+        let key = format!("audit_state:{}", self.vault.judge_id);
+        if let Some(val) = ledger.get_state(&key)? {
+            let persisted_uses = val.get("uses").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            if persisted_uses >= self.uses {
+                self.uses = persisted_uses;
+                if let Some(arr) = val.get("recent_outcomes").and_then(|v| v.as_array()) {
+                    let parsed: Vec<AuditOutcome> = arr
+                        .iter()
+                        .filter_map(|v| match v.as_str() {
+                            Some("pass") => Some(AuditOutcome::Pass),
+                            Some("fail") => Some(AuditOutcome::Fail),
+                            _ => None,
+                        })
+                        .collect();
+                    self.recent_outcomes = parsed;
+                }
+                if val
+                    .get("divergence_frozen")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    self.divergence_frozen = true;
+                }
+            }
+        }
+        if let Some(freeze_val) =
+            ledger.get_state(&format!("freeze:judge:{}", self.vault.judge_id))?
+        {
+            if freeze_val.get("frozen").and_then(|v| v.as_bool()) == Some(true)
+                && freeze_val.get("reason").and_then(|v| v.as_str()) == Some("divergence")
+            {
+                self.divergence_frozen = true;
+            }
+        }
+        Ok(())
+    }
+
     pub fn remaining_uses(&self) -> usize {
         self.vault.uses_max.saturating_sub(self.uses)
     }
@@ -260,18 +320,30 @@ impl AuditController {
     /// Run the held audit on a stack at promotion time (Spec 11 §7.1 & §12, M5-T12).
     ///
     /// Enforces:
-    /// 1. Only runs on a stack already confirmed by the working part (`working_confirmed == true`).
-    /// 2. Refuses once `uses >= uses_max`, emitting an `audit_uses_spent` alert to `ledger`.
-    /// 3. Checks held entry cases and held owner-rated pairs (grader agreement >= `agreement_min`).
-    /// 4. Tracks the last 5 working-confirmed promotions; if 2 or more fail the audit, appends
+    /// 1. Hydrates persisted uses/outcomes/freeze state from Zone H ledger first.
+    /// 2. Refuses if `divergence_frozen` is active.
+    /// 3. Only runs on a stack already confirmed by the working part (`working_confirmed == true`).
+    /// 4. Refuses once `uses >= uses_max`, emitting an `audit_uses_spent` alert to `ledger`.
+    /// 5. Checks held entry cases and held owner-rated pairs (grader agreement >= `agreement_min`).
+    /// 6. Tracks the last 5 working-confirmed promotions; if 2 or more fail the audit, appends
     ///    `freeze.changed` (`reason: "divergence"`) and files a judge issue (`claim.added` with
     ///    `kind: "issue"`).
-    /// 5. Returns strictly `Pass` or `Fail` in `worker_answer`.
+    /// 7. Persists updated uses/outcomes/freeze state into the ledger.
+    /// 8. Returns strictly `Pass` or `Fail` in `worker_answer`.
     pub fn run_promotion_audit(
         &mut self,
         ledger: &mut Ledger,
         input: &AuditPromotionInput,
     ) -> Result<AuditRunReport> {
+        self.hydrate_from_ledger(ledger)?;
+
+        if self.divergence_frozen {
+            return Err(BenchError::Refused(format!(
+                "divergence_frozen: judge '{}' is frozen due to working-vs-audit divergence; promotion audits are refused until a new judge version is locked",
+                self.vault.judge_id
+            )));
+        }
+
         if !input.working_confirmed {
             return Err(BenchError::Refused(
                 "audit_requires_working_confirmation: audit runs only at promotion on a stack confirmed by the working part".to_string(),
@@ -384,6 +456,25 @@ impl AuditController {
             )?;
             filed_issue_id = Some(issue_id);
         }
+
+        // Persist updated uses and sliding outcomes to Zone H ledger state (survives restarts).
+        let recent_strs: Vec<&str> = self
+            .recent_outcomes
+            .iter()
+            .skip(self.recent_outcomes.len().saturating_sub(DIVERGENCE_WINDOW))
+            .map(|o| o.as_str())
+            .collect();
+        ledger.append(
+            "control.changed",
+            "bench",
+            json!({
+                "control": format!("audit_state:{}", self.vault.judge_id),
+                "judge": self.vault.judge_id,
+                "uses": self.uses,
+                "recent_outcomes": recent_strs,
+                "divergence_frozen": self.divergence_frozen,
+            }),
+        )?;
 
         Ok(AuditRunReport {
             worker_answer: AuditWorkerAnswer { outcome },

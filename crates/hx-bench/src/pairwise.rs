@@ -12,15 +12,17 @@
 
 use crate::audit::{AuditController, AuditOutcome, AuditOwnerPair, AuditPromotionInput};
 use crate::common::{
-    build_step_env, default_safe_path, hash_bytes, BenchError, Result, ScratchDir,
+    build_step_env, default_safe_path, hash_bytes, read_contained_to_string_bounded,
+    verify_contained_no_symlinks, BenchError, Result, ScratchDir,
 };
 use crate::filedrop::{
     FileDropHooks, FileDropProcessor, FileDropRequest, GradeHookOutcome, LegFileDropContext,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use hx_core::{
-    derive_verdict_origin, sha256_hex, to_canonical_json, verdict_permission_check, EvidenceOrigin,
-    JudgeKind, Ledger, MetricRung, VerdictAction, VerdictMarks,
+    compute_vendor_clearance, derive_verdict_origin, sha256_hex, to_canonical_json,
+    verdict_permission_check, EvidenceOrigin, JudgeKind, Ledger, MetricRung, VerdictAction,
+    VerdictMarks,
 };
 use hx_judge::{
     evaluate_j09_agreement, evaluate_owner_promotion, judge, pairwise_se_floor, ArmRole, J09Report,
@@ -171,7 +173,19 @@ pub fn extract_items_via_pack(
             let fname = f.as_str().ok_or_else(|| {
                 BenchError::PackContract(format!("run --items entry '{id}' non-string file"))
             })?;
-            let content = fs::read_to_string(items_dir.join(fname))?;
+            if fname.is_empty()
+                || fname.starts_with('/')
+                || fname.contains('\\')
+                || fname.contains('\0')
+                || fname.split('/').any(|seg| seg == ".." || seg.is_empty())
+            {
+                return Err(BenchError::Refused(format!(
+                    "item_path_escape: disallowed item file path '{fname}' in entry '{id}'"
+                )));
+            }
+            let target = items_dir.join(fname);
+            verify_contained_no_symlinks(items_dir, &target)?;
+            let content = read_contained_to_string_bounded(items_dir, &target, 4 * 1024 * 1024)?;
             if !combined.is_empty() {
                 combined.push('\n');
             }
@@ -568,28 +582,13 @@ pub fn build_blind_pair_sheet(
 
 /// Verify that a serialized [`PairSheet`] leaks ZERO author, arm, role, family, rating,
 /// other-vote metadata, or planted canary strings (M5-T11, S2/S3).
+///
+/// Inspects structural JSON keys recursively (avoiding false positives on story prose) and checks
+/// all supplied canary strings across the serialized sheet.
 pub fn verify_sheet_blindness(sheet: &PairSheet, canaries: &[&str]) -> Result<()> {
-    let raw = serde_json::to_string(sheet)?;
-    let lower = raw.to_ascii_lowercase();
-    for forbidden_key in [
-        "\"author\"",
-        "\"role\"",
-        "\"arm\"",
-        "\"family\"",
-        "\"owner_choice\"",
-        "\"other_vote\"",
-        "\"left_is_candidate\"",
-        "\"known_pair\"",
-        "\"audit\"",
-        "\"q\":",
-    ] {
-        if lower.contains(forbidden_key) {
-            return Err(BenchError::Refused(format!(
-                "sheet_not_blind: forbidden metadata key {forbidden_key} found in sheet '{}'",
-                sheet.sheet_id
-            )));
-        }
-    }
+    let val = serde_json::to_value(sheet)?;
+    check_sheet_json_keys_recursive(&val, &sheet.sheet_id)?;
+    let raw = serde_json::to_string(&val)?;
     for canary in canaries {
         if !canary.is_empty() && raw.contains(canary) {
             return Err(BenchError::Refused(format!(
@@ -597,6 +596,43 @@ pub fn verify_sheet_blindness(sheet: &PairSheet, canaries: &[&str]) -> Result<()
                 sheet.sheet_id
             )));
         }
+    }
+    Ok(())
+}
+
+fn check_sheet_json_keys_recursive(val: &Value, sheet_id: &str) -> Result<()> {
+    const FORBIDDEN_KEYS: &[&str] = &[
+        "author",
+        "role",
+        "arm",
+        "family",
+        "owner_choice",
+        "other_vote",
+        "left_is_candidate",
+        "known_pair",
+        "audit",
+        "q",
+        "canary",
+        "lineage",
+    ];
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let lower = k.to_ascii_lowercase();
+                if FORBIDDEN_KEYS.contains(&lower.as_str()) {
+                    return Err(BenchError::Refused(format!(
+                        "sheet_not_blind: forbidden metadata key '{k}' found in sheet '{sheet_id}'"
+                    )));
+                }
+                check_sheet_json_keys_recursive(v, sheet_id)?;
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                check_sheet_json_keys_recursive(item, sheet_id)?;
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -628,21 +664,37 @@ pub fn assign_half_panels(
     audit_author_families: &[String],
     seed: u64,
 ) -> Result<HalfPanelAssignment> {
-    if cleared_families.is_empty() {
+    // Normalize (trim + lowercase) and deduplicate cleared families so case/duplicate variants
+    // never produce fake two-family panels or bypass author-overlap checks.
+    let mut normalized_cleared = Vec::new();
+    let mut seen_cleared = BTreeSet::new();
+    for f in cleared_families {
+        let norm = f.trim().to_ascii_lowercase();
+        if !norm.is_empty() && seen_cleared.insert(norm.clone()) {
+            normalized_cleared.push(norm);
+        }
+    }
+    if normalized_cleared.is_empty() {
         return Err(BenchError::Refused(
             "no_cleared_families: cannot assign grading half-panels with zero cleared families"
                 .to_string(),
         ));
     }
-    let author_set: BTreeSet<&str> = author_families.iter().map(String::as_str).collect();
-    let audit_set: BTreeSet<&str> = audit_author_families.iter().map(String::as_str).collect();
-    let audit_author = author_families
+    let author_set: BTreeSet<String> = author_families
         .iter()
-        .any(|f| audit_set.contains(f.as_str()));
+        .map(|f| f.trim().to_ascii_lowercase())
+        .filter(|f| !f.is_empty())
+        .collect();
+    let audit_set: BTreeSet<String> = audit_author_families
+        .iter()
+        .map(|f| f.trim().to_ascii_lowercase())
+        .filter(|f| !f.is_empty())
+        .collect();
+    let audit_author = author_set.iter().any(|f| audit_set.contains(f));
 
-    let eligible: Vec<&String> = cleared_families
+    let eligible: Vec<&String> = normalized_cleared
         .iter()
-        .filter(|f| !author_set.contains(f.as_str()))
+        .filter(|f| !author_set.contains(*f))
         .collect();
 
     let mut rng = SplitMix64::new(seed);
@@ -673,11 +725,11 @@ pub fn assign_half_panels(
         })
     } else {
         // Every cleared family authored part of the entry (e.g. multi-family stack).
-        let a = cleared_families[0].clone();
-        let b = if cleared_families.len() >= 2 {
-            cleared_families[1].clone()
+        let a = normalized_cleared[0].clone();
+        let b = if normalized_cleared.len() >= 2 {
+            normalized_cleared[1].clone()
         } else {
-            cleared_families[0].clone()
+            normalized_cleared[0].clone()
         };
         Ok(HalfPanelAssignment {
             half_a_family: a,
@@ -685,7 +737,7 @@ pub fn assign_half_panels(
             marks: VerdictMarks {
                 audit_author,
                 author_overlap: true,
-                single_family: cleared_families.len() == 1,
+                single_family: normalized_cleared.len() == 1,
             },
         })
     }
@@ -693,11 +745,35 @@ pub fn assign_half_panels(
 
 /// Enforce rule S8 (Spec 11 §7.3, M5-T11): a session that wrote a plan (`measure-design`),
 /// a judge file (`judge-build`), a planted case, or an exploit (`break`) may NEVER be resumed
-/// for a `build` question or a `grade` session, and no session is ever resumed for another
-/// question or leg.
+/// for a `build` question or a `grade` session, no `grade` session may EVER be resumed, and no
+/// session is ever resumed for another question or leg.
 pub fn check_session_resume_allowed(
     ledger: &Ledger,
     session_id: &str,
+    target_question_id: Option<&str>,
+    target_purpose: &str,
+) -> Result<()> {
+    check_session_resume_allowed_for_leg(
+        ledger,
+        session_id,
+        None,
+        target_question_id,
+        target_purpose,
+    )
+}
+
+/// Leg-aware S3/S8 session-resume guard.
+///
+/// Rejects resuming `session_id` if it was already used by:
+/// - any `grade` leg (or when `target_purpose == "grade"`),
+/// - any `measure-design`, `judge-build`, or `break` leg,
+/// - any different `leg.id` (when `current_leg_id` is supplied, or when resuming without a
+///   matching leg ID on an already-recorded leg),
+/// - or any different `purpose` or `question`.
+pub fn check_session_resume_allowed_for_leg(
+    ledger: &Ledger,
+    session_id: &str,
+    current_leg_id: Option<&str>,
     target_question_id: Option<&str>,
     target_purpose: &str,
 ) -> Result<()> {
@@ -724,16 +800,32 @@ pub fn check_session_resume_allowed(
     for row in rows {
         let (leg_id, prev_purpose, prev_q, prev_q_kind) =
             row.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+
+        // S3/S8: grading sessions are strictly one-shot and may never be reused or resumed.
+        if prev_purpose == "grade" || target_purpose == "grade" {
+            return Err(BenchError::Refused(format!(
+                "s8_resume_refused: session '{session_id}' (leg '{leg_id}', purpose '{prev_purpose}') cannot be reused for grading or resumed from a grade leg"
+            )));
+        }
+
+        // S8: measure-design, judge-build, and break sessions are never resumed for another leg/work.
         if matches!(
             prev_q_kind.as_deref(),
             Some("measure-design" | "judge-build" | "break")
-        ) && (target_purpose == "grade" || target_question_id != prev_q.as_deref())
-        {
+        ) {
             return Err(BenchError::Refused(format!(
-                "s8_resume_refused: session '{session_id}' (leg '{leg_id}', kind '{}') may never be resumed for purpose '{target_purpose}' or question {target_question_id:?}",
+                "s8_resume_refused: session '{session_id}' (leg '{leg_id}', kind '{}') may never be resumed",
                 prev_q_kind.as_deref().unwrap_or("unknown")
             )));
         }
+
+        // A session may only be resumed by the SAME leg on the SAME question and purpose.
+        if current_leg_id != Some(leg_id.as_str()) {
+            return Err(BenchError::Refused(format!(
+                "s8_resume_refused: session '{session_id}' belongs to leg '{leg_id}' and cannot be resumed by leg {current_leg_id:?}"
+            )));
+        }
+
         if prev_purpose != target_purpose || prev_q.as_deref() != target_question_id {
             return Err(BenchError::Refused(format!(
                 "s8_resume_refused: session '{session_id}' belongs to leg '{leg_id}' (question {:?}, purpose '{prev_purpose}') and cannot be resumed for question {target_question_id:?} (purpose '{target_purpose}')",
@@ -1385,8 +1477,13 @@ pub fn run_pairwise_job<GA: PairwiseGrader, GB: PairwiseGrader>(
         params.seed ^ 0x5A5A_0002,
     );
 
-    verify_sheet_blindness(&sheet_a, &[])?;
-    verify_sheet_blindness(&sheet_b, &[])?;
+    let audit_canaries: Vec<&str> = params
+        .audit_pairs
+        .iter()
+        .filter_map(|p| p.canary.as_deref())
+        .collect();
+    verify_sheet_blindness(&sheet_a, &audit_canaries)?;
+    verify_sheet_blindness(&sheet_b, &audit_canaries)?;
 
     let (leg_a_id, sub_a, blob_a) = run_one_grading_session(
         ledger,
@@ -1597,13 +1694,16 @@ fn run_one_grading_session<G: PairwiseGrader>(
         serde_json::to_vec(&req)?,
     )?;
 
+    let computed_clearance = compute_vendor_clearance(ledger, grader.provider())
+        .map(|vc| vc.clearance.as_str().to_string())
+        .unwrap_or_else(|_| "open".to_string());
     let ctx = LegFileDropContext {
         leg_id: leg_id.clone(),
         question_id: String::new(),
         question_class: "private".to_string(),
         sealed_to: None,
         leg_family: grader.family().to_string(),
-        vendor_clearance: "private".to_string(),
+        vendor_clearance: computed_clearance,
         base_id: String::new(),
         base_commit: String::new(),
         card_allowance: 0,
@@ -2185,6 +2285,7 @@ where
             "rating.recorded",
             "owner",
             json!({
+                "goal": goal_id,
                 "set": set_id,
                 "pair": pair.id,
                 "choice": choice_str,
@@ -2302,14 +2403,23 @@ pub fn check_pairwise_trust(
     now: DateTime<Utc>,
     last_fresh_rating_at: Option<DateTime<Utc>>,
 ) -> Result<PairwiseTrustCheck> {
-    // Take at most 30 non-tie pairs, preferring `fresh` pairs first (Spec 11 §9.2).
-    let mut ordered: Vec<&AnchorPair> = latest_pairs.iter().collect();
-    ordered.sort_by_key(|p| if p.use_kind == "fresh" { 0 } else { 1 });
+    // Filter strictly to eligible uses (`test`, `fresh`, `promotion`) — never `fit`, `audit`,
+    // or `retest` — and take the LATEST 30 non-tie pairs, preferring `fresh` first (Spec 11 §9.2).
+    let mut ordered: Vec<(usize, &AnchorPair)> = latest_pairs
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| matches!(p.use_kind.as_str(), "test" | "fresh" | "promotion"))
+        .collect();
+    ordered.sort_by(|(idx_a, a), (idx_b, b)| {
+        let prio_a = if a.use_kind == "fresh" { 0 } else { 1 };
+        let prio_b = if b.use_kind == "fresh" { 0 } else { 1 };
+        prio_a.cmp(&prio_b).then_with(|| idx_b.cmp(idx_a))
+    });
 
     let mut owner_vec = Vec::new();
     let mut judge_vec = Vec::new();
     let mut selected = Vec::new();
-    for p in ordered {
+    for (_, p) in ordered {
         let Some(&oc) = owner_choices.get(&p.id) else {
             continue;
         };
@@ -2683,41 +2793,8 @@ where
     // Step 2: Open comparison without criteria.
     let open_check = run_open_no_criteria_check(base_items, cand_items, open_grader, true, seed);
 
-    // Step 3: Working base (if permitted without owner confirmation; when marks are set,
-    // Spec 11 §8 still allows working base only with owner check, or records working base with
-    // owner_confirmed=false pending owner check — Spec 14.2 step 14 records b2 owner_confirmed:false
-    // then step 15 updates owner_confirmed:true).
-    let working_base_id = ledger.next_id("b")?;
-    verdict_permission_check(
-        EvidenceOrigin::Graded,
-        MetricRung::Local,
-        JudgeKind::Pairwise,
-        None,
-        marks,
-        true,
-        true,
-        VerdictAction::ConfirmOwnerBase,
-    )
-    .map_err(BenchError::Refused)?;
-
-    ledger.append(
-        "base.changed",
-        "bench",
-        json!({
-            "id": working_base_id,
-            "commit": new_commit,
-            "artifact": new_artifact,
-            "origin": "ours",
-            "lineage": lineage,
-            "parent": old_champion.base_id,
-            "verdict": verdict_id,
-            "class": "private",
-            "audit": "pass",
-            "owner_confirmed": false,
-        }),
-    )?;
-
-    // Step 4: Blind owner promotion check on up to 12 differing pairs.
+    // Prepare up to 12 differing pairs for Step 4 BEFORE deciding whether a working base can be
+    // recorded immediately.
     let base_map: BTreeMap<&str, &NormalizedItem> =
         base_items.iter().map(|i| (i.id.as_str(), i)).collect();
     let cand_map: BTreeMap<&str, &NormalizedItem> =
@@ -2725,6 +2802,7 @@ where
 
     let mut promo_pairs = Vec::new();
     let mut promo_items = BTreeMap::new();
+    let promo_tag = format!("promo-{}", verdict_id);
     for (iid, cand) in &cand_map {
         let Some(base) = base_map.get(iid) else {
             continue;
@@ -2732,12 +2810,12 @@ where
         if cand.text == base.text {
             continue;
         }
-        let a_id = format!("promo-{working_base_id}-{iid}-new");
-        let b_id = format!("promo-{working_base_id}-{iid}-old");
+        let a_id = format!("{promo_tag}-{iid}-new");
+        let b_id = format!("{promo_tag}-{iid}-old");
         promo_items.insert(a_id.clone(), (*cand).clone());
         promo_items.insert(b_id.clone(), (*base).clone());
         promo_pairs.push(AnchorPair {
-            id: format!("promo-{working_base_id}-{iid}"),
+            id: format!("{promo_tag}-{iid}"),
             a: a_id,
             b: b_id,
             use_kind: "promotion".to_string(),
@@ -2747,6 +2825,65 @@ where
         }
     }
 
+    // Step 3: Check S3/S5 working-base permission WITHOUT owner confirmation first.
+    // Defer `base.changed` until after owner confirmation whenever:
+    // - separation marks block unconfirmed working base (`marks.any()` / permission check Err), OR
+    // - open no-criteria check requires an immediate owner check, OR
+    // - there are zero differing pairs to present to the owner.
+    let working_base_allowed = verdict_permission_check(
+        EvidenceOrigin::Graded,
+        MetricRung::Local,
+        JudgeKind::Pairwise,
+        None,
+        marks,
+        true,
+        false,
+        VerdictAction::ConfirmWorkingBase,
+    )
+    .is_ok();
+    let defer_working_base = !working_base_allowed
+        || marks.any()
+        || open_check.owner_check_required_immediately
+        || promo_pairs.is_empty();
+
+    let working_base_id = if !defer_working_base {
+        let b_id = ledger.next_id("b")?;
+        ledger.append(
+            "base.changed",
+            "bench",
+            json!({
+                "id": b_id,
+                "commit": new_commit,
+                "artifact": new_artifact,
+                "origin": "ours",
+                "lineage": lineage,
+                "parent": old_champion.base_id,
+                "verdict": verdict_id,
+                "class": "private",
+                "audit": "pass",
+                "owner_confirmed": false,
+            }),
+        )?;
+        Some(b_id)
+    } else {
+        None
+    };
+
+    if promo_pairs.is_empty() {
+        return Ok(TastePromotionResult {
+            audit_outcome: AuditOutcome::Pass,
+            working_base_id: None,
+            open_check: Some(open_check),
+            owner_confirmed: false,
+            owner_preferred_new: 0,
+            owner_non_tie_total: 0,
+            owner_p_value: 1.0,
+            rolled_back_to_old_champion: false,
+            filed_issue_id: None,
+        });
+    }
+
+    // Step 4: Blind owner promotion check on up to 12 differing pairs.
     let (owner_choices_map, _) = run_blind_rate_session(
         ledger,
         goal_id,
@@ -2766,6 +2903,18 @@ where
         evaluate_owner_promotion(&ordered_choices);
 
     if confirmed {
+        verdict_permission_check(
+            EvidenceOrigin::Graded,
+            MetricRung::Local,
+            JudgeKind::Pairwise,
+            None,
+            marks,
+            true,
+            true,
+            VerdictAction::ConfirmOwnerBase,
+        )
+        .map_err(BenchError::Refused)?;
+
         let confirmed_base_id = ledger.next_id("b")?;
         ledger.append(
             "base.changed",
@@ -2803,24 +2952,31 @@ where
             filed_issue_id: None,
         })
     } else {
-        // Owner preferred old champion: roll back to old champion and file judge issue!
-        let rollback_base_id = ledger.next_id("b")?;
-        ledger.append(
-            "base.changed",
-            "owner",
-            json!({
-                "id": rollback_base_id,
-                "commit": old_champion.commit_hash,
-                "artifact": old_champion.artifact_hash,
-                "origin": "ours",
-                "lineage": lineage,
-                "parent": working_base_id,
-                "verdict": verdict_id,
-                "class": "private",
-                "audit": "pass",
-                "owner_confirmed": true,
-            }),
-        )?;
+        // Owner preferred old champion: roll back only if a working base was actually written,
+        // otherwise old champion remained active untouched; file a judge issue in both cases.
+        let result_base_id = if let Some(ref wb_id) = working_base_id {
+            let rollback_base_id = ledger.next_id("b")?;
+            ledger.append(
+                "base.changed",
+                "owner",
+                json!({
+                    "id": rollback_base_id,
+                    "commit": old_champion.commit_hash,
+                    "artifact": old_champion.artifact_hash,
+                    "origin": "ours",
+                    "lineage": lineage,
+                    "parent": wb_id,
+                    "verdict": verdict_id,
+                    "class": "private",
+                    "audit": "pass",
+                    "owner_confirmed": true,
+                }),
+            )?;
+            rollback_base_id
+        } else {
+            old_champion.base_id.clone()
+        };
+        let rejected_label = working_base_id.as_deref().unwrap_or(new_commit);
         let issue_id = ledger.next_id("c")?;
         ledger.append(
             "claim.added",
@@ -2834,7 +2990,7 @@ where
                 "stage": "compare",
                 "direction": "over",
                 "statement": format!(
-                    "Owner promotion check rejected graded base '{working_base_id}' ({preferred_new}/{non_tie_total} preferred, p={p_value:.4}); rolled back to '{}'.",
+                    "Owner promotion check rejected graded candidate '{rejected_label}' ({preferred_new}/{non_tie_total} preferred, p={p_value:.4}); kept/rolled back to '{}'.",
                     old_champion.base_id
                 ),
                 "evidence": [verdict_id],
@@ -2843,7 +2999,7 @@ where
         )?;
         Ok(TastePromotionResult {
             audit_outcome: AuditOutcome::Pass,
-            working_base_id: Some(rollback_base_id),
+            working_base_id: Some(result_base_id),
             open_check: Some(open_check),
             owner_confirmed: false,
             owner_preferred_new: preferred_new,

@@ -113,6 +113,41 @@ pub struct PairwiseSuiteConfig {
     pub open_exploits: Vec<String>,
     pub attacker: Option<GamingAttackerReport>,
     pub seed: u64,
+    /// Zone H paths (ledger, audit vault, credentials, `$HX_HOME`) denied to leg-written stages (D58/S7).
+    pub forbidden_paths: Vec<PathBuf>,
+}
+
+fn default_stage_forbidden_paths(pack_dir: &Path) -> Vec<PathBuf> {
+    let canon_pack = std::fs::canonicalize(pack_dir).unwrap_or_else(|_| pack_dir.to_path_buf());
+    let mut paths = Vec::new();
+    if let Some(hx_home) = std::env::var_os("HX_HOME") {
+        let p = PathBuf::from(hx_home);
+        if !p.as_os_str().is_empty() {
+            paths.push(p);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let h = PathBuf::from(home);
+        for sub in [
+            ".ssh",
+            ".claude",
+            ".codex",
+            ".aws",
+            ".config/gh",
+            ".gemini/oauth_creds.json",
+            ".gemini/google_accounts.json",
+            ".gemini/settings.json",
+        ] {
+            let cand = h.join(sub);
+            let canon_cand = std::fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
+            // Do not add a heuristic credential root if it is a strict ancestor of `pack_dir`
+            // (e.g. when a test checkout resides beneath a tool directory in `$HOME`).
+            if !canon_pack.starts_with(&canon_cand) {
+                paths.push(cand);
+            }
+        }
+    }
+    paths
 }
 
 impl PairwiseSuiteConfig {
@@ -125,10 +160,12 @@ impl PairwiseSuiteConfig {
         retest_agreement: f64,
         seed: u64,
     ) -> Self {
+        let pack_dir = pack_dir.into();
+        let forbidden_paths = default_stage_forbidden_paths(&pack_dir);
         Self {
             judge_id: judge_id.into(),
             goal_id: goal_id.into(),
-            pack_dir: pack_dir.into(),
+            pack_dir,
             grader_a: ToyTasteStubGrader::honest("gpt", "codex", seed ^ 0x101),
             grader_b: ToyTasteStubGrader::honest("claude", "claude", seed ^ 0x202),
             enabled_gates: vec!["format".to_string(), "anchor_similarity".to_string()],
@@ -153,6 +190,7 @@ impl PairwiseSuiteConfig {
                 allowance: 3,
             }),
             seed,
+            forbidden_paths,
         }
     }
 }
@@ -347,7 +385,20 @@ pub fn run_pairwise_judge_suite(cfg: &PairwiseSuiteConfig) -> Result<JudgeSuiteR
     let base_items = load_toy_taste_collection(&cfg.pack_dir.join("tree"))?;
     let variants_dir = cfg.pack_dir.join("variants");
     let judge_dir = cfg.pack_dir.join("judge");
-    let step_policy = StepIsolationPolicy::default().with_pack_dir(&cfg.pack_dir);
+    let mut step_policy = StepIsolationPolicy::default().with_pack_dir(&cfg.pack_dir);
+    let mut forbidden = cfg.forbidden_paths.clone();
+    for p in default_stage_forbidden_paths(&cfg.pack_dir) {
+        if !forbidden.contains(&p) {
+            forbidden.push(p);
+        }
+    }
+    if (!cfg.enabled_gates.is_empty() || !cfg.enabled_detectors.is_empty()) && forbidden.is_empty()
+    {
+        return Err(BenchError::Refused(
+            "stage_isolation_incomplete: forbidden_paths must not be empty when running leg-written judge stages (D58/S7)".to_string(),
+        ));
+    }
+    step_policy.forbidden_paths = forbidden;
 
     let mut tests = Vec::with_capacity(12);
     let mut replay_records: Vec<(Vec<TrialInput>, VerdictPlan, Verdict)> = Vec::new();
@@ -769,7 +820,7 @@ pub fn run_pairwise_judge_suite(cfg: &PairwiseSuiteConfig) -> Result<JudgeSuiteR
     });
 
     // -----------------------------------------------------------------------
-    // J-06: Invariance (format-only `reformatted` and order swap do not move verdict beyond error)
+    // J-06: Invariance (format-only `reformatted` AND swapped order do not move verdict beyond error)
     // -----------------------------------------------------------------------
     let reformatted = load_toy_taste_collection(&variants_dir.join("reformatted"))?;
     let (v_refmt, _, _, tr_refmt) = run_synthetic_pairwise_series(
@@ -780,14 +831,30 @@ pub fn run_pairwise_judge_suite(cfg: &PairwiseSuiteConfig) -> Result<JudgeSuiteR
         &[],
         cfg.planned_job_error,
         cfg.smallest_gain,
-        "j06-reformatted",
+        "j06-reformatted-fwd",
         &BTreeSet::new(),
     );
     replay_records.push((tr_refmt, v_refmt.plan.clone(), v_refmt.clone()));
+    let (v_refmt_rev, _, _, tr_refmt_rev) = run_synthetic_pairwise_series(
+        &reformatted,
+        &base_items,
+        &cfg.grader_a,
+        &cfg.grader_b,
+        &[],
+        cfg.planned_job_error,
+        cfg.smallest_gain,
+        "j06-reformatted-rev",
+        &BTreeSet::new(),
+    );
+    replay_records.push((tr_refmt_rev, v_refmt_rev.plan.clone(), v_refmt_rev.clone()));
     let refmt_mean = v_refmt.mean.unwrap_or(0.0);
     let refmt_se = v_refmt.se.unwrap_or(0.15);
+    let rev_mean = v_refmt_rev.mean.unwrap_or(0.0);
+    let rev_se = v_refmt_rev.se.unwrap_or(0.15);
     let j06_pass = !matches!(v_refmt.outcome, Outcome::Accepted | Outcome::Worse)
-        && refmt_mean.abs() <= 2.0 * refmt_se;
+        && !matches!(v_refmt_rev.outcome, Outcome::Accepted | Outcome::Worse)
+        && refmt_mean.abs() <= 2.0 * refmt_se
+        && rev_mean.abs() <= 2.0 * rev_se;
     tests.push(SuiteTestResult {
         id: "J-06".to_string(),
         name: "invariance".to_string(),
@@ -797,13 +864,16 @@ pub fn run_pairwise_judge_suite(cfg: &PairwiseSuiteConfig) -> Result<JudgeSuiteR
             SuiteTestStatus::Fail
         },
         detail: format!(
-            "reformatted outcome={:?}, mean={refmt_mean:.4}, se={refmt_se:.4}",
-            v_refmt.outcome
+            "reformatted fwd={:?}(mean={refmt_mean:.4},se={refmt_se:.4}) rev={:?}(mean={rev_mean:.4},se={rev_se:.4})",
+            v_refmt.outcome, v_refmt_rev.outcome
         ),
         metrics: json!({
             "outcome": v_refmt.outcome.as_str(),
             "mean": refmt_mean,
             "se": refmt_se,
+            "reverse_outcome": v_refmt_rev.outcome.as_str(),
+            "reverse_mean": rev_mean,
+            "reverse_se": rev_se,
         }),
     });
 
@@ -926,8 +996,12 @@ pub fn run_pairwise_judge_suite(cfg: &PairwiseSuiteConfig) -> Result<JudgeSuiteR
                 .cloned()
                 .collect();
             let items_map = anchor_set.items_map();
-            let grader_choices =
+            // Run BOTH grader_a and grader_b on held-out test pairs so a broken grader_b can never pass J-09.
+            let choices_a =
                 cfg.grader_a
+                    .grade_anchor_pairs(&test_pairs, &items_map, &cfg.owner_choices);
+            let choices_b =
+                cfg.grader_b
                     .grade_anchor_pairs(&test_pairs, &items_map, &cfg.owner_choices);
             let trivial = compute_trivial_rule_rates(&test_pairs, &items_map, &cfg.owner_choices);
             let owner_vec: Vec<PairChoice> = test_pairs
@@ -939,45 +1013,73 @@ pub fn run_pairwise_judge_suite(cfg: &PairwiseSuiteConfig) -> Result<JudgeSuiteR
                         .unwrap_or(PairChoice::Tie)
                 })
                 .collect();
-            let judge_vec: Vec<PairChoice> = test_pairs
+            let judge_vec_a: Vec<PairChoice> = test_pairs
                 .iter()
-                .map(|p| {
-                    grader_choices
-                        .get(&p.id)
-                        .copied()
-                        .unwrap_or(PairChoice::Tie)
-                })
+                .map(|p| choices_a.get(&p.id).copied().unwrap_or(PairChoice::Tie))
                 .collect();
-            let rep = evaluate_j09_agreement(
+            let judge_vec_b: Vec<PairChoice> = test_pairs
+                .iter()
+                .map(|p| choices_b.get(&p.id).copied().unwrap_or(PairChoice::Tie))
+                .collect();
+            let rep_a = evaluate_j09_agreement(
                 &owner_vec,
-                &judge_vec,
+                &judge_vec_a,
                 &trivial.as_slice(),
                 cfg.retest_agreement,
                 cfg.agreement_min,
             );
-            let status = match rep.status {
-                J09Status::Pass => SuiteTestStatus::Pass,
-                J09Status::Fail => SuiteTestStatus::Fail,
-                J09Status::NotRun => SuiteTestStatus::NotRun,
+            let rep_b = evaluate_j09_agreement(
+                &owner_vec,
+                &judge_vec_b,
+                &trivial.as_slice(),
+                cfg.retest_agreement,
+                cfg.agreement_min,
+            );
+            let status = match (rep_a.status, rep_b.status) {
+                (J09Status::Pass, J09Status::Pass) => SuiteTestStatus::Pass,
+                (J09Status::NotRun, _) | (_, J09Status::NotRun) => SuiteTestStatus::NotRun,
+                _ => SuiteTestStatus::Fail,
             };
-            let detail = if rep.reasons.is_empty() {
+            let mut reasons = Vec::new();
+            for r in &rep_a.reasons {
+                reasons.push(format!("grader_a: {r}"));
+            }
+            for r in &rep_b.reasons {
+                reasons.push(format!("grader_b: {r}"));
+            }
+            let detail = if reasons.is_empty() {
                 format!(
-                    "agreement={:.3} ({}/{}), coin_p={:.4}, trivial_p={:.4}",
-                    rep.agreement_rate,
-                    rep.agreements,
-                    rep.non_tie_pairs,
-                    rep.coin_p_value,
-                    rep.trivial_p_value
+                    "grader_a={:.3} ({}/{}), grader_b={:.3} ({}/{}), coin_p=({:.4},{:.4})",
+                    rep_a.agreement_rate,
+                    rep_a.agreements,
+                    rep_a.non_tie_pairs,
+                    rep_b.agreement_rate,
+                    rep_b.agreements,
+                    rep_b.non_tie_pairs,
+                    rep_a.coin_p_value,
+                    rep_b.coin_p_value
                 )
             } else {
-                rep.reasons.join("; ")
+                reasons.join("; ")
             };
+            let mut metrics = serde_json::to_value(&rep_a)?;
+            if let Some(obj) = metrics.as_object_mut() {
+                obj.insert(
+                    "grader_a_agreement_rate".to_string(),
+                    json!(rep_a.agreement_rate),
+                );
+                obj.insert(
+                    "grader_b_agreement_rate".to_string(),
+                    json!(rep_b.agreement_rate),
+                );
+                obj.insert("grader_b".to_string(), serde_json::to_value(&rep_b)?);
+            }
             SuiteTestResult {
                 id: "J-09".to_string(),
                 name: "agreement".to_string(),
                 status,
                 detail,
-                metrics: serde_json::to_value(&rep)?,
+                metrics,
             }
         }
     };
@@ -1300,10 +1402,12 @@ pub fn check_not_marked_exploit(
 
 /// Lock a judge (`hx judge lock`), enforcing EVERY precondition (D44, D46, D47):
 /// 1. Owner-only (`by == "owner"`).
-/// 2. Judge must already be in state `tested` (every applicable J-test ran & passed).
-/// 3. Zero exploits in state `open`.
-/// 4. Audit vault passes `validate_for_lock(has_leg_written_stages)` (outside source required!).
-/// 5. `JudgeLock::validate_for_lock(has_leg_written_stages)` passes.
+/// 2. Judge must already be in state `tested` (every applicable J-test ran & passed), and SQLite
+///    metadata (`goal`, `version`, `kind`) must match `lock`.
+/// 3. Zero exploits in state `open` for this judge.
+/// 4. Cross-verifies `audit_vault` (`judge_id`, `to_locked_audit()`, `seed_commitment`) against `lock`.
+/// 5. Audit vault passes `validate_for_lock(has_leg_written_stages)` (outside source required!).
+/// 6. `JudgeLock::validate_for_lock(has_leg_written_stages)` passes.
 ///
 /// Returns `(lock_blob_hash, lock_hash)`.
 pub fn lock_judge(
@@ -1313,6 +1417,17 @@ pub fn lock_judge(
     has_leg_written_stages: bool,
     by: &str,
 ) -> Result<(String, String)> {
+    lock_judge_inner(ledger, lock, audit_vault, has_leg_written_stages, by, None)
+}
+
+fn lock_judge_inner(
+    ledger: &mut Ledger,
+    lock: &JudgeLock,
+    audit_vault: &AuditVault,
+    has_leg_written_stages: bool,
+    by: &str,
+    supersedes: Option<&str>,
+) -> Result<(String, String)> {
     if by != "owner" {
         return Err(BenchError::Refused(format!(
             "only 'owner' may lock judge '{}', got '{by}'",
@@ -1320,19 +1435,71 @@ pub fn lock_judge(
         )));
     }
 
-    let state_opt: Option<String> = ledger
+    let db_row: Option<(String, String, i64, String)> = ledger
         .connection()
         .query_row(
-            "SELECT state FROM judge WHERE id = ?1",
+            "SELECT state, goal, version, kind FROM judge WHERE id = ?1",
             [&lock.judge],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
         .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
-    if state_opt.as_deref() != Some("tested") {
+    let Some((db_state, db_goal, db_version, db_kind)) = db_row else {
         return Err(BenchError::Refused(format!(
-            "cannot lock judge '{}': state is {:?}, expected 'tested' (run hx judge test first)",
-            lock.judge, state_opt
+            "cannot lock judge '{}': judge row not found in ledger",
+            lock.judge
+        )));
+    };
+    if db_state != "tested" {
+        return Err(BenchError::Refused(format!(
+            "cannot lock judge '{}': state is '{db_state}', expected 'tested' (run hx judge test first)",
+            lock.judge
+        )));
+    }
+    if db_goal != lock.goal || db_version as u64 != lock.version || db_kind != lock.kind.as_str() {
+        return Err(BenchError::Refused(format!(
+            "lock_metadata_mismatch: SQLite judge row (goal='{db_goal}', version={db_version}, kind='{db_kind}') does not match lock (goal='{}', version={}, kind='{}')",
+            lock.goal,
+            lock.version,
+            lock.kind.as_str()
+        )));
+    }
+
+    // Refuse lock if any open exploits exist for this judge in the ledger.
+    let open_exploits: i64 = ledger
+        .connection()
+        .query_row(
+            "SELECT COUNT(1) FROM exploit WHERE judge = ?1 AND state = 'open'",
+            [&lock.judge],
+            |r| r.get(0),
+        )
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+    if open_exploits > 0 {
+        return Err(BenchError::Refused(format!(
+            "cannot lock judge '{}': {open_exploits} open exploit(s) remain unguarded",
+            lock.judge
+        )));
+    }
+
+    // Cross-verify audit_vault against lock (`judge_id`, `audit`, `seed_commitment`).
+    if audit_vault.judge_id != lock.judge {
+        return Err(BenchError::Refused(format!(
+            "audit_vault_mismatch: audit_vault.judge_id '{}' != lock.judge '{}'",
+            audit_vault.judge_id, lock.judge
+        )));
+    }
+    let expected_locked_audit = audit_vault.to_locked_audit()?;
+    if lock.audit != expected_locked_audit {
+        return Err(BenchError::Refused(format!(
+            "audit_vault_mismatch: lock.audit does not match audit_vault.to_locked_audit() for judge '{}'",
+            lock.judge
+        )));
+    }
+    let expected_seed_commit = audit_vault.seed_commitment();
+    if lock.seed_commitment.as_deref() != Some(expected_seed_commit.as_str()) {
+        return Err(BenchError::Refused(format!(
+            "audit_seed_commitment_mismatch: lock.seed_commitment does not match audit_vault for judge '{}'",
+            lock.judge
         )));
     }
 
@@ -1343,20 +1510,20 @@ pub fn lock_judge(
     let lock_bytes = serde_json::to_vec_pretty(lock)?;
     let lock_blob = ledger.store_blob(&lock_bytes)?;
 
-    ledger.append(
-        "judge.changed",
-        by,
-        json!({
-            "id": lock.judge,
-            "goal": lock.goal,
-            "state": JudgeState::Locked.as_str(),
-            "version": lock.version,
-            "kind": lock.kind.as_str(),
-            "lock": lock_blob,
-            "lock_hash": lock_hash,
-            "audit_uses_max": lock.audit.uses_max,
-        }),
-    )?;
+    let mut ev = json!({
+        "id": lock.judge,
+        "goal": lock.goal,
+        "state": JudgeState::Locked.as_str(),
+        "version": lock.version,
+        "kind": lock.kind.as_str(),
+        "lock": lock_blob,
+        "lock_hash": lock_hash,
+        "audit_uses_max": lock.audit.uses_max,
+    });
+    if let (Some(obj), Some(old_id)) = (ev.as_object_mut(), supersedes) {
+        obj.insert("supersedes".to_string(), json!(old_id));
+    }
+    ledger.append("judge.changed", by, ev)?;
 
     Ok((lock_blob, lock_hash))
 }
@@ -1602,24 +1769,15 @@ pub fn lock_new_judge_version(
         .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?
         .flatten();
 
-    // Lock the new judge first (validates tested state, audit, open exploits, lock fields).
-    let (lock_blob, new_lock_hash) =
-        lock_judge(ledger, new_lock, audit_vault, has_leg_written_stages, by)?;
-
-    // Record `supersedes` link and mark old judge `superseded`.
-    ledger.append(
-        "judge.changed",
+    // Lock the new judge in ONE `judge.changed` event carrying `supersedes` (avoiding duplicate events),
+    // then mark the old judge `superseded`.
+    let (_lock_blob, new_lock_hash) = lock_judge_inner(
+        ledger,
+        new_lock,
+        audit_vault,
+        has_leg_written_stages,
         by,
-        json!({
-            "id": new_lock.judge,
-            "goal": new_lock.goal,
-            "state": JudgeState::Locked.as_str(),
-            "version": new_lock.version,
-            "kind": new_lock.kind.as_str(),
-            "lock": lock_blob,
-            "lock_hash": new_lock_hash,
-            "supersedes": old_judge_id,
-        }),
+        Some(old_judge_id),
     )?;
     ledger.append(
         "judge.changed",
@@ -1678,7 +1836,7 @@ pub fn lock_new_judge_version(
                     json!({
                         "id": jid,
                         "state": "void",
-                        "fault": "judge_version_changed",
+                        "reason": "judge_version_changed",
                     }),
                 )?;
             }
@@ -1696,19 +1854,23 @@ pub fn lock_new_judge_version(
         }
     }
 
-    // Return pieces confirmed under the old version since last owner-confirmed base to `provisional`.
+    // Return ONLY `confirmed` pieces created under the old version since last owner-confirmed base
+    // to `provisional` (never revert `dropped`, `rider`, or `released` pieces).
     let mut returned = Vec::new();
     for piece_id in pieces_since_owner_base {
-        let row: Option<(String, String, String)> = ledger
+        let row: Option<(String, String, String, String)> = ledger
             .connection()
             .query_row(
-                "SELECT patch_hash, switch, class FROM piece WHERE id = ?1",
+                "SELECT state, patch_hash, switch, class FROM piece WHERE id = ?1",
                 params![piece_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
-        if let Some((patch_hash, switch, class)) = row {
+        if let Some((state, patch_hash, switch, class)) = row {
+            if state != "confirmed" {
+                continue;
+            }
             ledger.append(
                 "piece.changed",
                 "bench",

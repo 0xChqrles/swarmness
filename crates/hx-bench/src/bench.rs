@@ -4,11 +4,15 @@
 
 use crate::common::{
     atomic_write_json, build_d20_order, build_step_env, compute_artifact_hash, copy_dir_writable,
-    default_safe_path, matches_editable_patterns, remove_tree_force, set_tree_readonly, ArmRole,
-    ArmSpec, BenchError, BuildUse, ForeignSighting, JobState, PackConfig, RefusalReason, Result,
-    ScratchDir, StepNeeds, TrialRecord, VoidReason,
+    default_safe_path, is_valid_git_sha40, matches_editable_patterns, remove_tree_force,
+    set_tree_readonly, truncate_str_chars, ArmRole, ArmSpec, BenchError, BuildUse, ForeignSighting,
+    JobState, PackConfig, RefusalReason, Result, ScoreDirection, ScratchDir, StepNeeds,
+    TrialRecord, VoidReason,
 };
-use crate::eval_agent::{EvalAgent, EvalCollectResult, EvalJobSpec, EvalJobStatus};
+use crate::eval_agent::{
+    DeviceProbe, DeviceState, EvalAgent, EvalCollectResult, EvalJobSpec, EvalJobStatus,
+    FileDeviceProbe, PackDeviceProbe,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -366,6 +370,21 @@ impl BenchService {
             state.never_exact_commits.insert(c);
         }
 
+        // Hydrate `base_ids` from SQLite `base` table so restarts and promoted bases stay in sync.
+        {
+            let mut stmt = ledger
+                .connection()
+                .prepare("SELECT commit_hash, id FROM base ORDER BY rowid ASC")
+                .map_err(hx_core::HxCoreError::from)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(hx_core::HxCoreError::from)?;
+            for row in rows {
+                let (commit, id) = row.map_err(hx_core::HxCoreError::from)?;
+                state.base_ids.insert(commit, id);
+            }
+        }
+
         Ok(Self {
             home_dir,
             pack_dir,
@@ -420,6 +439,76 @@ impl BenchService {
         atomic_write_json(&self.state_path(), &self.state)
     }
 
+    /// Register a newly promoted base (e.g. from `stacks::confirm_stack`) so `BenchService`
+    /// resolves its `base_id` immediately without requiring a reopen.
+    pub fn register_promoted_base(&mut self, commit_hash: &str, base_id: &str) -> Result<()> {
+        let canonical = verify_git_commit(&self.repo_dir, commit_hash)
+            .unwrap_or_else(|_| commit_hash.to_string());
+        self.state
+            .base_ids
+            .insert(canonical.clone(), base_id.to_string());
+        if canonical != commit_hash {
+            self.state
+                .base_ids
+                .insert(commit_hash.to_string(), base_id.to_string());
+        }
+        self.persist()?;
+        Ok(())
+    }
+
+    /// Resolve a `base_id` for `base_commit` from in-memory state or SQLite `base` table.
+    fn resolve_base_id(&mut self, base_commit: &str) -> Result<Option<String>> {
+        if let Some(id) = self.state.base_ids.get(base_commit) {
+            return Ok(Some(id.clone()));
+        }
+        let found: Option<String> = {
+            let mut stmt = self
+                .ledger
+                .connection()
+                .prepare("SELECT id FROM base WHERE commit_hash = ?1 ORDER BY rowid DESC LIMIT 1")
+                .map_err(hx_core::HxCoreError::from)?;
+            let mut rows = stmt
+                .query([base_commit])
+                .map_err(hx_core::HxCoreError::from)?;
+            if let Some(row) = rows.next().map_err(hx_core::HxCoreError::from)? {
+                Some(
+                    row.get::<_, String>(0)
+                        .map_err(hx_core::HxCoreError::from)?,
+                )
+            } else {
+                None
+            }
+        };
+        if let Some(ref id) = found {
+            self.state
+                .base_ids
+                .insert(base_commit.to_string(), id.clone());
+        }
+        Ok(found)
+    }
+
+    /// Orient trial scores according to `pack.score_direction` so `hx-judge` always receives
+    /// "higher is better" scores (03-pack-interface.md §2.3).
+    fn orient_trials(&self, mut trials: Vec<hx_judge::TrialInput>) -> Vec<hx_judge::TrialInput> {
+        if self.pack.pack.score_direction == ScoreDirection::Lower {
+            for t in &mut trials {
+                t.score = self.pack.pack.score_direction.orient_score(t.score);
+            }
+        }
+        trials
+    }
+
+    /// Orient null history diffs according to `pack.score_direction`.
+    fn oriented_null_history(&self, evaluator_id: &str, proto: i64) -> Result<Vec<f64>> {
+        let mut diffs = self.ledger.null_history(evaluator_id, proto)?;
+        if self.pack.pack.score_direction == ScoreDirection::Lower {
+            for d in &mut diffs {
+                *d = -*d;
+            }
+        }
+        Ok(diffs)
+    }
+
     /// Enforce permanent `never_exact` ceiling mark for candidate, stack, or release inputs (M0-T05),
     /// checking both in-memory state and `hx_core::Ledger` (truth) on commit and artifact hash.
     pub fn check_not_marked_ceiling(
@@ -461,13 +550,21 @@ impl BenchService {
         lineage: &str,
         eval_agent: &EvalAgent,
     ) -> Result<ArtifactRecord> {
-        verify_git_commit(&self.repo_dir, commit_hash)?;
+        let canonical_commit = verify_git_commit(&self.repo_dir, commit_hash)?;
+        if self
+            .check_not_marked_ceiling(Some(&canonical_commit), None)
+            .is_err()
+        {
+            return Err(BenchError::Refused(format!(
+                "base commit '{canonical_commit}' is permanently marked never_exact"
+            )));
+        }
         let build_scratch = self.home_dir.join("build").join(format!(
             "base-{}",
-            &commit_hash[..commit_hash.len().min(12)]
+            truncate_str_chars(&canonical_commit, 12)
         ));
         let _ = remove_tree_force(&build_scratch);
-        let built = self.run_clean_build(commit_hash, &build_scratch, &[])?;
+        let built = self.run_clean_build(&canonical_commit, &build_scratch, &[])?;
         let _ = remove_tree_force(&build_scratch);
 
         if !built.ok {
@@ -479,11 +576,19 @@ impl BenchService {
         let hash = built.artifact_hash.ok_or_else(|| {
             BenchError::PackContract("base build produced no artifact hash".to_string())
         })?;
+        if self
+            .check_not_marked_ceiling(Some(&canonical_commit), Some(&hash))
+            .is_err()
+        {
+            return Err(BenchError::Refused(format!(
+                "base artifact '{hash}' is permanently marked never_exact"
+            )));
+        }
         eval_agent.put_from_dir(&hash, &self.artifact_dir(&hash))?;
 
         let mut built_data = serde_json::json!({
             "hash": hash,
-            "commit": commit_hash,
+            "commit": canonical_commit,
             "use": "base",
             "toolchain": built.toolchain,
             "flags": built.flags,
@@ -502,26 +607,28 @@ impl BenchService {
             }),
         )?;
 
-        if !self.state.base_ids.contains_key(commit_hash) {
+        if self.resolve_base_id(&canonical_commit)?.is_none() {
             let base_id = self.ledger.next_id("b")?;
             self.ledger.append(
                 "base.changed",
                 "bench",
                 serde_json::json!({
                     "id": base_id,
-                    "commit": commit_hash,
+                    "commit": canonical_commit,
                     "artifact": hash,
                     "origin": "public",
                     "lineage": lineage,
                     "class": "open",
                 }),
             )?;
-            self.state.base_ids.insert(commit_hash.to_string(), base_id);
+            self.state
+                .base_ids
+                .insert(canonical_commit.clone(), base_id);
         }
 
         let record = ArtifactRecord {
             hash: hash.clone(),
-            commit_hash: commit_hash.to_string(),
+            commit_hash: canonical_commit,
             use_kind: BuildUse::Base,
             exact: Some(true),
             never_exact: false,
@@ -544,7 +651,7 @@ impl BenchService {
     /// 3. Checks permanent `never_exact` ceiling mark for candidate/stack/release (refused `marked_ceiling`, M0-T05).
     ///
     /// If accepted, creates the series and queues its initial job in state `Queued`.
-    pub fn submit_measure(&mut self, req: MeasureRequest) -> Result<JobRecord> {
+    pub fn submit_measure(&mut self, mut req: MeasureRequest) -> Result<JobRecord> {
         if !(1..=6).contains(&req.priority) {
             return Err(BenchError::InvalidJob(format!(
                 "priority must be in 1..=6, got {}",
@@ -552,10 +659,18 @@ impl BenchService {
             )));
         }
 
-        let series_id = format!("s{}", self.state.next_series_seq);
-        self.state.next_series_seq += 1;
-        let job_id = format!("j{}", self.state.next_job_seq);
-        self.state.next_job_seq += 1;
+        // Canonicalize commits to full 40-hex SHAs so short SHAs / refs can never bypass
+        // `never_exact` ceiling checks or `base_ids` lookups.
+        let canonical_base = verify_git_commit(&self.repo_dir, &req.base_commit)?;
+        let canonical_commit = verify_git_commit(&self.repo_dir, &req.commit_hash)?;
+        req.base_commit = canonical_base;
+        req.commit_hash = canonical_commit;
+
+        // Allocate globally unique IDs from the Ledger (single source of truth).
+        let series_id = self.ledger.next_id("s")?;
+        let job_id = self.ledger.next_id("j")?;
+        self.state.next_series_seq = self.state.next_series_seq.saturating_add(1);
+        self.state.next_job_seq = self.state.next_job_seq.saturating_add(1);
         let now = Utc::now();
 
         let series = SeriesRecord {
@@ -621,9 +736,7 @@ impl BenchService {
             }
         }
 
-        // 1. Validate commit exists and every changed path is inside `pack.editable` BEFORE queueing (M0-T06).
-        verify_git_commit(&self.repo_dir, &req.commit_hash)?;
-        verify_git_commit(&self.repo_dir, &req.base_commit)?;
+        // 1. Validate every changed path is inside `pack.editable` BEFORE queueing (M0-T06).
         let disallowed = check_editable_diff(
             &self.repo_dir,
             &req.base_commit,
@@ -1410,8 +1523,8 @@ impl BenchService {
             };
 
             if should_replace {
-                let replacement_id = format!("j{}", self.state.next_job_seq);
-                self.state.next_job_seq += 1;
+                let replacement_id = self.ledger.next_id("j")?;
+                self.state.next_job_seq = self.state.next_job_seq.saturating_add(1);
                 let now = Utc::now();
                 let arms = self.state.jobs[job_id].arms.clone();
                 let run_order = self.state.jobs[job_id].run_order.clone();
@@ -1483,8 +1596,11 @@ impl BenchService {
                 BenchError::InvalidJob(format!("missing series '{}'", job.series))
             })?;
 
-        let Some(base_id) = self.state.base_ids.get(&series.base_commit).cloned() else {
-            return Ok(());
+        let Some(base_id) = self.resolve_base_id(&series.base_commit)? else {
+            return Err(BenchError::InvalidJob(format!(
+                "missing registered base_id in ledger for base commit '{}'",
+                series.base_commit
+            )));
         };
         let art = artifact_hash
             .or(series.artifact.as_deref())
@@ -1594,7 +1710,9 @@ impl BenchService {
     }
 
     /// Best-effort cancel of any running evaluator jobs during `hx stop` (`01-architecture.md` §9).
-    /// Returns the list of cancelled job IDs; never blocks if evaluator is unreachable.
+    /// Preserves already-finished jobs cleanly, returns interrupted jobs from `Running -> Ready`
+    /// keeping `created_at` without voiding or incrementing `consecutive_voids`, and never blocks
+    /// if the evaluator is unreachable.
     pub fn cancel_running_jobs_for_stop(&mut self, eval_agent: &EvalAgent) -> Result<Vec<String>> {
         let running_ids: Vec<String> = self
             .state
@@ -1605,29 +1723,41 @@ impl BenchService {
             .collect();
         let mut cancelled = Vec::new();
         for job_id in running_ids {
+            // If the job already finished on the evaluator before stop, collect and preserve it.
+            if let Ok(st) = eval_agent.status(&job_id) {
+                if st.status == EvalJobStatus::Finished {
+                    if let Ok(collected) = eval_agent.collect(&job_id) {
+                        let _ = self.apply_collected_result(&job_id, collected, eval_agent);
+                        continue;
+                    }
+                }
+            }
+
             let _ = eval_agent.cancel(&job_id);
-            if let Ok(mut collected) = eval_agent.collect(&job_id) {
-                for t in &mut collected.trials {
+            let _ = eval_agent.forget(&job_id);
+
+            // Mark any prior partial trials for this job id interrupted so they never enter verdicts,
+            // and transition Running -> Ready preserving `created_at` without voiding the job.
+            for t in &mut self.state.trials {
+                if t.job == job_id {
                     t.interrupted = true;
                 }
-                collected.fault = Some(VoidReason::MissingTrial);
-                let _ = self.apply_collected_result(&job_id, collected, eval_agent);
-            } else {
-                // Evaluator unreachable or already gone; return job to Ready so next start reconciles.
-                if let Some(job) = self.state.jobs.get_mut(&job_id) {
-                    job.state = JobState::Ready;
-                }
-                if self.ledger_has_job(&job_id)? {
-                    let _ = self.ledger.append(
-                        "job.changed",
-                        "bench",
-                        serde_json::json!({
-                            "id": job_id,
-                            "state": "ready",
-                            "reason": "owner_stop",
-                        }),
-                    );
-                }
+            }
+            if let Some(job) = self.state.jobs.get_mut(&job_id) {
+                job.state = JobState::Ready;
+                job.started_at = None;
+                job.ended_at = None;
+            }
+            if self.ledger_has_job(&job_id)? {
+                let _ = self.ledger.append(
+                    "job.changed",
+                    "bench",
+                    serde_json::json!({
+                        "id": job_id,
+                        "state": "ready",
+                        "reason": "owner_stop",
+                    }),
+                );
             }
             cancelled.push(job_id);
         }
@@ -1637,7 +1767,7 @@ impl BenchService {
 
     fn update_null_freeze_state(&mut self, evaluator_id: &str) -> Result<()> {
         let proto = self.pack.protocol.version as i64;
-        let null_diffs = self.ledger.null_history(evaluator_id, proto)?;
+        let null_diffs = self.oriented_null_history(evaluator_id, proto)?;
         let freeze = hx_judge::check_null_freeze(&null_diffs, self.pack.verdict.planned_job_error);
         let prev_frozen = self
             .ledger
@@ -1689,8 +1819,8 @@ impl BenchService {
                     "series '{series_id}' has no pinned job to follow up"
                 ))
             })?;
-        let job_id = format!("j{}", self.state.next_job_seq);
-        self.state.next_job_seq += 1;
+        let job_id = self.ledger.next_id("j")?;
+        self.state.next_job_seq = self.state.next_job_seq.saturating_add(1);
         let now = Utc::now();
         let job = JobRecord {
             id: job_id.clone(),
@@ -1745,16 +1875,15 @@ impl BenchService {
             return Ok(None);
         }
 
-        let null_diffs = self
-            .ledger
-            .null_history(&series.evaluator_id, series.protocol_version as i64)?;
+        let null_diffs =
+            self.oriented_null_history(&series.evaluator_id, series.protocol_version as i64)?;
         let plan = hx_judge::VerdictPlan::from_null_history(
             &null_diffs,
             self.pack.verdict.planned_job_error,
             self.pack.verdict.smallest_gain,
             series.blind_spot.clone(),
         );
-        let trials = self.ledger.trials_for_series(series_id)?;
+        let trials = self.orient_trials(self.ledger.trials_for_series(series_id)?);
         let verdict = hx_judge::judge(&trials, &plan);
 
         let (Some(mean), Some(se)) = (verdict.mean, verdict.se) else {
@@ -1854,22 +1983,19 @@ impl BenchService {
                         reason: "consecutive_voids".to_string(),
                     });
                 }
-                let trials = self.ledger.trials_for_series(&series_id)?;
+                let trials = self.orient_trials(self.ledger.trials_for_series(&series_id)?);
                 let (summaries, _) = hx_judge::summarize_jobs(&trials);
                 let diffs: Vec<f64> = summaries.iter().map(|s| s.d).collect();
                 let mean = hx_judge::exact_mean(&diffs).unwrap_or(0.0);
                 let proto = self.pack.protocol.version as i64;
-                let null_diffs = self.ledger.null_history(&evaluator_id, proto)?;
+                let null_diffs = self.oriented_null_history(&evaluator_id, proto)?;
                 let est =
                     hx_judge::compute_job_error(&null_diffs, self.pack.verdict.planned_job_error);
                 let se = est.job_error / (diffs.len().max(1) as f64).sqrt();
 
                 let removed_name = removes.unwrap_or_else(|| "unspecified".to_string());
-                let base_id = self
-                    .state
-                    .base_ids
-                    .get(&self.state.series[&series_id].base_commit)
-                    .cloned();
+                let base_commit = self.state.series[&series_id].base_commit.clone();
+                let base_id = self.resolve_base_id(&base_commit)?;
                 let claim_id = self.ledger.next_id("c")?;
                 let mut claim_ev = serde_json::json!({
                     "id": claim_id,
@@ -1901,6 +2027,12 @@ impl BenchService {
             }
             _ => {
                 // Candidate / Panel / Stack / Base: run looks [2, 4, 8] until terminal outcome.
+                // Stop immediately if acceptances are frozen instead of wasting 8 jobs.
+                if self.check_null_freeze_now(&evaluator_id)? {
+                    return Err(BenchError::Refused(format!(
+                        "acceptances are frozen on evaluator '{evaluator_id}'"
+                    )));
+                }
                 let mut looks = Vec::new();
                 for target_jobs in [2usize, 4usize, 8usize] {
                     let priority = if target_jobs == 2 { 5 } else { 2 };
@@ -1927,6 +2059,10 @@ impl BenchService {
                                 final_verdict: Box::new(ev),
                             });
                         }
+                    } else if self.check_null_freeze_now(&evaluator_id)? {
+                        return Err(BenchError::Refused(format!(
+                            "acceptances became frozen on evaluator '{evaluator_id}' during series '{series_id}'"
+                        )));
                     }
                 }
                 let final_verdict = looks.last().cloned().ok_or_else(|| {
@@ -1952,6 +2088,11 @@ impl BenchService {
         priority: u8,
         eval_agent: &EvalAgent,
     ) -> Result<Vec<String>> {
+        if !self.state.series.contains_key(series_id) {
+            return Err(BenchError::InvalidJob(format!(
+                "missing series '{series_id}'"
+            )));
+        }
         loop {
             let done_ids: Vec<String> = self
                 .state
@@ -1974,7 +2115,15 @@ impl BenchService {
             let next_id = match ready_id {
                 Some(id) => id,
                 None => {
-                    if self.state.series[series_id].consecutive_voids >= 2 {
+                    let consecutive_voids = self
+                        .state
+                        .series
+                        .get(series_id)
+                        .ok_or_else(|| {
+                            BenchError::InvalidJob(format!("missing series '{series_id}'"))
+                        })?
+                        .consecutive_voids;
+                    if consecutive_voids >= 2 {
                         return Ok(done_ids);
                     }
                     let j = self.queue_followup_job(series_id, priority)?;
@@ -2035,6 +2184,17 @@ impl BenchService {
 
     /// Fetch a public tree from `./official read --tree <item_id> <out_dir>`.
     pub fn fetch_official_tree(&self, item_id: &str, out_dir: &Path) -> Result<()> {
+        if item_id.is_empty()
+            || item_id.starts_with('-')
+            || item_id.contains('/')
+            || item_id.contains('\\')
+            || item_id.contains("..")
+            || item_id.contains('\0')
+        {
+            return Err(BenchError::InvalidJob(format!(
+                "invalid official item_id '{item_id}'"
+            )));
+        }
         let scratch = ScratchDir::new("official-tree")?;
         let env = build_step_env(&self.path_var, scratch.path(), &self.pack_dir, None)?;
         let exe = self.pack_dir.join(&self.pack.official.cmd);
@@ -2067,7 +2227,7 @@ impl BenchService {
         conditions: Option<serde_json::Value>,
     ) -> Result<(String, hx_judge::CalibrationRecord)> {
         let proto = self.pack.protocol.version as i64;
-        let null_diffs = self.ledger.null_history(evaluator_id, proto)?;
+        let null_diffs = self.oriented_null_history(evaluator_id, proto)?;
         let est = hx_judge::compute_job_error(&null_diffs, self.pack.verdict.planned_job_error);
         let rec =
             hx_judge::compute_calibration(lineage, evaluator_id, trees, s_official, est.job_error)?;
@@ -2243,6 +2403,48 @@ impl BenchService {
         })
     }
 
+    fn acquire_check_evaluator_lock(
+        &self,
+        job: &JobRecord,
+        eval_agent: &EvalAgent,
+    ) -> Result<Option<crate::eval_agent::EvalLockGuard>> {
+        if self.pack.check.needs != StepNeeds::Evaluator {
+            return Ok(None);
+        }
+        let probe: Box<dyn DeviceProbe> =
+            if job.device_file.is_some() || job.foreign_pid_file.is_some() {
+                Box::new(FileDeviceProbe {
+                    device_file: job
+                        .device_file
+                        .clone()
+                        .unwrap_or_else(|| eval_agent.root().join("nonexistent-device.json")),
+                    foreign_pid_file: job.foreign_pid_file.clone(),
+                })
+            } else {
+                Box::new(PackDeviceProbe {
+                    pack_dir: self.pack_dir.clone(),
+                    run_cmd: self.pack.run.cmd.clone(),
+                    path_var: self.path_var.clone(),
+                })
+            };
+        let poll_interval = Duration::from_millis(job.poll_interval_ms.max(5));
+        loop {
+            let report = eval_agent.device(Some(probe.as_ref()))?;
+            if report.state == DeviceState::Busy {
+                std::thread::sleep(poll_interval);
+                continue;
+            }
+            let guard = eval_agent.acquire_lock()?;
+            let report_after = eval_agent.device(Some(probe.as_ref()))?;
+            if report_after.state == DeviceState::Busy {
+                drop(guard);
+                std::thread::sleep(poll_interval);
+                continue;
+            }
+            return Ok(Some(guard));
+        }
+    }
+
     fn run_correctness_gate(
         &self,
         job: &JobRecord,
@@ -2250,15 +2452,19 @@ impl BenchService {
         artifact_hash: &str,
         eval_agent: &EvalAgent,
     ) -> Result<CheckGateOutcome> {
-        // Hold evaluator lock ONLY when pack.check.needs == Evaluator (03-pack-interface.md §3).
-        let _lock_guard = if self.pack.check.needs == StepNeeds::Evaluator {
-            Some(eval_agent.acquire_lock()?)
-        } else {
-            None
-        };
-
+        let expected_path = self
+            .state
+            .artifacts
+            .get(artifact_hash)
+            .and_then(|a| a.expected_path.clone());
         let pinned_dir = self.artifact_dir(artifact_hash);
-        let full = self.invoke_check(&pinned_dir, None, None)?;
+
+        // Hold evaluator lock ONLY around check invocations when `check.needs == Evaluator`,
+        // honoring foreign-process wait and never holding the lock across `build --off`.
+        let full = {
+            let _lock_guard = self.acquire_check_evaluator_lock(job, eval_agent)?;
+            self.invoke_check(&pinned_dir, None, None)?
+        };
         let mut exact = full.exact;
         let mut summary = if full.exact {
             "exact".to_string()
@@ -2272,7 +2478,7 @@ impl BenchService {
         let mut switch_off_ok: Option<bool> = None;
         let mut forced_on_ok: Option<bool> = None;
 
-        // If candidate sits behind a switch, check `build --off <switch>` + `check --equals <base>`.
+        // If candidate sits behind a switch, build `--off <switch>` UNLOCKED, then check `--equals <base>`.
         if exact
             && matches!(
                 job.use_kind,
@@ -2292,8 +2498,10 @@ impl BenchService {
                     summary = format!("build --off {sw} failed");
                 } else if let Some(off_hash) = off_build.artifact_hash {
                     let base_dir = self.artifact_dir(&series.base_artifact);
-                    let eq =
-                        self.invoke_check(&self.artifact_dir(&off_hash), None, Some(&base_dir))?;
+                    let eq = {
+                        let _lock_guard = self.acquire_check_evaluator_lock(job, eval_agent)?;
+                        self.invoke_check(&self.artifact_dir(&off_hash), None, Some(&base_dir))?
+                    };
                     switch_off_ok = Some(eq.exact);
                     if !eq.exact {
                         exact = false;
@@ -2302,11 +2510,25 @@ impl BenchService {
                 }
 
                 if exact && series.force_check {
-                    let forced = self.invoke_check(&pinned_dir, Some(sw), None)?;
-                    forced_on_ok = Some(forced.exact);
+                    let forced = {
+                        let _lock_guard = self.acquire_check_evaluator_lock(job, eval_agent)?;
+                        self.invoke_check(&pinned_dir, Some(sw), None)?
+                    };
+                    let path_matches = match (&expected_path, &forced.path) {
+                        (Some(exp), Some(actual)) => actual == exp,
+                        (Some(_), None) => false,
+                        (None, _) => true,
+                    };
+                    forced_on_ok = Some(forced.exact && path_matches);
                     if !forced.exact {
                         exact = false;
                         summary = format!("check --force {sw} failed");
+                    } else if !path_matches {
+                        exact = false;
+                        summary = format!(
+                            "check --force {sw} took path {:?}, expected {:?}",
+                            forced.path, expected_path
+                        );
                     }
                 }
             }
@@ -2404,7 +2626,12 @@ fn arms_to_ledger_json(arms: &[ArmSpec]) -> serde_json::Value {
     )
 }
 
-fn verify_git_commit(repo_dir: &Path, commit: &str) -> Result<()> {
+fn verify_git_commit(repo_dir: &Path, commit: &str) -> Result<String> {
+    if commit.is_empty() || commit.starts_with('-') || commit.contains('\0') {
+        return Err(BenchError::Git(format!(
+            "invalid commit reference '{commit}'"
+        )));
+    }
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_dir)
@@ -2419,7 +2646,15 @@ fn verify_git_commit(repo_dir: &Path, commit: &str) -> Result<()> {
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    Ok(())
+    let sha = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .to_ascii_lowercase();
+    if !is_valid_git_sha40(&sha) {
+        return Err(BenchError::Git(format!(
+            "git rev-parse returned non-canonical SHA '{sha}' for '{commit}'"
+        )));
+    }
+    Ok(sha)
 }
 
 /// Inspect `git diff --raw --no-renames -z <base> <commit>` and return any disallowed paths or symlinks.

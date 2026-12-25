@@ -29,7 +29,7 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::common::{BenchError, Result};
+use crate::common::{default_safe_path, is_valid_git_hex_sha, BenchError, Result};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -259,6 +259,7 @@ impl DebriefProviderRunner for StubDebriefRunner {
 }
 
 struct LegRow {
+    purpose: String,
     question: Option<String>,
     family: String,
     provider: String,
@@ -293,7 +294,12 @@ pub fn run_leg_debrief(
 ) -> Result<DebriefResult> {
     let leg = load_leg_row(ledger, leg_id)?;
 
-    // 1. Refuse running/starting legs immediately (D63, M6-T07).
+    // 1. Refuse grading sessions (S3/S8) and running/starting legs immediately (D63, M6-T07).
+    if leg.purpose == "grade" {
+        return Err(BenchError::Refused(format!(
+            "grade_leg_refused: cannot debrief grading session leg '{leg_id}' (S3/S8)"
+        )));
+    }
     if matches!(leg.state.as_str(), "running" | "starting") {
         return Err(BenchError::Refused(format!(
             "leg_running: cannot debrief leg '{leg_id}' while in state '{}' (D63)",
@@ -334,12 +340,14 @@ pub fn run_leg_debrief(
     let vendor_feedback_disabled = is_private_or_stricter;
 
     // 3. Determine resume vs fallback (D-25 + resumable session + runner capability).
-    let d25_disallows_resume = ledger
+    //    Fail closed on missing / `"unknown"` / `"no"` D-25: require explicit `answer == "yes"`
+    //    (M6.md:110) before using `DebriefMode::Resume`.
+    let d25_allows_resume = ledger
         .get_state(&format!("doctor:D-25:{}", leg.provider))?
         .and_then(|v| {
             v.get("answer")
                 .and_then(Value::as_str)
-                .map(|a| a.eq_ignore_ascii_case("no"))
+                .map(|a| a.eq_ignore_ascii_case("yes"))
         })
         .unwrap_or(false);
 
@@ -350,7 +358,7 @@ pub fn run_leg_debrief(
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
 
-    let mode = if !d25_disallows_resume
+    let mode = if d25_allows_resume
         && resumable_session.is_some()
         && provider_runner.supports_resume(&leg.provider)
     {
@@ -493,6 +501,24 @@ pub fn run_leg_debrief(
     }
     let ev = ledger.append("debrief.recorded", "runner", ev_data)?;
 
+    // Record owner-initiated debrief quota usage in `quota.sampled` when reported.
+    if let Some(qd) = output.quota_delta {
+        if qd.is_finite() && qd >= 0.0 {
+            let _ = ledger.append(
+                "quota.sampled",
+                "runner",
+                json!({
+                    "provider": leg.provider,
+                    "window": "debrief",
+                    "used": qd,
+                    "source": "debrief",
+                    "leg": leg_id,
+                    "usable_for_planning": false,
+                }),
+            );
+        }
+    }
+
     Ok(DebriefResult {
         debrief_id,
         leg_id: leg_id.to_string(),
@@ -512,22 +538,23 @@ fn load_leg_row(ledger: &Ledger, leg_id: &str) -> Result<LegRow> {
     let row: Option<LegRow> = ledger
         .connection()
         .query_row(
-            "SELECT question, family, provider, model, base_commit, brief_hash, \
+            "SELECT purpose, question, family, provider, model, base_commit, brief_hash, \
                     session, state, commit_hash, result_hash \
              FROM leg WHERE id = ?1",
             [leg_id],
             |r| {
                 Ok(LegRow {
-                    question: r.get(0)?,
-                    family: r.get(1)?,
-                    provider: r.get(2)?,
-                    model: r.get(3)?,
-                    base_commit: r.get(4)?,
-                    brief_hash: r.get(5)?,
-                    session: r.get(6)?,
-                    state: r.get(7)?,
-                    commit_hash: r.get(8)?,
-                    result_hash: r.get(9)?,
+                    purpose: r.get(0)?,
+                    question: r.get(1)?,
+                    family: r.get(2)?,
+                    provider: r.get(3)?,
+                    model: r.get(4)?,
+                    base_commit: r.get(5)?,
+                    brief_hash: r.get(6)?,
+                    session: r.get(7)?,
+                    state: r.get(8)?,
+                    commit_hash: r.get(9)?,
+                    result_hash: r.get(10)?,
                 })
             },
         )
@@ -617,13 +644,24 @@ fn compute_leg_snapshot_diff(
     if base_commit == snap {
         return "(no changes relative to base commit)".to_string();
     }
+    if !is_valid_git_hex_sha(base_commit) || !is_valid_git_hex_sha(snap) {
+        return "(invalid commit SHA for diff)".to_string();
+    }
     let source_git = home.join("source.git");
     if source_git.join("HEAD").exists() {
         if let Ok(out) = Command::new("git")
+            .arg("-c")
+            .arg("diff.external=")
             .arg("--git-dir")
             .arg(&source_git)
             .arg("diff")
-            .arg(format!("{base_commit}..{snap}"))
+            .arg("--no-ext-diff")
+            .arg(base_commit)
+            .arg(snap)
+            .arg("--")
+            .env_clear()
+            .env("PATH", default_safe_path())
+            .env("LANG", "C.UTF-8")
             .stdin(Stdio::null())
             .output()
         {

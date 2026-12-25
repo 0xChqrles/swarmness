@@ -104,6 +104,73 @@ pub enum ScoreDirection {
     Lower,
 }
 
+impl ScoreDirection {
+    /// Orient a raw pack score so that "higher is better" for `hx-judge` and ceiling deltas.
+    pub fn orient_score(self, score: f64) -> f64 {
+        match self {
+            Self::Higher => score,
+            Self::Lower => -score,
+        }
+    }
+
+    /// Orient an optional raw pack score so that "higher is better".
+    pub fn orient_opt(self, score: Option<f64>) -> Option<f64> {
+        score.map(|s| self.orient_score(s))
+    }
+}
+
+/// Validate a strict job identifier (`[A-Za-z0-9_-]{1,64}`) to prevent path traversal.
+pub fn validate_job_id(job_id: &str) -> Result<()> {
+    if job_id.is_empty()
+        || job_id.len() > 64
+        || !job_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(BenchError::InvalidJob(format!(
+            "invalid job_id '{job_id}': must match [A-Za-z0-9_-]{{1,64}}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a D20 neutral arm name (`a`, `b`, or `c`).
+pub fn validate_d20_arm_name(name: &str) -> Result<()> {
+    if !matches!(name, "a" | "b" | "c") {
+        return Err(BenchError::InvalidJob(format!(
+            "invalid arm name '{name}': expected one of 'a', 'b', 'c'"
+        )));
+    }
+    Ok(())
+}
+
+/// Returns true if `s` is a valid 64-character lowercase hexadecimal SHA-256 digest.
+pub fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Returns true if `s` is a valid 40-character hexadecimal git commit SHA.
+pub fn is_valid_git_sha40(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Returns true if `s` is a valid 7..=40-character hexadecimal git commit SHA.
+pub fn is_valid_git_hex_sha(s: &str) -> bool {
+    (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Truncate a UTF-8 string to at most `max_bytes` bytes without splitting a multi-byte character.
+pub fn truncate_str_chars(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    &s[..idx]
+}
+
 /// Host requirement for a pack step (03-pack-interface.md §3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -889,6 +956,7 @@ impl Drop for ScratchDir {
 }
 
 /// Atomically write raw bytes to `path` via temp file + sync + rename.
+/// Removes the temporary file on any I/O failure so `.tmp` files never leak.
 pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
@@ -900,13 +968,413 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".to_string());
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{n}", std::process::id()));
-    {
+    let write_res: io::Result<()> = (|| {
         let mut f = File::create(&tmp_path)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(BenchError::Io(err));
     }
-    fs::rename(&tmp_path, path)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(BenchError::Io(err));
+    }
     Ok(())
+}
+
+#[cfg(unix)]
+mod unix_open_flags {
+    pub const O_RDONLY: i32 = 0;
+
+    #[cfg(target_os = "macos")]
+    pub const O_NONBLOCK: i32 = 0x0004;
+    #[cfg(target_os = "macos")]
+    pub const O_NOFOLLOW: i32 = 0x0100;
+    #[cfg(target_os = "macos")]
+    pub const O_DIRECTORY: i32 = 0x0010_0000;
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    pub const O_NONBLOCK: i32 = 0o4000;
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    pub const O_NOFOLLOW: i32 = 0o400000;
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    pub const O_DIRECTORY: i32 = 0o200000;
+
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    pub const O_NONBLOCK: i32 = 0o4000;
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    pub const O_NOFOLLOW: i32 = 0o100000;
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    pub const O_DIRECTORY: i32 = 0o40000;
+
+    #[cfg(not(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        )
+    )))]
+    pub const O_NONBLOCK: i32 = 0x0004;
+    #[cfg(not(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        )
+    )))]
+    pub const O_NOFOLLOW: i32 = 0x0100;
+    #[cfg(not(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        )
+    )))]
+    pub const O_DIRECTORY: i32 = 0x0002_0000;
+}
+
+/// Refuse if `path` exists as a symlink (`symlink_metadata`). Missing paths are allowed.
+pub fn ensure_not_symlink(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(BenchError::Refused(format!(
+                    "symlink refused at {}",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(BenchError::Io(e)),
+    }
+}
+
+/// Verify that `root` and every existing path component from `root` down to `path` is not a symlink,
+/// and (when `path` exists) that its canonical path stays strictly inside `canonicalize(root)`.
+pub fn verify_contained_no_symlinks(root: &Path, path: &Path) -> Result<()> {
+    ensure_not_symlink(root)?;
+    let rel = path.strip_prefix(root).map_err(|_| {
+        BenchError::Refused(format!(
+            "path {} is outside root {}",
+            path.display(),
+            root.display()
+        ))
+    })?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                ensure_not_symlink(&cur)?;
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(BenchError::Refused(format!(
+                    "disallowed path component in {}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    if path.exists() {
+        let canon_root = fs::canonicalize(root)?;
+        let canon_path = fs::canonicalize(path)?;
+        if !canon_path.starts_with(&canon_root) {
+            return Err(BenchError::Refused(format!(
+                "path {} escapes root {}",
+                path.display(),
+                root.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Open a regular file safely with `O_NOFOLLOW | O_NONBLOCK` and verify via `fstat` (`File::metadata`)
+/// that the opened descriptor is a regular file (never a symlink, FIFO, device, or directory).
+pub fn open_regular_file_nofollow(path: &Path) -> Result<File> {
+    let file = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(unix_open_flags::O_NOFOLLOW | unix_open_flags::O_NONBLOCK)
+                .open(path)
+                .map_err(|e| {
+                    if e.raw_os_error() == Some(62) || e.raw_os_error() == Some(40) {
+                        // ELOOP on macOS (62) or Linux (40)
+                        BenchError::Refused(format!("symlink refused at {}", path.display()))
+                    } else {
+                        BenchError::Io(e)
+                    }
+                })?
+        }
+        #[cfg(not(unix))]
+        {
+            ensure_not_symlink(path)?;
+            File::open(path)?
+        }
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(BenchError::Refused(format!(
+            "non-regular file refused at {}",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+/// Open a directory descriptor safely with `O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK` and verify via `fstat`.
+pub fn open_dir_nofollow(path: &Path) -> Result<File> {
+    let dir = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(
+                    unix_open_flags::O_DIRECTORY
+                        | unix_open_flags::O_NOFOLLOW
+                        | unix_open_flags::O_NONBLOCK,
+                )
+                .open(path)
+                .map_err(|e| {
+                    if e.raw_os_error() == Some(62) || e.raw_os_error() == Some(40) {
+                        BenchError::Refused(format!(
+                            "symlink directory refused at {}",
+                            path.display()
+                        ))
+                    } else {
+                        BenchError::Io(e)
+                    }
+                })?
+        }
+        #[cfg(not(unix))]
+        {
+            ensure_not_symlink(path)?;
+            File::open(path)?
+        }
+    };
+    let meta = dir.metadata()?;
+    if !meta.is_dir() {
+        return Err(BenchError::Refused(format!(
+            "non-directory refused at {}",
+            path.display()
+        )));
+    }
+    Ok(dir)
+}
+
+/// Open a single-component child regular file inside an already-opened directory descriptor
+/// via `openat(dir_fd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)` + `fstat` (`S_ISREG`).
+#[cfg(unix)]
+pub fn openat_regular_file_nofollow(dir: &File, file_name: &str) -> Result<File> {
+    use std::ffi::CString;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains('/')
+        || file_name.contains('\0')
+    {
+        return Err(BenchError::Refused(format!(
+            "invalid single-component filename '{file_name}'"
+        )));
+    }
+    let c_name = CString::new(file_name)
+        .map_err(|_| BenchError::Refused(format!("invalid filename '{file_name}'")))?;
+
+    extern "C" {
+        fn openat(dirfd: i32, pathname: *const i8, flags: i32, ...) -> i32;
+    }
+
+    let flags =
+        unix_open_flags::O_RDONLY | unix_open_flags::O_NOFOLLOW | unix_open_flags::O_NONBLOCK;
+    // SAFETY: `dir.as_raw_fd()` is a valid open directory fd and `c_name` is a NUL-terminated C string.
+    let fd = unsafe { openat(dir.as_raw_fd(), c_name.as_ptr(), flags) };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(62) || err.raw_os_error() == Some(40) {
+            return Err(BenchError::Refused(format!(
+                "symlink refused for '{file_name}'"
+            )));
+        }
+        return Err(BenchError::Io(err));
+    }
+    // SAFETY: `fd` was just returned by `openat` and is exclusively owned here.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(BenchError::Refused(format!(
+            "non-regular file refused for '{file_name}'"
+        )));
+    }
+    Ok(file)
+}
+
+/// Open a single-component child directory inside an already-opened directory descriptor
+/// via `openat(dir_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK)` + `fstat` (`S_ISDIR`).
+#[cfg(unix)]
+pub fn openat_dir_nofollow(dir: &File, dir_name: &str) -> Result<File> {
+    use std::ffi::CString;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+
+    if dir_name.is_empty()
+        || dir_name == "."
+        || dir_name == ".."
+        || dir_name.contains('/')
+        || dir_name.contains('\0')
+    {
+        return Err(BenchError::Refused(format!(
+            "invalid single-component dirname '{dir_name}'"
+        )));
+    }
+    let c_name = CString::new(dir_name)
+        .map_err(|_| BenchError::Refused(format!("invalid dirname '{dir_name}'")))?;
+
+    extern "C" {
+        fn openat(dirfd: i32, pathname: *const i8, flags: i32, ...) -> i32;
+    }
+
+    let flags = unix_open_flags::O_RDONLY
+        | unix_open_flags::O_DIRECTORY
+        | unix_open_flags::O_NOFOLLOW
+        | unix_open_flags::O_NONBLOCK;
+    // SAFETY: `dir.as_raw_fd()` is a valid open directory fd and `c_name` is a NUL-terminated C string.
+    let fd = unsafe { openat(dir.as_raw_fd(), c_name.as_ptr(), flags) };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(62) || err.raw_os_error() == Some(40) {
+            return Err(BenchError::Refused(format!(
+                "symlink directory refused for '{dir_name}'"
+            )));
+        }
+        return Err(BenchError::Io(err));
+    }
+    // SAFETY: `fd` was just returned by `openat` and is exclusively owned here.
+    let sub = unsafe { File::from_raw_fd(fd) };
+    let meta = sub.metadata()?;
+    if !meta.is_dir() {
+        return Err(BenchError::Refused(format!(
+            "non-directory refused for '{dir_name}'"
+        )));
+    }
+    Ok(sub)
+}
+
+/// Read an already-opened regular `File` up to `max_bytes`, failing if the file exceeds `max_bytes`.
+pub fn read_open_file_bounded(file: File, max_bytes: usize) -> Result<Vec<u8>> {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(BenchError::Refused(
+            "refused reading non-regular file".to_string(),
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(BenchError::Refused(format!(
+            "file exceeds maximum allowed size of {max_bytes} bytes"
+        )));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes).min(65_536));
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(BenchError::Refused(format!(
+            "file exceeds maximum allowed size of {max_bytes} bytes"
+        )));
+    }
+    Ok(buf)
+}
+
+/// Safely open and read a regular file bounded to `max_bytes`, refusing symlinks and special files.
+pub fn read_file_bounded_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    let file = open_regular_file_nofollow(path)?;
+    read_open_file_bounded(file, max_bytes)
+}
+
+/// Safely open and read a UTF-8 regular file bounded to `max_bytes`, refusing symlinks and special files.
+pub fn read_to_string_bounded_nofollow(path: &Path, max_bytes: usize) -> Result<String> {
+    let bytes = read_file_bounded_nofollow(path, max_bytes)?;
+    String::from_utf8(bytes)
+        .map_err(|e| BenchError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))
+}
+
+/// Open a path strictly contained under `root` by walking directory descriptors with `openat`
+/// (`O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`) and opening the final regular file with `O_NOFOLLOW | O_NONBLOCK`.
+pub fn open_contained_regular_file(root: &Path, path: &Path) -> Result<File> {
+    verify_contained_no_symlinks(root, path)?;
+    let rel = path.strip_prefix(root).map_err(|_| {
+        BenchError::Refused(format!(
+            "path {} is outside root {}",
+            path.display(),
+            root.display()
+        ))
+    })?;
+    let components: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            Component::CurDir => None,
+            _ => Some("..".to_string()),
+        })
+        .collect();
+    if components.is_empty() || components.iter().any(|c| c == "..") {
+        return Err(BenchError::Refused(format!(
+            "invalid relative path {}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        let mut dir = open_dir_nofollow(root)?;
+        for seg in &components[..components.len() - 1] {
+            dir = openat_dir_nofollow(&dir, seg)?;
+        }
+        openat_regular_file_nofollow(&dir, &components[components.len() - 1])
+    }
+    #[cfg(not(unix))]
+    {
+        open_regular_file_nofollow(path)
+    }
+}
+
+/// Read a bounded regular file strictly contained under `root` without following symlinks or blocking on FIFOs.
+pub fn read_contained_file_bounded(root: &Path, path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    let file = open_contained_regular_file(root, path)?;
+    read_open_file_bounded(file, max_bytes)
+}
+
+/// Read a bounded UTF-8 regular file strictly contained under `root`.
+pub fn read_contained_to_string_bounded(
+    root: &Path,
+    path: &Path,
+    max_bytes: usize,
+) -> Result<String> {
+    let bytes = read_contained_file_bounded(root, path, max_bytes)?;
+    String::from_utf8(bytes)
+        .map_err(|e| BenchError::Io(io::Error::new(io::ErrorKind::InvalidData, e)))
 }
 
 /// Atomically write a JSON-serializable value to `path`.
@@ -1123,6 +1591,31 @@ pub fn is_process_alive(_pid: u32) -> bool {
     false
 }
 
+/// Check if ANY process in Unix process group `pgid` is still alive (`kill(-pgid, 0)`).
+#[cfg(unix)]
+pub fn is_process_group_alive(pgid: u32) -> bool {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    if pgid == 0 || pgid > i32::MAX as u32 {
+        return false;
+    }
+    let neg_pgid = -(pgid as i32);
+    // SAFETY: POSIX kill(-pgid, 0) checks process-group existence without sending a signal.
+    let rc = unsafe { kill(neg_pgid, 0) };
+    if rc == 0 {
+        true
+    } else {
+        let err = io::Error::last_os_error();
+        err.raw_os_error() == Some(1)
+    }
+}
+
+#[cfg(not(unix))]
+pub fn is_process_group_alive(_pgid: u32) -> bool {
+    false
+}
+
 /// Terminate ONLY our own process group (`pgid`) by sending SIGTERM, waiting briefly, then SIGKILL.
 #[cfg(unix)]
 pub fn terminate_own_process_group(pgid: u32, grace_ms: u64) {
@@ -1141,7 +1634,7 @@ pub fn terminate_own_process_group(pgid: u32, grace_ms: u64) {
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(grace_ms);
     while std::time::Instant::now() < deadline {
-        if !is_process_alive(pgid) {
+        if !is_process_group_alive(pgid) {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));

@@ -807,18 +807,33 @@ fn evaluate_d02(
 
     let (answer, value) = match (training, overflow) {
         (Some(tr), Some(ov)) => {
-            let credits_txt = credits.map(|c| c.value.as_str()).unwrap_or("unrecorded");
-            if tr.value == "off" && ov.value == "off" {
+            let credits_val = credits.map(|c| c.value.as_str());
+            let credits_txt = credits_val.unwrap_or("unrecorded");
+            let credits_safe = matches!(credits_val, Some("none" | "unclaimed" | "off" | "zero"));
+            if tr.value != "off" || ov.value != "off" {
+                (
+                    DoctorAnswer::No,
+                    format!(
+                        "training_switch={}, overflow={}, api_credits={credits_txt} (both switches must be off)",
+                        tr.value, ov.value
+                    ),
+                )
+            } else if credits_val == Some("claimed") {
+                (
+                    DoctorAnswer::No,
+                    "training_switch=off, overflow=off, api_credits=claimed (API credits must not be claimed on flat-rate plan)".to_string(),
+                )
+            } else if credits_safe {
                 (
                     DoctorAnswer::Yes,
                     format!("training_switch=off, overflow=off, api_credits={credits_txt}"),
                 )
             } else {
                 (
-                    DoctorAnswer::No,
+                    DoctorAnswer::Unknown,
                     format!(
-                        "training_switch={}, overflow={}, api_credits={credits_txt} (both switches must be off)",
-                        tr.value, ov.value
+                        "missing owner attestation: api_credits for {} (training_switch=off, overflow=off)",
+                        tool.as_str()
                     ),
                 )
             }
@@ -1040,7 +1055,7 @@ fn evaluate_d25(
 
 fn discover_tool(provider: Provider, cfg: &DoctorConfig) -> DiscoveredTool {
     let candidate = if let Some(explicit) = cfg.tool_bins.get(&provider) {
-        if explicit.exists() {
+        if is_executable_file(explicit) {
             Some(explicit.clone())
         } else {
             None
@@ -1087,18 +1102,74 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 fn probe_binary_version(bin: &Path) -> Option<String> {
-    let out = Command::new(bin)
-        .arg("--version")
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    let mut cmd = Command::new(bin);
+    cmd.arg("--version")
         .env_clear()
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
         .env("LANG", "C.UTF-8")
         .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    let text = if !out.stdout.is_empty() {
-        String::from_utf8_lossy(&out.stdout).into_owned()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let pid = child.id();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(out) = stdout_pipe {
+            let _ = out.take(8192).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(err) = stderr_pipe {
+            let _ = err.take(8192).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut timed_out = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    crate::common::terminate_own_process_group(pid, 200);
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                crate::common::terminate_own_process_group(pid, 200);
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+
+    let stdout_bytes = stdout_thread.join().unwrap_or_default();
+    let stderr_bytes = stderr_thread.join().unwrap_or_default();
+    if timed_out {
+        return None;
+    }
+
+    let text = if !stdout_bytes.is_empty() {
+        String::from_utf8_lossy(&stdout_bytes).into_owned()
     } else {
-        String::from_utf8_lossy(&out.stderr).into_owned()
+        String::from_utf8_lossy(&stderr_bytes).into_owned()
     };
     let first_line = text.lines().next()?.trim();
     if first_line.is_empty() {

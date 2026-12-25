@@ -5,9 +5,8 @@
 //! and work whether the supervisor is running or stopped.
 
 use crate::alerts::read_latest_heartbeat_timestamp;
-use crate::common::{BenchError, Result};
+use crate::common::{is_valid_sha256_hex, truncate_str_chars, BenchError, Result, ScratchDir};
 use chrono::{DateTime, Duration, Utc};
-use fs2::FileExt;
 use hx_adapters::quota::{evaluate_window_pace, WindowSample, DEFAULT_BURST_B, DEFAULT_RESERVE_Q};
 use hx_core::{sha256_hex, Ledger};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -18,18 +17,23 @@ use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 /// Checks non-destructively whether another live supervisor currently holds
-/// `$HX_HOME/supervisor.lockfile`.
+/// `$HX_HOME/supervisor.lockfile`, using read-only open + shared lock probe (`EACCES`-safe).
 pub fn is_supervisor_running(home_dir: &Path) -> bool {
     let lock_path = home_dir.join("supervisor.lockfile");
     if !lock_path.exists() {
         return false;
     }
-    let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
-        return false;
+    let file = match OpenOptions::new().read(true).open(&lock_path) {
+        Ok(f) => f,
+        Err(e) => {
+            // If read permission is denied on the lockfile, fail safely without mutating.
+            let _ = e;
+            return false;
+        }
     };
-    match file.try_lock_exclusive() {
+    match fs2::FileExt::try_lock_shared(&file) {
         Ok(()) => {
-            let _ = file.unlock();
+            let _ = fs2::FileExt::unlock(&file);
             false
         }
         Err(_) => true,
@@ -95,47 +99,85 @@ pub fn format_duration_short(dur: Duration) -> String {
     }
 }
 
-/// Opens the ledger's SQLite view strictly read-only after checking it matches `events.jsonl`.
+/// RAII guard for a strictly read-only SQLite connection (keeping any ephemeral scratch rebuild
+/// directory alive for the duration of the read-only query, while NEVER writing to `$HX_HOME`).
+struct ReadOnlyViewConn {
+    conn: Connection,
+    _scratch: Option<ScratchDir>,
+}
+
+impl std::ops::Deref for ReadOnlyViewConn {
+    type Target = Connection;
+    fn deref(&self) -> &Self::Target {
+        &self.conn
+    }
+}
+
+/// Opens the ledger's SQLite view strictly read-only without EVER mutating `$HX_HOME`
+/// (`events.jsonl`, `view.sqlite`, or `torn/`).
 ///
-/// If the view is missing or behind `events.jsonl` and no supervisor holds the lockfile, rebuilds
-/// the view cleanly via `Ledger::open` before reopening read-only (`09-owner-controls.md` §3).
-fn open_verified_readonly_conn(home_dir: &Path) -> Result<Connection> {
+/// - When `view.sqlite` exists and matches `events.jsonl` (or a supervisor is running), opens
+///   `view.sqlite` with `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`.
+/// - When `view.sqlite` is missing or behind/torn relative to `events.jsonl`, replays a read-only
+///   copy of `events.jsonl` inside an ephemeral scratch directory and opens that scratch
+///   `view.sqlite` strictly read-only, leaving `$HX_HOME` untouched.
+fn open_verified_readonly_conn(home_dir: &Path) -> Result<ReadOnlyViewConn> {
     let ledger_dir = home_dir.join("ledger");
     let events_path = ledger_dir.join("events.jsonl");
     let view_path = ledger_dir.join("view.sqlite");
 
-    let needs_open = if !view_path.exists() {
-        true
+    let view_matches = if view_path.exists() {
+        readonly_view_matches_log(&events_path, &view_path)?
     } else {
-        !readonly_view_matches_log(&events_path, &view_path)?
+        false
     };
 
-    if needs_open {
-        if is_supervisor_running(home_dir) {
-            // If a live supervisor is mid-write, tolerate slight catchup only if view is readable;
-            // if view doesn't exist at all, error cleanly.
-            if !view_path.exists() {
-                return Err(BenchError::InvalidJob(
-                    "ledger view does not exist while supervisor holds lock".to_string(),
-                ));
-            }
-        } else {
-            // Safe to open & rebuild view since no supervisor is running.
-            let ledger = Ledger::open(home_dir)?;
-            if !ledger.verify()? {
-                return Err(BenchError::InvalidJob(
-                    "ledger view does not match event log and could not be verified".to_string(),
-                ));
-            }
-        }
+    if view_matches || (view_path.exists() && is_supervisor_running(home_dir)) {
+        let conn = Connection::open_with_flags(
+            &view_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        let _ = conn.execute_batch("PRAGMA query_only = ON;");
+        return Ok(ReadOnlyViewConn {
+            conn,
+            _scratch: None,
+        });
     }
 
+    if is_supervisor_running(home_dir) {
+        return Err(BenchError::InvalidJob(
+            "ledger view does not exist while supervisor holds lock".to_string(),
+        ));
+    }
+
+    if !events_path.exists() {
+        return Err(BenchError::InvalidJob(
+            "ledger events.jsonl and view.sqlite do not exist".to_string(),
+        ));
+    }
+
+    // Strictly read-only rebuild: copy `events.jsonl` into an ephemeral scratch directory,
+    // rebuild SQLite there (never touching `$HX_HOME`), then open the scratch view read-only.
+    let scratch = ScratchDir::new("morning-ro")?;
+    let scratch_ledger_dir = scratch.path().join("ledger");
+    fs::create_dir_all(&scratch_ledger_dir)?;
+    fs::copy(&events_path, scratch_ledger_dir.join("events.jsonl"))?;
+
+    let temp_ledger = Ledger::open(scratch.path())?;
+    let scratch_view = temp_ledger.view_path().to_path_buf();
+    drop(temp_ledger);
+
     let conn = Connection::open_with_flags(
-        &view_path,
+        &scratch_view,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
-    Ok(conn)
+    let _ = conn.execute_batch("PRAGMA query_only = ON;");
+    Ok(ReadOnlyViewConn {
+        conn,
+        _scratch: Some(scratch),
+    })
 }
 
 fn readonly_view_matches_log(events_path: &Path, view_path: &Path) -> Result<bool> {
@@ -682,7 +724,7 @@ pub fn format_status_one_screen(view: &StatusView) -> String {
     // 1. Champion
     out.push_str("\nChampion:\n");
     if let Some(ref c) = view.champion {
-        let short_commit = &c.commit_hash[..c.commit_hash.len().min(12)];
+        let short_commit = truncate_str_chars(&c.commit_hash, 12);
         out.push_str(&format!(
             "  base={} commit={} lineage={} origin={} calibrated={}\n",
             c.base_id,
@@ -1223,7 +1265,7 @@ pub fn build_morning_view(home_dir: &Path, now: DateTime<Utc>) -> Result<Morning
     }
 
     let state_map = load_state_table(&conn)?;
-    let judge_health = load_morning_judge_health(&conn, &state_map)?;
+    let judge_health = load_morning_judge_health(home_dir, &conn, &state_map)?;
     let graded_vs_owner = load_morning_graded_vs_owner(&conn)?;
     let relation_predictions = load_morning_relation_predictions(&conn)?;
     let actions_summary = load_morning_actions_summary(&conn)?;
@@ -1254,10 +1296,23 @@ pub fn build_morning_view(home_dir: &Path, now: DateTime<Utc>) -> Result<Morning
 }
 
 /// Writes the morning Markdown file to `$HX_HOME/morning/YYYY-MM-DD.md` and returns its path.
+/// Validates the `YYYY-MM-DD` ASCII date prefix to prevent path traversal and UTF-8 slicing panics.
 pub fn write_morning_view_file(home_dir: &Path, view: &MorningView) -> Result<PathBuf> {
     let dir = home_dir.join("morning");
     fs::create_dir_all(&dir)?;
-    let date_prefix = &view.generated_at[..view.generated_at.len().min(10)];
+    let date_prefix = truncate_str_chars(&view.generated_at, 10);
+    let b = date_prefix.as_bytes();
+    let valid_date = b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit);
+    if !valid_date {
+        return Err(BenchError::InvalidJob(format!(
+            "invalid morning view generated_at date prefix '{date_prefix}': expected YYYY-MM-DD"
+        )));
+    }
     let path = dir.join(format!("{date_prefix}.md"));
     fs::write(&path, view.markdown.as_bytes())?;
     Ok(path)
@@ -1844,7 +1899,11 @@ fn load_card_status(
     let mut frozen = false;
     let mut freeze_reason = None;
     for (k, (v, _)) in state_map {
-        if k.starts_with("freeze:") && v.get("frozen").and_then(Value::as_bool).unwrap_or(false) {
+        // Exclude `freeze:judge:*` keys so judge freezes are not conflated with card/evaluator freezes.
+        if k.starts_with("freeze:")
+            && !k.starts_with("freeze:judge:")
+            && v.get("frozen").and_then(Value::as_bool).unwrap_or(false)
+        {
             frozen = true;
             freeze_reason = v
                 .get("reason")
@@ -2216,6 +2275,30 @@ fn collect_needs_decision(
         }
     }
     {
+        // Collect already-upheld judge issues (referenced by a `judge-build` question's `sources`
+        // or a `freeze:judge:*` record with `"issue": <cid>`) so upheld issues leave `Needs a decision`.
+        let mut upheld_issues: BTreeSet<String> = BTreeSet::new();
+        for (k, (v, _)) in state_map {
+            if k.starts_with("freeze:judge:") {
+                if let Some(iss) = v.get("issue").and_then(Value::as_str) {
+                    upheld_issues.insert(iss.to_string());
+                }
+            }
+        }
+        if let Ok(mut qstmt) =
+            conn.prepare("SELECT sources FROM question WHERE kind = 'judge-build'")
+        {
+            if let Ok(qrows) = qstmt.query_map([], |r| r.get::<_, String>(0)) {
+                for src_json in qrows.flatten() {
+                    if let Ok(arr) = serde_json::from_str::<Vec<String>>(&src_json) {
+                        for id in arr {
+                            upheld_issues.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+
         let mut stmt = conn
             .prepare(
                 "SELECT id, judge FROM claim WHERE kind = 'issue' AND withdrawn = 0 ORDER BY added_at ASC, id ASC",
@@ -2228,6 +2311,9 @@ fn collect_needs_decision(
             .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
         for row in rows {
             let (cid, jid) = row.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+            if upheld_issues.contains(&cid) {
+                continue;
+            }
             items.push(NeedsDecisionItem {
                 kind: "judge_issue".to_string(),
                 record_id: Some(cid.clone()),
@@ -2350,7 +2436,7 @@ fn collect_needs_decision(
 }
 
 fn read_blob_readonly(home_dir: &Path, hash: &str) -> Option<Vec<u8>> {
-    if hash.len() < 4 {
+    if !is_valid_sha256_hex(hash) {
         return None;
     }
     let path = home_dir
@@ -2358,7 +2444,50 @@ fn read_blob_readonly(home_dir: &Path, hash: &str) -> Option<Vec<u8>> {
         .join("blobs")
         .join(&hash[..2])
         .join(hash);
-    fs::read(path).ok()
+    let bytes = fs::read(path).ok()?;
+    if sha256_hex(&bytes) != hash {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn read_persisted_judge_agreement(
+    home_dir: &Path,
+    state_map: &BTreeMap<String, (Value, String)>,
+    jid: &str,
+) -> Option<f64> {
+    let from_state_keys = |key: &str| -> Option<f64> {
+        let (v, _) = state_map.get(key)?;
+        v.get("agreement")
+            .or_else(|| v.get("agreement_rate"))
+            .or_else(|| v.get("rescored_agreement"))
+            .and_then(Value::as_f64)
+            .filter(|x| x.is_finite())
+    };
+    if let Some(a) = from_state_keys(&format!("judge_trust:{jid}"))
+        .or_else(|| from_state_keys(&format!("judge_test:{jid}")))
+        .or_else(|| from_state_keys(&format!("freeze:judge:{jid}")))
+    {
+        return Some(a);
+    }
+    // Fall back to reading J-09 agreement_rate from the verified `judge_test:<jid>` report blob.
+    let report_hash = state_map
+        .get(&format!("judge_test:{jid}"))
+        .and_then(|(v, _)| v.get("report").and_then(Value::as_str))?;
+    let bytes = read_blob_readonly(home_dir, report_hash)?;
+    let report: Value = serde_json::from_slice(&bytes).ok()?;
+    report
+        .get("tests")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|t| t.get("id").and_then(Value::as_str) == Some("J-09"))
+        .and_then(|t| t.get("metrics"))
+        .and_then(|m| {
+            m.get("agreement_rate")
+                .or_else(|| m.get("grader_a_agreement_rate"))
+        })
+        .and_then(Value::as_f64)
+        .filter(|x| x.is_finite())
 }
 
 fn load_goal_statuses(
@@ -2469,27 +2598,43 @@ fn load_goal_statuses(
         }
     }
 
-    // Load all relations (calibration WHERE kind = 'relation').
-    let mut all_relations = Vec::new();
+    // Load all relations (calibration WHERE kind = 'relation') along with their series/conditions
+    // metadata so relations can be scoped strictly per goal without cross-goal bleed.
+    let mut all_relations: Vec<(GoalRelationStatus, Option<String>, Vec<String>)> = Vec::new();
     {
         let mut stmt = conn
             .prepare(
                 "SELECT id, COALESCE(from_metric, '?'), COALESCE(to_metric, '?'), \
-                        COALESCE(state, 'unproven'), points, slope, error \
+                        COALESCE(state, 'unproven'), points, slope, error, conditions, series \
                  FROM calibration WHERE kind = 'relation' ORDER BY at DESC, id DESC",
             )
             .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
         let rows = stmt
             .query_map([], |r| {
-                Ok(GoalRelationStatus {
-                    id: r.get(0)?,
-                    from_metric: r.get(1)?,
-                    to_metric: r.get(2)?,
-                    state: r.get(3)?,
-                    points: r.get(4)?,
-                    slope: r.get(5)?,
-                    error: r.get(6)?,
-                })
+                let cond_raw: Option<String> = r.get(7)?;
+                let series_raw: String = r.get(8)?;
+                let cond_goal = cond_raw
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .and_then(|v| {
+                        v.get("goal")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                    });
+                let series_ids: Vec<String> = serde_json::from_str(&series_raw).unwrap_or_default();
+                Ok((
+                    GoalRelationStatus {
+                        id: r.get(0)?,
+                        from_metric: r.get(1)?,
+                        to_metric: r.get(2)?,
+                        state: r.get(3)?,
+                        points: r.get(4)?,
+                        slope: r.get(5)?,
+                        error: r.get(6)?,
+                    },
+                    cond_goal,
+                    series_ids,
+                ))
             })
             .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
         for r in rows {
@@ -2594,14 +2739,7 @@ fn load_goal_statuses(
             judge_freeze_reason,
         ) = match judge_row {
             Some((jid, jkind, jstate, uses, uses_max)) => {
-                let trust = state_map
-                    .get(&format!("judge_test:{jid}"))
-                    .and_then(|(v, _)| v.get("agreement").and_then(Value::as_f64))
-                    .or_else(|| {
-                        state_map
-                            .get(&format!("judge_trust:{jid}"))
-                            .and_then(|(v, _)| v.get("agreement").and_then(Value::as_f64))
-                    });
+                let trust = read_persisted_judge_agreement(home_dir, state_map, &jid);
                 let (frozen, freason) = match state_map.get(&format!("freeze:judge:{jid}")) {
                     Some((v, _)) if v.get("frozen").and_then(Value::as_bool) == Some(true) => (
                         true,
@@ -2706,6 +2844,51 @@ fn load_goal_statuses(
                 0.0
             };
 
+        // Scope relations strictly to this goal (matching conditions.goal, linked series' goal,
+        // or done_rule metric; never bleeding another goal's relations in multi-goal ledgers).
+        let done_metric: Option<String> = done_rule_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|dr| {
+                dr.get("metric")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            });
+        let goal_relations: Vec<GoalRelationStatus> = all_relations
+            .iter()
+            .filter(|(rel, cond_goal, series_ids)| {
+                if let Some(ref cg) = cond_goal {
+                    return cg == &goal_id;
+                }
+                if !series_ids.is_empty() {
+                    let mut linked_goals = BTreeSet::new();
+                    for sid in series_ids {
+                        if let Ok(Some(g)) = conn
+                            .query_row(
+                                "SELECT q.goal FROM series s LEFT JOIN question q ON q.id = s.question WHERE s.id = ?1",
+                                [sid],
+                                |r| r.get::<_, Option<String>>(0),
+                            )
+                            .optional()
+                            .map(Option::flatten)
+                        {
+                            linked_goals.insert(g);
+                        }
+                    }
+                    if !linked_goals.is_empty() {
+                        return linked_goals.contains(&goal_id);
+                    }
+                }
+                if let Some(ref dm) = done_metric {
+                    if rel.from_metric == *dm || rel.to_metric == *dm {
+                        return true;
+                    }
+                }
+                single_goal
+            })
+            .map(|(rel, _, _)| rel.clone())
+            .collect();
+
         out.push(GoalStatus {
             goal_id,
             state,
@@ -2721,7 +2904,7 @@ fn load_goal_statuses(
             judge_freeze_reason,
             audit_uses,
             audit_uses_max,
-            relations: all_relations.clone(),
+            relations: goal_relations,
             actions_by_state,
             owner_rating_minutes_week,
             owner_talk_minutes_week,
@@ -2739,13 +2922,14 @@ fn load_goal_statuses(
 }
 
 fn load_morning_judge_health(
+    home_dir: &Path,
     conn: &Connection,
     state_map: &BTreeMap<String, (Value, String)>,
 ) -> Result<Vec<MorningJudgeHealth>> {
     let mut out = Vec::new();
     let mut stmt = conn
         .prepare(
-            "SELECT id, goal, kind, state, audit_uses, audit_uses_max \
+            "SELECT id, goal, kind, state, audit_uses, audit_uses_max, lock_hash \
              FROM judge ORDER BY changed_at DESC, id ASC",
         )
         .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
@@ -2758,23 +2942,12 @@ fn load_morning_judge_health(
                 r.get::<_, String>(3)?,
                 r.get::<_, i64>(4)?,
                 r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<String>>(6)?,
             ))
         })
         .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
 
-    // Known pairs checked in last 10 done jobs (pairwise trials with non-null `pair`).
-    let known_pairs_checked: usize = conn
-        .query_row(
-            "SELECT COUNT(DISTINCT t.pair) FROM trial t \
-             WHERE t.pair IS NOT NULL AND t.job IN (\
-               SELECT id FROM job WHERE state = 'done' ORDER BY created_at DESC LIMIT 10\
-             )",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0) as usize;
-
-    // Audit pass vs fail gap across bases.
+    // Audit pass vs fail gap across bases (fallback only when per-judge gap is absent).
     let audit_total: i64 = conn
         .query_row(
             "SELECT COUNT(1) FROM base WHERE audit IN ('pass', 'fail')",
@@ -2794,16 +2967,44 @@ fn load_morning_judge_health(
     };
 
     for row in rows {
-        let (jid, gid, kind, state, audit_uses, audit_uses_max) =
+        let (jid, gid, kind, state, audit_uses, audit_uses_max, lock_hash) =
             row.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
-        let latest_agreement = state_map
-            .get(&format!("judge_test:{jid}"))
-            .and_then(|(v, _)| v.get("agreement").and_then(Value::as_f64))
-            .or_else(|| {
-                state_map
-                    .get(&format!("judge_trust:{jid}"))
-                    .and_then(|(v, _)| v.get("agreement").and_then(Value::as_f64))
-            });
+        // Scope known_pairs_checked strictly to this judge/goal's latest 10 done jobs.
+        let known_pairs_checked: usize = if let Some(ref lh) = lock_hash {
+            conn.query_row(
+                "SELECT COUNT(DISTINCT t.pair) FROM trial t \
+                 JOIN job j ON j.id = t.job \
+                 JOIN series s ON s.id = j.series \
+                 WHERE t.pair IS NOT NULL AND s.judge_lock = ?1 \
+                   AND j.id IN (\
+                     SELECT j2.id FROM job j2 JOIN series s2 ON s2.id = j2.series \
+                     WHERE j2.state = 'done' AND s2.judge_lock = ?1 \
+                     ORDER BY j2.created_at DESC LIMIT 10\
+                   )",
+                [lh],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as usize
+        } else {
+            conn.query_row(
+                "SELECT COUNT(DISTINCT t.pair) FROM trial t \
+                 JOIN job j ON j.id = t.job \
+                 JOIN series s ON s.id = j.series \
+                 JOIN question q ON q.id = s.question \
+                 WHERE t.pair IS NOT NULL AND q.goal = ?1 \
+                   AND j.id IN (\
+                     SELECT j2.id FROM job j2 \
+                     JOIN series s2 ON s2.id = j2.series \
+                     JOIN question q2 ON q2.id = s2.question \
+                     WHERE j2.state = 'done' AND q2.goal = ?1 \
+                     ORDER BY j2.created_at DESC LIMIT 10\
+                   )",
+                [&gid],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as usize
+        };
+        let latest_agreement = read_persisted_judge_agreement(home_dir, state_map, &jid);
         let working_vs_audit_gap = state_map
             .get(&format!("judge_audit:{jid}"))
             .and_then(|(v, _)| v.get("gap").and_then(Value::as_f64))

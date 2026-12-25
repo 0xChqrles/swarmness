@@ -11,10 +11,15 @@
 //!   D30) and is terminated by `-pgid` only (SIGTERM then SIGKILL).
 
 use crate::alerts::{AlertCode, AlertDispatcher, AlertSink};
+#[cfg(not(unix))]
+use crate::common::open_regular_file_nofollow;
 use crate::common::{
-    atomic_write_bytes, matches_editable_patterns, path_to_posix, remove_tree_force,
-    validate_no_api_keys, BenchError, Result, ScratchDir, RESERVED_ROOT_NAMES,
+    atomic_write_bytes, ensure_not_symlink, matches_editable_patterns, open_dir_nofollow,
+    path_to_posix, read_open_file_bounded, remove_tree_force, validate_no_api_keys,
+    verify_contained_no_symlinks, BenchError, Result, ScratchDir, RESERVED_ROOT_NAMES,
 };
+#[cfg(unix)]
+use crate::common::{openat_dir_nofollow, openat_regular_file_nofollow};
 use chrono::{DateTime, Utc};
 use hx_core::Ledger;
 use serde::{Deserialize, Serialize};
@@ -287,10 +292,14 @@ pub fn create_leg_clone(
     })
 }
 
+/// Maximum size of a single editable file read during harness snapshot (32 MiB) to prevent OOM.
+const MAX_SNAPSHOT_FILE_BYTES: usize = 32 * 1024 * 1024;
+
 /// Atomically write a file inside a leg's read-only `inbox/` directory (01-architecture.md §5 & §7.2).
 ///
-/// Temporarily opens write permission on `inbox/` (for single-user test environments), writes via
-/// temp file + sync + rename, sets the answer file read-only (`0o444`), and restores `inbox/` to `0o555`.
+/// Refuses symlinks on `inbox/` and every component of `target`, temporarily opens write permission
+/// on `inbox/` (for single-user test environments), writes via temp file + sync + rename, sets the
+/// answer file read-only (`0o444`), and restores `inbox/` to `0o555`.
 pub fn write_inbox_file(inbox_dir: &Path, relative_path: &str, bytes: &[u8]) -> Result<PathBuf> {
     if relative_path.is_empty()
         || relative_path.starts_with('/')
@@ -302,21 +311,45 @@ pub fn write_inbox_file(inbox_dir: &Path, relative_path: &str, bytes: &[u8]) -> 
         )));
     }
 
-    fs::create_dir_all(inbox_dir)?;
+    // Refuse symlink on `inbox_dir` (and verify it is a real directory if it exists).
+    ensure_not_symlink(inbox_dir)?;
+    if inbox_dir.exists() {
+        let meta = fs::symlink_metadata(inbox_dir)?;
+        if !meta.is_dir() {
+            return Err(BenchError::Refused(format!(
+                "inbox path is not a directory: {}",
+                inbox_dir.display()
+            )));
+        }
+    } else {
+        fs::create_dir_all(inbox_dir)?;
+    }
+
+    let target = inbox_dir.join(relative_path);
+    verify_contained_no_symlinks(inbox_dir, &target)?;
+
     #[cfg(unix)]
     fs::set_permissions(inbox_dir, fs::Permissions::from_mode(0o755))?;
 
-    let target = inbox_dir.join(relative_path);
     if let Some(parent) = target.parent() {
         if parent != inbox_dir {
+            ensure_not_symlink(parent)?;
             fs::create_dir_all(parent)?;
+            verify_contained_no_symlinks(inbox_dir, parent)?;
             #[cfg(unix)]
             fs::set_permissions(parent, fs::Permissions::from_mode(0o755))?;
         }
     }
 
     let write_res = (|| -> Result<()> {
-        if target.exists() {
+        verify_contained_no_symlinks(inbox_dir, &target)?;
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() {
+                return Err(BenchError::Refused(format!(
+                    "symlink refused at inbox target {}",
+                    target.display()
+                )));
+            }
             #[cfg(unix)]
             let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o644));
         }
@@ -330,11 +363,20 @@ pub fn write_inbox_file(inbox_dir: &Path, relative_path: &str, bytes: &[u8]) -> 
     #[cfg(unix)]
     {
         if let Some(parent) = target.parent() {
-            if parent != inbox_dir && parent.exists() {
+            if parent != inbox_dir
+                && fs::symlink_metadata(parent)
+                    .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                    .unwrap_or(false)
+            {
                 let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o555));
             }
         }
-        let _ = fs::set_permissions(inbox_dir, fs::Permissions::from_mode(0o555));
+        if fs::symlink_metadata(inbox_dir)
+            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            let _ = fs::set_permissions(inbox_dir, fs::Permissions::from_mode(0o555));
+        }
     }
 
     write_res?;
@@ -428,8 +470,9 @@ pub fn snapshot_and_commit(
     export_base_tree_from_bare(source_git, base_commit, &base_tree_dir, scratch.path())?;
     let base_files = collect_regular_files_no_symlinks(&base_tree_dir, false)?;
 
-    // 2. Walk `clone_dir` directly with `symlink_metadata` (NO git inside clone, NO symlink follow).
-    let scan = scan_clone_tree_safe(clone_dir)?;
+    // 2. Walk `clone_dir` safely using `O_NOFOLLOW | O_NONBLOCK` + `fstat` + bounded reads
+    //    (NO git inside clone, NO symlink follow, NO FIFO hang, NO OOM on sparse/oversized files).
+    let scan = scan_clone_tree_safe(clone_dir, &base_files, editable_patterns)?;
 
     // 3. Diff clone files against base files.
     let mut all_paths: BTreeSet<String> = BTreeSet::new();
@@ -496,7 +539,7 @@ pub fn snapshot_and_commit(
         run_git_bare_with_index(
             source_git,
             &index_file,
-            &["update-index", "--force-remove", del],
+            &["update-index", "--force-remove", "--", del],
         )?;
     }
     for (rel, bytes, is_exec) in &allowed_updates {
@@ -569,16 +612,40 @@ struct CloneScan {
     forbidden_entries: Vec<(String, &'static str)>,
 }
 
-fn scan_clone_tree_safe(clone_dir: &Path) -> Result<CloneScan> {
+fn scan_clone_tree_safe(
+    clone_dir: &Path,
+    base_files: &BTreeMap<String, (Vec<u8>, bool)>,
+    editable_patterns: &[String],
+) -> Result<CloneScan> {
+    ensure_not_symlink(clone_dir)?;
+    let canon_root = fs::canonicalize(clone_dir)?;
+    let root_dir = open_dir_nofollow(clone_dir)?;
     let mut scan = CloneScan {
         files: BTreeMap::new(),
         forbidden_entries: Vec::new(),
     };
-    scan_clone_dir_recursive(clone_dir, clone_dir, &mut scan)?;
+    scan_clone_dir_recursive(
+        clone_dir,
+        &canon_root,
+        clone_dir,
+        &root_dir,
+        base_files,
+        editable_patterns,
+        &mut scan,
+    )?;
     Ok(scan)
 }
 
-fn scan_clone_dir_recursive(root: &Path, current: &Path, scan: &mut CloneScan) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn scan_clone_dir_recursive(
+    root: &Path,
+    canon_root: &Path,
+    current: &Path,
+    current_dir: &File,
+    base_files: &BTreeMap<String, (Vec<u8>, bool)>,
+    editable_patterns: &[String],
+    scan: &mut CloneScan,
+) -> Result<()> {
     let mut entries: Vec<_> = fs::read_dir(current)?.collect::<std::io::Result<Vec<_>>>()?;
     entries.sort_by_key(|e| e.file_name());
 
@@ -588,17 +655,21 @@ fn scan_clone_dir_recursive(root: &Path, current: &Path, scan: &mut CloneScan) -
             .strip_prefix(root)
             .map_err(|e| BenchError::Io(std::io::Error::other(e)))?;
         let rel_posix = path_to_posix(rel);
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
 
         // Always ignore `.git` and fixed reserved root names regardless of `.git/info/exclude`.
-        if current == root {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str == ".git" || RESERVED_ROOT_NAMES.contains(&name_str.as_ref()) {
-                continue;
-            }
+        if current == root
+            && (name_str == ".git" || RESERVED_ROOT_NAMES.contains(&name_str.as_ref()))
+        {
+            continue;
         }
 
-        let meta = fs::symlink_metadata(&path)?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(BenchError::Io(e)),
+        };
         let ftype = meta.file_type();
         if ftype.is_symlink() {
             scan.forbidden_entries
@@ -606,14 +677,113 @@ fn scan_clone_dir_recursive(root: &Path, current: &Path, scan: &mut CloneScan) -
             continue;
         }
         if ftype.is_dir() {
-            scan_clone_dir_recursive(root, &path, scan)?;
-        } else if ftype.is_file() {
-            let bytes = fs::read(&path)?;
             #[cfg(unix)]
-            let is_exec = meta.permissions().mode() & 0o111 != 0;
+            let sub_dir = match openat_dir_nofollow(current_dir, &name_str) {
+                Ok(d) => d,
+                Err(_) => {
+                    scan.forbidden_entries
+                        .push((rel_posix, "symlink or non-directory not allowed"));
+                    continue;
+                }
+            };
+            #[cfg(not(unix))]
+            let sub_dir = match open_dir_nofollow(&path) {
+                Ok(d) => d,
+                Err(_) => {
+                    scan.forbidden_entries
+                        .push((rel_posix, "symlink or non-directory not allowed"));
+                    continue;
+                }
+            };
+            if let Ok(canon_sub) = fs::canonicalize(&path) {
+                if !canon_sub.starts_with(canon_root) {
+                    scan.forbidden_entries
+                        .push((rel_posix, "directory escapes clone root"));
+                    continue;
+                }
+            }
+            scan_clone_dir_recursive(
+                root,
+                canon_root,
+                &path,
+                &sub_dir,
+                base_files,
+                editable_patterns,
+                scan,
+            )?;
+        } else if ftype.is_file() {
+            let is_editable = matches_editable_patterns(&rel_posix, editable_patterns);
+
+            // For non-editable files not present in base, record as disallowed without reading bytes.
+            if !is_editable {
+                let Some((base_bytes, base_exec)) = base_files.get(&rel_posix) else {
+                    scan.forbidden_entries
+                        .push((rel_posix, "non-editable file not allowed"));
+                    continue;
+                };
+                // Open with O_NOFOLLOW | O_NONBLOCK and fstat before checking size/reading.
+                #[cfg(unix)]
+                let opened = openat_regular_file_nofollow(current_dir, &name_str);
+                #[cfg(not(unix))]
+                let opened = open_regular_file_nofollow(&path);
+                let file = match opened {
+                    Ok(f) => f,
+                    Err(_) => {
+                        scan.forbidden_entries
+                            .push((rel_posix, "symlink or special file not allowed"));
+                        continue;
+                    }
+                };
+                let fmeta = file.metadata()?;
+                #[cfg(unix)]
+                let is_exec = fmeta.permissions().mode() & 0o111 != 0;
+                #[cfg(not(unix))]
+                let is_exec = false;
+                if fmeta.len() != base_bytes.len() as u64 || is_exec != *base_exec {
+                    scan.forbidden_entries
+                        .push((rel_posix, "non-editable file modified"));
+                    continue;
+                }
+                let max_read = base_bytes.len().min(MAX_SNAPSHOT_FILE_BYTES);
+                match read_open_file_bounded(file, max_read) {
+                    Ok(bytes) => {
+                        scan.files.insert(rel_posix, (bytes, is_exec));
+                    }
+                    Err(_) => {
+                        scan.forbidden_entries
+                            .push((rel_posix, "non-editable file exceeds size limit"));
+                    }
+                }
+                continue;
+            }
+
+            // Editable file: open atomically with O_NOFOLLOW | O_NONBLOCK + fstat + bounded read.
+            #[cfg(unix)]
+            let opened = openat_regular_file_nofollow(current_dir, &name_str);
+            #[cfg(not(unix))]
+            let opened = open_regular_file_nofollow(&path);
+            let file = match opened {
+                Ok(f) => f,
+                Err(_) => {
+                    scan.forbidden_entries
+                        .push((rel_posix, "symlink or special file not allowed"));
+                    continue;
+                }
+            };
+            let fmeta = file.metadata()?;
+            #[cfg(unix)]
+            let is_exec = fmeta.permissions().mode() & 0o111 != 0;
             #[cfg(not(unix))]
             let is_exec = false;
-            scan.files.insert(rel_posix, (bytes, is_exec));
+            match read_open_file_bounded(file, MAX_SNAPSHOT_FILE_BYTES) {
+                Ok(bytes) => {
+                    scan.files.insert(rel_posix, (bytes, is_exec));
+                }
+                Err(_) => {
+                    scan.forbidden_entries
+                        .push((rel_posix, "file exceeds snapshot size limit"));
+                }
+            }
         } else {
             scan.forbidden_entries
                 .push((rel_posix, "special file not allowed"));
@@ -894,7 +1064,10 @@ pub fn verify_clone_isolation(clone_dir: &Path, ledger_dir: &Path, pack_dir: &Pa
     let git_config = dot_git.join("config");
     if git_config.exists() {
         let cfg = fs::read_to_string(&git_config)?;
-        if cfg.lines().any(|l| l.trim_start().starts_with("[remote ")) {
+        if cfg
+            .lines()
+            .any(|l| l.trim_start().to_ascii_lowercase().starts_with("[remote "))
+        {
             return Err(BenchError::EnvViolation(
                 "clone git config contains a remote (forbidden by D5)".to_string(),
             ));

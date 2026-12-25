@@ -1271,6 +1271,21 @@ fn test_m6_t07_leg_debrief_running_refused_resume_fallback_and_canary_isolation(
         )
         .unwrap();
 
+    // Explicitly record D-25 = "yes" for claude so resume mode is allowed (fail-closed on missing/unknown).
+    ledger
+        .append(
+            "doctor.recorded",
+            "runner",
+            json!({
+                "item": "D-25",
+                "tool": "claude",
+                "answer": "yes",
+                "value": "interactive resume supported",
+                "checked_by": "owner",
+            }),
+        )
+        .unwrap();
+
     let canary_resume = "CANARY-DEBRIEF-RESUME-ONLY-8841";
     let res_resume = run_leg_debrief(
         home,
