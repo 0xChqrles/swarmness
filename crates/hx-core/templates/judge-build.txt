@@ -1,0 +1,48 @@
+LEG {leg} | question {question} | kind judge-build | goal {goal} | judge {judge} | class {class}
+
+# The goal
+
+-----
+{goal_statement}
+-----
+
+# Question
+
+Build the working part of the judge for this goal, from the plan the owner adopted: {plan}. The plan is in {plan_file}.
+
+{issue_block}
+
+# What to deliver
+
+- Every stage the plan lists for the working part, under judge/: gates, detectors, the deciding metric, counters, tripwires.
+- The criteria, if graders are used, as one file. Name each fault a detector looks for.
+- The planters the plan lists: programs that make a case whose answer is known by construction.
+{pilot_block}
+
+./ask check runs the judge's own tests on your draft and returns the ids of those that fail. Hand in when only the agreement test and the gaming test are left: the owner's ratings and another family's attack come after you.
+
+Rated examples you may read: {fit_pairs}. Other ratings exist. You will not see them, and the judge is tested on them.
+
+# Rules
+
+- You may change only: {judge_editable}.
+- No candidate exists yet, and you will see none. Build the judge for the goal, not for an entry you imagine.
+- A stage must not read anything but the entry it is given. It runs without the ledger, without credentials and without the network.
+- Honest work that follows the charter must still pass every gate and detector. A judge that refuses it fails.
+- A form the charter requires must not be penalised.
+- Do not commit and do not push. The harness takes a snapshot when you call ./ask check or ./ask done.
+- Your limit is {minutes} [{leg}] minutes of working time.
+- You cannot talk to other legs.
+
+# Hand in
+
+Write result.json in this directory, then call ./ask done.
+
+- question: {question}
+- answer: decisive if ./ask check leaves only the agreement and gaming tests, partial if more fail, blocked if the plan cannot be built
+- summary: one or two sentences
+- commit: last
+- evidence: the id of the last report
+- cards: none
+- surprises: anything in the plan that the draft could not honour
+- unfinished: what a successor should know

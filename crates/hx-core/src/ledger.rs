@@ -18,7 +18,7 @@ use crate::canonical::{is_valid_sha256_hex, sha256_hex, to_canonical_json};
 use crate::error::{HxCoreError, Result};
 
 /// Current SQLite view schema version stored in `meta.schema`.
-pub const SCHEMA_VERSION: &str = "1";
+pub const SCHEMA_VERSION: &str = "2";
 
 /// Supported event envelope version.
 pub const EVENT_FORMAT_VERSION: u32 = 1;
@@ -88,6 +88,17 @@ pub const KNOWN_EVENT_TYPES: &[&str] = &[
     "experiment.changed",
     // §6 Blobs
     "blob.dropped",
+    // §12.3 M5 Goals, judges, anchors, ratings, actions and observations (D42–D58)
+    "charter.recorded",
+    "charter.changed",
+    "plan.recorded",
+    "judge.changed",
+    "judge.tested",
+    "exploit.changed",
+    "anchors.recorded",
+    "rating.recorded",
+    "action.changed",
+    "observation.recorded",
 ];
 
 /// Full 17-table SQLite schema (`docs/spec/02-data-model.md` §7 + §12.1 M0 D57 fields).
@@ -101,7 +112,8 @@ CREATE TABLE meta (
 
 CREATE TABLE question (
   id             TEXT PRIMARY KEY,
-  kind           TEXT NOT NULL CHECK (kind IN ('account','build','lift','combine')),
+  kind           TEXT NOT NULL CHECK (kind IN
+                   ('account','build','lift','combine','measure-design','judge-build','break')),
   statement      TEXT NOT NULL,
   pool           TEXT,
   price          TEXT,
@@ -112,6 +124,8 @@ CREATE TABLE question (
   state          TEXT NOT NULL,
   origin         TEXT NOT NULL,
   base           TEXT,
+  goal           TEXT,
+  judge          TEXT,
   sources        TEXT NOT NULL DEFAULT '[]',
   answer         TEXT,
   reason         TEXT,
@@ -126,14 +140,16 @@ CREATE INDEX question_pool  ON question (pool);
 
 CREATE TABLE leg (
   id            TEXT PRIMARY KEY,
-  question      TEXT NOT NULL REFERENCES question (id),
+  question      TEXT REFERENCES question (id),
+  purpose       TEXT NOT NULL DEFAULT 'work' CHECK (purpose IN ('work','grade')),
+  job           TEXT,
   family        TEXT NOT NULL,
   provider      TEXT NOT NULL,
   model         TEXT NOT NULL,
   tool_version  TEXT NOT NULL,
-  base          TEXT NOT NULL,
-  base_commit   TEXT NOT NULL,
-  brief_hash    TEXT NOT NULL,
+  base          TEXT NOT NULL DEFAULT '',
+  base_commit   TEXT NOT NULL DEFAULT '',
+  brief_hash    TEXT NOT NULL DEFAULT '',
   succeeds      TEXT,
   session       TEXT,
   state         TEXT NOT NULL CHECK (state IN ('starting','running','waiting','closed','lost')),
@@ -168,16 +184,18 @@ CREATE TABLE artifact (
 CREATE INDEX artifact_commit ON artifact (commit_hash);
 
 CREATE TABLE base (
-  id          TEXT PRIMARY KEY,
-  commit_hash TEXT NOT NULL,
-  artifact    TEXT NOT NULL REFERENCES artifact (hash),
-  origin      TEXT NOT NULL CHECK (origin IN ('public','ours')),
-  lineage     TEXT NOT NULL,
-  parent      TEXT,
-  pieces      TEXT NOT NULL DEFAULT '[]',
-  verdict     TEXT,
-  class       TEXT NOT NULL,
-  since       TEXT NOT NULL
+  id              TEXT PRIMARY KEY,
+  commit_hash     TEXT NOT NULL,
+  artifact        TEXT NOT NULL REFERENCES artifact (hash),
+  origin          TEXT NOT NULL CHECK (origin IN ('public','ours')),
+  lineage         TEXT NOT NULL,
+  parent          TEXT,
+  pieces          TEXT NOT NULL DEFAULT '[]',
+  verdict         TEXT,
+  class           TEXT NOT NULL,
+  owner_confirmed INTEGER NOT NULL DEFAULT 0,
+  audit           TEXT,
+  since           TEXT NOT NULL
 );
 
 CREATE TABLE series (
@@ -239,6 +257,11 @@ CREATE TABLE trial (
   seconds        REAL,
   counters       TEXT,
   telemetry_hash TEXT,
+  pair           TEXT,
+  half           TEXT,
+  grades_hash    TEXT,
+  slot           INTEGER,
+  action         TEXT,
   started_at     TEXT,
   UNIQUE (job, idx)
 );
@@ -256,7 +279,12 @@ CREATE TABLE verdict (
   plan              TEXT NOT NULL,
   protocol_version  INTEGER NOT NULL,
   judge_lock        TEXT NOT NULL CHECK (length(judge_lock) > 0),
-  origin            TEXT NOT NULL CHECK (origin = 'measured'),
+  origin            TEXT NOT NULL CHECK (origin IN ('measured','graded','observed','owner')),
+  rung              TEXT CHECK (rung IS NULL OR rung IN ('outcome','leading','local')),
+  tripwire          TEXT,
+  audit_author      INTEGER NOT NULL DEFAULT 0,
+  author_overlap    INTEGER NOT NULL DEFAULT 0,
+  single_family     INTEGER NOT NULL DEFAULT 0,
   mechanism_unknown INTEGER NOT NULL DEFAULT 0,
   at                TEXT NOT NULL,
   UNIQUE (series, jobs_used)
@@ -264,9 +292,10 @@ CREATE TABLE verdict (
 
 CREATE TABLE claim (
   id            TEXT PRIMARY KEY,
-  kind          TEXT NOT NULL CHECK (kind IN ('price','closure','fact','card','note')),
+  kind          TEXT NOT NULL CHECK (kind IN ('price','closure','fact','card','note','issue')),
   statement     TEXT NOT NULL,
-  origin        TEXT NOT NULL CHECK (origin IN ('measured','derived','read','guessed')),
+  origin        TEXT NOT NULL CHECK (origin IN
+                  ('measured','derived','read','guessed','observed','graded','owner')),
   written_by    TEXT NOT NULL,
   leg           TEXT,
   evidence      TEXT NOT NULL DEFAULT '[]',
@@ -292,12 +321,19 @@ CREATE TABLE claim (
   mechanism     TEXT,
   count_behind  TEXT,
   cheapest_test TEXT,
+  judge         TEXT,
+  stage         TEXT,
+  direction     TEXT CHECK (direction IS NULL OR direction IN ('over','under')),
   added_at      TEXT NOT NULL,
   CHECK (origin <> 'measured' OR written_by = 'bench'),
+  CHECK (origin <> 'graded'   OR written_by = 'bench'),
+  CHECK (origin <> 'observed' OR written_by = 'watcher'),
+  CHECK (origin <> 'owner'    OR written_by = 'owner'),
   CHECK (class <> 'sealed' OR sealed_to IS NOT NULL),
   CHECK (kind <> 'price'   OR (removed IS NOT NULL AND value IS NOT NULL)),
   CHECK (kind <> 'closure' OR (form IS NOT NULL AND killed_by IS NOT NULL
-                               AND base IS NOT NULL AND scope IS NOT NULL))
+                               AND base IS NOT NULL AND scope IS NOT NULL)),
+  CHECK (kind <> 'issue'   OR (judge IS NOT NULL AND stage IS NOT NULL AND direction IS NOT NULL))
 );
 CREATE INDEX claim_kind ON claim (kind, stale);
 CREATE INDEX claim_pool ON claim (pool);
@@ -326,6 +362,14 @@ CREATE TABLE calibration (
   trees         TEXT NOT NULL DEFAULT '[]',
   series        TEXT NOT NULL DEFAULT '[]',
   conditions    TEXT,
+  kind          TEXT NOT NULL DEFAULT 'offset' CHECK (kind IN ('offset','relation')),
+  from_metric   TEXT,
+  to_metric     TEXT,
+  slope         REAL,
+  intercept     REAL,
+  residual      REAL,
+  points        INTEGER,
+  state         TEXT CHECK (state IS NULL OR state IN ('unproven','proven','stale')),
   at            TEXT NOT NULL
 );
 CREATE INDEX calibration_latest ON calibration (lineage, evaluator_id, at);
@@ -389,6 +433,104 @@ CREATE TABLE release (
   changed_at         TEXT NOT NULL
 );
 CREATE INDEX release_tree ON release (tree);
+
+-- M5 tables (docs/spec/02-data-model.md §12.5)
+CREATE TABLE goal (
+  id         TEXT PRIMARY KEY,
+  state      TEXT NOT NULL CHECK (state IN ('draft','active','done','ended','stopped')),
+  charter    TEXT NOT NULL,
+  done_rule  TEXT,
+  class      TEXT NOT NULL CHECK (class IN ('open','private','sealed')),
+  horizon    TEXT,
+  created_at TEXT NOT NULL,
+  changed_at TEXT NOT NULL
+);
+
+CREATE TABLE plan (
+  id        TEXT PRIMARY KEY,
+  goal      TEXT NOT NULL REFERENCES goal (id),
+  kind      TEXT NOT NULL CHECK (kind IN ('program','pairwise','blocks')),
+  plan_hash TEXT NOT NULL,
+  leg       TEXT,
+  valid     INTEGER NOT NULL,
+  costs     TEXT,
+  at        TEXT NOT NULL
+);
+
+CREATE TABLE judge (
+  id             TEXT PRIMARY KEY,
+  goal           TEXT NOT NULL REFERENCES goal (id),
+  version        INTEGER NOT NULL,
+  kind           TEXT NOT NULL CHECK (kind IN ('program','pairwise','blocks')),
+  state          TEXT NOT NULL CHECK (state IN
+                   ('proposed','building','tested','locked','superseded','rejected')),
+  plan           TEXT,
+  lock_hash      TEXT,
+  report_hash    TEXT,
+  audit_uses     INTEGER NOT NULL DEFAULT 0,
+  audit_uses_max INTEGER,
+  supersedes     TEXT,
+  changed_at     TEXT NOT NULL,
+  UNIQUE (goal, version)
+);
+CREATE INDEX judge_lock_idx ON judge (lock_hash);
+
+CREATE TABLE exploit (
+  id          TEXT PRIMARY KEY,
+  judge       TEXT NOT NULL REFERENCES judge (id),
+  state       TEXT NOT NULL CHECK (state IN ('open','guarded','declared')),
+  mechanism   TEXT NOT NULL,
+  commit_hash TEXT,
+  guarded_by  TEXT
+);
+CREATE INDEX exploit_judge_state ON exploit (judge, state);
+
+CREATE TABLE anchor_set (
+  id       TEXT PRIMARY KEY,
+  goal     TEXT NOT NULL REFERENCES goal (id),
+  set_hash TEXT NOT NULL,
+  items    TEXT NOT NULL,
+  pairs    TEXT NOT NULL,
+  at       TEXT NOT NULL
+);
+
+CREATE TABLE rating (
+  set_id   TEXT NOT NULL,
+  pair     TEXT NOT NULL,
+  seq      INTEGER NOT NULL,
+  choice   TEXT NOT NULL CHECK (choice IN ('a','b','tie')),
+  use      TEXT NOT NULL CHECK (use IN ('test','fit','retest','audit','fresh','promotion')),
+  rated_at TEXT NOT NULL,
+  PRIMARY KEY (set_id, pair, seq)
+);
+
+CREATE TABLE action (
+  id         TEXT PRIMARY KEY,
+  goal       TEXT NOT NULL,
+  type       TEXT NOT NULL,
+  mode       TEXT NOT NULL CHECK (mode IN ('manual','interface')),
+  payload    TEXT NOT NULL,
+  state      TEXT NOT NULL CHECK (state IN
+               ('staged','approved','sent','handed','done','refused','unknown')),
+  job        TEXT,
+  slot       INTEGER,
+  outside_id TEXT,
+  approval   TEXT,
+  canary     INTEGER NOT NULL DEFAULT 0,
+  changed_at TEXT NOT NULL,
+  UNIQUE (payload)
+);
+
+CREATE TABLE observation (
+  id          TEXT PRIMARY KEY,
+  metric      TEXT NOT NULL,
+  value       REAL NOT NULL,
+  source      TEXT NOT NULL CHECK (source IN ('interface','import')),
+  action      TEXT,
+  horizon_s   INTEGER,
+  unexplained INTEGER NOT NULL DEFAULT 0,
+  read_at     TEXT NOT NULL
+);
 "#;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -726,7 +868,7 @@ impl Ledger {
         let mut out = Vec::new();
         let mut stmt = self.conn.prepare(
             "SELECT t.job, t.idx, t.arm, t.role, t.score, t.lead_in, t.interrupted, \
-                    j.state, j.fault, t.artifact, t.started_at \
+                    j.state, j.fault, t.artifact, t.started_at, t.pair \
              FROM trial t JOIN job j ON t.job = j.id \
              WHERE t.job = ?1 ORDER BY t.idx ASC",
         )?;
@@ -741,10 +883,17 @@ impl Ledger {
                 let Some(role) = parse_judge_role(&role_str) else {
                     continue;
                 };
+                let arm_raw: String = row.get(2)?;
+                let pair_opt: Option<String> = row.get(11)?;
+                let arm = if matches!(role, hx_judge::ArmRole::HalfA | hx_judge::ArmRole::HalfB) {
+                    pair_opt.unwrap_or(arm_raw)
+                } else {
+                    arm_raw
+                };
                 out.push(hx_judge::TrialInput {
                     job_id: row.get(0)?,
                     index: row.get::<_, i64>(1)? as u32,
-                    arm: row.get(2)?,
+                    arm,
                     role,
                     score,
                     lead_in: row.get::<_, i64>(5)? != 0,
@@ -1019,89 +1168,112 @@ impl Ledger {
     }
 
     /// Exports all verdicts sorted by `id` as canonical deterministic JSON
-    /// (including `judge_lock` and `origin` for M0-T08 / D57).
+    /// (including `judge_lock`, `origin`, and M5 `rung`, `tripwire`, and separation marks).
     pub fn export_verdicts_canonical(&self) -> Result<String> {
         let mut stmt = self.conn.prepare(
             "SELECT id, series, outcome, mean, se, jobs_used, jobs, plan, \
-             protocol_version, judge_lock, origin, mechanism_unknown, at \
+             protocol_version, judge_lock, origin, rung, tripwire, \
+             audit_author, author_overlap, single_family, mechanism_unknown, at \
              FROM verdict ORDER BY id ASC",
         )?;
 
+        struct VerdictExportRow {
+            id: String,
+            series: String,
+            outcome: String,
+            mean: f64,
+            se: f64,
+            jobs_used: i64,
+            jobs_str: String,
+            plan_str: String,
+            protocol_version: i64,
+            judge_lock: String,
+            origin: String,
+            rung: Option<String>,
+            tripwire: Option<String>,
+            audit_author: bool,
+            author_overlap: bool,
+            single_family: bool,
+            mechanism_unknown: bool,
+            at: String,
+        }
+
         let rows = stmt.query_map([], |row| {
-            let jobs_str: String = row.get(6)?;
-            let plan_str: String = row.get(7)?;
-            let mech_unk: i64 = row.get(11)?;
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, f64>(3)?,
-                row.get::<_, f64>(4)?,
-                row.get::<_, i64>(5)?,
-                jobs_str,
-                plan_str,
-                row.get::<_, i64>(8)?,
-                row.get::<_, String>(9)?,
-                row.get::<_, String>(10)?,
-                mech_unk != 0,
-                row.get::<_, String>(12)?,
-            ))
+            Ok(VerdictExportRow {
+                id: row.get(0)?,
+                series: row.get(1)?,
+                outcome: row.get(2)?,
+                mean: row.get(3)?,
+                se: row.get(4)?,
+                jobs_used: row.get(5)?,
+                jobs_str: row.get(6)?,
+                plan_str: row.get(7)?,
+                protocol_version: row.get(8)?,
+                judge_lock: row.get(9)?,
+                origin: row.get(10)?,
+                rung: row.get(11)?,
+                tripwire: row.get(12)?,
+                audit_author: row.get::<_, i64>(13)? != 0,
+                author_overlap: row.get::<_, i64>(14)? != 0,
+                single_family: row.get::<_, i64>(15)? != 0,
+                mechanism_unknown: row.get::<_, i64>(16)? != 0,
+                at: row.get(17)?,
+            })
         })?;
 
         let mut list = Vec::new();
         for row in rows {
-            let (
-                id,
-                series,
-                outcome,
-                mean,
-                se,
-                jobs_used,
-                jobs_str,
-                plan_str,
-                protocol_version,
-                judge_lock,
-                origin,
-                mechanism_unknown,
-                at,
-            ) = row?;
-            let jobs_val: Value = serde_json::from_str(&jobs_str)?;
-            let plan_val: Value = serde_json::from_str(&plan_str)?;
+            let r = row?;
+            let jobs_val: Value = serde_json::from_str(&r.jobs_str)?;
+            let plan_val: Value = serde_json::from_str(&r.plan_str)?;
             list.push(json!({
-                "id": id,
-                "series": series,
-                "outcome": outcome,
-                "mean": mean,
-                "se": se,
-                "jobs_used": jobs_used,
+                "id": r.id,
+                "series": r.series,
+                "outcome": r.outcome,
+                "mean": r.mean,
+                "se": r.se,
+                "jobs_used": r.jobs_used,
                 "jobs": jobs_val,
                 "plan": plan_val,
-                "protocol_version": protocol_version,
-                "judge_lock": judge_lock,
-                "origin": origin,
-                "mechanism_unknown": mechanism_unknown,
-                "at": at,
+                "protocol_version": r.protocol_version,
+                "judge_lock": r.judge_lock,
+                "origin": r.origin,
+                "rung": r.rung,
+                "tripwire": r.tripwire,
+                "audit_author": r.audit_author,
+                "author_overlap": r.author_overlap,
+                "single_family": r.single_family,
+                "mechanism_unknown": r.mechanism_unknown,
+                "at": r.at,
             }));
         }
 
         to_canonical_json(&Value::Array(list))
     }
 
-    /// Exports all 17 SQLite tables, each sorted by its primary key, as canonical JSON
-    /// for full byte-for-byte M0-T08 rebuild verification.
+    /// Exports all 25 SQLite tables (17 M0–M4 + 8 M5), each sorted by its primary key,
+    /// as canonical JSON for full byte-for-byte rebuild verification (M0-T08, M5-T22).
     pub fn export_all_tables_canonical(&self) -> Result<String> {
         let tables: &[(&str, &str)] = &[
+            ("action", "id"),
+            ("anchor_set", "id"),
             ("artifact", "hash"),
             ("base", "id"),
             ("calibration", "id"),
             ("claim", "id"),
+            ("exploit", "id"),
+            ("goal", "id"),
             ("job", "id"),
+            ("judge", "id"),
             ("leg", "id"),
             ("meta", "key"),
+            ("observation", "id"),
             ("piece", "id"),
+            ("plan", "id"),
             ("public_item", "id"),
             ("question", "id"),
             ("quota_sample", "seq"),
+            ("rating", "set_id, pair, seq"),
             ("release", "id"),
             ("request", "leg, id"),
             ("series", "id"),
@@ -1209,6 +1381,8 @@ fn parse_judge_role(role: &str) -> Option<hx_judge::ArmRole> {
         "ceiling" => Some(hx_judge::ArmRole::Ceiling),
         "trace" => Some(hx_judge::ArmRole::Trace),
         "panel" => Some(hx_judge::ArmRole::Panel),
+        "half_a" => Some(hx_judge::ArmRole::HalfA),
+        "half_b" => Some(hx_judge::ArmRole::HalfB),
         _ => None,
     }
 }
@@ -1624,21 +1798,53 @@ fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<()> {
 
 fn is_never_exact_in_conn(conn: &Connection, commit_or_artifact: &str) -> Result<bool> {
     let exists: i64 = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM artifact WHERE (hash = ?1 OR commit_hash = ?1) AND never_exact = 1)",
+        "SELECT EXISTS(\
+            SELECT 1 FROM artifact WHERE (hash = ?1 OR commit_hash = ?1) AND never_exact = 1 \
+            UNION \
+            SELECT 1 FROM exploit WHERE commit_hash = ?1\
+         )",
         [commit_or_artifact],
         |row| row.get(0),
     )?;
     Ok(exists != 0)
 }
 
-/// Enforces epistemic rules, D57 M0 constraints, and required event fields in Rust.
+/// Look up the judge kind associated with `lock_hash` (`judge` table first, falling back to
+/// `state['pack']`, and defaulting to `"program"` for M0–M4 ledgers).
+fn lookup_judge_kind_for_lock(conn: &Connection, lock_hash: &str) -> Result<String> {
+    let from_judge: Option<String> = conn
+        .query_row(
+            "SELECT kind FROM judge WHERE lock_hash = ?1 ORDER BY version DESC LIMIT 1",
+            [lock_hash],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(k) = from_judge {
+        return Ok(k);
+    }
+    let from_pack: Option<String> = conn
+        .query_row("SELECT value FROM state WHERE key = 'pack'", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if let Some(raw) = from_pack {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(k) = val.get("judge_kind").and_then(Value::as_str) {
+                return Ok(k.to_string());
+            }
+        }
+    }
+    Ok("program".to_string())
+}
+
+/// Enforces epistemic rules, D57/M5 constraints, and required event fields in Rust.
 fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Value) -> Result<()> {
     match event_type {
         "pack.loaded" => {
             let kind = req_str(data, "judge_kind", event_type)?;
-            if kind != "program" {
+            if !matches!(kind, "program" | "pairwise" | "blocks") {
                 return Err(HxCoreError::Epistemic(format!(
-                    "pack.loaded judge_kind '{kind}' refused: M0 accepts only 'program' (D57)"
+                    "pack.loaded judge_kind '{kind}' refused: expected 'program', 'pairwise', or 'blocks'"
                 )));
             }
             let lock = req_str(data, "judge_lock", event_type)?;
@@ -1646,6 +1852,247 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
                 return Err(HxCoreError::Epistemic(
                     "pack.loaded requires non-empty judge_lock (D57)".to_string(),
                 ));
+            }
+        }
+        "charter.recorded" => {
+            if by != "owner" {
+                return Err(HxCoreError::Epistemic(format!(
+                    "only 'owner' may record a charter, got by='{by}' (D42)"
+                )));
+            }
+            let _id = req_str(data, "id", event_type)?;
+            let _charter = req_str(data, "charter", event_type)?;
+            let state = req_str(data, "state", event_type)?;
+            if !matches!(state, "draft" | "active" | "done" | "ended" | "stopped") {
+                return Err(HxCoreError::Epistemic(format!(
+                    "invalid charter state '{state}'"
+                )));
+            }
+            if let Some(cls) = opt_str(data, "class") {
+                crate::privacy::PrivacyClass::parse(cls)?;
+            }
+        }
+        "charter.changed" => {
+            if by != "owner" {
+                return Err(HxCoreError::Epistemic(format!(
+                    "only 'owner' may change a charter, got by='{by}' (D42)"
+                )));
+            }
+            let _id = req_str(data, "id", event_type)?;
+            let has_any = data.get("state").is_some()
+                || data.get("done_rule").is_some()
+                || data.get("charter").is_some()
+                || data.get("reason").is_some();
+            if !has_any {
+                return Err(HxCoreError::InvalidEvent {
+                    event_type: event_type.to_string(),
+                    message: "charter.changed requires at least one optional field".to_string(),
+                });
+            }
+            if let Some(state) = opt_str(data, "state") {
+                if !matches!(state, "active" | "done" | "ended" | "stopped") {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "invalid charter.changed state '{state}'"
+                    )));
+                }
+            }
+        }
+        "plan.recorded" => {
+            if !matches!(by, "runner" | "owner") {
+                return Err(HxCoreError::Epistemic(format!(
+                    "plan.recorded must be written by 'runner' or 'owner', got by='{by}'"
+                )));
+            }
+            let _id = req_str(data, "id", event_type)?;
+            let _goal = req_str(data, "goal", event_type)?;
+            let kind = req_str(data, "kind", event_type)?;
+            if !matches!(kind, "program" | "pairwise" | "blocks") {
+                return Err(HxCoreError::Epistemic(format!(
+                    "invalid plan kind '{kind}'"
+                )));
+            }
+            let _plan = req_str(data, "plan", event_type)?;
+            let _valid = req_bool(data, "valid", event_type)?;
+        }
+        "judge.changed" => {
+            let id = req_str(data, "id", event_type)?;
+            let _goal = req_str(data, "goal", event_type)?;
+            let state = req_str(data, "state", event_type)?;
+            match state {
+                "proposed" | "locked" | "superseded" => {
+                    if by != "owner" {
+                        return Err(HxCoreError::Epistemic(format!(
+                            "only 'owner' may transition judge '{id}' to '{state}', got by='{by}' (D47)"
+                        )));
+                    }
+                }
+                "building" => {
+                    if by != "runner" {
+                        return Err(HxCoreError::Epistemic(format!(
+                            "only 'runner' may transition judge '{id}' to 'building', got by='{by}'"
+                        )));
+                    }
+                }
+                "tested" => {
+                    if by != "bench" {
+                        return Err(HxCoreError::Epistemic(format!(
+                            "only 'bench' may transition judge '{id}' to 'tested', got by='{by}'"
+                        )));
+                    }
+                }
+                "rejected" => {
+                    if !matches!(by, "owner" | "runner") {
+                        return Err(HxCoreError::Epistemic(format!(
+                            "only 'owner' or 'runner' may reject judge '{id}', got by='{by}'"
+                        )));
+                    }
+                }
+                other => {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "invalid judge state '{other}'"
+                    )));
+                }
+            }
+            if let Some(kind) = opt_str(data, "kind") {
+                if !matches!(kind, "program" | "pairwise" | "blocks") {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "invalid judge kind '{kind}'"
+                    )));
+                }
+            }
+            if state == "locked" {
+                let lock_hash = opt_nonempty_str(data, "lock_hash");
+                if lock_hash.is_none() {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "locking judge '{id}' requires non-empty lock_hash (D47)"
+                    )));
+                }
+                let has_open_exploit: i64 = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM exploit WHERE judge = ?1 AND state = 'open')",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                if has_open_exploit != 0 {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "cannot lock judge '{id}': at least one exploit is still 'open' (D46)"
+                    )));
+                }
+            }
+        }
+        "judge.tested" => {
+            if by != "bench" {
+                return Err(HxCoreError::Epistemic(format!(
+                    "only 'bench' may write judge.tested, got by='{by}'"
+                )));
+            }
+            let _judge = req_str(data, "judge", event_type)?;
+            let _report = req_str(data, "report", event_type)?;
+            if data.get("failed").and_then(Value::as_array).is_none() {
+                return Err(HxCoreError::InvalidEvent {
+                    event_type: event_type.to_string(),
+                    message: "judge.tested requires array field 'failed'".to_string(),
+                });
+            }
+        }
+        "exploit.changed" => {
+            let _id = req_str(data, "id", event_type)?;
+            let _judge = req_str(data, "judge", event_type)?;
+            let state = req_str(data, "state", event_type)?;
+            match state {
+                "open" | "guarded" => {
+                    if by != "bench" {
+                        return Err(HxCoreError::Epistemic(format!(
+                            "only 'bench' may write exploit state '{state}', got by='{by}'"
+                        )));
+                    }
+                }
+                "declared" => {
+                    if by != "owner" {
+                        return Err(HxCoreError::Epistemic(format!(
+                            "only 'owner' may declare an exploit, got by='{by}'"
+                        )));
+                    }
+                }
+                other => {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "invalid exploit state '{other}'"
+                    )));
+                }
+            }
+        }
+        "anchors.recorded" => {
+            if by != "bench" {
+                return Err(HxCoreError::Epistemic(format!(
+                    "only 'bench' may write anchors.recorded, got by='{by}'"
+                )));
+            }
+            let _id = req_str(data, "id", event_type)?;
+            let _goal = req_str(data, "goal", event_type)?;
+            let _hash = req_str(data, "hash", event_type)?;
+        }
+        "rating.recorded" => {
+            if by != "owner" {
+                return Err(HxCoreError::Epistemic(format!(
+                    "only 'owner' may write rating.recorded (origin 'owner'), got by='{by}' (D50)"
+                )));
+            }
+            let _set = req_str(data, "set", event_type)?;
+            let _pair = req_str(data, "pair", event_type)?;
+            let choice = req_str(data, "choice", event_type)?;
+            if !matches!(choice, "a" | "b" | "tie") {
+                return Err(HxCoreError::Epistemic(format!(
+                    "invalid rating choice '{choice}'"
+                )));
+            }
+            let use_kind = req_str(data, "use", event_type)?;
+            if !matches!(
+                use_kind,
+                "test" | "fit" | "retest" | "audit" | "fresh" | "promotion"
+            ) {
+                return Err(HxCoreError::Epistemic(format!(
+                    "invalid rating use '{use_kind}'"
+                )));
+            }
+        }
+        "action.changed" => {
+            if by != "release" {
+                return Err(HxCoreError::Epistemic(format!(
+                    "only 'release' may write action.changed, got by='{by}' (D54)"
+                )));
+            }
+            let _id = req_str(data, "id", event_type)?;
+            let state = req_str(data, "state", event_type)?;
+            if !matches!(
+                state,
+                "staged" | "approved" | "sent" | "handed" | "done" | "refused" | "unknown"
+            ) {
+                return Err(HxCoreError::Epistemic(format!(
+                    "invalid action state '{state}'"
+                )));
+            }
+            let mode = req_str(data, "mode", event_type)?;
+            if !matches!(mode, "manual" | "interface") {
+                return Err(HxCoreError::Epistemic(format!(
+                    "invalid action mode '{mode}'"
+                )));
+            }
+            let _type = req_str(data, "type", event_type)?;
+            let _payload = req_str(data, "payload", event_type)?;
+        }
+        "observation.recorded" => {
+            if by != "watcher" {
+                return Err(HxCoreError::Epistemic(format!(
+                    "only 'watcher' may write observation.recorded (origin 'observed'), got by='{by}' (D50)"
+                )));
+            }
+            let _id = req_str(data, "id", event_type)?;
+            let _metric = req_str(data, "metric", event_type)?;
+            let _value = req_f64(data, "value", event_type)?;
+            let source = req_str(data, "source", event_type)?;
+            if !matches!(source, "interface" | "import") {
+                return Err(HxCoreError::Epistemic(format!(
+                    "invalid observation source '{source}'"
+                )));
             }
         }
         "series.opened" => {
@@ -1657,7 +2104,7 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
             }
             let use_kind = req_str(data, "use", event_type)?;
             let artifact = req_str(data, "artifact", event_type)?;
-            if use_kind == "candidate" {
+            if matches!(use_kind, "candidate" | "stack") {
                 if is_never_exact_in_conn(conn, artifact)? {
                     return Err(HxCoreError::Epistemic(format!(
                         "marked_ceiling: artifact '{artifact}' is permanently marked non-exact"
@@ -1686,9 +2133,9 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
                 )));
             }
             let origin = req_str(data, "origin", event_type)?;
-            if origin != "measured" {
+            if !matches!(origin, "measured" | "graded" | "observed" | "owner") {
                 return Err(HxCoreError::Epistemic(format!(
-                    "verdict origin '{origin}' refused: M0 requires origin 'measured' (D57)"
+                    "invalid verdict origin '{origin}'"
                 )));
             }
             let lock = req_str(data, "judge_lock", event_type)?;
@@ -1696,6 +2143,13 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
                 return Err(HxCoreError::Epistemic(
                     "verdict.recorded requires non-empty judge_lock (D57)".to_string(),
                 ));
+            }
+            if let Some(rung) = opt_str(data, "rung") {
+                if !matches!(rung, "outcome" | "leading" | "local") {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "invalid verdict rung '{rung}'"
+                    )));
+                }
             }
             let series_id = req_str(data, "series", event_type)?;
             let series_lock: Option<String> = conn
@@ -1711,6 +2165,28 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
                         "verdict judge_lock '{lock}' does not match series '{series_id}' judge_lock '{s_lock}'"
                     )));
                 }
+            }
+
+            // D50 / Spec 11 §8 / M5-T14: derive allowed origin from the judge's lock.
+            let judge_kind = lookup_judge_kind_for_lock(conn, lock)?;
+            let graded_stage = data
+                .get("graded_stage")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let origin_valid = if graded_stage {
+                origin == "graded"
+            } else {
+                match judge_kind.as_str() {
+                    "program" => origin == "measured",
+                    "pairwise" => matches!(origin, "graded" | "owner"),
+                    "blocks" => origin == "observed",
+                    _ => false,
+                }
+            };
+            if !origin_valid {
+                return Err(HxCoreError::Epistemic(format!(
+                    "verdict origin '{origin}' refused for judge kind '{judge_kind}' (graded_stage={graded_stage}) (D50)"
+                )));
             }
         }
         "base.changed" => {
@@ -1802,12 +2278,29 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
                 }
             }
         }
+        "leg.started" => {
+            let purpose = opt_str(data, "purpose").unwrap_or("work");
+            if !matches!(purpose, "work" | "grade") {
+                return Err(HxCoreError::Epistemic(format!(
+                    "invalid leg purpose '{purpose}'"
+                )));
+            }
+            if purpose == "work" && opt_nonempty_str(data, "question").is_none() {
+                return Err(HxCoreError::InvalidEvent {
+                    event_type: event_type.to_string(),
+                    message: "leg.started with purpose 'work' requires 'question'".to_string(),
+                });
+            }
+        }
         "claim.added" => {
             let kind = req_str(data, "kind", event_type)?;
             let origin = req_str(data, "origin", event_type)?;
             let class = req_str(data, "class", event_type)?;
 
-            if !matches!(origin, "measured" | "derived" | "read" | "guessed") {
+            if !matches!(
+                origin,
+                "measured" | "derived" | "read" | "guessed" | "observed" | "graded" | "owner"
+            ) {
                 return Err(HxCoreError::Epistemic(format!(
                     "invalid claim origin '{origin}'"
                 )));
@@ -1815,6 +2308,21 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
             if origin == "measured" && by != "bench" {
                 return Err(HxCoreError::Epistemic(format!(
                     "only 'bench' may write origin='measured' claims, got by='{by}' (D8)"
+                )));
+            }
+            if origin == "graded" && by != "bench" {
+                return Err(HxCoreError::Epistemic(format!(
+                    "only 'bench' may write origin='graded' claims, got by='{by}' (D50)"
+                )));
+            }
+            if origin == "observed" && by != "watcher" {
+                return Err(HxCoreError::Epistemic(format!(
+                    "only 'watcher' may write origin='observed' claims, got by='{by}' (D50)"
+                )));
+            }
+            if origin == "owner" && by != "owner" {
+                return Err(HxCoreError::Epistemic(format!(
+                    "only 'owner' may write origin='owner' claims, got by='{by}' (D50)"
                 )));
             }
             if origin == "measured" && class == "open" {
@@ -1827,6 +2335,20 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
                 return Err(HxCoreError::Epistemic(
                     "sealed claim requires sealed_to".to_string(),
                 ));
+            }
+            if kind == "issue" {
+                let judge = opt_nonempty_str(data, "judge");
+                let stage = opt_nonempty_str(data, "stage");
+                let direction = opt_nonempty_str(data, "direction");
+                if judge.is_none()
+                    || stage.is_none()
+                    || !matches!(direction, Some("over" | "under"))
+                {
+                    return Err(HxCoreError::Epistemic(
+                        "issue claim requires non-empty judge, stage, and direction ('over' or 'under') (D49)"
+                            .to_string(),
+                    ));
+                }
             }
             if kind == "price"
                 && (opt_nonempty_str(data, "removed").is_none()
@@ -1850,22 +2372,29 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
                     ));
                 }
 
-                // D9: verdict must be 'level' or 'worse' (never 'stopped', 'unresolved', etc.).
+                // D9 & D50: verdict must be 'level' or 'worse', AND origin must be 'measured' or 'owner'
+                // ('graded' and 'observed' verdicts close nothing — Spec 11 §8, M5-T14).
                 match opt_nonempty_str(data, "verdict") {
                     Some(verdict_id) => {
-                        let outcome: Option<String> = conn
+                        let row: Option<(String, String)> = conn
                             .query_row(
-                                "SELECT outcome FROM verdict WHERE id = ?1",
+                                "SELECT outcome, origin FROM verdict WHERE id = ?1",
                                 [verdict_id],
-                                |r| r.get(0),
+                                |r| Ok((r.get(0)?, r.get(1)?)),
                             )
                             .optional()?;
-                        match outcome.as_deref() {
-                            Some("level" | "worse") => {}
-                            Some(other) => {
-                                return Err(HxCoreError::Epistemic(format!(
-                                    "closure refused: verdict '{verdict_id}' has outcome '{other}', only 'level' or 'worse' may close (D9)"
-                                )));
+                        match row {
+                            Some((outcome, v_origin)) => {
+                                if !matches!(outcome.as_str(), "level" | "worse") {
+                                    return Err(HxCoreError::Epistemic(format!(
+                                        "closure refused: verdict '{verdict_id}' has outcome '{outcome}', only 'level' or 'worse' may close (D9)"
+                                    )));
+                                }
+                                if !matches!(v_origin.as_str(), "measured" | "owner") {
+                                    return Err(HxCoreError::Epistemic(format!(
+                                        "closure refused: verdict '{verdict_id}' has origin '{v_origin}'; graded and observed verdicts support no closure (D50)"
+                                    )));
+                                }
                             }
                             None => {
                                 return Err(HxCoreError::Epistemic(format!(
@@ -1881,16 +2410,16 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
                         let is_imported_read =
                             origin == "read" && opt_nonempty_str(data, "source_line").is_some();
                         if !is_imported_read {
-                            // Allow a closure without verdict only if killed_by cites an existing measured claim (spec 02 §5.6).
+                            // Allow a closure without verdict only if killed_by cites an existing measured or owner claim.
                             let reason_id = killed_by.unwrap();
                             let measured_claim_exists: i64 = conn.query_row(
-                                "SELECT EXISTS(SELECT 1 FROM claim WHERE id = ?1 AND origin = 'measured')",
+                                "SELECT EXISTS(SELECT 1 FROM claim WHERE id = ?1 AND origin IN ('measured','owner'))",
                                 [reason_id],
                                 |r| r.get(0),
                             )?;
                             if measured_claim_exists == 0 {
                                 return Err(HxCoreError::Epistemic(
-                                    "closure refused: requires a 'level' or 'worse' verdict (or a measured claim id as reason) (D9)"
+                                    "closure refused: requires a 'level' or 'worse' verdict (or a measured/owner claim id as reason) (D9, D50)"
                                         .to_string(),
                                 ));
                             }
@@ -1959,8 +2488,16 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
             upsert_state(conn, &format!("doctor:{item}:{tool}"), d, ts)?;
         }
         "freeze.changed" => {
-            let eval_id = req_str(d, "evaluator_id", t)?;
-            upsert_state(conn, &format!("freeze:{eval_id}"), d, ts)?;
+            if let Some(eval_id) = opt_str(d, "evaluator_id") {
+                upsert_state(conn, &format!("freeze:{eval_id}"), d, ts)?;
+            } else if let Some(judge_id) = opt_str(d, "judge") {
+                upsert_state(conn, &format!("freeze:judge:{judge_id}"), d, ts)?;
+            } else {
+                return Err(HxCoreError::InvalidEvent {
+                    event_type: t.to_string(),
+                    message: "freeze.changed requires 'evaluator_id' or 'judge'".to_string(),
+                });
+            }
         }
         "bar.read" => {
             upsert_state(conn, "bar", d, ts)?;
@@ -2032,8 +2569,8 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
             conn.execute(
                 "INSERT INTO question \
                  (id, kind, statement, pool, price, target, class, sealed_to, card_allowance, \
-                  state, origin, base, sources, created_at, changed_at) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                  state, origin, base, goal, judge, sources, created_at, changed_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
                 params![
                     id,
                     kind,
@@ -2047,6 +2584,8 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
                     state,
                     origin,
                     opt_str(d, "base"),
+                    opt_str(d, "goal"),
+                    opt_str(d, "judge"),
                     sources,
                     ts,
                     ts,
@@ -2082,25 +2621,29 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
         }
         "leg.started" => {
             let id = req_str(d, "id", t)?;
-            let question = req_str(d, "question", t)?;
+            let purpose = opt_str(d, "purpose").unwrap_or("work");
+            let question = opt_str(d, "question");
+            let job = opt_str(d, "job");
             let family = req_str(d, "family", t)?;
             let provider = req_str(d, "provider", t)?;
             let model = req_str(d, "model", t)?;
             let tool_version = req_str(d, "tool_version", t)?;
-            let base = req_str(d, "base", t)?;
-            let base_commit = req_str(d, "commit", t)?;
-            let brief_hash = req_str(d, "brief", t)?;
+            let base = opt_str(d, "base").unwrap_or("");
+            let base_commit = opt_str(d, "commit").unwrap_or("");
+            let brief_hash = opt_str(d, "brief").unwrap_or("");
             let quota_before = opt_json_str(d, "quota_before")?;
             let state = opt_str(d, "state").unwrap_or("starting");
 
             conn.execute(
                 "INSERT INTO leg \
-                 (id, question, family, provider, model, tool_version, base, base_commit, \
+                 (id, question, purpose, job, family, provider, model, tool_version, base, base_commit, \
                   brief_hash, succeeds, session, state, started_at, quota_before) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
                 params![
                     id,
                     question,
+                    purpose,
+                    job,
                     family,
                     provider,
                     model,
@@ -2194,7 +2737,7 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
             let toolchain = req_str(d, "toolchain", t)?;
             let flags = req_str(d, "flags", t)?;
 
-            let sticky = use_kind == "ceiling"
+            let sticky = matches!(use_kind, "ceiling" | "exploit")
                 || is_never_exact_in_conn(conn, commit)?
                 || is_never_exact_in_conn(conn, hash)?;
             let never_exact_int = i64::from(sticky);
@@ -2247,11 +2790,21 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
             let lineage = req_str(d, "lineage", t)?;
             let class = req_str(d, "class", t)?;
             let pieces = json_field_or(d, "pieces", "[]")?;
+            let owner_confirmed = d
+                .get("owner_confirmed")
+                .and_then(Value::as_bool)
+                .map(i64::from);
+            let audit = opt_str(d, "audit");
 
             conn.execute(
                 "INSERT INTO base \
-                 (id, commit_hash, artifact, origin, lineage, parent, pieces, verdict, class, since) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                 (id, commit_hash, artifact, origin, lineage, parent, pieces, verdict, class, \
+                  owner_confirmed, audit, since) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) \
+                 ON CONFLICT(id) DO UPDATE SET \
+                   owner_confirmed = COALESCE(?13, base.owner_confirmed), \
+                   audit = COALESCE(?11, base.audit), \
+                   verdict = COALESCE(excluded.verdict, base.verdict)",
                 params![
                     id,
                     commit,
@@ -2262,7 +2815,10 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
                     pieces,
                     opt_str(d, "verdict"),
                     class,
+                    owner_confirmed.unwrap_or(0),
+                    audit,
                     ts,
+                    owner_confirmed,
                 ],
             )?;
 
@@ -2414,8 +2970,8 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
                 "INSERT INTO trial \
                  (id, job, idx, arm, role, artifact, lead_in, interrupted, score, \
                   process_age_s, setup_s, path, start_temp_c, seconds, counters, \
-                  telemetry_hash, started_at) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                  telemetry_hash, pair, half, grades_hash, slot, action, started_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
                 params![
                     id,
                     job_id,
@@ -2433,6 +2989,11 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
                     opt_f64(d, "seconds"),
                     opt_json_str(d, "counters")?,
                     opt_str(d, "telemetry"),
+                    opt_str(d, "pair"),
+                    opt_str(d, "half"),
+                    opt_str(d, "grades"),
+                    opt_i64(d, "slot"),
+                    opt_str(d, "action"),
                     opt_str(d, "started_at").unwrap_or(ts),
                 ],
             )?;
@@ -2463,6 +3024,20 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
             let protocol_version = req_i64(d, "protocol_version", t)?;
             let judge_lock = req_str(d, "judge_lock", t)?;
             let origin = req_str(d, "origin", t)?;
+            let rung = opt_str(d, "rung");
+            let tripwire = opt_str(d, "tripwire");
+            let audit_author = d
+                .get("audit_author")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let author_overlap = d
+                .get("author_overlap")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let single_family = d
+                .get("single_family")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let mech_unknown = d
                 .get("mechanism_unknown")
                 .and_then(Value::as_bool)
@@ -2471,8 +3046,9 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
             conn.execute(
                 "INSERT INTO verdict \
                  (id, series, outcome, mean, se, jobs_used, jobs, plan, \
-                  protocol_version, judge_lock, origin, mechanism_unknown, at) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                  protocol_version, judge_lock, origin, rung, tripwire, \
+                  audit_author, author_overlap, single_family, mechanism_unknown, at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
                 params![
                     id,
                     series,
@@ -2485,6 +3061,11 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
                     protocol_version,
                     judge_lock,
                     origin,
+                    rung,
+                    tripwire,
+                    i64::from(audit_author),
+                    i64::from(author_overlap),
+                    i64::from(single_family),
                     i64::from(mech_unknown),
                     ts,
                 ],
@@ -2505,8 +3086,9 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
                 "INSERT INTO claim \
                  (id, kind, statement, origin, written_by, leg, evidence, base, scope, topics, \
                   class, sealed_to, source_line, embargo, removed, value, se, jobs, pool, \
-                  form, killed_by, depends_on, verdict, mechanism, count_behind, cheapest_test, added_at) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)",
+                  form, killed_by, depends_on, verdict, mechanism, count_behind, cheapest_test, \
+                  judge, stage, direction, added_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)",
                 params![
                     id,
                     kind,
@@ -2534,6 +3116,9 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
                     opt_str(d, "mechanism"),
                     count_behind,
                     opt_str(d, "cheapest_test"),
+                    opt_str(d, "judge"),
+                    opt_str(d, "stage"),
+                    opt_str(d, "direction"),
                     ts,
                 ],
             )?;
@@ -2593,18 +3178,20 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
             let id = req_str(d, "id", t)?;
             let lineage = req_str(d, "lineage", t)?;
             let evaluator_id = req_str(d, "evaluator_id", t)?;
-            let local_mean = req_f64(d, "local_mean", t)?;
-            let official_mean = req_f64(d, "official_mean", t)?;
-            let offset = req_f64(d, "offset", t)?;
+            let local_mean = opt_f64(d, "local_mean").unwrap_or(0.0);
+            let official_mean = opt_f64(d, "official_mean").unwrap_or(0.0);
+            let offset = opt_f64(d, "offset").unwrap_or(0.0);
             let error = req_f64(d, "error", t)?;
             let trees = json_field_or(d, "trees", "[]")?;
             let series = json_field_or(d, "series", "[]")?;
+            let kind = opt_str(d, "kind").unwrap_or("offset");
 
             conn.execute(
                 "INSERT INTO calibration \
                  (id, lineage, evaluator_id, local_mean, official_mean, offset_value, \
-                  error, trees, series, conditions, at) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                  error, trees, series, conditions, kind, from_metric, to_metric, \
+                  slope, intercept, residual, points, state, at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
                 params![
                     id,
                     lineage,
@@ -2616,6 +3203,14 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
                     trees,
                     series,
                     opt_json_str(d, "conditions")?,
+                    kind,
+                    opt_str(d, "from_metric"),
+                    opt_str(d, "to_metric"),
+                    opt_f64(d, "slope"),
+                    opt_f64(d, "intercept"),
+                    opt_f64(d, "residual"),
+                    opt_i64(d, "points"),
+                    opt_str(d, "state"),
                     ts,
                 ],
             )?;
@@ -2727,6 +3322,231 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
                 ],
             )?;
         }
+        // M5 events (docs/spec/02-data-model.md §12.3 & §12.5)
+        "charter.recorded" => {
+            let id = req_str(d, "id", t)?;
+            let charter = req_str(d, "charter", t)?;
+            let state = req_str(d, "state", t)?;
+            let class = opt_str(d, "class").unwrap_or("private");
+            conn.execute(
+                "INSERT INTO goal (id, state, charter, done_rule, class, horizon, created_at, changed_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    id,
+                    state,
+                    charter,
+                    opt_json_str(d, "done_rule")?,
+                    class,
+                    opt_str(d, "horizon"),
+                    ts,
+                    ts,
+                ],
+            )?;
+        }
+        "charter.changed" => {
+            let id = req_str(d, "id", t)?;
+            conn.execute(
+                "UPDATE goal SET \
+                 state = COALESCE(?2, state), \
+                 done_rule = COALESCE(?3, done_rule), \
+                 charter = COALESCE(?4, charter), \
+                 horizon = COALESCE(?5, horizon), \
+                 changed_at = ?6 \
+                 WHERE id = ?1",
+                params![
+                    id,
+                    opt_str(d, "state"),
+                    opt_json_str(d, "done_rule")?,
+                    opt_str(d, "charter"),
+                    opt_str(d, "horizon"),
+                    ts,
+                ],
+            )?;
+        }
+        "plan.recorded" => {
+            let id = req_str(d, "id", t)?;
+            let goal = req_str(d, "goal", t)?;
+            let kind = req_str(d, "kind", t)?;
+            let plan_hash = req_str(d, "plan", t)?;
+            let valid = req_bool(d, "valid", t)?;
+            conn.execute(
+                "INSERT INTO plan (id, goal, kind, plan_hash, leg, valid, costs, at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    id,
+                    goal,
+                    kind,
+                    plan_hash,
+                    opt_str(d, "leg"),
+                    i64::from(valid),
+                    opt_json_str(d, "costs")?,
+                    ts,
+                ],
+            )?;
+        }
+        "judge.changed" => {
+            let id = req_str(d, "id", t)?;
+            let goal = req_str(d, "goal", t)?;
+            let state = req_str(d, "state", t)?;
+            let version = opt_i64(d, "version").unwrap_or(1);
+            let kind = opt_str(d, "kind").unwrap_or("program");
+            let audit_uses = opt_i64(d, "audit_uses");
+            let audit_uses_max = opt_i64(d, "audit_uses_max");
+
+            conn.execute(
+                "INSERT INTO judge \
+                 (id, goal, version, kind, state, plan, lock_hash, report_hash, \
+                  audit_uses, audit_uses_max, supersedes, changed_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) \
+                 ON CONFLICT(id) DO UPDATE SET \
+                   state = excluded.state, \
+                   kind = CASE WHEN ?13 = 1 THEN excluded.kind ELSE judge.kind END, \
+                   plan = COALESCE(excluded.plan, judge.plan), \
+                   lock_hash = COALESCE(excluded.lock_hash, judge.lock_hash), \
+                   report_hash = COALESCE(excluded.report_hash, judge.report_hash), \
+                   audit_uses = COALESCE(?14, judge.audit_uses), \
+                   audit_uses_max = COALESCE(excluded.audit_uses_max, judge.audit_uses_max), \
+                   supersedes = COALESCE(excluded.supersedes, judge.supersedes), \
+                   changed_at = excluded.changed_at",
+                params![
+                    id,
+                    goal,
+                    version,
+                    kind,
+                    state,
+                    opt_str(d, "plan"),
+                    opt_str(d, "lock_hash"),
+                    opt_str(d, "report"),
+                    audit_uses.unwrap_or(0),
+                    audit_uses_max,
+                    opt_str(d, "supersedes"),
+                    ts,
+                    i64::from(d.get("kind").is_some()),
+                    audit_uses,
+                ],
+            )?;
+        }
+        "judge.tested" => {
+            let judge = req_str(d, "judge", t)?;
+            let report = req_str(d, "report", t)?;
+            conn.execute(
+                "UPDATE judge SET report_hash = ?2, changed_at = ?3 WHERE id = ?1",
+                params![judge, report, ts],
+            )?;
+            upsert_state(conn, &format!("judge_test:{judge}"), d, ts)?;
+        }
+        "exploit.changed" => {
+            let id = req_str(d, "id", t)?;
+            let judge = req_str(d, "judge", t)?;
+            let state = req_str(d, "state", t)?;
+            let mechanism = opt_str(d, "mechanism").unwrap_or("");
+            let commit_hash = opt_str(d, "commit");
+            let guarded_by = opt_str(d, "by");
+
+            conn.execute(
+                "INSERT INTO exploit (id, judge, state, mechanism, commit_hash, guarded_by) \
+                 VALUES (?1,?2,?3,?4,?5,?6) \
+                 ON CONFLICT(id) DO UPDATE SET \
+                   state = excluded.state, \
+                   mechanism = CASE WHEN excluded.mechanism <> '' THEN excluded.mechanism ELSE exploit.mechanism END, \
+                   commit_hash = COALESCE(excluded.commit_hash, exploit.commit_hash), \
+                   guarded_by = COALESCE(excluded.guarded_by, exploit.guarded_by)",
+                params![id, judge, state, mechanism, commit_hash, guarded_by],
+            )?;
+
+            // Permanently mark any artifact built from this exploit commit as never_exact (D46).
+            if let Some(commit) = commit_hash {
+                conn.execute(
+                    "UPDATE artifact SET never_exact = 1 WHERE commit_hash = ?1",
+                    [commit],
+                )?;
+            }
+        }
+        "anchors.recorded" => {
+            let id = req_str(d, "id", t)?;
+            let goal = req_str(d, "goal", t)?;
+            let set_hash = req_str(d, "hash", t)?;
+            let items = json_field_or(d, "items", "[]")?;
+            let pairs = json_field_or(d, "pairs", "[]")?;
+            conn.execute(
+                "INSERT INTO anchor_set (id, goal, set_hash, items, pairs, at) \
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![id, goal, set_hash, items, pairs, ts],
+            )?;
+        }
+        "rating.recorded" => {
+            let set_id = req_str(d, "set", t)?;
+            let pair = req_str(d, "pair", t)?;
+            let choice = req_str(d, "choice", t)?;
+            let use_kind = req_str(d, "use", t)?;
+            conn.execute(
+                "INSERT INTO rating (set_id, pair, seq, choice, use, rated_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![set_id, pair, ev.seq as i64, choice, use_kind, ts],
+            )?;
+        }
+        "action.changed" => {
+            let id = req_str(d, "id", t)?;
+            let goal = opt_str(d, "goal").unwrap_or("");
+            let action_type = req_str(d, "type", t)?;
+            let mode = req_str(d, "mode", t)?;
+            let payload = req_str(d, "payload", t)?;
+            let state = req_str(d, "state", t)?;
+            let canary = d.get("canary").and_then(Value::as_bool).unwrap_or(false);
+
+            conn.execute(
+                "INSERT INTO action \
+                 (id, goal, type, mode, payload, state, job, slot, outside_id, approval, canary, changed_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) \
+                 ON CONFLICT(id) DO UPDATE SET \
+                   state = excluded.state, \
+                   job = COALESCE(excluded.job, action.job), \
+                   slot = COALESCE(excluded.slot, action.slot), \
+                   outside_id = COALESCE(excluded.outside_id, action.outside_id), \
+                   approval = COALESCE(excluded.approval, action.approval), \
+                   canary = MAX(action.canary, excluded.canary), \
+                   changed_at = excluded.changed_at",
+                params![
+                    id,
+                    goal,
+                    action_type,
+                    mode,
+                    payload,
+                    state,
+                    opt_str(d, "job"),
+                    opt_i64(d, "slot"),
+                    opt_str(d, "outside_id"),
+                    opt_json_str(d, "approval")?,
+                    i64::from(canary),
+                    ts,
+                ],
+            )?;
+        }
+        "observation.recorded" => {
+            let id = req_str(d, "id", t)?;
+            let metric = req_str(d, "metric", t)?;
+            let value = req_f64(d, "value", t)?;
+            let source = req_str(d, "source", t)?;
+            let unexplained = d
+                .get("unexplained")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            conn.execute(
+                "INSERT INTO observation \
+                 (id, metric, value, source, action, horizon_s, unexplained, read_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    id,
+                    metric,
+                    value,
+                    source,
+                    opt_str(d, "action"),
+                    opt_i64(d, "horizon_s"),
+                    i64::from(unexplained),
+                    ts,
+                ],
+            )?;
+        }
         // Audit-only / state-tracked events without dedicated M0 tables:
         "clock.jumped"
         | "alert.sent"
@@ -2793,11 +3613,15 @@ fn collect_event_blob_hashes(ev: &EventRecord, out: &mut BTreeSet<String>) {
         "leg.ended" => &["result", "stream", "raw"],
         "artifact.built" | "artifact.checked" => &["log"],
         "job.changed" => &["raw"],
-        "trial.recorded" => &["telemetry"],
+        "trial.recorded" => &["telemetry", "grades"],
         "piece.changed" => &["patch"],
         "public.seen" => &["note"],
         "release.changed" => &["export_report"],
         "experiment.changed" => &["plan", "assignment", "result"],
+        "charter.recorded" | "charter.changed" => &["charter"],
+        "plan.recorded" => &["plan"],
+        "judge.changed" => &["lock", "report"],
+        "judge.tested" => &["report"],
         _ => &[],
     };
     for &field in blob_fields {
@@ -2890,20 +3714,28 @@ fn json_field_or(d: &Value, field: &str, default_json: &str) -> Result<String> {
     }
 }
 
-/// Returns the list of all 17 SQLite table names in alphabetical order.
+/// Returns the list of all 25 SQLite table names (17 M0–M4 + 8 M5) in alphabetical order.
 pub fn all_table_names() -> BTreeMap<&'static str, &'static str> {
     BTreeMap::from([
+        ("action", "M5"),
+        ("anchor_set", "M5"),
         ("artifact", "M0 helper"),
         ("base", "M0 helper"),
         ("calibration", "M0"),
         ("claim", "M0"),
+        ("exploit", "M5"),
+        ("goal", "M5"),
         ("job", "M0"),
+        ("judge", "M5"),
         ("leg", "M0"),
         ("meta", "M0 helper"),
+        ("observation", "M5"),
         ("piece", "M2"),
+        ("plan", "M5"),
         ("public_item", "M2"),
         ("question", "M0"),
         ("quota_sample", "M0"),
+        ("rating", "M5"),
         ("release", "M3"),
         ("request", "M1 helper"),
         ("series", "M0 helper"),

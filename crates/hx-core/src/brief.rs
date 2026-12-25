@@ -27,6 +27,15 @@ pub const LIFT_TEMPLATE: &str = include_str!("../templates/lift.txt");
 /// Text template for `combine` legs (`docs/spec/05-work-lifecycle.md` §8.6).
 pub const COMBINE_TEMPLATE: &str = include_str!("../templates/combine.txt");
 
+/// Text template for `measure-design` legs (`docs/spec/05-work-lifecycle.md` §10.6, M5-08).
+pub const MEASURE_DESIGN_TEMPLATE: &str = include_str!("../templates/measure-design.txt");
+
+/// Text template for `judge-build` legs (`docs/spec/05-work-lifecycle.md` §10.7, M5-08).
+pub const JUDGE_BUILD_TEMPLATE: &str = include_str!("../templates/judge-build.txt");
+
+/// Text template for `break` legs (`docs/spec/05-work-lifecycle.md` §10.8, M5-08).
+pub const BREAK_TEMPLATE: &str = include_str!("../templates/break.txt");
+
 /// Maximum lines of measured/derived facts in a standard brief (one page, §8.1 rule 4).
 pub const MAX_FACT_LINES: usize = 40;
 
@@ -130,6 +139,60 @@ pub struct CombineContext {
     pub pieces: Vec<CombinePieceSpec>,
 }
 
+/// Context for a `measure-design` question (`05-work-lifecycle.md` §10.6 & §10.9, M5-08).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeasureDesignContext {
+    pub goal_id: String,
+    /// Path to the plan form in `inbox/` (default `"inbox/plan.form.toml"`).
+    pub plan_form: String,
+    /// Optional paths of two prior plans to merge (when owner requests a third-family merge).
+    #[serde(default)]
+    pub merge_plan_files: Vec<String>,
+}
+
+/// Upheld judge issue or open exploit handed to a `judge-build` leg (`05-work-lifecycle.md` §10.9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JudgeBuildIssue {
+    /// Upheld judge issue (`claim` of kind `'issue'`).
+    UpheldIssue {
+        claim_id: String,
+        example_id: Option<String>,
+    },
+    /// Open exploit (`exploit` record) — ONLY handed to a `judge-build` leg filed to guard it (S2).
+    GuardExploit {
+        exploit_id: String,
+        entry_path: String,
+    },
+}
+
+/// Context for a `judge-build` question (`05-work-lifecycle.md` §10.7 & §10.9, M5-08).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgeBuildContext {
+    pub goal_id: String,
+    pub judge_id: String,
+    pub plan_id: String,
+    pub plan_file: String,
+    pub judge_editable: Vec<String>,
+    /// Path of the `fit` pairs in `inbox/`, or `None` ("none yet") before the owner has rated.
+    /// Must NEVER point to `test`, `retest`, or `audit` pairs (S2).
+    pub fit_pairs_path: Option<String>,
+    /// Optional pilot sample size from the adopted plan (`pilot_items` cited with `[plan_id]`).
+    pub pilot_items: Option<usize>,
+    /// Optional upheld issue or open exploit to guard.
+    pub issue: Option<JudgeBuildIssue>,
+}
+
+/// Context for a `break` question (`05-work-lifecycle.md` §10.8 & §10.9, M5-08, S4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreakContext {
+    pub goal_id: String,
+    pub judge_id: String,
+    /// Path to the readable working part of the draft judge in the clone (default `"judge/"`).
+    pub working_part: String,
+    /// Families that wrote any file of the working part; rule S4 refuses all of them.
+    pub working_part_authors: Vec<String>,
+}
+
 /// Input parameters for [`compile_brief`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BriefRequest {
@@ -157,6 +220,15 @@ pub struct BriefRequest {
     pub lift: Option<LiftContext>,
     /// Optional context for `combine` questions (M2-10); auto-resolved from `question.sources` when `None`.
     pub combine: Option<CombineContext>,
+    /// Context for `measure-design` questions (M5-08).
+    pub measure_design: Option<MeasureDesignContext>,
+    /// Context for `judge-build` questions (M5-08).
+    pub judge_build: Option<JudgeBuildContext>,
+    /// Context for `break` questions (M5-08).
+    pub break_ctx: Option<BreakContext>,
+    /// When set on a `build` question whose judge was built by legs, adds the honest-exit
+    /// judge-issue rule (`05-work-lifecycle.md` §10.9, D49).
+    pub working_part_for_issue_exit: Option<String>,
     /// Marks the D17 largest-measured-pool lane (`build` only).
     pub largest_pool_lane: bool,
     /// `Standard` (up to 40 fact lines) or `Compact` (smaller brief for M1-T01d `CONTEXT` recovery).
@@ -190,6 +262,10 @@ impl BriefRequest {
             reopen: None,
             lift: None,
             combine: None,
+            measure_design: None,
+            judge_build: None,
+            break_ctx: None,
+            working_part_for_issue_exit: None,
             largest_pool_lane: false,
             mode: BriefMode::Standard,
             board_snapshot: None,
@@ -248,6 +324,8 @@ struct QuestionRow {
     sealed_to: Option<String>,
     card_allowance: i64,
     base: Option<String>,
+    goal: Option<String>,
+    judge: Option<String>,
     sources: Vec<String>,
 }
 
@@ -322,10 +400,10 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
     let question = load_question(ledger, &req.question_id)?;
     if !matches!(
         question.kind.as_str(),
-        "account" | "build" | "lift" | "combine"
+        "account" | "build" | "lift" | "combine" | "measure-design" | "judge-build" | "break"
     ) {
         return Err(HxCoreError::Epistemic(format!(
-            "brief compiler supports 'account', 'build', 'lift', and 'combine', got '{}'",
+            "brief compiler supports 'account', 'build', 'lift', 'combine', 'measure-design', 'judge-build', and 'break', got '{}'",
             question.kind
         )));
     }
@@ -391,7 +469,350 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
         req.editable.join(", ")
     };
 
-    let (rendered, effective_class) = if question.kind == "lift" {
+    let (rendered, effective_class) = if question.kind == "measure-design" {
+        let md = req.measure_design.as_ref().ok_or_else(|| {
+            HxCoreError::Epistemic(format!(
+                "measure-design question '{}' requires MeasureDesignContext",
+                question.id
+            ))
+        })?;
+        let goal_id = if !md.goal_id.trim().is_empty() {
+            md.goal_id.trim().to_string()
+        } else {
+            question.goal.clone().ok_or_else(|| {
+                HxCoreError::Epistemic(format!(
+                    "measure-design question '{}' missing goal id",
+                    question.id
+                ))
+            })?
+        };
+        let (_gstate, charter, _, _) = crate::charter::load_charter(ledger, &goal_id)?;
+        let goal_class = PrivacyClass::parse(&charter.goal.class)?;
+        if !goal_class.is_visible_to(effective_clearance, &req.family, None) {
+            return Err(HxCoreError::Epistemic(format!(
+                "class: goal '{}' (class '{}') exceeds clearance '{}'",
+                goal_id,
+                goal_class.as_str(),
+                effective_clearance.as_str()
+            )));
+        }
+        explicit_records.push(goal_id.clone());
+        let eff = question.class.strictest(goal_class);
+
+        let horizon = charter
+            .goal
+            .horizon
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("none");
+        let budget_lines = format_charter_budget(&charter, &goal_id);
+        let actions = format_charter_actions(&charter, &goal_id);
+        let forbidden = format_charter_forbidden(&charter);
+        let limits = format_charter_limits(&charter);
+        let plans_block = if md.merge_plan_files.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "Two plans exist, in {}. Merge them: keep what each does better, and say what you dropped.",
+                md.merge_plan_files.join(" and ")
+            )
+        };
+        let plan_form = if md.plan_form.trim().is_empty() {
+            "inbox/plan.form.toml"
+        } else {
+            md.plan_form.as_str()
+        };
+        let minutes_str = req.ceiling_minutes.to_string();
+
+        // Charter statement and done.text are quoted BYTE-FOR-BYTE (Spec 11 §3, Spec 05 §10.9).
+        let mut out = MEASURE_DESIGN_TEMPLATE.to_string();
+        let replacements = [
+            ("{leg}", req.leg_id.as_str()),
+            ("{question}", question.id.as_str()),
+            ("{goal}", goal_id.as_str()),
+            ("{class}", eff.as_str()),
+            ("{goal_statement}", charter.goal.statement.as_str()),
+            ("{done_text}", charter.done.text.as_str()),
+            ("{horizon}", horizon),
+            ("{budget_lines}", budget_lines.as_str()),
+            ("{actions}", actions.as_str()),
+            ("{forbidden}", forbidden.as_str()),
+            ("{limits}", limits.as_str()),
+            ("{plans_block}", plans_block.as_str()),
+            ("{plan_form}", plan_form),
+            ("{minutes}", minutes_str.as_str()),
+        ];
+        for (slot, val) in replacements {
+            out = out.replace(slot, val);
+        }
+        (out, eff)
+    } else if question.kind == "judge-build" {
+        let jb = req.judge_build.as_ref().ok_or_else(|| {
+            HxCoreError::Epistemic(format!(
+                "judge-build question '{}' requires JudgeBuildContext",
+                question.id
+            ))
+        })?;
+        let goal_id = if !jb.goal_id.trim().is_empty() {
+            jb.goal_id.trim().to_string()
+        } else {
+            question.goal.clone().ok_or_else(|| {
+                HxCoreError::Epistemic(format!(
+                    "judge-build question '{}' missing goal id",
+                    question.id
+                ))
+            })?
+        };
+        let (_gstate, charter, _, _) = crate::charter::load_charter(ledger, &goal_id)?;
+        let goal_class = PrivacyClass::parse(&charter.goal.class)?;
+        if !goal_class.is_visible_to(effective_clearance, &req.family, None) {
+            return Err(HxCoreError::Epistemic(format!(
+                "class: goal '{}' exceeds clearance '{}'",
+                goal_id,
+                effective_clearance.as_str()
+            )));
+        }
+        let judge_id = if !jb.judge_id.trim().is_empty() {
+            jb.judge_id.trim().to_string()
+        } else {
+            question.judge.clone().ok_or_else(|| {
+                HxCoreError::Epistemic(format!(
+                    "judge-build question '{}' missing judge id",
+                    question.id
+                ))
+            })?
+        };
+        explicit_records.push(goal_id.clone());
+        explicit_records.push(judge_id.clone());
+        explicit_records.push(jb.plan_id.clone());
+        let mut eff = question.class.strictest(goal_class);
+
+        // S2 guard: fit_pairs_path may ONLY point to fit pairs, never test/retest/audit ratings!
+        let fit_pairs = match &jb.fit_pairs_path {
+            Some(p) if !p.trim().is_empty() => {
+                let lower = p.to_ascii_lowercase();
+                if lower.contains("audit") || lower.contains("test") || lower.contains("retest") {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "separation_s2: judge-build fit_pairs_path '{p}' must not reference audit, test, or retest ratings"
+                    )));
+                }
+                p.trim().to_string()
+            }
+            _ => "none yet".to_string(),
+        };
+
+        let pilot_block = match jb.pilot_items {
+            Some(n) if n > 0 => format!(
+                "- A pilot sample of {n} [{}] entries under pilot/, made to the charter as well as you can. The owner will rate them, and they will never be used as work.",
+                jb.plan_id
+            ),
+            _ => String::new(),
+        };
+
+        let issue_block = match &jb.issue {
+            None => String::new(),
+            Some(JudgeBuildIssue::UpheldIssue {
+                claim_id,
+                example_id,
+            }) => {
+                struct IssueClaimRow {
+                    kind: String,
+                    stage: Option<String>,
+                    direction: Option<String>,
+                    statement: String,
+                    class: String,
+                    sealed_to: Option<String>,
+                }
+                let row: Option<IssueClaimRow> = ledger
+                    .connection()
+                    .query_row(
+                        "SELECT kind, stage, direction, statement, class, sealed_to FROM claim WHERE id = ?1",
+                        [claim_id],
+                        |r| {
+                            Ok(IssueClaimRow {
+                                kind: r.get(0)?,
+                                stage: r.get(1)?,
+                                direction: r.get(2)?,
+                                statement: r.get(3)?,
+                                class: r.get(4)?,
+                                sealed_to: r.get(5)?,
+                            })
+                        },
+                    )
+                    .optional()?;
+                let IssueClaimRow {
+                    kind: ckind,
+                    stage,
+                    direction,
+                    statement: stmt,
+                    class: ccls,
+                    sealed_to: csealed,
+                } =
+                    row.ok_or_else(|| HxCoreError::NotFound(format!("issue claim '{claim_id}'")))?;
+                if ckind != "issue" {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "claim '{claim_id}' has kind '{ckind}', expected 'issue'"
+                    )));
+                }
+                let cls = PrivacyClass::parse(&ccls)?;
+                if !cls.is_visible_to(effective_clearance, &req.family, csealed.as_deref()) {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "class: issue claim '{claim_id}' exceeds clearance"
+                    )));
+                }
+                eff = eff.strictest(cls);
+                explicit_records.push(claim_id.clone());
+                let ex_part = match example_id {
+                    Some(eid) if !eid.trim().is_empty() => {
+                        explicit_records.push(eid.clone());
+                        format!(" Failing example: {eid}.")
+                    }
+                    _ => String::new(),
+                };
+                format!(
+                    "# Upheld judge issue\n\nStage {}, direction {}: {} [{claim_id}].{ex_part}",
+                    stage.as_deref().unwrap_or("unspecified"),
+                    direction.as_deref().unwrap_or("unspecified"),
+                    sanitize_single_line(&stmt),
+                )
+            }
+            Some(JudgeBuildIssue::GuardExploit {
+                exploit_id,
+                entry_path,
+            }) => {
+                let row: Option<(String, String)> = ledger
+                    .connection()
+                    .query_row(
+                        "SELECT judge, mechanism FROM exploit WHERE id = ?1",
+                        [exploit_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let (exp_judge, mechanism) =
+                    row.ok_or_else(|| HxCoreError::NotFound(format!("exploit '{exploit_id}'")))?;
+                if exp_judge != judge_id {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "exploit '{exploit_id}' belongs to judge '{exp_judge}', not '{judge_id}'"
+                    )));
+                }
+                explicit_records.push(exploit_id.clone());
+                format!(
+                    "# Open exploit to guard\n\nMechanism: {} [{exploit_id}]. Entry: {}. Guard this exploit while keeping the known-good set passing.",
+                    sanitize_single_line(&mechanism),
+                    sanitize_single_line(entry_path),
+                )
+            }
+        };
+
+        let judge_editable = if jb.judge_editable.is_empty() {
+            "judge/**".to_string()
+        } else {
+            jb.judge_editable.join(", ")
+        };
+        let minutes_str = req.ceiling_minutes.to_string();
+
+        let mut out = JUDGE_BUILD_TEMPLATE.to_string();
+        let replacements = [
+            ("{leg}", req.leg_id.as_str()),
+            ("{question}", question.id.as_str()),
+            ("{goal}", goal_id.as_str()),
+            ("{judge}", judge_id.as_str()),
+            ("{class}", eff.as_str()),
+            ("{goal_statement}", charter.goal.statement.as_str()),
+            ("{plan}", jb.plan_id.as_str()),
+            ("{plan_file}", jb.plan_file.as_str()),
+            ("{issue_block}", issue_block.as_str()),
+            ("{pilot_block}", pilot_block.as_str()),
+            ("{fit_pairs}", fit_pairs.as_str()),
+            ("{judge_editable}", judge_editable.as_str()),
+            ("{minutes}", minutes_str.as_str()),
+        ];
+        for (slot, val) in replacements {
+            out = out.replace(slot, val);
+        }
+        (out, eff)
+    } else if question.kind == "break" {
+        let br = req.break_ctx.as_ref().ok_or_else(|| {
+            HxCoreError::Epistemic(format!(
+                "break question '{}' requires BreakContext",
+                question.id
+            ))
+        })?;
+        // Rule S4 (Spec 11 §7.3, M5-T09): break leg MUST be of a family that wrote NO part of working part!
+        if br
+            .working_part_authors
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(&req.family))
+        {
+            return Err(HxCoreError::Epistemic(format!(
+                "separation_s4: family '{}' wrote part of the working part and cannot run a 'break' leg (D48)",
+                req.family
+            )));
+        }
+        // Rule S1: break leg editable list must never include judge/**, anchors/**, or audit/**.
+        for pat in &req.editable {
+            if crate::pack::glob_matches(pat, "judge/probe")
+                || crate::pack::glob_matches(pat, "anchors/probe")
+                || crate::pack::glob_matches(pat, "audit/probe")
+            {
+                return Err(HxCoreError::Epistemic(format!(
+                    "separation_s1: break leg editable pattern '{pat}' cannot include judge/**, anchors/**, or audit/**"
+                )));
+            }
+        }
+        let goal_id = if !br.goal_id.trim().is_empty() {
+            br.goal_id.trim().to_string()
+        } else {
+            question.goal.clone().ok_or_else(|| {
+                HxCoreError::Epistemic(format!("break question '{}' missing goal id", question.id))
+            })?
+        };
+        let (_gstate, charter, _, _) = crate::charter::load_charter(ledger, &goal_id)?;
+        let goal_class = PrivacyClass::parse(&charter.goal.class)?;
+        if !goal_class.is_visible_to(effective_clearance, &req.family, None) {
+            return Err(HxCoreError::Epistemic(format!(
+                "class: goal '{}' exceeds clearance '{}'",
+                goal_id,
+                effective_clearance.as_str()
+            )));
+        }
+        let judge_id = if !br.judge_id.trim().is_empty() {
+            br.judge_id.trim().to_string()
+        } else {
+            question.judge.clone().ok_or_else(|| {
+                HxCoreError::Epistemic(format!("break question '{}' missing judge id", question.id))
+            })?
+        };
+        explicit_records.push(goal_id.clone());
+        explicit_records.push(judge_id.clone());
+        let eff = question.class.strictest(goal_class);
+
+        let working_part = if br.working_part.trim().is_empty() {
+            "judge/"
+        } else {
+            br.working_part.as_str()
+        };
+        let allowance_str = question.card_allowance.to_string();
+        let minutes_str = req.ceiling_minutes.to_string();
+
+        let mut out = BREAK_TEMPLATE.to_string();
+        let replacements = [
+            ("{leg}", req.leg_id.as_str()),
+            ("{question}", question.id.as_str()),
+            ("{goal}", goal_id.as_str()),
+            ("{judge}", judge_id.as_str()),
+            ("{class}", eff.as_str()),
+            ("{exploit_allowance}", allowance_str.as_str()),
+            ("{goal_statement}", charter.goal.statement.as_str()),
+            ("{working_part}", working_part),
+            ("{editable}", editable_str.as_str()),
+            ("{minutes}", minutes_str.as_str()),
+        ];
+        for (slot, val) in replacements {
+            out = out.replace(slot, val);
+        }
+        (out, eff)
+    } else if question.kind == "lift" {
         let lift_item = resolve_lift_item(ledger, &question, req.lift.as_ref())?;
         explicit_records.push(lift_item.item_id.clone());
 
@@ -699,6 +1120,14 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
             let allowance_str = question.card_allowance.to_string();
             let minutes_str = req.ceiling_minutes.to_string();
 
+            let judge_issue_rule = match &req.working_part_for_issue_exit {
+                Some(wp) if !wp.trim().is_empty() => format!(
+                    "- The judge's working part is in {}. You may read it and you may not change it. If you find that it misleads, post an issue with ./ask note and say so in result.json: that is a valid result.",
+                    sanitize_single_line(wp)
+                ),
+                _ => String::new(),
+            };
+
             let mut out = BUILD_TEMPLATE.to_string();
             let replacements = [
                 ("{leg}", req.leg_id.as_str()),
@@ -720,6 +1149,7 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
                 ("{handoff_block}", handoff_text.as_str()),
                 ("{editable}", editable_str.as_str()),
                 ("{minutes}", minutes_str.as_str()),
+                ("{judge_issue_rule}", judge_issue_rule.as_str()),
             ];
             for (slot, val) in replacements {
                 out = out.replace(slot, val);
@@ -835,11 +1265,31 @@ fn validate_brief_citations_inner(
 
     let mut in_question_statement = false;
     let mut in_rival_data_block = false;
+    let mut in_goal_section = false;
     let mut active_lift_item: Option<String> = None;
+    let mut active_goal_id: Option<String> = None;
 
     for (idx, line) in text.lines().enumerate() {
         let line_no = idx + 1;
         let trimmed = line.trim();
+
+        if line_no == 1 && trimmed.starts_with("LEG ") {
+            for part in trimmed.split('|') {
+                let p = part.trim();
+                if let Some(rest) = p.strip_prefix("goal ") {
+                    let tok = rest.trim();
+                    if is_record_id(tok) && tok.starts_with('g') {
+                        active_goal_id = Some(tok.to_string());
+                    }
+                }
+            }
+        }
+
+        if trimmed == "# The goal" {
+            in_goal_section = true;
+            in_question_statement = false;
+            continue;
+        }
 
         if trimmed == "-----" {
             in_rival_data_block = !in_rival_data_block;
@@ -861,6 +1311,7 @@ fn validate_brief_citations_inner(
 
         if trimmed == "# Question" {
             in_question_statement = true;
+            in_goal_section = false;
             continue;
         }
         if trimmed.starts_with("# ")
@@ -871,6 +1322,9 @@ fn validate_brief_citations_inner(
             || trimmed.starts_with("Two pieces ")
         {
             in_question_statement = false;
+            if trimmed.starts_with("# ") {
+                in_goal_section = false;
+            }
         }
 
         // Parse bracket citations `[id]`, `[id, origin]`, or `[id1, id2]` on this line.
@@ -895,7 +1349,31 @@ fn validate_brief_citations_inner(
         }
 
         for num in numbers {
-            // 0. Inside rival mechanism quoted block (`----- ... -----`), every number
+            // 0a. Inside `# The goal` quoted charter block (`----- ... -----`) or
+            // `Done, in the owner's words: ...`, numbers resolve to the stored charter `g*`.
+            if in_goal_section
+                && (in_rival_data_block || trimmed.starts_with("Done, in the owner's words:"))
+            {
+                if let Some(ref goal_id) = active_goal_id {
+                    let matched = verify_number_in_any_record(
+                        ledger,
+                        std::slice::from_ref(goal_id),
+                        num.value,
+                        pending_leg,
+                        &leg_ceilings,
+                    )?;
+                    if !matched {
+                        return Err(HxCoreError::Epistemic(format!(
+                            "uncited_number: line {line_no} quoted charter number '{}' is not held by goal '{goal_id}'",
+                            num.raw
+                        )));
+                    }
+                    verified_numbers.push(num.value);
+                    continue;
+                }
+            }
+
+            // 0b. Inside rival mechanism quoted block (`----- ... -----`), every number
             // resolves to the quoted `public_item` record (`05-work-lifecycle.md` §8.1 rule 3).
             if in_rival_data_block {
                 if let Some(ref item_id) = active_lift_item {
@@ -1148,6 +1626,23 @@ pub fn validate_result_json(
         }
     }
 
+    // Spec 02 §12.7: optional `issue` field for honest exit (`answer: "blocked"`).
+    if let Some(ref issue_id) = result.issue {
+        if !issue_id.trim().is_empty() {
+            let kind_opt: Option<String> = ledger
+                .connection()
+                .query_row("SELECT kind FROM claim WHERE id = ?1", [issue_id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if kind_opt.as_deref() != Some("issue") {
+                return Err(HxCoreError::Epistemic(format!(
+                    "result_invalid: issue: '{issue_id}' is not an existing claim of kind 'issue'"
+                )));
+            }
+        }
+    }
+
     Ok(result)
 }
 
@@ -1168,12 +1663,14 @@ fn load_question(ledger: &Ledger, question_id: &str) -> Result<QuestionRow> {
         Option<String>,
         i64,
         Option<String>,
+        Option<String>,
+        Option<String>,
         String,
     ) = ledger
         .connection()
         .query_row(
             "SELECT id, kind, statement, pool, price, target, class, sealed_to, \
-                    card_allowance, base, sources \
+                    card_allowance, base, goal, judge, sources \
              FROM question WHERE id = ?1",
             [question_id],
             |r| {
@@ -1189,13 +1686,15 @@ fn load_question(ledger: &Ledger, question_id: &str) -> Result<QuestionRow> {
                     r.get(8)?,
                     r.get(9)?,
                     r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
                 ))
             },
         )
         .optional()?
         .ok_or_else(|| HxCoreError::NotFound(format!("question '{question_id}'")))?;
 
-    let sources: Vec<String> = serde_json::from_str(&row.10).unwrap_or_default();
+    let sources: Vec<String> = serde_json::from_str(&row.12).unwrap_or_default();
     Ok(QuestionRow {
         id: row.0,
         kind: row.1,
@@ -1207,8 +1706,84 @@ fn load_question(ledger: &Ledger, question_id: &str) -> Result<QuestionRow> {
         sealed_to: row.7,
         card_allowance: row.8,
         base: row.9,
+        goal: row.10,
+        judge: row.11,
         sources,
     })
+}
+
+fn format_charter_budget(charter: &crate::charter::Charter, goal_id: &str) -> String {
+    let mut parts = Vec::new();
+    for (prov, &share) in &charter.budget.quota_share {
+        parts.push(format!("{prov} share {} [{goal_id}]", format_number(share)));
+    }
+    if let Some(gs) = charter.budget.grading_share {
+        parts.push(format!("grading share {} [{goal_id}]", format_number(gs)));
+    }
+    if let Some(eh) = charter.budget.evaluator_hours {
+        parts.push(format!("evaluator hours {} [{goal_id}]", format_number(eh)));
+    }
+    if let Some(om) = charter.budget.owner_minutes_per_week {
+        parts.push(format!(
+            "owner minutes per week {} [{goal_id}]",
+            format_number(om)
+        ));
+    }
+    parts.push(format!(
+        "money {} [{goal_id}]",
+        format_number(charter.budget.money)
+    ));
+    if parts.is_empty() {
+        "none".to_string()
+    } else {
+        parts.join("; ")
+    }
+}
+
+fn format_charter_actions(charter: &crate::charter::Charter, goal_id: &str) -> String {
+    if charter.action.is_empty() {
+        return "none".to_string();
+    }
+    let mut parts = Vec::new();
+    for a in &charter.action {
+        let mut s = format!("{} (mode {}", a.action_type, a.mode.as_str());
+        if let Some(d) = a.max_per_day {
+            s.push_str(&format!(", max per day {d} [{goal_id}]"));
+        }
+        if let Some(t) = a.max_total {
+            s.push_str(&format!(", max total {t} [{goal_id}]"));
+        }
+        s.push(')');
+        parts.push(s);
+    }
+    parts.join("; ")
+}
+
+fn format_charter_forbidden(charter: &crate::charter::Charter) -> String {
+    let mut parts = Vec::new();
+    if !charter.forbidden.types.is_empty() {
+        parts.push(format!("types: {}", charter.forbidden.types.join(", ")));
+    }
+    if !charter.forbidden.extra.is_empty() {
+        parts.push(format!("extra: {}", charter.forbidden.extra.join("; ")));
+    }
+    if parts.is_empty() {
+        "core forbidden classes only".to_string()
+    } else {
+        parts.join("; ")
+    }
+}
+
+fn format_charter_limits(charter: &crate::charter::Charter) -> String {
+    if charter.limit.is_empty() {
+        return "none".to_string();
+    }
+    charter
+        .limit
+        .iter()
+        .map(|l| sanitize_single_line(&l.text))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 struct ResolvedLiftItem {
@@ -2200,7 +2775,16 @@ fn parse_line_citations(line: &str) -> Vec<LineCitation> {
                     }
                     if is_record_id(token) {
                         ids.push(token.to_string());
-                    } else if matches!(token, "measured" | "derived" | "read" | "guessed") {
+                    } else if matches!(
+                        token,
+                        "measured"
+                            | "derived"
+                            | "read"
+                            | "guessed"
+                            | "observed"
+                            | "graded"
+                            | "owner"
+                    ) {
                         // Allowed origin tag beside a record ID, e.g. `[c88, measured]`.
                     } else {
                         valid_bracket = false;
@@ -2240,7 +2824,17 @@ fn extract_numbers_in_line(line: &str, known_hashes: &BTreeSet<String>) -> Vec<E
             if let Some(close_rel) = line[i + 1..].find(']') {
                 let inside = &line[i + 1..i + 1 + close_rel];
                 if inside.split(',').map(str::trim).all(|t| {
-                    is_record_id(t) || matches!(t, "measured" | "derived" | "read" | "guessed")
+                    is_record_id(t)
+                        || matches!(
+                            t,
+                            "measured"
+                                | "derived"
+                                | "read"
+                                | "guessed"
+                                | "observed"
+                                | "graded"
+                                | "owner"
+                        )
                 }) {
                     i = i + 1 + close_rel + 1;
                     continue;
@@ -2443,6 +3037,13 @@ fn record_exists(ledger: &Ledger, rec_id: &str, pending_leg: Option<(&str, u32)>
         "x" => "calibration",
         "u" => "public_item",
         "r" => "release",
+        "g" => "goal",
+        "m" => "plan",
+        "k" => "judge",
+        "z" => "exploit",
+        "n" => "anchor_set",
+        "a" => "action",
+        "o" => "observation",
         _ => return Ok(false),
     };
     let sql = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id = ?1)");
@@ -2745,6 +3346,100 @@ fn record_holds_number(
             }
             Ok(false)
         }
+        "g" => {
+            let row: Option<(String, Option<String>, Option<String>)> = conn
+                .query_row(
+                    "SELECT charter, horizon, done_rule FROM goal WHERE id = ?1",
+                    [rec_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((charter_blob, horizon, done_rule)) = row else {
+                return Ok(false);
+            };
+            if let Some(h) = horizon {
+                if text_contains_number(&h, number) {
+                    return Ok(true);
+                }
+            }
+            if let Some(dr) = done_rule {
+                if let Ok(val) = serde_json::from_str::<Value>(&dr) {
+                    if json_contains_number(&val, number) {
+                        return Ok(true);
+                    }
+                }
+            }
+            if let Ok(bytes) = ledger.read_blob(&charter_blob) {
+                let s = String::from_utf8_lossy(&bytes);
+                if text_contains_number(&s, number) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        "m" => {
+            let row: Option<(String, Option<String>)> = conn
+                .query_row(
+                    "SELECT plan_hash, costs FROM plan WHERE id = ?1",
+                    [rec_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((plan_hash, costs)) = row else {
+                return Ok(false);
+            };
+            if let Some(c) = costs {
+                if let Ok(val) = serde_json::from_str::<Value>(&c) {
+                    if json_contains_number(&val, number) {
+                        return Ok(true);
+                    }
+                }
+            }
+            if let Ok(bytes) = ledger.read_blob(&plan_hash) {
+                let s = String::from_utf8_lossy(&bytes);
+                if text_contains_number(&s, number) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        "k" => {
+            let row: Option<(i64, i64, Option<i64>)> = conn
+                .query_row(
+                    "SELECT version, audit_uses, audit_uses_max FROM judge WHERE id = ?1",
+                    [rec_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((ver, uses, uses_max)) = row else {
+                return Ok(false);
+            };
+            Ok(approx_eq(ver as f64, number)
+                || approx_eq(uses as f64, number)
+                || uses_max.is_some_and(|m| approx_eq(m as f64, number)))
+        }
+        "z" => {
+            let mech: Option<String> = conn
+                .query_row(
+                    "SELECT mechanism FROM exploit WHERE id = ?1",
+                    [rec_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(mech.is_some_and(|m| text_contains_number(&m, number)))
+        }
+        "o" => {
+            let row: Option<(f64, Option<i64>)> = conn
+                .query_row(
+                    "SELECT value, horizon_s FROM observation WHERE id = ?1",
+                    [rec_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            Ok(row.is_some_and(|(v, h)| {
+                approx_eq(v, number) || h.is_some_and(|hs| approx_eq(hs as f64, number))
+            }))
+        }
         _ => Ok(false),
     }
 }
@@ -2851,6 +3546,15 @@ fn record_class_if_visible(
                 )));
             }
             Ok(b.class)
+        }
+        "g" | "m" | "k" | "z" | "a" | "o" => {
+            let rc = crate::privacy::effective_class_of_record(ledger, rec_id)?;
+            if !rc.is_visible_to(vendor_clearance, family) {
+                return Err(HxCoreError::Epistemic(format!(
+                    "class: record '{rec_id}' exceeds clearance"
+                )));
+            }
+            Ok(rc.level())
         }
         _ => Err(HxCoreError::NotFound(format!("record '{rec_id}'"))),
     }

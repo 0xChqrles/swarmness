@@ -19,8 +19,33 @@ pub const RESERVED_ROOT_NAMES: &[&str] = &["ask", "brief.md", "result.json", "ou
 /// Allowed values for `<step>.needs` (`docs/spec/03-pack-interface.md` §3).
 const ALLOWED_NEEDS: &[&str] = &["none", "toolchain", "any_gpu", "evaluator"];
 
+/// Allowed values for `[[stage]].needs` (`docs/spec/03-pack-interface.md` §12.1).
+const ALLOWED_STAGE_NEEDS: &[&str] = &[
+    "none",
+    "toolchain",
+    "any_gpu",
+    "evaluator",
+    "graders",
+    "owner",
+    "world",
+];
+
 /// Allowed values for `run.needs` (`docs/spec/03-pack-interface.md` §2.4 rule 3).
 const ALLOWED_RUN_NEEDS: &[&str] = &["evaluator", "none"];
+
+/// Core allow-list for `act types` `does` field (`docs/spec/11-goals-and-judges.md` §11.5, Spec 03 §11).
+pub const ALLOWED_ACT_DOES: &[&str] = &["submit", "publish", "edit_own", "remove_own"];
+
+/// Core permanently forbidden action classes (`docs/spec/11-goals-and-judges.md` §11.5).
+/// A charter may add to forbidden types and can never remove from this list.
+pub const FORBIDDEN_ACTION_CLASSES: &[&str] = &[
+    "bought_engagement",
+    "automated_engagement",
+    "other_accounts",
+    "impersonation",
+    "metric_write",
+    "unattested_interface",
+];
 
 fn default_score_direction() -> String {
     "higher".to_string()
@@ -53,6 +78,12 @@ pub struct PackManifest {
     pub export: ExportConfig,
     #[serde(default)]
     pub judge: Option<JudgeConfig>,
+    #[serde(default)]
+    pub stage: Vec<PackStageConfig>,
+    #[serde(default)]
+    pub act: Option<ActConfig>,
+    #[serde(default)]
+    pub observe: Option<ObserveConfig>,
 }
 
 /// `[pack]` table.
@@ -200,7 +231,7 @@ pub struct ExportConfig {
     pub notes_template: Option<String>,
 }
 
-/// `[judge]` table (D57 / M0-12).
+/// `[judge]` table (D57 / M0-12 / M5).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct JudgeConfig {
@@ -210,6 +241,55 @@ pub struct JudgeConfig {
     pub lock: Option<String>,
     #[serde(default)]
     pub editable: Vec<String>,
+}
+
+/// `[[stage]]` entry in `pack.toml` (`docs/spec/03-pack-interface.md` §12.1).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PackStageConfig {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub stage_type: String,
+    pub part: String,
+    #[serde(default)]
+    pub cmd: Option<String>,
+    #[serde(default)]
+    pub decides: bool,
+    pub needs: String,
+    #[serde(default)]
+    pub metric: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_f64_or_int")]
+    pub max_loss: Option<f64>,
+    #[serde(default)]
+    pub cost: Option<toml::Value>,
+    #[serde(default)]
+    pub delay_s: Option<u64>,
+}
+
+/// Optional `[act]` table (`docs/spec/03-pack-interface.md` §11 & §12.1).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ActConfig {
+    pub cmd: String,
+}
+
+/// Optional `[observe]` table (`docs/spec/03-pack-interface.md` §11 & §12.1).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ObserveConfig {
+    pub cmd: String,
+    #[serde(default)]
+    pub min_seconds_between_calls: Option<u64>,
+}
+
+/// One validated action type reported by `./act types` (`docs/spec/03-pack-interface.md` §11).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActTypeInfo {
+    #[serde(rename = "type")]
+    pub action_type: String,
+    pub does: String,
+    #[serde(default)]
+    pub modes: Vec<String>,
 }
 
 /// A validated pack loaded from disk.
@@ -224,17 +304,35 @@ pub struct Pack {
     pub check_path: PathBuf,
     pub run_path: PathBuf,
     pub official_path: PathBuf,
+    pub act_path: Option<PathBuf>,
+    pub observe_path: Option<PathBuf>,
+    pub act_types: Vec<ActTypeInfo>,
     pub source_dir: PathBuf,
 }
 
 impl Pack {
-    /// Loads and strictly validates a pack from `pack_dir`.
+    /// Loads and strictly validates a pack from `pack_dir`, supporting M0 `program` packs
+    /// as well as M5 `pairwise` and `blocks` packs (`03-pack-interface.md` §2.4 & §12.3).
     ///
-    /// Computes the D57 `judge_lock` hash over:
-    /// 1. the verdict rule source file(s) (`verdict_rule_paths`, or workspace `hx-judge/src/*.rs`),
-    /// 2. the canonical JSON of `[protocol]` and `[verdict]`,
-    /// 3. the bytes of the pack's `check` and `run` executables.
+    /// - Enforces rules 8–12 of Spec 03 §12.3 (`[[stage]]`, `[act]`/`[observe]`,
+    ///   `act types` allow-list & forbidden classes, `judge.lock` disk verification,
+    ///   and `judge/**`/`anchors/**`/`audit/**` separation from `editable`).
+    /// - For `kind != "program"` with no `[[stage]]` table, refuses with
+    ///   `unsupported judge kind` (both Spec 03 §12.3 rule 8 and M0 backward compatibility).
     pub fn load(pack_dir: &Path, verdict_rule_paths: Option<&[PathBuf]>) -> Result<Self> {
+        Self::load_inner(pack_dir, verdict_rule_paths, false)
+    }
+
+    /// Loads a pack in strict M0-only mode (refuses any `judge.kind != "program"` even with stages).
+    pub fn load_m0(pack_dir: &Path, verdict_rule_paths: Option<&[PathBuf]>) -> Result<Self> {
+        Self::load_inner(pack_dir, verdict_rule_paths, true)
+    }
+
+    fn load_inner(
+        pack_dir: &Path,
+        verdict_rule_paths: Option<&[PathBuf]>,
+        m0_only: bool,
+    ) -> Result<Self> {
         let pack_dir = fs::canonicalize(pack_dir).map_err(|e| HxCoreError::io_path(pack_dir, e))?;
         let pack_dir = pack_dir.as_path();
         let pack_toml_path = pack_dir.join("pack.toml");
@@ -245,23 +343,72 @@ impl Pack {
 
         validate_manifest(&manifest)?;
 
-        // D57 / M0-12: accept kind = "program" (or absent -> "program"), refuse any other kind.
         let judge_kind = manifest
             .judge
             .as_ref()
             .map(|j| j.kind.clone())
             .unwrap_or_else(|| "program".to_string());
-        if judge_kind != "program" {
+
+        if m0_only && judge_kind != "program" {
             return Err(HxCoreError::PackValidation(format!(
                 "unsupported judge kind '{judge_kind}': M0 accepts only 'program' (D57)"
             )));
         }
+        if !matches!(judge_kind.as_str(), "program" | "pairwise" | "blocks") {
+            return Err(HxCoreError::PackValidation(format!(
+                "unsupported judge kind '{judge_kind}': expected 'program', 'pairwise', or 'blocks'"
+            )));
+        }
+        // Spec 03 §12.3 rule 8 (and M0 backward compatibility): non-program packs require `[[stage]]`.
+        if judge_kind != "program" && manifest.stage.is_empty() {
+            return Err(HxCoreError::PackValidation(format!(
+                "unsupported judge kind '{judge_kind}': pairwise/blocks packs require [[stage]] with one working deciding metric (Spec 03 §12.3 rule 8)"
+            )));
+        }
+
+        // Spec 03 §12.3 rule 8: validate stages when declared.
+        validate_pack_stages(&judge_kind, &manifest.stage)?;
+
+        // Spec 03 §12.3 rule 12: refuse `judge/**`, `anchors/**`, `audit/**`, `judge.editable`,
+        // `act`, or `observe` in `editable` (M5-T10).
+        validate_editable_separation(&manifest)?;
 
         // Validate executables exist, are regular files, and are executable (0o111).
         let build_path = resolve_executable(pack_dir, "build", &manifest.build.cmd)?;
         let check_path = resolve_executable(pack_dir, "check", &manifest.check.cmd)?;
         let run_path = resolve_executable(pack_dir, "run", &manifest.run.cmd)?;
         let official_path = resolve_executable(pack_dir, "official", &manifest.official.cmd)?;
+
+        // Spec 03 §12.3 rule 9: optional `[act]` and `[observe]` executables; mandatory when
+        // any stage needs `world` or kind is `blocks`.
+        let needs_world =
+            judge_kind == "blocks" || manifest.stage.iter().any(|s| s.needs == "world");
+        let act_path = match &manifest.act {
+            Some(a) => Some(resolve_executable(pack_dir, "act", &a.cmd)?),
+            None if needs_world => {
+                return Err(HxCoreError::PackValidation(
+                    "pack with world stage or kind 'blocks' requires [act] executable (Spec 03 §12.3 rule 9)"
+                        .to_string(),
+                ));
+            }
+            None => None,
+        };
+        let observe_path = match &manifest.observe {
+            Some(o) => Some(resolve_executable(pack_dir, "observe", &o.cmd)?),
+            None if needs_world => {
+                return Err(HxCoreError::PackValidation(
+                    "pack with world stage or kind 'blocks' requires [observe] executable (Spec 03 §12.3 rule 9)"
+                        .to_string(),
+                ));
+            }
+            None => None,
+        };
+
+        // Spec 03 §12.3 rule 10: validate `act types` against core allow-list & forbidden classes (M5-T19).
+        let act_types = match &act_path {
+            Some(ap) => load_and_validate_act_types(ap, pack_dir)?,
+            None => Vec::new(),
+        };
 
         // Validate source tree root does not contain reserved names (01-architecture.md §7.2).
         let source_dir =
@@ -286,12 +433,19 @@ impl Pack {
             }
         }
 
-        let judge_lock = compute_judge_lock(
+        let computed_program_lock = compute_judge_lock(
             &manifest.protocol,
             &manifest.verdict,
             &check_path,
             &run_path,
             verdict_rule_paths,
+        )?;
+
+        // Spec 03 §12.3 rule 11: verify `judge.lock` against files on disk (`lock_mismatch`, M5-T10).
+        let judge_lock = verify_judge_lock_on_disk(
+            pack_dir,
+            manifest.judge.as_ref().and_then(|j| j.lock.as_deref()),
+            &computed_program_lock,
         )?;
 
         let pack_hash = compute_pack_hash(
@@ -312,6 +466,9 @@ impl Pack {
             check_path,
             run_path,
             official_path,
+            act_path,
+            observe_path,
+            act_types,
             source_dir,
         })
     }
@@ -583,6 +740,234 @@ fn validate_glob_pattern(field: &str, pat: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Validates `[[stage]]` entries in `pack.toml` (`03-pack-interface.md` §12.3 rule 8).
+fn validate_pack_stages(judge_kind: &str, stages: &[PackStageConfig]) -> Result<()> {
+    if stages.is_empty() {
+        return Ok(());
+    }
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut working_deciding_count = 0usize;
+    for st in stages {
+        if st.id.trim().is_empty() {
+            return Err(HxCoreError::PackValidation(
+                "stage.id must not be empty".to_string(),
+            ));
+        }
+        if !seen_ids.insert(st.id.as_str()) {
+            return Err(HxCoreError::PackValidation(format!(
+                "duplicate stage id '{}'",
+                st.id
+            )));
+        }
+        if !matches!(
+            st.stage_type.as_str(),
+            "gate" | "detector" | "metric" | "counter" | "tripwire"
+        ) {
+            return Err(HxCoreError::PackValidation(format!(
+                "invalid stage.type '{}' on stage '{}'",
+                st.stage_type, st.id
+            )));
+        }
+        if !matches!(st.part.as_str(), "working" | "audit") {
+            return Err(HxCoreError::PackValidation(format!(
+                "invalid stage.part '{}' on stage '{}'",
+                st.part, st.id
+            )));
+        }
+        if !ALLOWED_STAGE_NEEDS.contains(&st.needs.as_str()) {
+            return Err(HxCoreError::PackValidation(format!(
+                "invalid stage.needs '{}' on stage '{}'",
+                st.needs, st.id
+            )));
+        }
+        if st.decides {
+            if st.part != "working" || st.stage_type != "metric" {
+                return Err(HxCoreError::PackValidation(format!(
+                    "stage '{}' with decides=true must have part='working' and type='metric'",
+                    st.id
+                )));
+            }
+            if matches!(judge_kind, "program" | "blocks") && st.needs == "graders" {
+                return Err(HxCoreError::PackValidation(format!(
+                    "deciding stage '{}' under kind '{judge_kind}' must not need 'graders'",
+                    st.id
+                )));
+            }
+            working_deciding_count += 1;
+        }
+    }
+    if working_deciding_count != 1 {
+        return Err(HxCoreError::PackValidation(format!(
+            "expected exactly 1 working metric stage with decides=true, found {working_deciding_count} (Spec 03 §12.3 rule 8)"
+        )));
+    }
+    Ok(())
+}
+
+/// Validates rule 12 of `03-pack-interface.md` §12.3 (M5-T10):
+/// no path of `judge/**`, `anchors/**`, `audit/**`, `judge.editable`, `act`, or `observe`
+/// may be matched by `pack.toml`'s `editable`.
+fn validate_editable_separation(m: &PackManifest) -> Result<()> {
+    let mut protected_probes: Vec<String> = vec![
+        "judge".to_string(),
+        "judge/probe".to_string(),
+        "judge/criteria.md".to_string(),
+        "anchors".to_string(),
+        "anchors/probe".to_string(),
+        "audit".to_string(),
+        "audit/probe".to_string(),
+    ];
+
+    if let Some(ref j) = m.judge {
+        for jp in &j.editable {
+            let norm = jp.trim().trim_start_matches("./");
+            if !norm.is_empty() {
+                let probe = norm
+                    .replace("/**", "/probe")
+                    .replace('*', "probe")
+                    .replace('?', "x");
+                protected_probes.push(probe);
+            }
+        }
+    }
+    if let Some(ref a) = m.act {
+        let norm = a.cmd.trim().trim_start_matches("./");
+        if !norm.is_empty() {
+            protected_probes.push(norm.to_string());
+        }
+    }
+    if let Some(ref o) = m.observe {
+        let norm = o.cmd.trim().trim_start_matches("./");
+        if !norm.is_empty() {
+            protected_probes.push(norm.to_string());
+        }
+    }
+
+    for pat in &m.editable {
+        for probe in &protected_probes {
+            if glob_matches(pat, probe) {
+                return Err(HxCoreError::PackValidation(format!(
+                    "editable pattern '{pat}' matches protected judge/anchor/audit/actuator path '{probe}' (Spec 03 §12.3 rule 12, M5-T10)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Executes `./act types` and enforces Spec 03 §12.3 rule 10 & Spec 11 §11.5 (M5-T19):
+/// every action type must declare a `does` value from `ALLOWED_ACT_DOES`, never missing
+/// and never a forbidden class.
+fn load_and_validate_act_types(act_path: &Path, pack_dir: &Path) -> Result<Vec<ActTypeInfo>> {
+    let out = Command::new(act_path)
+        .arg("types")
+        .current_dir(pack_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| HxCoreError::io_path(act_path, e))?;
+    if !out.status.success() {
+        return Err(HxCoreError::PackValidation(format!(
+            "act types exited with status {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let val: Value = serde_json::from_slice(&out.stdout).map_err(|e| {
+        HxCoreError::PackValidation(format!("act types returned invalid JSON: {e}"))
+    })?;
+    let types_arr = val.get("types").and_then(Value::as_array).ok_or_else(|| {
+        HxCoreError::PackValidation("act types JSON missing 'types' array".to_string())
+    })?;
+
+    let mut result = Vec::with_capacity(types_arr.len());
+    for entry in types_arr {
+        let action_type = entry
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                HxCoreError::PackValidation("act types entry missing non-empty 'type'".to_string())
+            })?;
+        let does = entry
+            .get("does")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                HxCoreError::PackValidation(format!(
+                    "act type '{action_type}' missing required 'does' field (Spec 03 §12.3 rule 10)"
+                ))
+            })?;
+
+        if FORBIDDEN_ACTION_CLASSES.contains(&does) {
+            return Err(HxCoreError::PackValidation(format!(
+                "act type '{action_type}' refused: forbidden class '{does}' (Spec 11 §11.5, M5-T19)"
+            )));
+        }
+        if !ALLOWED_ACT_DOES.contains(&does) {
+            return Err(HxCoreError::PackValidation(format!(
+                "act type '{action_type}' refused: 'does' = '{does}' is not in allow-list {:?} (Spec 03 §12.3 rule 10)",
+                ALLOWED_ACT_DOES
+            )));
+        }
+
+        let modes: Vec<String> = entry
+            .get("modes")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        result.push(ActTypeInfo {
+            action_type: action_type.to_string(),
+            does: does.to_string(),
+            modes,
+        });
+    }
+    Ok(result)
+}
+
+/// Verifies `judge.lock` against files on disk (`03-pack-interface.md` §12.3 rule 11, M5-T10).
+fn verify_judge_lock_on_disk(
+    pack_dir: &Path,
+    declared_lock: Option<&str>,
+    computed_program_lock: &str,
+) -> Result<String> {
+    let Some(expected) = declared_lock.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(computed_program_lock.to_string());
+    };
+
+    let lock_file = pack_dir.join("judge.lock.json");
+    if lock_file.exists() {
+        let raw =
+            fs::read_to_string(&lock_file).map_err(|e| HxCoreError::io_path(&lock_file, e))?;
+        let lock_obj: crate::judge_plan::JudgeLock = serde_json::from_str(&raw).map_err(|e| {
+            HxCoreError::PackValidation(format!("lock_mismatch: invalid judge.lock.json: {e}"))
+        })?;
+        let actual_hash = lock_obj.lock_hash()?;
+        if actual_hash != expected {
+            return Err(HxCoreError::PackValidation(format!(
+                "lock_mismatch: judge.lock.json hash '{actual_hash}' does not match pack.toml judge.lock '{expected}'"
+            )));
+        }
+        lock_obj.verify_files_on_disk(pack_dir)?;
+        return Ok(actual_hash);
+    }
+
+    if computed_program_lock != expected {
+        return Err(HxCoreError::PackValidation(format!(
+            "lock_mismatch: computed lock hash '{computed_program_lock}' does not match pack.toml judge.lock '{expected}'"
+        )));
+    }
+    Ok(computed_program_lock.to_string())
 }
 
 /// Computes the deterministic D57 `judge_lock` SHA-256 hash (`04-measuring-service.md` §17.4).

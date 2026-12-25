@@ -2,9 +2,11 @@
 
 pub mod brief;
 pub mod canonical;
+pub mod charter;
 pub mod error;
 pub mod fixtures;
 pub mod import;
+pub mod judge_plan;
 pub mod ledger;
 pub mod pack;
 pub mod privacy;
@@ -12,14 +14,22 @@ pub mod reopen;
 
 pub use brief::{
     compile_brief, normalized_brief_hash_without_leg, validate_brief_citations,
-    validate_result_json, verify_blind_pair_briefs, AccountRow, BoardEntry, BriefMode,
-    BriefRequest, CombineContext, CombinePieceSpec, CompiledBrief, HandoffContext, LegResult,
-    LiftContext, ReopenContext, ResultCard, ACCOUNT_TEMPLATE, BUILD_TEMPLATE, COMBINE_TEMPLATE,
+    validate_result_json, verify_blind_pair_briefs, AccountRow, BoardEntry, BreakContext,
+    BriefMode, BriefRequest, CombineContext, CombinePieceSpec, CompiledBrief, HandoffContext,
+    JudgeBuildContext, JudgeBuildIssue, LegResult, LiftContext, MeasureDesignContext,
+    ReopenContext, ResultCard, ACCOUNT_TEMPLATE, BREAK_TEMPLATE, BUILD_TEMPLATE, COMBINE_TEMPLATE,
     DEFAULT_CEILING_MINUTES, DEFAULT_COMPACT_MAX_FACTS, DEFAULT_LIFT_CEILING_MINUTES,
-    LIFT_TEMPLATE, MAX_CARDS_PER_LEG, MAX_FACT_LINES, MAX_SUMMARY_CHARS,
+    JUDGE_BUILD_TEMPLATE, LIFT_TEMPLATE, MAX_CARDS_PER_LEG, MAX_FACT_LINES, MAX_SUMMARY_CHARS,
+    MEASURE_DESIGN_TEMPLATE,
 };
 pub use canonical::{
     build_artifact_manifest, compute_artifact_hash, sha256_hex, to_canonical_json,
+};
+pub use charter::{
+    amend_charter, charter_from_pack, check_goal_start_gate, close_charter, load_charter,
+    parse_and_validate_charter, record_charter, validate_charter, validate_charter_for_taste_goal,
+    ActionMode, Charter, CharterAction, CharterBudget, CharterDone, CharterForbidden, CharterGoal,
+    CharterLimit, CharterState, DoneEvidence, DoneRule, TasteOf,
 };
 pub use error::{HxCoreError, Result};
 pub use fixtures::{
@@ -30,14 +40,24 @@ pub use fixtures::{
     TrialSetMeta,
 };
 pub use import::{import_notes, DroppedRecord, ImportReport, ImportedRecord};
+pub use judge_plan::{
+    adopt_measurement_plan, compute_plan_cost, derive_verdict_origin, format_plans_side_by_side,
+    validate_measurement_plan, verdict_permission_check, ComputedPlanCost, EvidenceOrigin,
+    JudgeKind, JudgeLock, JudgeState, LockedAnchors, LockedAudit, LockedExploit, LockedFileEntry,
+    LockedGrader, MeasurementPlan, MetricRung, PlanAnchors, PlanAudit, PlanBlindSpot,
+    PlanCostDeclared, PlanDecision, PlanExploit, PlanHeader, PlanMetric, PlanPlanted, PlanStage,
+    PlanTripwire, StageCost, StagePart, StageType, ValidatedPlan, VerdictAction, VerdictMarks,
+    EXPECTED_JOBS_PER_VERDICT,
+};
 pub use ledger::{
     EventRecord, Ledger, RebuildReport, TornLineRepair, VerdictReplayMismatch, SCHEMA_VERSION,
 };
 pub use pack::{
-    compute_judge_lock, find_disallowed_paths, glob_matches, run_pack_conformance, BlindSpot,
-    CheckStatus, ConformanceCheck, ConformanceReport, CountersConfig, ExportConfig, JudgeConfig,
-    OfficialConfig, Pack, PackManifest, PackMeta, ProtocolConfig, StepConfig, VerdictConfig,
-    RESERVED_ROOT_NAMES,
+    compute_judge_lock, find_disallowed_paths, glob_matches, run_pack_conformance, ActConfig,
+    ActTypeInfo, BlindSpot, CheckStatus, ConformanceCheck, ConformanceReport, CountersConfig,
+    ExportConfig, JudgeConfig, ObserveConfig, OfficialConfig, Pack, PackManifest, PackMeta,
+    PackStageConfig, ProtocolConfig, StepConfig, VerdictConfig, ALLOWED_ACT_DOES,
+    FORBIDDEN_ACTION_CLASSES, RESERVED_ROOT_NAMES,
 };
 pub use privacy::{
     change_record_class, compute_all_vendor_clearances, compute_derived_class,
