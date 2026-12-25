@@ -6,6 +6,7 @@ members = [
     "crates/hx-bench",
     "crates/hx-adapters",
     "crates/hx-cli",
+    "crates/hx-release",
 ]
 
 [workspace.package]
@@ -17,6 +18,7 @@ hx-core = { path = "crates/hx-core" }
 hx-judge = { path = "crates/hx-judge" }
 hx-bench = { path = "crates/hx-bench" }
 hx-adapters = { path = "crates/hx-adapters" }
+hx-release = { path = "crates/hx-release" }
 
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
