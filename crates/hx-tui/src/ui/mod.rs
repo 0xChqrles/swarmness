@@ -8,7 +8,7 @@ pub mod legs;
 pub mod strategist;
 pub mod system;
 
-use chrono::Duration;
+use chrono::{DateTime, Duration, Utc};
 use hx_bench::morning::format_duration_short;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -19,9 +19,9 @@ use ratatui::Frame;
 use crate::app::{App, ClickTarget, InputMode, ViewId};
 use crate::theme::{
     accent_card_block, canvas_style, centered_rect, header_style, muted_style, pill,
-    secondary_style, selected_style, soft_pill, truncate_ellipsis, ACCENT_CYAN, BG_CANVAS, BG_CARD,
-    BG_HEADER, BORDER_DIM, SEM_AMBER, SEM_CRIMSON, SEM_EMERALD, SEM_GOLD, SEM_VIOLET, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    secondary_style, selected_style, soft_pill, tail_window, truncate_ellipsis, ACCENT_CYAN,
+    BG_CANVAS, BG_CARD, BG_HEADER, BORDER_DIM, SEM_AMBER, SEM_CRIMSON, SEM_EMERALD, SEM_GOLD,
+    SEM_VIOLET, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 /// Renders one complete Mission Control frame and updates mouse click hitboxes.
@@ -30,13 +30,14 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App) {
     let area = frame.area();
     frame.render_widget(Block::default().style(canvas_style()), area);
 
+    let main_min = if area.height < 16 { 4 } else { 8 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1), // Telemetry Strip
-            Constraint::Length(1), // Nav Tabs
-            Constraint::Min(8),    // Active View
-            Constraint::Length(1), // Footer Keybind Strip
+            Constraint::Length(1),     // Telemetry Strip
+            Constraint::Length(1),     // Nav Tabs
+            Constraint::Min(main_min), // Active View
+            Constraint::Length(1),     // Footer Keybind Strip
         ])
         .split(area);
 
@@ -100,7 +101,15 @@ fn render_telemetry_strip(frame: &mut Frame<'_>, app: &App, area: Rect) {
     }
 
     if let Some(ref status) = app.snapshot.status {
-        let alive = status.controls.supervisor_running || status.controls.last_heartbeat.is_some();
+        let hb_fresh = status
+            .controls
+            .last_heartbeat
+            .as_deref()
+            .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+            .is_some_and(|dt| {
+                Utc::now().signed_duration_since(dt.with_timezone(&Utc)) < Duration::minutes(5)
+            });
+        let alive = status.controls.supervisor_running || hb_fresh;
         let hb = app.anim.heartbeat_glyph(alive);
         let hb_color = if status.controls.stop_file_present {
             SEM_CRIMSON
@@ -111,8 +120,10 @@ fn render_telemetry_strip(frame: &mut Frame<'_>, app: &App, area: Rect) {
         };
         let sup_label = if status.controls.supervisor_running {
             "LIVE"
-        } else if status.controls.last_heartbeat.is_some() {
+        } else if hb_fresh {
             "IDLE"
+        } else if status.controls.last_heartbeat.is_some() {
+            "STALE"
         } else {
             "DOWN"
         };
@@ -197,8 +208,8 @@ fn render_telemetry_strip(frame: &mut Frame<'_>, app: &App, area: Rect) {
             spans.push(soft_pill(mode_s, SEM_VIOLET));
         }
 
-        // Unsteered lane protected badge (compact on narrow viewports so it never clips)
-        if app.snapshot.strategist_unsteered_lane.is_some() || app.snapshot.strategist_enabled {
+        // Unsteered lane protected badge (strictly gated on active unsteered lane!)
+        if app.snapshot.strategist_unsteered_lane.is_some() {
             spans.push(Span::styled(" ", header_style()));
             let badge = if compact {
                 "UNSTEERED"
@@ -227,13 +238,29 @@ fn render_nav_bar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         .iter()
         .filter(|l| matches!(l.state.as_str(), "running" | "starting"))
         .count();
+    let ultra_compact = area.width < 62;
     let compact = area.width < 102;
 
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut cursor_x = area.x;
 
     for v in ViewId::ALL {
-        let label = if compact {
+        let label = if ultra_compact {
+            let short = match v {
+                ViewId::Cockpit => "C",
+                ViewId::Feed => "F",
+                ViewId::Decisions => "D",
+                ViewId::Strategist => "S",
+                ViewId::Legs => "L",
+                ViewId::System => "Y",
+            };
+            let badge = match v {
+                ViewId::Decisions if pending_decisions > 0 => "!",
+                ViewId::Legs if running_legs > 0 => "*",
+                _ => "",
+            };
+            format!(" {}{short}{badge} ", v.number())
+        } else if compact {
             let short = match v {
                 ViewId::Cockpit => "Cockpit",
                 ViewId::Feed => "Feed",
@@ -376,21 +403,47 @@ fn render_onboarding(frame: &mut Frame<'_>, app: &App, area: Rect) {
 fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let context_hints = match &app.input_mode {
         InputMode::Normal => match app.view {
-            ViewId::Cockpit => "j/k Feed • Enter Open • d Decisions • Space DemoTick • Ctrl+P Palette • ? Help • q Quit",
-            ViewId::Feed => "j/k Select • h/l Filter • d Debrief Leg • Ctrl+P Palette • ? Help • q Quit",
+            ViewId::Cockpit => {
+                if app.demo_mode {
+                    "j/k Feed • Enter Open • d Decisions • Space DemoTick • Ctrl+P Palette • ? Help • q Quit"
+                } else {
+                    "j/k Feed • Enter Open • d Decisions • Ctrl+P Palette • ? Help • q Quit"
+                }
+            }
+            ViewId::Feed => {
+                "j/k Select • h/l Filter • d Debrief Leg • Ctrl+P Palette • ? Help • q Quit"
+            }
             ViewId::Decisions => match app.decision_tab {
-                crate::app::DecisionTab::Proposals => "h/l Sub-tab • j/k Select • a Accept • x Reject • Ctrl+P Palette • q Quit",
-                crate::app::DecisionTab::Approvals => "h/l Sub-tab • j/k Select • a Approve • x Decline • Ctrl+P Palette • q Quit",
-                crate::app::DecisionTab::BlindRate => "h/l Sub-tab • 1/← Left • 2/→ Right • = Tie • s Skip • Ctrl+P Palette • q Quit",
+                crate::app::DecisionTab::Proposals => {
+                    "h/l Sub-tab • j/k Select • a Accept • x Reject • Ctrl+P Palette • q Quit"
+                }
+                crate::app::DecisionTab::Approvals => {
+                    "h/l Sub-tab • j/k Select • a Approve • x Decline • Ctrl+P Palette • q Quit"
+                }
+                crate::app::DecisionTab::BlindRate => {
+                    "h/l Sub-tab • 1/← Left • 2/→ Right • = Tie • s Skip • j/k Scroll • q Quit"
+                }
             },
-            ViewId::Strategist => "i Talk • m Mode • e Enable/Disable • R Reset Notebook • j/k Scroll • q Quit",
-            ViewId::Legs => "j/k Leg • h/l Studio Tab • i Isolated Debrief • Ctrl+P Palette • q Quit",
-            ViewId::System => "j/k Doctor Grid • L Lease +12h • P Pause/Resume • S STOP • r Refresh • q Quit",
+            ViewId::Strategist => {
+                "i Talk • m Mode • e Enable/Disable • R Reset Notebook • j/k Scroll • q Quit"
+            }
+            ViewId::Legs => {
+                "j/k Leg • h/l Studio Tab • PgUp/Dn Scroll • i Isolated Debrief • q Quit"
+            }
+            ViewId::System => {
+                "j/k Doctor Grid • L Lease +12h • P Pause/Resume • S STOP • r Refresh • q Quit"
+            }
         },
-        InputMode::ProposalRejectReason { .. } => "Type rejection reason • Enter Confirm Reject • Esc Cancel",
+        InputMode::ProposalRejectReason { .. } => {
+            "Type rejection reason • Enter Confirm Reject • Esc Cancel"
+        }
         InputMode::StrategistCompose { .. } => "INSERT (hx talk) • Enter Send • Esc Normal Mode",
-        InputMode::DebriefCompose { .. } => "INSERT (1-on-1 Isolated Debrief) • Enter Send • Esc Normal Mode",
-        InputMode::CommandPalette { .. } => "Type to filter • ↑/↓ Select • Enter Execute • Esc Close",
+        InputMode::DebriefCompose { .. } => {
+            "INSERT (1-on-1 Isolated Debrief) • Enter Send • Esc Normal Mode"
+        }
+        InputMode::CommandPalette { .. } => {
+            "Type to filter • ↑/↓ Select • Enter Execute • Esc Close"
+        }
         InputMode::HelpOverlay => "Esc / ? / q Close Help",
         InputMode::StopConfirmModal => "y / Enter Confirm STOP Toggle • n / Esc Cancel",
     };
@@ -485,6 +538,8 @@ fn render_command_palette(frame: &mut Frame<'_>, area: Rect, query: &str, select
         .constraints([Constraint::Length(1), Constraint::Min(1)])
         .split(inner);
 
+    let max_input_w = chunks[0].width.saturating_sub(5) as usize;
+    let visible_query = tail_window(query, max_input_w);
     let prompt = Line::from(vec![
         Span::styled(
             " > ",
@@ -492,16 +547,22 @@ fn render_command_palette(frame: &mut Frame<'_>, area: Rect, query: &str, select
                 .fg(ACCENT_CYAN)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(query.to_string(), Style::default().fg(TEXT_PRIMARY)),
+        Span::styled(visible_query, Style::default().fg(TEXT_PRIMARY)),
         Span::styled("█", Style::default().fg(ACCENT_CYAN)),
     ]);
     frame.render_widget(Paragraph::new(prompt).style(header_style()), chunks[0]);
 
     let cmds = App::filtered_palette_commands(query);
     let inner_w = chunks[1].width as usize;
+    let visible_rows = chunks[1].height.max(1) as usize;
+    let start = selected
+        .saturating_sub(visible_rows / 2)
+        .min(cmds.len().saturating_sub(visible_rows));
     let items: Vec<ListItem<'_>> = cmds
         .iter()
         .enumerate()
+        .skip(start)
+        .take(visible_rows)
         .map(|(idx, cmd)| {
             let is_sel = idx == selected;
             let prefix = if is_sel { " ▸ " } else { "   " };

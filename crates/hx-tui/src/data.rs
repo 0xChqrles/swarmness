@@ -7,9 +7,10 @@
 //! - Debrief transcripts stay scoped strictly to their leg's 1-on-1 studio and never leak into feed/strategist.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::Path;
 
-use chrono::Utc;
+use chrono::{DateTime, Duration, Utc};
 use hx_bench::debrief::DebriefTranscriptLine;
 use hx_bench::doctor::{
     load_attest_store_from_ledger, run_doctor, DoctorConfig, DoctorItemSpec, Provider, DOCTOR_ITEMS,
@@ -17,8 +18,8 @@ use hx_bench::doctor::{
 use hx_bench::morning::{read_status_view, StatusView};
 use hx_core::{
     build_hard_ledger_header, build_team_feed, effective_strategist_mode, is_strategist_enabled,
-    list_proposals, load_charter, HardLedgerHeader, Ledger, ProposalRecord, StrategistMode,
-    TeamFeed,
+    list_proposals, load_charter, sha256_hex, HardLedgerHeader, Ledger, ProposalRecord,
+    StrategistMode, TeamFeed,
 };
 use hx_judge::SplitMix64;
 use hx_release::actuator::{list_actions, ActionRecord};
@@ -27,12 +28,15 @@ use hx_release::rule::decide_d39;
 use rusqlite::OptionalExtension;
 use serde_json::Value;
 
+use crate::theme::take_chars;
+
 /// One blind A/B pair presented to the owner in Decisions -> Blind A/B Rate.
 ///
 /// By construction holds ZERO lineage, model, family, author, or score labels!
 #[derive(Debug, Clone)]
 pub struct BlindRatePair {
     pub set_id: String,
+    pub goal_id: Option<String>,
     pub pair_id: String,
     pub use_kind: String,
     /// Candidate A shown on the left (blind text only).
@@ -205,32 +209,20 @@ pub fn is_home_initialized(home: &Path) -> bool {
     ledger_dir.join("events.jsonl").exists() || ledger_dir.join("view.sqlite").exists()
 }
 
-/// Loads a fresh [`MissionSnapshot`] strictly from `$HX_HOME` without calling any live vendor tool.
-pub fn load_snapshot(home: &Path) -> MissionSnapshot {
+/// Loads a fresh [`MissionSnapshot`] strictly read-only from `$HX_HOME` without calling any live
+/// vendor tool and without EVER mutating `events.jsonl` or `view.sqlite`.
+///
+/// Returns `Err(msg)` on transient read errors when `$HX_HOME` is initialized so callers can
+/// preserve the last good snapshot instead of flipping back to Onboarding.
+pub fn load_snapshot_result(home: &Path) -> Result<MissionSnapshot, String> {
     if !is_home_initialized(home) {
-        return MissionSnapshot::empty();
+        return Ok(MissionSnapshot::empty());
     }
 
     let now = Utc::now();
-    let status = match read_status_view(home, now) {
-        Ok(s) => Some(s),
-        Err(err) => {
-            let mut empty = MissionSnapshot::empty();
-            empty.last_error = Some(format!("status read failed: {err}"));
-            return empty;
-        }
-    };
-
-    let ledger = match Ledger::open(home) {
-        Ok(l) => l,
-        Err(err) => {
-            let mut snap = MissionSnapshot::empty();
-            snap.initialized = true;
-            snap.status = status;
-            snap.last_error = Some(format!("ledger open failed: {err}"));
-            return snap;
-        }
-    };
+    let status = read_status_view(home, now).map_err(|err| format!("status read failed: {err}"))?;
+    let ledger = Ledger::open_read_only(home)
+        .map_err(|err| format!("ledger open_read_only failed: {err}"))?;
 
     // Active goal selection (latest recorded goal).
     let active_goal_id: Option<String> = ledger
@@ -292,9 +284,17 @@ pub fn load_snapshot(home: &Path) -> MissionSnapshot {
     };
 
     // D39 recommendation from current chance.
-    let d39_recommendation = status.as_ref().and_then(|s| s.chance.as_ref()).map(|ch| {
-        let (rec, reason) = decide_d39(ch.p_now, (ch.p_now + 0.08).min(0.98), 0.015, 4.0);
-        (rec.as_str().to_string(), reason)
+    // Real hazard/p_later calibration inputs are not persisted in `StatusView.chance`, so label
+    // fallback heuristic assumptions transparently rather than disguising them as measured truth.
+    let d39_recommendation = status.chance.as_ref().map(|ch| {
+        let p_later = (ch.p_now + 0.08).min(0.98);
+        let h_default = 0.015;
+        let hours_default = 4.0;
+        let (rec, reason) = decide_d39(ch.p_now, p_later, h_default, hours_default);
+        (
+            rec.as_str().to_string(),
+            format!("{reason} (est. heuristic: h={h_default}/h, Δt={hours_default:.0}h)"),
+        )
     });
 
     // Gain trajectory sparkline from accepted/confirmed verdicts + stack pieces.
@@ -315,8 +315,9 @@ pub fn load_snapshot(home: &Path) -> MissionSnapshot {
     // Pending approvals (actions + releases).
     let approvals = load_pending_approvals(&ledger);
 
-    // Blind A/B pairs (strictly stripped of lineage/model/source!).
-    let (blind_pairs, owner_rating_minutes_used) = load_blind_pairs_and_minutes(&ledger);
+    // Blind A/B pairs (strictly stripped of lineage/model/source!) and 7-day rolling minutes.
+    let (blind_pairs, owner_rating_minutes_used) =
+        load_blind_pairs_and_minutes(&ledger, &status, active_goal_id.as_deref(), now);
 
     // Hard ledger truth header & strategist state.
     let hard_header = active_goal_id
@@ -363,9 +364,9 @@ pub fn load_snapshot(home: &Path) -> MissionSnapshot {
     // Doctor D-01..D-25 grid (from recorded ledger doctor state, falling back to offline no-PATH check).
     let doctor_rows = load_doctor_grid(&ledger);
 
-    MissionSnapshot {
+    Ok(MissionSnapshot {
         initialized: true,
-        status,
+        status: Some(status),
         active_goal_id,
         active_goal_statement,
         active_goal_state,
@@ -388,6 +389,21 @@ pub fn load_snapshot(home: &Path) -> MissionSnapshot {
         legs,
         doctor_rows,
         last_error: None,
+    })
+}
+
+/// Loads a fresh [`MissionSnapshot`] strictly read-only from `$HX_HOME` without calling any live
+/// vendor tool. Never flips an initialized `$HX_HOME` back to `initialized: false` on transient
+/// read errors.
+pub fn load_snapshot(home: &Path) -> MissionSnapshot {
+    match load_snapshot_result(home) {
+        Ok(snap) => snap,
+        Err(err) => {
+            let mut snap = MissionSnapshot::empty();
+            snap.initialized = is_home_initialized(home);
+            snap.last_error = Some(err);
+            snap
+        }
     }
 }
 
@@ -436,9 +452,65 @@ fn load_pending_approvals(ledger: &Ledger) -> Vec<PendingApproval> {
     out
 }
 
-fn load_blind_pairs_and_minutes(ledger: &Ledger) -> (Vec<BlindRatePair>, f64) {
+fn deterministic_pair_seed(set_id: &str, pair_id: &str) -> u64 {
+    let hex = sha256_hex(format!("blind-ab:{set_id}:{pair_id}").as_bytes());
+    u64::from_str_radix(&hex[..16], 16).unwrap_or(0x5241_5445_u64)
+}
+
+fn compute_weekly_rating_minutes(
+    ledger: &Ledger,
+    status: &StatusView,
+    active_goal_id: Option<&str>,
+    now: DateTime<Utc>,
+) -> f64 {
+    // Prefer StatusView's 7-day rolling window calculation for the active goal when present.
+    if let Some(gid) = active_goal_id {
+        if let Some(g) = status.goals.iter().find(|g| g.goal_id == gid) {
+            return g.owner_rating_minutes_week;
+        }
+    }
+    // Fallback: compute directly from the 7-day `rating.recorded` window in `events.jsonl`.
+    let week_cutoff = now - Duration::days(7);
+    let mut mins = 0.0f64;
+    if let Ok(raw) = fs::read_to_string(ledger.events_path()) {
+        for line in raw.lines() {
+            let Ok(ev) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if ev.get("type").and_then(Value::as_str) != Some("rating.recorded") {
+                continue;
+            }
+            let ev_ts = ev
+                .get("ts")
+                .and_then(Value::as_str)
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|d| d.with_timezone(&Utc));
+            if ev_ts.is_some_and(|t| t < week_cutoff) {
+                continue;
+            }
+            let data = ev.get("data").unwrap_or(&Value::Null);
+            let m = data
+                .get("minutes")
+                .and_then(Value::as_f64)
+                .or_else(|| {
+                    data.get("seconds")
+                        .and_then(Value::as_f64)
+                        .map(|s| s / 60.0)
+                })
+                .unwrap_or(0.5);
+            mins += m.max(0.0);
+        }
+    }
+    mins
+}
+
+fn load_blind_pairs_and_minutes(
+    ledger: &Ledger,
+    status: &StatusView,
+    active_goal_id: Option<&str>,
+    now: DateTime<Utc>,
+) -> (Vec<BlindRatePair>, f64) {
     let conn = ledger.connection();
-    // Sum rated seconds from rating.recorded events (last 7 days approximation: all ratings in ledger).
     let rated_pairs: BTreeSet<(String, String)> = {
         let mut set = BTreeSet::new();
         if let Ok(mut stmt) = conn.prepare("SELECT set_id, pair FROM rating") {
@@ -452,81 +524,114 @@ fn load_blind_pairs_and_minutes(ledger: &Ledger) -> (Vec<BlindRatePair>, f64) {
         }
         set
     };
-    let minutes_used = (rated_pairs.len() as f64) * 1.5;
+    let minutes_used = compute_weekly_rating_minutes(ledger, status, active_goal_id, now);
 
-    // Load latest anchor_set blob for blind candidate texts.
-    let anchor_row: Option<(String, String)> = conn
+    // Load latest anchor_set row from SQLite columns (`items`, `pairs`), falling back to
+    // `set_hash` blob only if needed. Strictly drop ALL `source`/`lineage`/`meta` fields!
+    let anchor_row: Option<(String, Option<String>, String, String, String)> = conn
         .query_row(
-            "SELECT id, set_hash FROM anchor_set ORDER BY at DESC, id DESC LIMIT 1",
+            "SELECT id, goal, set_hash, items, pairs FROM anchor_set ORDER BY at DESC, id DESC LIMIT 1",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
         .unwrap_or(None);
 
-    let Some((set_id, set_hash)) = anchor_row else {
-        return (Vec::new(), minutes_used);
-    };
-    let Ok(bytes) = ledger.read_blob(&set_hash) else {
-        return (Vec::new(), minutes_used);
-    };
-    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+    let Some((set_id, set_goal, set_hash, items_json, pairs_json)) = anchor_row else {
         return (Vec::new(), minutes_used);
     };
 
     // Extract ONLY item id -> blind text (explicitly ignore source/lineage/meta!).
     let mut text_by_id: BTreeMap<String, String> = BTreeMap::new();
-    if let Some(items) = val.get("items").and_then(Value::as_array) {
+    let extract_items = |items: &[Value], map: &mut BTreeMap<String, String>| {
         for it in items {
-            if let (Some(id), Some(txt)) = (
-                it.get("id").and_then(Value::as_str),
-                it.get("text").and_then(Value::as_str),
-            ) {
-                text_by_id.insert(id.to_string(), txt.to_string());
+            let Some(id) = it.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if map.contains_key(id) {
+                continue;
+            }
+            let text_opt = it
+                .get("text")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .or_else(|| {
+                    it.get("blob")
+                        .and_then(Value::as_str)
+                        .filter(|b| !b.is_empty())
+                        .and_then(|b| ledger.read_blob(b).ok())
+                        .and_then(|bytes| String::from_utf8(bytes).ok())
+                });
+            if let Some(txt) = text_opt {
+                map.insert(id.to_string(), txt);
+            }
+        }
+    };
+
+    if let Ok(col_items) = serde_json::from_str::<Vec<Value>>(&items_json) {
+        extract_items(&col_items, &mut text_by_id);
+    }
+
+    let mut raw_pairs: Vec<Value> = serde_json::from_str(&pairs_json).unwrap_or_default();
+
+    // Fallback to `set_hash` blob only if items text or pairs were missing from SQLite columns.
+    if text_by_id.is_empty() || raw_pairs.is_empty() {
+        if let Ok(bytes) = ledger.read_blob(&set_hash) {
+            if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                if let Some(items) = val.get("items").and_then(Value::as_array) {
+                    extract_items(items, &mut text_by_id);
+                }
+                if raw_pairs.is_empty() {
+                    if let Some(blob_pairs) = val.get("pairs").and_then(Value::as_array) {
+                        raw_pairs = blob_pairs.clone();
+                    }
+                }
             }
         }
     }
 
     let mut pairs = Vec::new();
-    let mut rng = SplitMix64::new(0x5241_5445_u64);
-    if let Some(raw_pairs) = val.get("pairs").and_then(Value::as_array) {
-        for p in raw_pairs {
-            let Some(pid) = p.get("id").and_then(Value::as_str) else {
-                continue;
-            };
-            if rated_pairs.contains(&(set_id.clone(), pid.to_string())) {
-                continue;
-            }
-            let Some(a_id) = p.get("a").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(b_id) = p.get("b").and_then(Value::as_str) else {
-                continue;
-            };
-            let use_kind = p
-                .get("use_kind")
-                .or_else(|| p.get("use"))
-                .and_then(Value::as_str)
-                .unwrap_or("test")
-                .to_string();
-            let (Some(ta), Some(tb)) = (text_by_id.get(a_id), text_by_id.get(b_id)) else {
-                continue;
-            };
-            let left_is_a = (rng.next_u64() & 1) == 0;
-            let (left_text, right_text) = if left_is_a {
-                (ta.clone(), tb.clone())
-            } else {
-                (tb.clone(), ta.clone())
-            };
-            pairs.push(BlindRatePair {
-                set_id: set_id.clone(),
-                pair_id: pid.to_string(),
-                use_kind,
-                left_text,
-                right_text,
-                left_is_a,
-            });
+    for p in &raw_pairs {
+        let Some(pid) = p.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if rated_pairs.contains(&(set_id.clone(), pid.to_string())) {
+            continue;
         }
+        let Some(a_id) = p.get("a").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(b_id) = p.get("b").and_then(Value::as_str) else {
+            continue;
+        };
+        let use_kind = p
+            .get("use_kind")
+            .or_else(|| p.get("use"))
+            .and_then(Value::as_str)
+            .unwrap_or("test")
+            .to_string();
+        let (Some(ta), Some(tb)) = (text_by_id.get(a_id), text_by_id.get(b_id)) else {
+            continue;
+        };
+        // Derive orientation deterministically per `(set_id, pair_id)` so rating pair 0 never
+        // flips left/right orientation of remaining pairs!
+        let seed = deterministic_pair_seed(&set_id, pid);
+        let mut pair_rng = SplitMix64::new(seed);
+        let left_is_a = (pair_rng.next_u64() & 1) == 0;
+        let (left_text, right_text) = if left_is_a {
+            (ta.clone(), tb.clone())
+        } else {
+            (tb.clone(), ta.clone())
+        };
+        pairs.push(BlindRatePair {
+            set_id: set_id.clone(),
+            goal_id: set_goal.clone(),
+            pair_id: pid.to_string(),
+            use_kind,
+            left_text,
+            right_text,
+            left_is_a,
+        });
     }
 
     (pairs, minutes_used)
@@ -629,6 +734,50 @@ fn is_citation_id(tok: &str) -> bool {
     ) && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
+fn check_leg_embargoed(
+    conn: &rusqlite::Connection,
+    leg_id: &str,
+    question_id: Option<&str>,
+) -> bool {
+    let has_embargoed_claim: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM claim WHERE leg = ?1 AND embargo IS NOT NULL AND withdrawn = 0)",
+            [leg_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if has_embargoed_claim != 0 {
+        return true;
+    }
+
+    if let Some(qid) = question_id {
+        let q_state: Option<String> = conn
+            .query_row("SELECT state FROM question WHERE id = ?1", [qid], |r| {
+                r.get(0)
+            })
+            .optional()
+            .unwrap_or(None);
+        if q_state.as_deref() == Some("closed") {
+            return false;
+        }
+        let has_open_series_without_verdict: i64 = conn
+            .query_row(
+                "SELECT EXISTS(\
+                    SELECT 1 FROM series s \
+                    WHERE s.leg = ?1 \
+                      AND NOT EXISTS(SELECT 1 FROM verdict v WHERE v.series = s.id AND v.outcome <> 'continue')\
+                 )",
+                [leg_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if has_open_series_without_verdict != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn load_legs_roster(ledger: &Ledger) -> Vec<LegSummary> {
     let conn = ledger.connection();
     let mut out = Vec::new();
@@ -638,7 +787,7 @@ fn load_legs_roster(ledger: &Ledger) -> Vec<LegSummary> {
                 l.base_commit, l.brief_hash, l.result_hash, l.started_at, l.ended_at \
          FROM leg l \
          LEFT JOIN question q ON l.question = q.id \
-         WHERE l.purpose = 'work' \
+         WHERE l.purpose = 'work' AND COALESCE(q.kind, 'build') <> 'break' \
          ORDER BY CASE WHEN l.state IN ('running','starting') THEN 0 ELSE 1 END, \
                   l.started_at DESC, l.id DESC",
     ) else {
@@ -704,14 +853,7 @@ fn load_legs_roster(ledger: &Ledger) -> Vec<LegSummary> {
         ended_at,
     ) in rows
     {
-        let embargoed: bool = conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM claim WHERE leg = ?1 AND embargo IS NOT NULL AND withdrawn = 0)",
-                [&id],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-            != 0;
+        let embargoed = check_leg_embargoed(conn, &id, question_id.as_deref());
 
         let brief_md = if !brief_hash.is_empty() {
             ledger
@@ -723,35 +865,41 @@ fn load_legs_roster(ledger: &Ledger) -> Vec<LegSummary> {
             "(no brief recorded)".to_string()
         };
 
-        // Load non-exploit verdicts for this leg.
+        // Load non-exploit verdicts for this leg ONLY when NOT embargoed!
         let mut verdicts = Vec::new();
-        if let Ok(mut vstmt) = conn.prepare(
-            "SELECT v.id, v.series, v.outcome, v.mean, v.se, v.jobs_used, v.origin \
-             FROM verdict v JOIN series s ON v.series = s.id \
-             WHERE s.leg = ?1 AND s.use <> 'exploit' \
-             ORDER BY v.at DESC, v.id DESC",
-        ) {
-            if let Ok(vrows) = vstmt.query_map([&id], |r| {
-                Ok(LegVerdictRow {
-                    id: r.get(0)?,
-                    series: r.get(1)?,
-                    outcome: r.get(2)?,
-                    mean: r.get(3)?,
-                    se: r.get(4)?,
-                    jobs_used: r.get(5)?,
-                    origin: r.get(6)?,
-                })
-            }) {
-                for vr in vrows.flatten() {
-                    verdicts.push(vr);
+        if !embargoed {
+            if let Ok(mut vstmt) = conn.prepare(
+                "SELECT v.id, v.series, v.outcome, v.mean, v.se, v.jobs_used, v.origin \
+                 FROM verdict v JOIN series s ON v.series = s.id \
+                 WHERE s.leg = ?1 AND s.use <> 'exploit' \
+                 ORDER BY v.at DESC, v.id DESC",
+            ) {
+                if let Ok(vrows) = vstmt.query_map([&id], |r| {
+                    Ok(LegVerdictRow {
+                        id: r.get(0)?,
+                        series: r.get(1)?,
+                        outcome: r.get(2)?,
+                        mean: r.get(3)?,
+                        se: r.get(4)?,
+                        jobs_used: r.get(5)?,
+                        origin: r.get(6)?,
+                    })
+                }) {
+                    for vr in vrows.flatten() {
+                        verdicts.push(vr);
+                    }
                 }
             }
         }
 
-        let (latest_delta, latest_se, latest_outcome) = verdicts
-            .first()
-            .map(|v| (Some(v.mean), Some(v.se), Some(v.outcome.clone())))
-            .unwrap_or((None, None, None));
+        let (latest_delta, latest_se, latest_outcome) = if embargoed {
+            (None, None, None)
+        } else {
+            verdicts
+                .first()
+                .map(|v| (Some(v.mean), Some(v.se), Some(v.outcome.clone())))
+                .unwrap_or((None, None, None))
+        };
 
         // Load isolated debrief transcript history for this leg ONLY.
         let debrief_history = load_leg_debrief_history(ledger, &id);
@@ -803,13 +951,13 @@ fn build_leg_snapshot_metadata(
 ) -> String {
     let mut lines = Vec::new();
     let base_short = if base_commit.is_empty() {
-        "none"
+        "none".to_string()
     } else {
-        &base_commit[..base_commit.len().min(12)]
+        take_chars(base_commit, 12)
     };
     let snap_short = match commit_hash.filter(|s| !s.is_empty()) {
-        Some(c) => &c[..c.len().min(12)],
-        None => "none",
+        Some(c) => take_chars(c, 12),
+        None => "none".to_string(),
     };
     lines.push(format!("Base Commit:     {base_short}"));
     lines.push(format!("Snapshot Commit: {snap_short}"));

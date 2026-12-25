@@ -324,6 +324,31 @@ pub fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
     Rect::new(x, y, w, h)
 }
 
+/// Takes up to `max_chars` Unicode scalar values without ever panicking on UTF-8 boundaries.
+pub fn take_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+/// Keeps the trailing `max_chars` Unicode scalar values so single-line composers keep the cursor
+/// visible on long inputs (prefixing `…` when clipped on the left).
+pub fn tail_window(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let skip = count.saturating_sub(max_chars - 1);
+    let mut out = String::with_capacity(s.len().min(max_chars * 4));
+    out.push('…');
+    out.extend(s.chars().skip(skip));
+    out
+}
+
 /// Truncates a string to fit `max_chars` cleanly with an ellipsis `…`.
 pub fn truncate_ellipsis(s: &str, max_chars: usize) -> String {
     if max_chars == 0 {

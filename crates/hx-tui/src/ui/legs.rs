@@ -16,8 +16,9 @@ use crate::app::{App, ClickTarget, DebriefTab, InputMode};
 use crate::data::LegSummary;
 use crate::theme::{
     accent_card_block, card_block, family_pill, muted_style, pill, secondary_style, selected_style,
-    soft_pill, state_pill, truncate_ellipsis, ACCENT_CYAN, BG_CANVAS, BG_CARD, SEM_AMBER,
-    SEM_CRIMSON, SEM_EMERALD, SEM_GOLD, SEM_VIOLET, TEXT_PRIMARY, TEXT_SECONDARY,
+    soft_pill, state_pill, tail_window, take_chars, truncate_ellipsis, ACCENT_CYAN, BG_CANVAS,
+    BG_CARD, SEM_AMBER, SEM_CRIMSON, SEM_EMERALD, SEM_GOLD, SEM_VIOLET, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
 
 pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
@@ -26,6 +27,7 @@ pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
         .split(area);
 
+    app.legs_roster_rect = Some(split[0]);
     render_fleet_roster(frame, app, split[0]);
     render_debrief_studio(frame, app, split[1]);
 }
@@ -57,11 +59,28 @@ fn render_fleet_roster(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
 
     let spinner = app.anim.spinner_glyph();
     let narrow_roster = inner.width < 42;
+    let two_line = inner.height >= 14;
+    let row_h: usize = if two_line { 2 } else { 1 };
+    let visible_legs = (inner.height as usize / row_h).max(1);
+    let total_legs = app.snapshot.legs.len();
+    let start = app
+        .leg_idx
+        .saturating_sub(visible_legs / 2)
+        .min(total_legs.saturating_sub(visible_legs));
+
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut y = inner.y;
 
-    for (idx, leg) in app.snapshot.legs.iter().enumerate() {
-        let is_sel = idx == app.leg_idx;
+    for (rel_idx, leg) in app
+        .snapshot
+        .legs
+        .iter()
+        .skip(start)
+        .take(visible_legs)
+        .enumerate()
+    {
+        let abs_idx = start + rel_idx;
+        let is_sel = abs_idx == app.leg_idx;
         let prefix = if is_sel { "▸ " } else { "  " };
         let is_running = matches!(leg.state.as_str(), "running" | "starting");
 
@@ -95,7 +114,7 @@ fn render_fleet_roster(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             spans.push(pill(lbl, ACCENT_CYAN));
         } else if narrow_roster {
             spans.push(soft_pill(
-                leg.state[..leg.state.len().min(4)].to_uppercase(),
+                take_chars(&leg.state, 4).to_uppercase(),
                 TEXT_SECONDARY,
             ));
         } else {
@@ -137,15 +156,17 @@ fn render_fleet_roster(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         }
 
         lines.push(Line::from(spans));
-        if y < inner.y + inner.height {
+        let remaining_h = inner.y.saturating_add(inner.height).saturating_sub(y);
+        let hit_h = (row_h as u16).min(remaining_h);
+        if hit_h > 0 {
             app.hitboxes.push((
-                Rect::new(inner.x, y, inner.width, 1),
-                ClickTarget::LegRow(idx),
+                Rect::new(inner.x, y, inner.width, hit_h),
+                ClickTarget::LegRow(abs_idx),
             ));
-            y += 1;
         }
+        y = y.saturating_add(1);
 
-        if inner.height >= 14 {
+        if two_line {
             let q_preview = truncate_ellipsis(
                 &leg.question_statement,
                 inner.width.saturating_sub(8) as usize,
@@ -154,9 +175,7 @@ fn render_fleet_roster(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 format!("      {q_preview}"),
                 muted_style(),
             )));
-            if y < inner.y + inner.height {
-                y += 1;
-            }
+            y = y.saturating_add(1);
         }
     }
 
@@ -187,13 +206,14 @@ fn render_debrief_studio(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
         return;
     }
 
+    let min_content = if area.height < 14 { 2 } else { 6 };
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3), // Isolation Shield Header
-            Constraint::Length(1), // Sub-tabs (Chat / brief.md / Diff / Verdicts)
-            Constraint::Min(6),    // Active Tab Content
-            Constraint::Length(3), // 1-on-1 Isolated Debrief Composer
+            Constraint::Length(3),        // Isolation Shield Header
+            Constraint::Length(1),        // Sub-tabs (Chat / brief.md / Diff / Verdicts)
+            Constraint::Min(min_content), // Active Tab Content
+            Constraint::Length(3),        // 1-on-1 Isolated Debrief Composer
         ])
         .split(area);
 
@@ -233,7 +253,7 @@ fn render_debrief_studio(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     // 2. Studio sub-tabs
     render_debrief_tabs(frame, app, rows[1]);
 
-    // 3. Content
+    // 3. Content (all 4 tabs support scrolling via PageUp/PageDown/Home/End/J/K/mouse wheel!)
     match app.debrief_tab {
         DebriefTab::Chat => render_debrief_chat(frame, app, &leg, rows[2]),
         DebriefTab::Brief => {
@@ -245,11 +265,23 @@ fn render_debrief_studio(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 false,
                 0.0,
             );
+            let inner = block.inner(rows[2]);
+            frame.render_widget(block, rows[2]);
+            let inner_w = inner.width.max(1) as usize;
+            let total_lines: usize = leg
+                .brief_md
+                .lines()
+                .map(|l| l.chars().count().div_ceil(inner_w).max(1))
+                .sum();
+            app.debrief_max_scroll = total_lines
+                .saturating_sub(inner.height as usize)
+                .min(u16::MAX as usize) as u16;
+            app.debrief_scroll = app.debrief_scroll.min(app.debrief_max_scroll);
             frame.render_widget(
                 Paragraph::new(leg.brief_md.clone())
-                    .block(block)
+                    .scroll((app.debrief_scroll, 0))
                     .wrap(Wrap { trim: false }),
-                rows[2],
+                inner,
             );
         }
         DebriefTab::Diff => {
@@ -261,6 +293,9 @@ fn render_debrief_studio(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 false,
                 0.0,
             );
+            let inner = block.inner(rows[2]);
+            frame.render_widget(block, rows[2]);
+            let inner_w = inner.width.max(1) as usize;
             let diff_lines: Vec<Line<'static>> = leg
                 .diff_preview
                 .lines()
@@ -277,11 +312,20 @@ fn render_debrief_studio(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                     Line::from(Span::styled(l.to_string(), style))
                 })
                 .collect();
+            let total_lines: usize = leg
+                .diff_preview
+                .lines()
+                .map(|l| l.chars().count().div_ceil(inner_w).max(1))
+                .sum();
+            app.debrief_max_scroll = total_lines
+                .saturating_sub(inner.height as usize)
+                .min(u16::MAX as usize) as u16;
+            app.debrief_scroll = app.debrief_scroll.min(app.debrief_max_scroll);
             frame.render_widget(
                 Paragraph::new(diff_lines)
-                    .block(block)
+                    .scroll((app.debrief_scroll, 0))
                     .wrap(Wrap { trim: false }),
-                rows[2],
+                inner,
             );
         }
         DebriefTab::Verdicts => {
@@ -295,7 +339,30 @@ fn render_debrief_studio(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             );
             let inner = block.inner(rows[2]);
             frame.render_widget(block, rows[2]);
-            if leg.verdicts.is_empty() {
+            if leg.embargoed {
+                app.debrief_max_scroll = 0;
+                app.debrief_scroll = 0;
+                frame.render_widget(
+                    Paragraph::new(vec![
+                        Line::from(vec![
+                            Span::raw(" "),
+                            pill("EMBARGOED", SEM_AMBER),
+                            Span::styled(
+                                " [EMBARGOED] — Verdicts withheld until embargo lifts.",
+                                Style::default().fg(SEM_AMBER).add_modifier(Modifier::BOLD),
+                            ),
+                        ]),
+                        Line::from(Span::styled(
+                            "  Blind-pair or claim embargo is active on this leg (D63).",
+                            muted_style(),
+                        )),
+                    ])
+                    .wrap(Wrap { trim: false }),
+                    inner,
+                );
+            } else if leg.verdicts.is_empty() {
+                app.debrief_max_scroll = 0;
+                app.debrief_scroll = 0;
                 frame.render_widget(
                     Paragraph::new(Line::from(Span::styled(
                         " No recorded non-exploit verdicts for this leg.",
@@ -321,19 +388,36 @@ fn render_debrief_studio(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                         ])
                     })
                     .collect();
-                frame.render_widget(Paragraph::new(vlines), inner);
+                app.debrief_max_scroll = vlines
+                    .len()
+                    .saturating_sub(inner.height as usize)
+                    .min(u16::MAX as usize) as u16;
+                app.debrief_scroll = app.debrief_scroll.min(app.debrief_max_scroll);
+                frame.render_widget(
+                    Paragraph::new(vlines).scroll((app.debrief_scroll, 0)),
+                    inner,
+                );
             }
         }
     }
 
     // 4. Composer
+    let default_hint = if app.demo_mode {
+        "Press [i] to send an isolated 1-on-1 debrief question (never leaks into feed/briefs)"
+            .to_string()
+    } else {
+        format!(
+            "Stub debrief disabled on real HX_HOME — run `hx leg debrief {}` in terminal",
+            leg.id
+        )
+    };
     let (focused, text, badge) = match &app.input_mode {
         InputMode::DebriefCompose { input } => {
             (true, input.as_str(), pill("DEBRIEF INSERT", ACCENT_CYAN))
         }
         _ => (
             false,
-            "Press [i] to send an isolated 1-on-1 debrief question (never leaks into feed/briefs)",
+            default_hint.as_str(),
             soft_pill("NORMAL", TEXT_SECONDARY),
         ),
     };
@@ -349,6 +433,7 @@ fn render_debrief_studio(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let comp_inner = comp_block.inner(rows[3]);
     frame.render_widget(comp_block, rows[3]);
     let line = if focused {
+        let visible_input = tail_window(text, comp_inner.width.saturating_sub(5) as usize);
         Line::from(vec![
             Span::styled(
                 " > ",
@@ -356,7 +441,7 @@ fn render_debrief_studio(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                     .fg(ACCENT_CYAN)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(text.to_string(), Style::default().fg(TEXT_PRIMARY)),
+            Span::styled(visible_input, Style::default().fg(TEXT_PRIMARY)),
             Span::styled("█", Style::default().fg(ACCENT_CYAN)),
         ])
     } else {
@@ -476,7 +561,7 @@ fn render_debrief_tabs(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn render_debrief_chat(frame: &mut Frame<'_>, app: &App, leg: &LegSummary, area: Rect) {
+fn render_debrief_chat(frame: &mut Frame<'_>, app: &mut App, leg: &LegSummary, area: Rect) {
     let block = card_block(
         Line::from(vec![
             Span::styled(
@@ -492,6 +577,8 @@ fn render_debrief_chat(frame: &mut Frame<'_>, app: &App, leg: &LegSummary, area:
     frame.render_widget(block, area);
 
     if leg.debrief_history.is_empty() {
+        app.debrief_max_scroll = 0;
+        app.debrief_scroll = 0;
         frame.render_widget(
             Paragraph::new(vec![
                 Line::from(Span::styled(
@@ -529,5 +616,22 @@ fn render_debrief_chat(frame: &mut Frame<'_>, app: &App, leg: &LegSummary, area:
             ),
         ]));
     }
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    let inner_w = inner.width.max(1) as usize;
+    let total_wrapped: usize = lines
+        .iter()
+        .map(|l| {
+            let chars: usize = l.spans.iter().map(|s| s.content.chars().count()).sum();
+            chars.div_ceil(inner_w).max(1)
+        })
+        .sum();
+    app.debrief_max_scroll = total_wrapped
+        .saturating_sub(inner.height as usize)
+        .min(u16::MAX as usize) as u16;
+    app.debrief_scroll = app.debrief_scroll.min(app.debrief_max_scroll);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .scroll((app.debrief_scroll, 0))
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
 }

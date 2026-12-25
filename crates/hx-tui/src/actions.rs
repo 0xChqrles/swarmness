@@ -11,11 +11,13 @@ use std::time::Duration as StdDuration;
 
 use chrono::{Duration, Utc};
 use hx_adapters::clock::SystemClock;
+use hx_bench::common::BenchError;
 use hx_bench::debrief::{run_leg_debrief, DebriefResult, DebriefTurn, StubDebriefRunner};
+use hx_bench::morning::is_supervisor_running;
 use hx_bench::strategist_runner::{
     StrategistRunner, StrategistRunnerConfig, StrategistWakeupReport,
 };
-use hx_bench::supervisor::{remove_stop_file, send_owner_command, OwnerCommand};
+use hx_bench::supervisor::{remove_stop_file, send_owner_command, OwnerCommand, SupervisorLock};
 use hx_core::{
     accept_proposal, reject_proposal, set_strategist_enabled, set_strategist_mode, Ledger,
     StrategistMode,
@@ -46,9 +48,32 @@ pub enum TuiError {
 
 pub type TuiResult<T> = std::result::Result<T, TuiError>;
 
+/// Acquires the exclusive `SupervisorLock` before opening `Ledger` read-write so TUI mutations
+/// NEVER race with a live supervisor (D1 single-writer invariant).
+fn open_ledger_for_write(home: &Path) -> TuiResult<(SupervisorLock, Ledger)> {
+    if is_supervisor_running(home) {
+        return Err(TuiError::Message(
+            "Supervisor is live — direct ledger write refused (D1 single-writer). Pause/stop supervisor or use owner control commands."
+                .to_string(),
+        ));
+    }
+    let lock = match SupervisorLock::acquire(home) {
+        Ok(l) => l,
+        Err(BenchError::SupervisorAlreadyRunning) => {
+            return Err(TuiError::Message(
+                "Supervisor lock is held — direct ledger write refused (D1 single-writer)."
+                    .to_string(),
+            ));
+        }
+        Err(e) => return Err(TuiError::Bench(e)),
+    };
+    let ledger = Ledger::open(home)?;
+    Ok((lock, ledger))
+}
+
 /// Accepts a staged strategist proposal (`by = "owner"`).
 pub fn action_accept_proposal(home: &Path, proposal_id: &str) -> TuiResult<String> {
-    let mut ledger = Ledger::open(home)?;
+    let (_lock, mut ledger) = open_ledger_for_write(home)?;
     let accepted = accept_proposal(&mut ledger, proposal_id, "owner")?;
     Ok(format!(
         "Accepted {} -> {} ({})",
@@ -64,7 +89,7 @@ pub fn action_reject_proposal(
     proposal_id: &str,
     reason: Option<&str>,
 ) -> TuiResult<String> {
-    let mut ledger = Ledger::open(home)?;
+    let (_lock, mut ledger) = open_ledger_for_write(home)?;
     let cleaned = reason.map(str::trim).filter(|s| !s.is_empty());
     reject_proposal(&mut ledger, proposal_id, cleaned, "owner")?;
     Ok(format!(
@@ -76,7 +101,7 @@ pub fn action_reject_proposal(
 
 /// Approves a staged action or release (`by = "owner"`, default 24h expiry).
 pub fn action_approve_pending(home: &Path, item: &PendingApproval) -> TuiResult<String> {
-    let mut ledger = Ledger::open(home)?;
+    let (_lock, mut ledger) = open_ledger_for_write(home)?;
     let now = Utc::now();
     let expires = now + Duration::hours(24);
     match item {
@@ -93,7 +118,7 @@ pub fn action_approve_pending(home: &Path, item: &PendingApproval) -> TuiResult<
 
 /// Declines or revokes a pending action or release approval (`by = "owner"`).
 pub fn action_decline_pending(home: &Path, item: &PendingApproval) -> TuiResult<String> {
-    let mut ledger = Ledger::open(home)?;
+    let (_lock, mut ledger) = open_ledger_for_write(home)?;
     match item {
         PendingApproval::Action(a) => {
             if a.state == hx_release::actuator::ActionState::Approved {
@@ -164,18 +189,18 @@ pub fn action_record_blind_rating(
         _ => "tie",
     };
 
-    let mut ledger = Ledger::open(home)?;
-    ledger.append(
-        "rating.recorded",
-        "owner",
-        json!({
-            "set": pair.set_id,
-            "pair": pair.pair_id,
-            "choice": choice_str,
-            "use": pair.use_kind,
-            "seconds": 90,
-        }),
-    )?;
+    let (_lock, mut ledger) = open_ledger_for_write(home)?;
+    let mut payload = json!({
+        "set": pair.set_id,
+        "pair": pair.pair_id,
+        "choice": choice_str,
+        "use": pair.use_kind,
+        "seconds": 90,
+    });
+    if let Some(ref gid) = pair.goal_id {
+        payload["goal"] = json!(gid);
+    }
+    ledger.append("rating.recorded", "owner", payload)?;
 
     let label = match pick {
         "left" => "Candidate A (Left)",
@@ -186,14 +211,22 @@ pub fn action_record_blind_rating(
 }
 
 /// Sends an interactive owner message to the goal's persistent strategist using the safe offline
-/// stub runner (never invokes a live vendor plan unattended).
+/// stub runner in `--demo` mode ONLY. Outside `--demo`, refuses to avoid polluting real ledgers
+/// with fake stub runs and directs the owner to `hx talk`.
 pub fn action_strategist_talk(
     home: &Path,
     goal_id: &str,
     provider: &str,
     owner_prompt: &str,
+    demo_mode: bool,
 ) -> TuiResult<StrategistWakeupReport> {
-    let mut ledger = Ledger::open(home)?;
+    if !demo_mode {
+        return Err(TuiError::Message(
+            "Stub strategist talk is disabled on real HX_HOME — run `hx talk` from your terminal (or launch `hx tui --demo`)."
+                .to_string(),
+        ));
+    }
+    let (_lock, mut ledger) = open_ledger_for_write(home)?;
     let clock = Arc::new(SystemClock);
     let mut runner = StrategistRunner::new(StrategistRunnerConfig::default(), clock);
     let stub = DemoStrategistRunner;
@@ -217,7 +250,7 @@ pub fn action_toggle_strategist_enabled(
     goal_id: &str,
     currently_enabled: bool,
 ) -> TuiResult<bool> {
-    let mut ledger = Ledger::open(home)?;
+    let (_lock, mut ledger) = open_ledger_for_write(home)?;
     let next = !currently_enabled;
     set_strategist_enabled(&mut ledger, goal_id, next, "owner")?;
     Ok(next)
@@ -229,7 +262,7 @@ pub fn action_toggle_strategist_mode(
     goal_id: &str,
     current_mode: StrategistMode,
 ) -> TuiResult<StrategistMode> {
-    let mut ledger = Ledger::open(home)?;
+    let (_lock, mut ledger) = open_ledger_for_write(home)?;
     let next = match current_mode {
         StrategistMode::Propose => StrategistMode::File,
         StrategistMode::File => StrategistMode::Propose,
@@ -244,26 +277,31 @@ pub fn action_reset_strategist_notebook(
     goal_id: &str,
     provider: &str,
 ) -> TuiResult<String> {
-    let mut ledger = Ledger::open(home)?;
+    let (_lock, mut ledger) = open_ledger_for_write(home)?;
     let clock = Arc::new(SystemClock);
     let mut runner = StrategistRunner::new(StrategistRunnerConfig::default(), clock);
-    let hash = runner.reset_strategist_session(
-        &mut ledger,
-        goal_id,
-        provider,
-        "tui-stub-strategist",
-        "0.1.0-stub",
-    )?;
+    let hash =
+        runner.reset_strategist_session(&mut ledger, goal_id, provider, "owner-tui", "0.1.0")?;
     Ok(hash)
 }
 
 /// Runs an isolated 1-on-1 read-only leg debrief via `hx_bench::debrief::run_leg_debrief`
-/// with the safe offline `StubDebriefRunner`.
+/// with the safe offline `StubDebriefRunner` in `--demo` mode ONLY.
 ///
-/// Running legs are refused immediately with `leg_running`. Closed/waiting/lost legs record
-/// `debrief.recorded` without writing any claim or leaking into feed/strategist.
-pub fn action_run_leg_debrief(home: &Path, leg_id: &str, prompt: &str) -> TuiResult<DebriefResult> {
-    let mut ledger = Ledger::open(home)?;
+/// Outside `--demo`, refuses to avoid polluting real ledgers with fake stub transcripts and
+/// directs the owner to `hx leg debrief <id>`.
+pub fn action_run_leg_debrief(
+    home: &Path,
+    leg_id: &str,
+    prompt: &str,
+    demo_mode: bool,
+) -> TuiResult<DebriefResult> {
+    if !demo_mode {
+        return Err(TuiError::Message(format!(
+            "Stub debrief is disabled on real HX_HOME — run `hx leg debrief {leg_id}` from your terminal (or launch `hx tui --demo`)."
+        )));
+    }
+    let (_lock, mut ledger) = open_ledger_for_write(home)?;
     let runner = StubDebriefRunner::new(["claude", "codex", "agy"]).with_reply_prefix("debrief");
     let turns = vec![DebriefTurn::with_minutes(prompt, 1.5)];
     let res = run_leg_debrief(home, &mut ledger, leg_id, &runner, &turns)?;
@@ -281,6 +319,9 @@ pub fn action_extend_lease_12h(home: &Path) -> TuiResult<String> {
         Utc::now(),
         StdDuration::from_secs(5),
     )?;
+    if !resp.ok {
+        return Err(TuiError::Message(resp.message));
+    }
     Ok(resp.message)
 }
 
@@ -292,6 +333,9 @@ pub fn action_toggle_pause(home: &Path, currently_paused: bool) -> TuiResult<Str
         OwnerCommand::Pause { provider: None }
     };
     let resp = send_owner_command(home, cmd, Utc::now(), StdDuration::from_secs(5))?;
+    if !resp.ok {
+        return Err(TuiError::Message(resp.message));
+    }
     Ok(resp.message)
 }
 
@@ -306,6 +350,9 @@ pub fn action_toggle_stop(home: &Path, stop_present: bool) -> TuiResult<String> 
             Utc::now(),
             StdDuration::from_secs(5),
         )?;
+        if !resp.ok {
+            return Err(TuiError::Message(resp.message));
+        }
         Ok(format!("STOP cleared ({})", resp.message))
     } else {
         let resp = send_owner_command(
@@ -314,6 +361,9 @@ pub fn action_toggle_stop(home: &Path, stop_present: bool) -> TuiResult<String> 
             Utc::now(),
             StdDuration::from_secs(5),
         )?;
+        if !resp.ok {
+            return Err(TuiError::Message(resp.message));
+        }
         Ok(format!("STOP engaged ({})", resp.message))
     }
 }

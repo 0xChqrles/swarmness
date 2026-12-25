@@ -17,9 +17,10 @@ use crate::theme::{
 };
 
 pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    let min_body = if area.height < 12 { 2 } else { 6 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(6)])
+        .constraints([Constraint::Length(1), Constraint::Min(min_body)])
         .split(area);
 
     render_filter_chips(frame, app, chunks[0]);
@@ -281,7 +282,10 @@ fn render_feed_inspector(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 Span::styled(
                     truncate_ellipsis(
                         &rendered,
-                        inner.width.saturating_sub(k.len() as u16 + 6) as usize,
+                        inner
+                            .width
+                            .saturating_sub((k.len() as u16).saturating_add(6))
+                            as usize,
                     ),
                     Style::default().fg(TEXT_PRIMARY),
                 ),

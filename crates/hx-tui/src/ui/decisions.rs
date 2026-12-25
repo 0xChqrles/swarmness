@@ -14,15 +14,16 @@ use crate::app::{App, ClickTarget, DecisionTab, InputMode};
 use crate::data::PendingApproval;
 use crate::theme::{
     accent_card_block, card_block, header_style, muted_style, pill, precision_bar_spans,
-    secondary_style, selected_style, soft_pill, state_pill, styled_citation_spans,
+    secondary_style, selected_style, soft_pill, state_pill, styled_citation_spans, tail_window,
     truncate_ellipsis, ACCENT_CYAN, BG_CANVAS, BG_CARD, SEM_AMBER, SEM_CRIMSON, SEM_EMERALD,
     SEM_GOLD, SEM_VIOLET, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    let min_body = if area.height < 12 { 2 } else { 6 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(6)])
+        .constraints([Constraint::Length(1), Constraint::Min(min_body)])
         .split(area);
 
     render_subtabs(frame, app, chunks[0]);
@@ -77,9 +78,13 @@ fn render_proposals(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     let reject_prompt_height = matches!(app.input_mode, InputMode::ProposalRejectReason { .. })
         .then_some(3)
         .unwrap_or(0);
+    let min_list = if area.height < 14 { 2 } else { 6 };
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(6), Constraint::Length(reject_prompt_height)])
+        .constraints([
+            Constraint::Min(min_list),
+            Constraint::Length(reject_prompt_height),
+        ])
         .split(area);
 
     let split = Layout::default()
@@ -111,10 +116,24 @@ fn render_proposals(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             list_inner,
         );
     } else {
+        let visible = list_inner.height.max(1) as usize;
+        let total = app.snapshot.waiting_proposals.len();
+        let start = app
+            .proposal_idx
+            .saturating_sub(visible / 2)
+            .min(total.saturating_sub(visible));
         let mut lines = Vec::new();
         let mut y = list_inner.y;
-        for (idx, p) in app.snapshot.waiting_proposals.iter().enumerate() {
-            let is_sel = idx == app.proposal_idx;
+        for (rel_idx, p) in app
+            .snapshot
+            .waiting_proposals
+            .iter()
+            .skip(start)
+            .take(visible)
+            .enumerate()
+        {
+            let abs_idx = start + rel_idx;
+            let is_sel = abs_idx == app.proposal_idx;
             let prefix = if is_sel { "▸ " } else { "  " };
             let preview = p
                 .payload
@@ -144,7 +163,7 @@ fn render_proposals(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             if y < list_inner.y + list_inner.height {
                 app.hitboxes.push((
                     Rect::new(list_inner.x, y, list_inner.width, 1),
-                    ClickTarget::ProposalRow(idx),
+                    ClickTarget::ProposalRow(abs_idx),
                 ));
                 y += 1;
             }
@@ -278,9 +297,11 @@ fn render_proposals(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             )]),
             SEM_CRIMSON,
         );
+        let max_input = rows[1].width.saturating_sub(14) as usize;
+        let visible_input = tail_window(input, max_input);
         let prompt = Line::from(vec![
             Span::styled(" Reason: ", Style::default().fg(SEM_CRIMSON)),
-            Span::styled(input.clone(), Style::default().fg(TEXT_PRIMARY)),
+            Span::styled(visible_input, Style::default().fg(TEXT_PRIMARY)),
             Span::styled("█", Style::default().fg(SEM_CRIMSON)),
         ]);
         frame.render_widget(Paragraph::new(prompt).block(box_block), rows[1]);
@@ -313,10 +334,25 @@ fn render_approvals(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             list_inner,
         );
     } else {
+        let visible = list_inner.height.max(1) as usize;
+        let total = app.snapshot.approvals.len();
+        let start = app
+            .approval_idx
+            .saturating_sub(visible / 2)
+            .min(total.saturating_sub(visible));
+        let detail_w = list_inner.width.saturating_sub(18).max(6) as usize;
         let mut lines = Vec::new();
         let mut y = list_inner.y;
-        for (idx, item) in app.snapshot.approvals.iter().enumerate() {
-            let is_sel = idx == app.approval_idx;
+        for (rel_idx, item) in app
+            .snapshot
+            .approvals
+            .iter()
+            .skip(start)
+            .take(visible)
+            .enumerate()
+        {
+            let abs_idx = start + rel_idx;
+            let is_sel = abs_idx == app.approval_idx;
             let prefix = if is_sel { "▸ " } else { "  " };
             let detail = match item {
                 PendingApproval::Action(a) => {
@@ -336,7 +372,7 @@ fn render_approvals(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                 state_pill(item.state_label()),
                 Span::styled(format!(" {} ", item.id()), Style::default().fg(ACCENT_CYAN)),
                 Span::styled(
-                    detail,
+                    truncate_ellipsis(&detail, detail_w),
                     if is_sel {
                         selected_style()
                     } else {
@@ -347,7 +383,7 @@ fn render_approvals(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             if y < list_inner.y + list_inner.height {
                 app.hitboxes.push((
                     Rect::new(list_inner.x, y, list_inner.width, 1),
-                    ClickTarget::ApprovalRow(idx),
+                    ClickTarget::ApprovalRow(abs_idx),
                 ));
                 y += 1;
             }
@@ -411,58 +447,71 @@ fn render_approvals(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                     Span::styled(" Decline / Revoke", Style::default().fg(SEM_CRIMSON)),
                 ]),
             ],
-            PendingApproval::Release(r) => vec![
-                Line::from(vec![
-                    Span::styled(" Release: ", muted_style()),
-                    Span::styled(
-                        r.id.clone(),
-                        Style::default()
-                            .fg(ACCENT_CYAN)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw("  "),
-                    state_pill(r.state.as_str()),
-                ]),
-                Line::from(vec![
-                    Span::styled(" Guards:  ", muted_style()),
-                    pill("EXPORT VERIFIED", SEM_EMERALD),
-                    Span::raw(" "),
-                    soft_pill("PER-TREE HASH LOCK", SEM_VIOLET),
-                ]),
-                Line::from(vec![
-                    Span::styled(" Tree:    ", muted_style()),
-                    Span::styled(truncate_ellipsis(&r.tree, 32), secondary_style()),
-                ]),
-                Line::from(vec![
-                    Span::styled(" P(now):  ", muted_style()),
-                    Span::styled(
-                        format!("{:.1}%", r.chance.unwrap_or(0.0) * 100.0),
-                        Style::default()
-                            .fg(SEM_EMERALD)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]),
-                Line::from(""),
-                Line::from(vec![
-                    Span::raw(" "),
-                    pill("a", SEM_EMERALD),
-                    Span::styled(" Approve Tree (+24h)   ", Style::default().fg(SEM_EMERALD)),
-                    pill("x", SEM_CRIMSON),
-                    Span::styled(" Decline / Revoke", Style::default().fg(SEM_CRIMSON)),
-                ]),
-            ],
+            PendingApproval::Release(r) => {
+                let export_badge = if r
+                    .export_report_hash
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    pill("EXPORT VERIFIED", SEM_EMERALD)
+                } else {
+                    pill("NO EXPORT REPORT", SEM_CRIMSON)
+                };
+                vec![
+                    Line::from(vec![
+                        Span::styled(" Release: ", muted_style()),
+                        Span::styled(
+                            r.id.clone(),
+                            Style::default()
+                                .fg(ACCENT_CYAN)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw("  "),
+                        state_pill(r.state.as_str()),
+                    ]),
+                    Line::from(vec![
+                        Span::styled(" Guards:  ", muted_style()),
+                        export_badge,
+                        Span::raw(" "),
+                        soft_pill("PER-TREE HASH LOCK", SEM_VIOLET),
+                    ]),
+                    Line::from(vec![
+                        Span::styled(" Tree:    ", muted_style()),
+                        Span::styled(truncate_ellipsis(&r.tree, 32), secondary_style()),
+                    ]),
+                    Line::from(vec![
+                        Span::styled(" P(now):  ", muted_style()),
+                        Span::styled(
+                            format!("{:.1}%", r.chance.unwrap_or(0.0) * 100.0),
+                            Style::default()
+                                .fg(SEM_EMERALD)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ]),
+                    Line::from(""),
+                    Line::from(vec![
+                        Span::raw(" "),
+                        pill("a", SEM_EMERALD),
+                        Span::styled(" Approve Tree (+24h)   ", Style::default().fg(SEM_EMERALD)),
+                        pill("x", SEM_CRIMSON),
+                        Span::styled(" Decline / Revoke", Style::default().fg(SEM_CRIMSON)),
+                    ]),
+                ]
+            }
         };
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), det_inner);
     }
 }
 
-fn render_blind_rate(frame: &mut Frame<'_>, app: &App, area: Rect) {
+fn render_blind_rate(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    let min_cards = if area.height < 12 { 2 } else { 6 };
+    let vote_h = if area.height < 10 { 1 } else { 2 };
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3), // Rating Budget & Blind Shield Bar
-            Constraint::Min(6),    // Side-by-side Candidate A (Left) vs Candidate B (Right)
-            Constraint::Length(2), // Vote Controls
+            Constraint::Length(3),      // Rating Budget & Blind Shield Bar
+            Constraint::Min(min_cards), // Side-by-side Candidate A (Left) vs Candidate B (Right)
+            Constraint::Length(vote_h), // Vote Controls
         ])
         .split(area);
 
@@ -503,7 +552,7 @@ fn render_blind_rate(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
     // Middle: Side-by-side blind cards — STRICTLY NEVER renders lineage, model, family, or source!
     let flash = app.anim.flash_intensity("blind_rate");
-    if let Some(pair) = app.current_blind_pair() {
+    if let Some(pair) = app.current_blind_pair().cloned() {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
@@ -538,19 +587,36 @@ fn render_blind_rate(frame: &mut Frame<'_>, app: &App, area: Rect) {
             flash,
         );
 
+        let card_inner_w = cols[0].width.saturating_sub(2).max(1) as usize;
+        let card_inner_h = cols[0].height.saturating_sub(2).max(1) as usize;
+        let est_lines = |txt: &str| -> usize {
+            txt.lines()
+                .map(|l| l.chars().count().div_ceil(card_inner_w).max(1))
+                .sum()
+        };
+        let max_content_lines = est_lines(&pair.left_text).max(est_lines(&pair.right_text));
+        app.blind_card_max_scroll = max_content_lines
+            .saturating_sub(card_inner_h)
+            .min(u16::MAX as usize) as u16;
+        app.blind_card_scroll = app.blind_card_scroll.min(app.blind_card_max_scroll);
+
         frame.render_widget(
-            Paragraph::new(pair.left_text.clone())
+            Paragraph::new(pair.left_text)
                 .block(left_block)
+                .scroll((app.blind_card_scroll, 0))
                 .wrap(Wrap { trim: false }),
             cols[0],
         );
         frame.render_widget(
-            Paragraph::new(pair.right_text.clone())
+            Paragraph::new(pair.right_text)
                 .block(right_block)
+                .scroll((app.blind_card_scroll, 0))
                 .wrap(Wrap { trim: false }),
             cols[1],
         );
     } else {
+        app.blind_card_max_scroll = 0;
+        app.blind_card_scroll = 0;
         let done_block = accent_card_block(
             Line::from(vec![
                 Span::raw(" "),

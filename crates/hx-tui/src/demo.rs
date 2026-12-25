@@ -11,6 +11,7 @@ use hx_bench::doctor::{AttestSubject, Provider, DOCTOR_ITEMS};
 use hx_bench::strategist_runner::{
     StrategistSessionContext, StrategistSessionResponse, StrategistSessionRunner,
 };
+use hx_bench::supervisor::SupervisorLock;
 use hx_core::{
     prepend_hard_ledger_header, record_charter, record_strategist_notebook, set_strategist_enabled,
     set_strategist_mode, sha256_hex, stage_or_file_proposal, Ledger, ProposalAction,
@@ -212,14 +213,17 @@ provider = "claude"
         ("p4", "rider", "sw_arena_reuse", 0.14, 0.05, "b1"),
     ];
     for (pid, st, sw, val, se, base) in stack_defs {
-        let ph = sha256_hex(format!("patch-{pid}").as_bytes());
+        let patch_body = format!(
+            "--- a/src/{sw}.rs\n+++ b/src/{sw}.rs\n@@ -1 +1 @@\n+// demo patch {pid} ({sw})\n"
+        );
+        let ph = ledger.store_blob(patch_body.as_bytes())?;
         ledger.append(
             "piece.changed",
             "bench",
             json!({
                 "id": pid,
                 "state": st,
-                "patch_hash": ph,
+                "patch": ph,
                 "switch": sw,
                 "value": val,
                 "se": se,
@@ -240,7 +244,7 @@ provider = "claude"
             "tree": tree_hash,
             "state": "staged",
             "chance": 0.78,
-            "export_report_hash": report_hash,
+            "export_report": report_hash,
         }),
     )?;
 
@@ -477,8 +481,8 @@ provider = "claude"
                 "model": model,
                 "tool_version": "demo-1.0",
                 "base": "b1",
-                "base_commit": "a1b2c3d4e5f60001",
-                "brief_hash": brief_hash,
+                "commit": "a1b2c3d4e5f60001",
+                "brief": brief_hash,
                 "session": format!("sess-{leg_id}"),
             }),
         )?;
@@ -506,7 +510,7 @@ provider = "claude"
                     "state": "closed",
                     "end_class": "DONE",
                     "commit": commit,
-                    "result_hash": result_hash,
+                    "result": result_hash,
                     "agent_seconds": 184.0,
                 }),
             )?;
@@ -666,42 +670,51 @@ provider = "claude"
     )?;
 
     // 10. 3 Blind A/B Rating Pairs in `anchor_set` `n1` (UI strips lineage/source strictly!).
-    let anchor_blob = json!({
-        "id": "n1",
-        "goal": goal_id,
-        "items": [
-            {
-                "id": "it-1",
-                "text": "Compact branchless prefetch loop cuts L2 stall cycles without adding register pressure. All 12 deterministic verification seeds pass cleanly with flat peak RSS.",
-                "source": "secret_lineage_alpha",
-                "lineage": "claude-hidden-lineage"
-            },
-            {
-                "id": "it-2",
-                "text": "Two-stage tiled reduction improves throughput by batching boundary lanes into 64-byte aligned segments. Minor setup overhead is amortized over medium and large batches.",
-                "source": "secret_lineage_beta",
-                "lineage": "gpt-hidden-lineage"
-            },
-            {
-                "id": "it-3",
-                "text": "Zero-copy ring accumulator reuses aligned scratch buffers across sequential invocations, keeping tail latency tight under burst workloads.",
-                "source": "secret_lineage_gamma",
-                "lineage": "gemini-hidden-lineage"
-            },
-            {
-                "id": "it-4",
-                "text": "Adaptive lane shuffle dynamically switches between scalar and 4-wide vector paths depending on remaining tail length, simplifying edge-case handling.",
-                "source": "secret_lineage_delta",
-                "lineage": "claude-hidden-lineage-2"
-            }
-        ],
-        "pairs": [
-            {"id": "n1-p01", "a": "it-1", "b": "it-2", "use_kind": "test"},
-            {"id": "n1-p02", "a": "it-3", "b": "it-4", "use_kind": "fit"},
-            {"id": "n1-p03", "a": "it-1", "b": "it-3", "use_kind": "fresh"}
-        ]
-    });
-    let anchor_hash = ledger.store_blob(&serde_json::to_vec(&anchor_blob)?)?;
+    let item_specs = [
+        (
+            "it-1",
+            "Compact branchless prefetch loop cuts L2 stall cycles without adding register pressure. All 12 deterministic verification seeds pass cleanly with flat peak RSS.",
+            "secret_lineage_alpha",
+            "claude-hidden-lineage",
+        ),
+        (
+            "it-2",
+            "Two-stage tiled reduction improves throughput by batching boundary lanes into 64-byte aligned segments. Minor setup overhead is amortized over medium and large batches.",
+            "secret_lineage_beta",
+            "gpt-hidden-lineage",
+        ),
+        (
+            "it-3",
+            "Zero-copy ring accumulator reuses aligned scratch buffers across sequential invocations, keeping tail latency tight under burst workloads.",
+            "secret_lineage_gamma",
+            "gemini-hidden-lineage",
+        ),
+        (
+            "it-4",
+            "Adaptive lane shuffle dynamically switches between scalar and 4-wide vector paths depending on remaining tail length, simplifying edge-case handling.",
+            "secret_lineage_delta",
+            "claude-hidden-lineage-2",
+        ),
+    ];
+    let mut item_entries = Vec::new();
+    for (iid, text, src, lin) in item_specs {
+        let blob_hash = ledger.store_blob(text.as_bytes())?;
+        item_entries.push(json!({
+            "id": iid,
+            "blob": blob_hash,
+            "source": src,
+            "lineage": lin,
+        }));
+    }
+    let pairs_entries = json!([
+        {"id": "n1-p01", "a": "it-1", "b": "it-2", "use": "test"},
+        {"id": "n1-p02", "a": "it-3", "b": "it-4", "use": "fit"},
+        {"id": "n1-p03", "a": "it-1", "b": "it-3", "use": "fresh"}
+    ]);
+    let anchor_hash = sha256_hex(
+        serde_json::to_vec(&json!({"id": "n1", "items": &item_entries, "pairs": &pairs_entries}))?
+            .as_slice(),
+    );
     ledger.append(
         "anchors.recorded",
         "bench",
@@ -709,17 +722,8 @@ provider = "claude"
             "id": "n1",
             "goal": goal_id,
             "hash": anchor_hash,
-            "items": [
-                {"id": "it-1", "source": "secret_lineage_alpha", "lineage": "claude-hidden-lineage"},
-                {"id": "it-2", "source": "secret_lineage_beta", "lineage": "gpt-hidden-lineage"},
-                {"id": "it-3", "source": "secret_lineage_gamma", "lineage": "gemini-hidden-lineage"},
-                {"id": "it-4", "source": "secret_lineage_delta", "lineage": "claude-hidden-lineage-2"}
-            ],
-            "pairs": [
-                {"id": "n1-p01", "a": "it-1", "b": "it-2", "use": "test"},
-                {"id": "n1-p02", "a": "it-3", "b": "it-4", "use": "fit"},
-                {"id": "n1-p03", "a": "it-1", "b": "it-3", "use": "fresh"}
-            ],
+            "items": item_entries,
+            "pairs": pairs_entries,
             "lineages": ["claude-hidden-lineage", "gpt-hidden-lineage", "gemini-hidden-lineage"]
         }),
     )?;
@@ -764,7 +768,10 @@ provider = "claude"
 - Largest open measured ceiling is scratchpad copy at +0.94 [c1].
 ";
     let digest_body = "\
-Welcome to Mission Control. Three verified gains are stacked on b1 ([v1] +0.42, [v2] +0.68, [v3] +0.31).
+Welcome to Mission Control. Verified gains stacked on b1:
+- Cache tiling: +0.42 [v1]
+- Unsteered branchless prefetch: +0.68 [v2]
+- SIMD lane shuffle: +0.31 [v3]
 Notice the unsteered lane surprise on [l2]: branchless prefetch beat the tiled ceiling and unlocks a clean combine with [v1].
 Three proposals ([pr1], [pr2], [pr3]) are staged in Decisions awaiting your confirmation — zero execution has been auto-filed.";
     let run_id = ledger.next_id("sr")?;
@@ -838,8 +845,8 @@ impl StrategistSessionRunner for DemoStrategistRunner {
 
         if let Some(v) = ctx.snapshot.verdicts.last() {
             reply_lines.push(format!(
-                "Latest verified verdict is [{}]: {} (mean {:+.2} ± {:.2}).",
-                v.id, v.outcome, v.mean, v.se
+                "Latest verified verdict is {}: {} (mean {:+.2} ± {:.2}) [{}].",
+                v.id, v.outcome, v.mean, v.se, v.id
             ));
             nb_lines.push(format!(
                 "- Latest verdict {} ({}) mean={} [{}].",
@@ -854,8 +861,8 @@ impl StrategistSessionRunner for DemoStrategistRunner {
             .find(|l| l.unsteered && !l.surprises.is_empty())
         {
             reply_lines.push(format!(
-                "Unsteered leg [{}] surfaced a high-signal surprise: {}",
-                unsteered.leg_id, unsteered.surprises[0]
+                "Unsteered leg [{}] surfaced a high-signal surprise on its branchless prefetch layout.",
+                unsteered.leg_id
             ));
         }
 
@@ -868,10 +875,10 @@ impl StrategistSessionRunner for DemoStrategistRunner {
         if let Some(price) = top_price {
             if let Some(val) = price.value {
                 reply_lines.push(format!(
-                    "Largest fresh measured ceiling is [{}] ({}) at {:+.2}.",
-                    price.id,
+                    "Largest fresh measured ceiling is {} at {:+.2} [{}].",
                     price.pool.as_deref().unwrap_or("pool"),
-                    val
+                    val,
+                    price.id
                 ));
                 nb_lines.push(format!("- Open measured ceiling {} [{}].", val, price.id));
             }
@@ -933,6 +940,7 @@ impl StrategistSessionRunner for DemoStrategistRunner {
 /// Advances the live demo simulation by one subtle telemetry tick when the owner presses `[Space]`
 /// in `--demo` mode: nudges quota pacing, refreshes heartbeat, and updates `P_now` smoothly!
 pub fn simulate_demo_tick(home: &Path, tick_count: u64) -> TuiResult<String> {
+    let _lock = SupervisorLock::acquire(home)?;
     let mut ledger = Ledger::open(home)?;
     let now = Utc::now();
     let phase = (tick_count % 6) as f64;

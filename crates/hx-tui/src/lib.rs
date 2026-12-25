@@ -17,9 +17,10 @@ pub mod ui;
 
 use std::io::{self, Stdout};
 use std::path::PathBuf;
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
+use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -59,13 +60,18 @@ fn restore_terminal() {
     let _ = execute!(out, LeaveAlternateScreen, DisableMouseCapture);
 }
 
-/// Installs a panic hook that always restores the user's terminal before printing the panic.
+static PANIC_HOOK_ONCE: Once = Once::new();
+
+/// Installs a panic hook (once per process) that always restores the user's terminal before
+/// printing the panic.
 fn install_panic_hook() {
-    let prev = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        restore_terminal();
-        prev(info);
-    }));
+    PANIC_HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore_terminal();
+            prev(info);
+        }));
+    });
 }
 
 struct TerminalGuard {
@@ -75,12 +81,21 @@ struct TerminalGuard {
 impl TerminalGuard {
     fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
-        let mut stdout = io::stdout();
-        execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-        let backend = CrosstermBackend::new(stdout);
-        let mut terminal = Terminal::new(backend)?;
-        terminal.clear()?;
-        Ok(Self { terminal })
+        let init = (|| -> io::Result<Terminal<CrosstermBackend<Stdout>>> {
+            let mut stdout = io::stdout();
+            execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+            let backend = CrosstermBackend::new(stdout);
+            let mut terminal = Terminal::new(backend)?;
+            terminal.clear()?;
+            Ok(terminal)
+        })();
+        match init {
+            Ok(terminal) => Ok(Self { terminal }),
+            Err(err) => {
+                restore_terminal();
+                Err(err)
+            }
+        }
     }
 }
 
@@ -126,7 +141,12 @@ pub fn run_tui(cfg: TuiConfig) -> TuiResult<()> {
 
         if event::poll(poll_timeout)? {
             match event::read()? {
-                Event::Key(key) => app.handle_key(key),
+                Event::Key(key)
+                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
+                    app.handle_key(key);
+                }
+                Event::Key(_) => {}
                 Event::Mouse(mouse) => app.handle_mouse(mouse),
                 Event::Resize(_, _) => {}
                 _ => {}
