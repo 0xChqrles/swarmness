@@ -218,11 +218,11 @@ pub struct VendorClearance {
 
 impl VendorClearance {
     /// Returns `true` if this vendor may receive a record of `record_class`.
-    /// Note: a vendor cleared for `Private` may also see `Sealed(own_family)` when
-    /// explicitly dispatched with `Sealed` clearance, or `allows_record` checks
-    /// strictly against `self.clearance`.
+    /// Per `08-privacy-and-release.md` §3, a vendor cleared for `private` may also see
+    /// records `sealed_to` its own family, while an `open`-only vendor sees NO `sealed`
+    /// records (not even those sealed to its own family).
     pub fn allows_record(&self, record_class: &RecordClass) -> bool {
-        record_class.is_visible_to(self.clearance, &self.family)
+        record_class.is_visible_to(self.effective_clearance_with_own_sealed(), &self.family)
     }
 
     /// Returns the effective clearance level for `self` on records sealed to `self.family`
@@ -853,13 +853,16 @@ impl DispatchGate {
     }
 
     /// Creates a gate directly from a computed [`VendorClearance`].
+    /// Per `08-privacy-and-release.md` §3, a vendor cleared for `private` may see
+    /// records `sealed_to` its own family (still refusing other families' `sealed`
+    /// records), whereas an `open`-only vendor sees only `open` records.
     pub fn from_vendor_clearance(
         vc: &VendorClearance,
         leg_id: Option<String>,
         question_id: Option<String>,
     ) -> Self {
         Self {
-            vendor_clearance: vc.clearance,
+            vendor_clearance: vc.effective_clearance_with_own_sealed(),
             family: vc.family.clone(),
             leg_id,
             question_id,

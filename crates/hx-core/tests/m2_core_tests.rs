@@ -353,6 +353,97 @@ fn m2_05_vendor_clearance_from_dated_attestations_and_d36() {
 }
 
 #[test]
+fn m2_05_private_attested_family_sees_own_sealed_only_open_only_sees_none() {
+    let dir = TempDir::new().unwrap();
+    let mut ledger = Ledger::open(dir.path()).unwrap();
+    setup_base(&mut ledger, "b1", "a1b2c3d", "open");
+
+    // Attest Claude as `private` (`training_switch=off` + `clearance=private`);
+    // leave Google (`agy` / `gemini`) at its D36 default (`open`-only).
+    ledger
+        .append(
+            "attest.recorded",
+            "owner",
+            json!({"provider": "claude", "subject": "training_switch", "value": "off"}),
+        )
+        .unwrap();
+    ledger
+        .append(
+            "attest.recorded",
+            "owner",
+            json!({"provider": "claude", "subject": "clearance", "value": "private"}),
+        )
+        .unwrap();
+
+    let vc_claude = compute_vendor_clearance(&ledger, "claude").unwrap();
+    let vc_agy = compute_vendor_clearance(&ledger, "agy").unwrap();
+    assert_eq!(vc_claude.clearance, PrivacyClass::Private);
+    assert_eq!(vc_agy.clearance, PrivacyClass::Open);
+
+    // 1. Direct `VendorClearance::allows_record` checks (`08-privacy-and-release.md` §3).
+    assert!(vc_claude.allows_record(&RecordClass::Open));
+    assert!(vc_claude.allows_record(&RecordClass::Private));
+    assert!(vc_claude.allows_record(&RecordClass::Sealed("claude".to_string())));
+    assert!(!vc_claude.allows_record(&RecordClass::Sealed("gpt".to_string())));
+    assert!(!vc_claude.allows_record(&RecordClass::Sealed("gemini".to_string())));
+
+    assert!(vc_agy.allows_record(&RecordClass::Open));
+    assert!(!vc_agy.allows_record(&RecordClass::Private));
+    assert!(!vc_agy.allows_record(&RecordClass::Sealed("gemini".to_string())));
+    assert!(!vc_agy.allows_record(&RecordClass::Sealed("claude".to_string())));
+
+    // 2. End-to-end `DispatchGate::from_vendor_clearance` checks against ledger records.
+    for (cid, fam) in [("c1", "claude"), ("c2", "gpt"), ("c3", "gemini")] {
+        ledger
+            .append(
+                "claim.added",
+                "runner",
+                json!({
+                    "id": cid,
+                    "kind": "fact",
+                    "statement": format!("Sealed finding for {fam}"),
+                    "origin": "derived",
+                    "evidence": [],
+                    "class": "sealed",
+                    "sealed_to": fam,
+                    "base": "b1",
+                    "topics": ["P"]
+                }),
+            )
+            .unwrap();
+    }
+
+    let gate_claude = DispatchGate::from_vendor_clearance(&vc_claude, None, None);
+    let gate_agy = DispatchGate::from_vendor_clearance(&vc_agy, None, None);
+
+    // Private-attested Claude sees Sealed("claude"), is refused Sealed("gpt") & Sealed("gemini").
+    assert_eq!(
+        gate_claude.check_record(&ledger, "c1").unwrap(),
+        RecordClass::Sealed("claude".to_string())
+    );
+    assert!(gate_claude.check_record(&ledger, "c2").is_err());
+    assert!(gate_claude.check_record(&ledger, "c3").is_err());
+
+    let claude_facts = gate_claude
+        .filter_facts(&ledger, Some("P"), None, Some("b1"))
+        .unwrap();
+    assert_eq!(claude_facts.claims.len(), 1);
+    assert_eq!(claude_facts.claims[0].id, "c1");
+    assert_eq!(claude_facts.withheld, 2);
+
+    // Open-only Google (`agy` / `gemini`) is refused Sealed("gemini") as well as all others!
+    assert!(gate_agy.check_record(&ledger, "c3").is_err());
+    assert!(gate_agy.check_record(&ledger, "c1").is_err());
+    assert!(gate_agy.check_record(&ledger, "c2").is_err());
+
+    let agy_facts = gate_agy
+        .filter_facts(&ledger, Some("P"), None, Some("b1"))
+        .unwrap();
+    assert!(agy_facts.claims.is_empty());
+    assert_eq!(agy_facts.withheld, 3);
+}
+
+#[test]
 fn m2_05_strictest_class_d35_and_dispatch_gate() {
     let dir = TempDir::new().unwrap();
     let mut ledger = Ledger::open(dir.path()).unwrap();
