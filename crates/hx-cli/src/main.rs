@@ -39,8 +39,8 @@ use hx_bench::morning::{
     read_status_view, write_morning_view_file,
 };
 use hx_bench::pairwise::{
-    load_toy_taste_anchors, normalize_item_text, run_blind_rate_session, AnchorItem, AnchorPair,
-    AnchorSet, NormalizedItem, OwnerRatingBudget,
+    load_toy_taste_anchors, normalize_item_text, AnchorItem, AnchorPair, AnchorSet,
+    BlindOwnerPrompt, NormalizedItem, OwnerRatingBudget,
 };
 use hx_bench::strategist_runner::{
     StrategistRunner, StrategistRunnerConfig, StrategistSessionContext, StrategistSessionResponse,
@@ -53,9 +53,10 @@ use hx_core::{
     is_strategist_enabled, list_proposals, load_charter, record_charter, reject_proposal,
     run_pack_conformance, set_strategist_enabled, set_strategist_mode, sha256_hex,
     validate_measurement_plan, Charter, CharterState, CheckStatus, DoneEvidence, JudgeKind,
-    JudgeState, Ledger, LockedAnchors, LockedExploit, Pack, PrivacyClass, StrategistMode,
+    JudgeState, Ledger, LockedAnchors, LockedExploit, Pack, PrivacyClass, StagePart, StageType,
+    StrategistMode, ValidatedPlan,
 };
-use hx_judge::PairChoice;
+use hx_judge::{PairChoice, SplitMix64};
 use hx_release::actuator::{
     approve_action, approve_block, confirm_manual_action, import_observations, list_actions,
     load_observations, record_action_terms_attestation, revoke_action_approval, ActionState,
@@ -78,7 +79,7 @@ use m6_tests::{run_m6_suite, M6RunOptions};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::FromStr;
@@ -109,11 +110,20 @@ impl CliError {
 fn map_control_err(err: BenchError) -> CliError {
     match err {
         BenchError::EvaluatorUnavailable(msg) => CliError::SupervisorTimeout(msg),
-        BenchError::SupervisorAlreadyRunning => {
-            CliError::SupervisorTimeout("another supervisor holds supervisor.lockfile".to_string())
-        }
+        BenchError::SupervisorAlreadyRunning => CliError::SupervisorTimeout(
+            "supervisor is running (holds supervisor.lockfile); stop the supervisor before running direct mutating commands"
+                .to_string(),
+        ),
         other => CliError::Failed(other.to_string()),
     }
+}
+
+fn acquire_write_lock(home: &Path) -> Result<SupervisorLock, CliError> {
+    SupervisorLock::acquire(home).map_err(map_control_err)
+}
+
+fn open_ledger_read_only(home: &Path) -> Result<Ledger, CliError> {
+    Ledger::open_read_only(home).map_err(|e| CliError::Failed(e.to_string()))
 }
 
 #[derive(Debug, Parser)]
@@ -736,7 +746,10 @@ enum TestCommand {
     M3 {
         /// Optional test id or prefix (e.g. M3-T01 .. M3-T04).
         test_id: Option<String>,
-        /// Optional private recorded-history fixtures directory for M3-T02.
+        /// Optional real panel JSON file for M3-T01 (5+ public trees with official scores & local means).
+        #[arg(long = "panel")]
+        panel: Option<PathBuf>,
+        /// Optional private recorded-history fixtures directory for M3-T02 (and optional panel.json for M3-T01).
         #[arg(long = "real-fixtures")]
         real_fixtures: Option<PathBuf>,
         /// Explicit path to toy pack directory (defaults to ./packs/toy).
@@ -783,10 +796,23 @@ enum TestCommand {
 
 fn main() {
     let cli = Cli::parse();
+    let json_mode = cli.json;
     let code = match dispatch(cli) {
         Ok(c) => c,
         Err(err) => {
-            eprintln!("error: {err}");
+            if json_mode {
+                let payload = json!({
+                    "error": err.to_string(),
+                    "exit_code": err.exit_code(),
+                });
+                eprintln!(
+                    "{}",
+                    serde_json::to_string(&payload)
+                        .unwrap_or_else(|_| format!("{{\"error\":\"{err}\"}}"))
+                );
+            } else {
+                eprintln!("error: {err}");
+            }
             err.exit_code()
         }
     };
@@ -913,6 +939,7 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
                 eval_agent = eval_agent.with_eval_binary(bin);
             }
 
+            let _lock = acquire_write_lock(&home)?;
             let mut bench = BenchService::open(&home, &pack_dir, &repo_dir)
                 .map_err(|e| CliError::Failed(e.to_string()))?;
 
@@ -1125,6 +1152,33 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
             hazard,
             hours,
         } => {
+            if !s_official.is_finite() || s_official < 0.0 {
+                return Err(CliError::BadArgs(
+                    "--s-official must be finite and >= 0.0".to_string(),
+                ));
+            }
+            if !s_local.is_finite() || s_local < 0.0 {
+                return Err(CliError::BadArgs(
+                    "--s-local must be finite and >= 0.0".to_string(),
+                ));
+            }
+            if !bad_draw.is_finite() || !(0.0..1.0).contains(&bad_draw) {
+                return Err(CliError::BadArgs(
+                    "--bad-draw must be finite and within [0.0, 1.0)".to_string(),
+                ));
+            }
+            if exclusive_runs == 0 {
+                return Err(CliError::BadArgs(
+                    "--exclusive-runs must be >= 1".to_string(),
+                ));
+            }
+            if let Some(pm) = predicted_mean {
+                if !pm.is_finite() {
+                    return Err(CliError::BadArgs(
+                        "--predicted-mean must be finite".to_string(),
+                    ));
+                }
+            }
             if !hazard.is_finite() || !(0.0..=1.0).contains(&hazard) {
                 return Err(CliError::BadArgs(
                     "--hazard must be finite and within [0.0, 1.0]".to_string(),
@@ -1145,6 +1199,7 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
 
             let pack_dir = resolve_pack(&cli, &home)?;
             let repo_dir = resolve_repo(&cli, &home);
+            let _lock = acquire_write_lock(&home)?;
             let mut bench = BenchService::open(&home, &pack_dir, &repo_dir)
                 .map_err(|e| CliError::Failed(e.to_string()))?;
 
@@ -1160,12 +1215,19 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
 
             let pred_m = match predicted_mean {
                 Some(m) => m,
-                None => bench
-                    .ledger()
-                    .latest_calibration(&lin, &evaluator_id)
-                    .map_err(|e| CliError::Failed(e.to_string()))?
-                    .map(|c| c.official_mean)
-                    .unwrap_or(1500.0),
+                None => {
+                    let cal = bench
+                        .ledger()
+                        .latest_calibration(&lin, &evaluator_id)
+                        .map_err(|e| CliError::Failed(e.to_string()))?;
+                    let verdict_mean = latest_verdict_mean_for_tree(bench.ledger(), tree)?;
+                    match (cal, verdict_mean) {
+                        (Some(c), Some(vm)) => c.official_mean + vm,
+                        (Some(c), None) => c.official_mean,
+                        (None, Some(vm)) => vm,
+                        (None, None) => 0.0,
+                    }
+                }
             };
 
             let outcome = bench
@@ -1271,6 +1333,7 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
                 None => None,
             };
 
+            let _lock = acquire_write_lock(&home)?;
             let mut ledger = Ledger::open(&home).map_err(|e| CliError::Failed(e.to_string()))?;
             let attestations = load_attest_store_from_ledger(&ledger)
                 .map_err(|e| CliError::Failed(e.to_string()))?;
@@ -1302,123 +1365,129 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
             Ok(report.exit_code)
         }
 
-        SubCommand::Attest { ref args, ref note } => {
-            let mut ledger = Ledger::open(&home).map_err(|e| CliError::Failed(e.to_string()))?;
-            match args.len() {
-                0 => {
-                    let store = load_attest_store_from_ledger(&ledger)
+        SubCommand::Attest { ref args, ref note } => match args.len() {
+            0 => {
+                let ledger = open_ledger_read_only(&home)?;
+                let store = load_attest_store_from_ledger(&ledger)
+                    .map_err(|e| CliError::Failed(e.to_string()))?;
+                let action_terms = load_action_terms_attestations(&ledger)?;
+                if json_mode {
+                    let mut val = serde_json::to_value(&store)
                         .map_err(|e| CliError::Failed(e.to_string()))?;
-                    let action_terms = load_action_terms_attestations(&ledger)?;
-                    if json_mode {
-                        let mut val = serde_json::to_value(&store)
-                            .map_err(|e| CliError::Failed(e.to_string()))?;
-                        if let Some(obj) = val.as_object_mut() {
-                            obj.insert("action_terms".to_string(), json!(action_terms));
-                        }
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&val)
-                                .map_err(|e| CliError::Failed(e.to_string()))?
-                        );
-                    } else {
-                        print!("{}", store.format_table(Utc::now()));
-                        if !action_terms.is_empty() {
-                            println!("action_terms attestations:");
-                            for rec in &action_terms {
-                                println!(
-                                    "  {:<12} action_terms = {} at {}",
-                                    rec["provider"].as_str().unwrap_or(""),
-                                    rec["value"].as_str().unwrap_or(""),
-                                    rec["recorded_at"].as_str().unwrap_or("")
-                                );
-                            }
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("action_terms".to_string(), json!(action_terms));
+                    }
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&val)
+                            .map_err(|e| CliError::Failed(e.to_string()))?
+                    );
+                } else {
+                    print!("{}", store.format_table(Utc::now()));
+                    if !action_terms.is_empty() {
+                        println!("action_terms attestations:");
+                        for rec in &action_terms {
+                            println!(
+                                "  {:<12} action_terms = {} at {}",
+                                rec["provider"].as_str().unwrap_or(""),
+                                rec["value"].as_str().unwrap_or(""),
+                                rec["recorded_at"].as_str().unwrap_or("")
+                            );
                         }
                     }
-                    Ok(0)
                 }
-                3 => {
-                    if args[1] == "action_terms" {
-                        let target = args[0].trim();
-                        let value = args[2].trim();
-                        if target.is_empty() || value.is_empty() {
-                            return Err(CliError::BadArgs(
-                                "action_terms requires non-empty <action-type|provider> and <value>"
-                                    .to_string(),
-                            ));
-                        }
-                        if target.contains('@')
-                            || value.contains('@')
-                            || note.as_deref().is_some_and(|n| n.contains('@'))
-                        {
-                            return Err(CliError::BadArgs(
-                                "attestation must never contain an account email or handle"
-                                    .to_string(),
-                            ));
-                        }
-                        let seq = record_action_terms_attestation(
-                            &mut ledger,
-                            "owner",
-                            target,
-                            value,
-                            note.as_deref(),
-                        )
-                        .map_err(|e| CliError::Failed(e.to_string()))?;
-                        let recorded_at = Utc::now().to_rfc3339();
-                        if json_mode {
-                            println!(
-                                "{}",
-                                serde_json::to_string_pretty(&json!({
-                                    "provider": target,
-                                    "subject": "action_terms",
-                                    "value": value,
-                                    "note": note,
-                                    "seq": seq,
-                                    "recorded_at": recorded_at,
-                                }))
-                                .map_err(|e| CliError::Failed(e.to_string()))?
-                            );
-                        } else {
-                            println!(
-                                "recorded {target} action_terms = {value} at {recorded_at} (seq={seq})"
-                            );
-                        }
-                        return Ok(0);
+                Ok(0)
+            }
+            3 => {
+                if args[1] == "action_terms" {
+                    let target = args[0].trim();
+                    let value = args[2].trim();
+                    if target.is_empty() || value.is_empty() {
+                        return Err(CliError::BadArgs(
+                            "action_terms requires non-empty <action-type|provider> and <value>"
+                                .to_string(),
+                        ));
                     }
-                    let provider = Provider::from_str(&args[0])
-                        .map_err(|e| CliError::BadArgs(e.to_string()))?;
-                    let subject = AttestSubject::from_str(&args[1])
-                        .map_err(|e| CliError::BadArgs(e.to_string()))?;
-                    let rec = record_attest_to_ledger(
+                    if target.contains('@')
+                        || value.contains('@')
+                        || note.as_deref().is_some_and(|n| n.contains('@'))
+                    {
+                        return Err(CliError::BadArgs(
+                            "attestation must never contain an account email or handle".to_string(),
+                        ));
+                    }
+                    let _lock = acquire_write_lock(&home)?;
+                    let mut ledger =
+                        Ledger::open(&home).map_err(|e| CliError::Failed(e.to_string()))?;
+                    let seq = record_action_terms_attestation(
                         &mut ledger,
-                        provider,
-                        subject,
-                        &args[2],
+                        "owner",
+                        target,
+                        value,
                         note.as_deref(),
                     )
-                    .map_err(|e| CliError::BadArgs(e.to_string()))?;
+                    .map_err(|e| CliError::Failed(e.to_string()))?;
+                    let recorded_at = Utc::now().to_rfc3339();
                     if json_mode {
                         println!(
                             "{}",
-                            serde_json::to_string_pretty(&rec)
-                                .map_err(|e| CliError::Failed(e.to_string()))?
+                            serde_json::to_string_pretty(&json!({
+                                "provider": target,
+                                "subject": "action_terms",
+                                "value": value,
+                                "note": note,
+                                "seq": seq,
+                                "recorded_at": recorded_at,
+                            }))
+                            .map_err(|e| CliError::Failed(e.to_string()))?
                         );
                     } else {
                         println!(
-                            "recorded {} {} = {} at {}",
-                            rec.provider,
-                            rec.subject,
-                            rec.value,
-                            rec.recorded_at.to_rfc3339()
+                            "recorded {target} action_terms = {value} at {recorded_at} (seq={seq})"
                         );
                     }
-                    Ok(0)
+                    return Ok(0);
                 }
-                _ => Err(CliError::BadArgs(
-                    "usage: hx attest [<provider|action_type> <subject> <value>] [--note TEXT]"
-                        .to_string(),
-                )),
+                let provider =
+                    Provider::from_str(&args[0]).map_err(|e| CliError::BadArgs(e.to_string()))?;
+                let subject = AttestSubject::from_str(&args[1])
+                    .map_err(|e| CliError::BadArgs(e.to_string()))?;
+                let _lock = acquire_write_lock(&home)?;
+                let mut ledger =
+                    Ledger::open(&home).map_err(|e| CliError::Failed(e.to_string()))?;
+                let rec = record_attest_to_ledger(
+                    &mut ledger,
+                    provider,
+                    subject,
+                    &args[2],
+                    note.as_deref(),
+                )
+                .map_err(|e| match e {
+                    BenchError::InvalidAttestation(msg) => CliError::BadArgs(msg),
+                    other => CliError::Failed(other.to_string()),
+                })?;
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rec)
+                            .map_err(|e| CliError::Failed(e.to_string()))?
+                    );
+                } else {
+                    println!(
+                        "recorded {} {} = {} at {}",
+                        rec.provider,
+                        rec.subject,
+                        rec.value,
+                        rec.recorded_at.to_rfc3339()
+                    );
+                }
+                Ok(0)
             }
-        }
+            _ => Err(CliError::BadArgs(
+                "usage: hx attest [<provider|action_type> <subject> <value>] [--note TEXT]"
+                    .to_string(),
+            )),
+        },
 
         SubCommand::Status { morning } => {
             let now = Utc::now();
@@ -1673,14 +1742,26 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
             let notes_text = fs::read_to_string(notes_file).map_err(|e| {
                 CliError::Failed(format!("failed to read {}: {e}", notes_file.display()))
             })?;
-            let _lock = if dry_run {
-                None
+            let report = if dry_run {
+                if home.join("ledger").join("view.sqlite").exists() {
+                    let mut ledger = open_ledger_read_only(&home)?;
+                    import_notes(&mut ledger, &notes_text, true)
+                        .map_err(|e| CliError::Failed(e.to_string()))?
+                } else {
+                    let tmp = tempfile::TempDir::new()
+                        .map_err(|e| CliError::Failed(format!("tempdir: {e}")))?;
+                    let mut ledger =
+                        Ledger::open(tmp.path()).map_err(|e| CliError::Failed(e.to_string()))?;
+                    import_notes(&mut ledger, &notes_text, true)
+                        .map_err(|e| CliError::Failed(e.to_string()))?
+                }
             } else {
-                Some(SupervisorLock::acquire(&home).map_err(map_control_err)?)
+                let _lock = acquire_write_lock(&home)?;
+                let mut ledger =
+                    Ledger::open(&home).map_err(|e| CliError::Failed(e.to_string()))?;
+                import_notes(&mut ledger, &notes_text, false)
+                    .map_err(|e| CliError::Failed(e.to_string()))?
             };
-            let mut ledger = Ledger::open(&home).map_err(|e| CliError::Failed(e.to_string()))?;
-            let report = import_notes(&mut ledger, &notes_text, dry_run)
-                .map_err(|e| CliError::Failed(e.to_string()))?;
 
             if json_mode {
                 println!(
@@ -1700,7 +1781,7 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
                     println!("  dropped line {}: {}", d.line, d.reason);
                 }
             }
-            Ok(0)
+            Ok(if report.kept == 0 { 1 } else { 0 })
         }
 
         SubCommand::Class {
@@ -1782,7 +1863,9 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
 
         SubCommand::Act { ref action } => handle_act_command(&home, action, json_mode),
 
-        SubCommand::Observe { ref action } => handle_observe_command(&home, action, json_mode),
+        SubCommand::Observe { ref action } => {
+            handle_observe_command(&cli, &home, action, json_mode)
+        }
 
         SubCommand::Feed {
             ref goal,
@@ -1872,7 +1955,7 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
                     fixtures_dir: fixtures.clone(),
                     hx_eval_bin: find_hx_eval_binary(),
                 };
-                let results = run_m0_suite(test_id.as_deref(), &opts).map_err(CliError::BadArgs)?;
+                let results = run_m0_suite(test_id.as_deref(), &opts).map_err(CliError::Failed)?;
                 if json_mode {
                     println!(
                         "{}",
@@ -1904,7 +1987,7 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
                     hx_stub_bin: find_sibling_binary("hx-stub", "HX_STUB_BIN"),
                     hx_ask_bin: find_sibling_binary("hx-ask", "HX_ASK_BIN"),
                 };
-                let results = run_m1_suite(test_id.as_deref(), &opts).map_err(CliError::BadArgs)?;
+                let results = run_m1_suite(test_id.as_deref(), &opts).map_err(CliError::Failed)?;
                 if json_mode {
                     println!(
                         "{}",
@@ -1936,7 +2019,7 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
                     hx_stub_bin: find_sibling_binary("hx-stub", "HX_STUB_BIN"),
                     hx_ask_bin: find_sibling_binary("hx-ask", "HX_ASK_BIN"),
                 };
-                let results = run_m2_suite(test_id.as_deref(), &opts).map_err(CliError::BadArgs)?;
+                let results = run_m2_suite(test_id.as_deref(), &opts).map_err(CliError::Failed)?;
                 if json_mode {
                     println!(
                         "{}",
@@ -1953,6 +2036,7 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
             }
             TestCommand::M3 {
                 test_id,
+                panel,
                 real_fixtures,
                 toy_pack,
             } => {
@@ -1963,12 +2047,13 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
                 let toy_pack_dir = std::fs::canonicalize(&toy_pack_raw).unwrap_or(toy_pack_raw);
                 let opts = M3RunOptions {
                     toy_pack_dir,
+                    panel_file: panel.clone(),
                     real_fixtures_dir: real_fixtures.clone(),
                     hx_eval_bin: find_hx_eval_binary(),
                     hx_stub_bin: find_sibling_binary("hx-stub", "HX_STUB_BIN"),
                     hx_ask_bin: find_sibling_binary("hx-ask", "HX_ASK_BIN"),
                 };
-                let results = run_m3_suite(test_id.as_deref(), &opts).map_err(CliError::BadArgs)?;
+                let results = run_m3_suite(test_id.as_deref(), &opts).map_err(CliError::Failed)?;
                 if json_mode {
                     println!(
                         "{}",
@@ -1993,7 +2078,7 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
                     sim_pack_dir,
                     hx_eval_bin: find_hx_eval_binary(),
                 };
-                let results = run_m4_suite(test_id.as_deref(), &opts).map_err(CliError::BadArgs)?;
+                let results = run_m4_suite(test_id.as_deref(), &opts).map_err(CliError::Failed)?;
                 if json_mode {
                     println!(
                         "{}",
@@ -2031,7 +2116,7 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
                     toy_taste_pack_dir: std::fs::canonicalize(&taste_raw).unwrap_or(taste_raw),
                     toy_world_pack_dir: std::fs::canonicalize(&world_raw).unwrap_or(world_raw),
                 };
-                let results = run_m5_suite(test_id.as_deref(), &opts).map_err(CliError::BadArgs)?;
+                let results = run_m5_suite(test_id.as_deref(), &opts).map_err(CliError::Failed)?;
                 if json_mode {
                     println!(
                         "{}",
@@ -2069,7 +2154,7 @@ fn dispatch(cli: Cli) -> Result<i32, CliError> {
                     toy_taste_pack_dir: std::fs::canonicalize(&taste_raw).unwrap_or(taste_raw),
                     toy_world_pack_dir: std::fs::canonicalize(&world_raw).unwrap_or(world_raw),
                 };
-                let results = run_m6_suite(test_id.as_deref(), &opts).map_err(CliError::BadArgs)?;
+                let results = run_m6_suite(test_id.as_deref(), &opts).map_err(CliError::Failed)?;
                 if json_mode {
                     println!(
                         "{}",
@@ -2116,6 +2201,52 @@ fn resolve_sim_pack() -> Result<PathBuf, CliError> {
     ))
 }
 
+fn latest_verdict_mean_for_tree(ledger: &Ledger, tree: &str) -> Result<Option<f64>, CliError> {
+    let mut stmt = ledger
+        .connection()
+        .prepare(
+            "SELECT v.mean \
+             FROM verdict v \
+             INNER JOIN series s ON v.series = s.id \
+             LEFT JOIN artifact a ON s.artifact = a.hash \
+             WHERE v.outcome <> 'continue' \
+               AND s.use <> 'ceiling' \
+               AND (s.artifact = ?1 OR a.commit_hash = ?1 OR s.id = ?1) \
+             ORDER BY v.at DESC, v.jobs_used DESC \
+             LIMIT 1",
+        )
+        .map_err(|e| CliError::Failed(e.to_string()))?;
+    let rows: Vec<f64> = stmt
+        .query_map([tree], |r| r.get(0))
+        .map_err(|e| CliError::Failed(e.to_string()))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| CliError::Failed(e.to_string()))?;
+    Ok(rows.into_iter().find(|v| v.is_finite()))
+}
+
+fn check_action_approval_condition(
+    ledger: &Ledger,
+    goal_id: &str,
+    subject_label: &str,
+    cond: ApprovalCondition,
+) -> Result<(), CliError> {
+    let report = build_goal_show_report(ledger, goal_id, None, None)
+        .map_err(|e| CliError::Failed(e.to_string()))?;
+    match report.forecast_chance {
+        Some(live_p) if cond.holds(live_p) => Ok(()),
+        Some(live_p) => Err(CliError::Failed(format!(
+            "approval condition '{}' does not hold for {subject_label} (live forecast chance = {:.4})",
+            cond.to_expr(),
+            live_p
+        ))),
+        None => Err(CliError::Failed(format!(
+            "approval condition '{}' cannot be satisfied for {subject_label}: {}",
+            cond.to_expr(),
+            report.chance_display
+        ))),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_approve_command(
     home: &Path,
@@ -2150,7 +2281,7 @@ fn handle_approve_command(
                 "--expires and --if require <hash>, --block <hash>, or --standing on".to_string(),
             ));
         }
-        let ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+        let ledger = open_ledger_read_only(home)?;
         let standing_rule =
             current_standing_rule(&ledger).map_err(|e| CliError::Failed(e.to_string()))?;
         let releases = list_all_releases(&ledger)?;
@@ -2244,6 +2375,14 @@ fn handle_approve_command(
         return Ok(0);
     }
 
+    // Parse `--if` syntax up front so malformed conditions ALWAYS exit 2 (BadArgs).
+    let parsed_cond = match condition {
+        Some(expr) => {
+            Some(ApprovalCondition::parse(expr).map_err(|e| CliError::BadArgs(e.to_string()))?)
+        }
+        None => None,
+    };
+
     // 2. Block approval mode (M5): `hx approve --block <block-hash> --expires <rfc3339>`.
     if let Some(bh) = block_hash {
         let expires_str = expires.ok_or_else(|| {
@@ -2252,8 +2391,20 @@ fn handle_approve_command(
             )
         })?;
         let expires_at = parse_rfc3339_utc(expires_str)?;
+        let _lock = acquire_write_lock(home)?;
         let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
         let (action_ids, ordered_hashes) = find_actions_for_block(&ledger, bh)?;
+        if let Some(cond) = parsed_cond {
+            let block_goals: BTreeSet<String> = list_actions(&ledger, None, None)
+                .map_err(|e| CliError::Failed(e.to_string()))?
+                .into_iter()
+                .filter(|a| action_ids.iter().any(|id| id == &a.id))
+                .map(|a| a.goal)
+                .collect();
+            for gid in &block_goals {
+                check_action_approval_condition(&ledger, gid, &format!("block '{bh}'"), cond)?;
+            }
+        }
         approve_block(
             &mut ledger,
             "owner",
@@ -2272,6 +2423,7 @@ fn handle_approve_command(
                     "block_hash": bh,
                     "state": "approved",
                     "expires": expires_at.to_rfc3339(),
+                    "condition": parsed_cond.map(ApprovalCondition::to_expr),
                     "actions": action_ids,
                     "payload_hashes": ordered_hashes,
                 }))
@@ -2303,18 +2455,13 @@ fn handle_approve_command(
             Some(s) => Some(parse_rfc3339_utc(s)?),
             None => None,
         };
-        if enabled && (expires_at.is_none() || condition.is_none()) {
+        if enabled && (expires_at.is_none() || parsed_cond.is_none()) {
             return Err(CliError::BadArgs(
                 "--standing on requires both --expires <rfc3339> and --if \"chance >= <number>\""
                     .to_string(),
             ));
         }
-        let parsed_cond = match condition {
-            Some(expr) => {
-                Some(ApprovalCondition::parse(expr).map_err(|e| CliError::Failed(e.to_string()))?)
-            }
-            None => None,
-        };
+        let _lock = acquire_write_lock(home)?;
         let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
         let rule = set_standing_rule(&mut ledger, "owner", enabled, expires_at, parsed_cond, now)
             .map_err(|e| CliError::Failed(e.to_string()))?;
@@ -2341,6 +2488,7 @@ fn handle_approve_command(
 
     // 4. Revoke mode: `--revoke <tree-or-action-hash>`.
     if let Some(revoke_hash) = revoke {
+        let _lock = acquire_write_lock(home)?;
         let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
         let revoke_reason = reason.unwrap_or("owner_revoked");
         if let Ok(release_id) =
@@ -2418,18 +2566,13 @@ fn handle_approve_command(
     })?;
     let expires_at = parse_rfc3339_utc(expires_str)?;
 
+    let _lock = acquire_write_lock(home)?;
     let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
 
     // Check release first; if no matching release exists, try action payload hash (M5).
     if let Ok(release_id) =
         find_release_for_tree(&ledger, hash, explicit_release, &["staged", "approved"])
     {
-        let parsed_cond = match condition {
-            Some(expr) => {
-                Some(ApprovalCondition::parse(expr).map_err(|e| CliError::Failed(e.to_string()))?)
-            }
-            None => None,
-        };
         let approval = approve_tree(
             &mut ledger,
             "owner",
@@ -2521,6 +2664,11 @@ fn handle_approve_command(
         )));
     };
 
+    // Enforce `--if` condition on action payload approvals too (never silently ignore it!).
+    if let Some(cond) = parsed_cond {
+        check_action_approval_condition(&ledger, &act.goal, &format!("action '{}'", act.id), cond)?;
+    }
+
     let approval = approve_action(&mut ledger, "owner", &act.id, &act.payload, expires_at, now)
         .map_err(|e| CliError::Failed(e.to_string()))?;
 
@@ -2535,6 +2683,7 @@ fn handle_approve_command(
                 "payload": act.payload,
                 "state": "approved",
                 "expires": approval.expires_at.to_rfc3339(),
+                "condition": parsed_cond.map(ApprovalCondition::to_expr),
                 "canary": act.canary,
             }))
             .map_err(|e| CliError::Failed(e.to_string()))?
@@ -2549,6 +2698,9 @@ fn handle_approve_command(
             act.payload
         );
         println!("expires: {}", approval.expires_at.to_rfc3339());
+        if let Some(cond) = parsed_cond {
+            println!("condition: {}", cond.to_expr());
+        }
     }
     Ok(0)
 }
@@ -2760,6 +2912,7 @@ fn handle_goal_command(
                 })?
             };
 
+            let _lock = acquire_write_lock(home)?;
             let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
             let goal_id = match id {
                 Some(g) => g.clone(),
@@ -2798,7 +2951,7 @@ fn handle_goal_command(
         }
 
         GoalCommand::Show { goal } => {
-            let ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+            let ledger = open_ledger_read_only(home)?;
             let goal_id = match goal {
                 Some(g) => g.clone(),
                 None => latest_goal_id(&ledger)?,
@@ -2892,6 +3045,7 @@ fn handle_goal_command(
             let raw_toml = fs::read_to_string(charter_toml).map_err(|e| {
                 CliError::Failed(format!("failed to read {}: {e}", charter_toml.display()))
             })?;
+            let _lock = acquire_write_lock(home)?;
             let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
             let (ev, supersedes_judge) =
                 amend_charter(&mut ledger, goal, &raw_toml, reason, "owner")
@@ -2899,19 +3053,30 @@ fn handle_goal_command(
 
             let mut superseded_judges = Vec::new();
             if supersedes_judge {
-                let locked_ids: Vec<String> = {
+                let non_terminal_rows: Vec<(String, String)> = {
                     let mut stmt = ledger
                         .connection()
-                        .prepare("SELECT id FROM judge WHERE goal = ?1 AND state = 'locked'")
+                        .prepare(
+                            "SELECT id, state FROM judge \
+                             WHERE goal = ?1 AND state IN ('proposed', 'building', 'tested', 'locked')",
+                        )
                         .map_err(|e| CliError::Failed(e.to_string()))?;
                     let rows = stmt
-                        .query_map([goal.as_str()], |r| r.get(0))
+                        .query_map([goal.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
                         .map_err(|e| CliError::Failed(e.to_string()))?
                         .collect::<std::result::Result<Vec<_>, _>>()
                         .map_err(|e| CliError::Failed(e.to_string()))?;
                     rows
                 };
-                for jid in locked_ids {
+                for (jid, cur_state) in non_terminal_rows {
+                    // Locked judges become `superseded`; pre-lock drafts (`proposed`/`building`/`tested`)
+                    // transition to terminal `rejected` per `JudgeState::can_transition_to`, preventing
+                    // any old-charter judge from ever being locked.
+                    let next_state = if cur_state == "locked" {
+                        JudgeState::Superseded
+                    } else {
+                        JudgeState::Rejected
+                    };
                     ledger
                         .append(
                             "judge.changed",
@@ -2919,7 +3084,7 @@ fn handle_goal_command(
                             json!({
                                 "id": jid,
                                 "goal": goal,
-                                "state": JudgeState::Superseded.as_str(),
+                                "state": next_state.as_str(),
                                 "reason": format!("charter amended: {reason}"),
                             }),
                         )
@@ -2968,6 +3133,7 @@ fn handle_goal_command(
                     )));
                 }
             };
+            let _lock = acquire_write_lock(home)?;
             let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
             let (_, _, _, done_rule) =
                 load_charter(&ledger, goal).map_err(|e| CliError::Failed(e.to_string()))?;
@@ -2983,8 +3149,8 @@ fn handle_goal_command(
                         record_id: record.clone(),
                     })
                 } else if let Some(ref rule) = done_rule {
-                    // Auto-locate matching ledger evidence for done_rule.metric (only valid non-unexplained observations / owner claims).
-                    find_ledger_done_evidence(&ledger, &rule.metric)?
+                    // Auto-locate matching ledger evidence for (goal, done_rule.metric).
+                    find_ledger_done_evidence(&ledger, goal, &rule.metric)?
                 } else {
                     None
                 }
@@ -3021,46 +3187,150 @@ fn handle_goal_command(
     }
 }
 
+struct ClaimEventMeta {
+    goal: Option<String>,
+    metric: Option<String>,
+    rung: Option<String>,
+}
+
+struct ClaimDoneRow {
+    id: String,
+    origin: String,
+    value: f64,
+    pool: Option<String>,
+    judge_goal: Option<String>,
+    q_goal: Option<String>,
+    verdict_rung: Option<String>,
+}
+
 fn find_ledger_done_evidence(
     ledger: &Ledger,
+    goal_id: &str,
     metric: &str,
 ) -> Result<Option<DoneEvidence>, CliError> {
-    // 1. Check non-unexplained observations (`origin = observed`, `rung = outcome`).
+    // Gather goal/rung metadata recorded on events for accurate goal-scoped matching.
+    let mut obs_goal_by_id: BTreeMap<String, String> = BTreeMap::new();
+    let mut claim_meta_by_id: BTreeMap<String, ClaimEventMeta> = BTreeMap::new();
+    for ev in ledger
+        .all_events()
+        .map_err(|e| CliError::Failed(e.to_string()))?
+    {
+        if ev.event_type == "observation.recorded" {
+            if let (Some(oid), Some(g)) = (
+                ev.data.get("id").and_then(Value::as_str),
+                ev.data.get("goal").and_then(Value::as_str),
+            ) {
+                obs_goal_by_id.insert(oid.to_string(), g.to_string());
+            }
+        } else if ev.event_type == "claim.added" {
+            if let Some(cid) = ev.data.get("id").and_then(Value::as_str) {
+                let goal = ev
+                    .data
+                    .get("goal")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let metric = ev
+                    .data
+                    .get("metric")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                let rung = ev
+                    .data
+                    .get("rung")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                claim_meta_by_id.insert(cid.to_string(), ClaimEventMeta { goal, metric, rung });
+            }
+        }
+    }
+
+    // Map action_id -> goal_id and outside_id -> goal_id for action-linked observations.
+    let mut action_goal: BTreeMap<String, String> = BTreeMap::new();
+    for act in list_actions(ledger, None, None).map_err(|e| CliError::Failed(e.to_string()))? {
+        action_goal.insert(act.id.clone(), act.goal.clone());
+        if let Some(oid) = act.outside_id {
+            action_goal.insert(oid, act.goal);
+        }
+    }
+
+    // 1. Check non-unexplained observations strictly scoped to `goal_id` and exact `metric`.
     let obs = load_observations(ledger, Some(metric), true)
         .map_err(|e| CliError::Failed(e.to_string()))?;
-    if let Some(last) = obs.last() {
-        return Ok(Some(DoneEvidence {
-            metric: last.metric.clone(),
-            value: last.value,
-            origin: "observed".to_string(),
-            rung: "outcome".to_string(),
-            record_id: Some(last.id.clone()),
-        }));
+    for o in obs.iter().rev() {
+        if o.metric != metric {
+            continue;
+        }
+        let obs_goal = obs_goal_by_id.get(&o.id).cloned().or_else(|| {
+            o.action
+                .as_deref()
+                .and_then(|aid| action_goal.get(aid).cloned())
+        });
+        if obs_goal.as_deref() == Some(goal_id) {
+            return Ok(Some(DoneEvidence {
+                metric: o.metric.clone(),
+                value: o.value,
+                origin: "observed".to_string(),
+                rung: "outcome".to_string(),
+                record_id: Some(o.id.clone()),
+            }));
+        }
     }
-    // 2. Check non-withdrawn claims with numeric `value` and matching `pool` or `statement`.
+
+    // 2. Check non-withdrawn, non-stale claims strictly scoped to `goal_id` and exact metric name,
+    //    preserving the claim's real recorded rung (never fabricating "outcome").
     let mut stmt = ledger
         .connection()
         .prepare(
-            "SELECT id, origin, value FROM claim \
-             WHERE withdrawn = 0 AND value IS NOT NULL AND (pool = ?1 OR statement LIKE ?2) \
-             ORDER BY rowid DESC LIMIT 1",
+            "SELECT c.id, c.origin, c.value, c.pool, j.goal, q.goal, v.rung \
+             FROM claim c \
+             LEFT JOIN judge j ON c.judge = j.id \
+             LEFT JOIN leg l ON c.leg = l.id \
+             LEFT JOIN question q ON l.question = q.id \
+             LEFT JOIN verdict v ON c.verdict = v.id \
+             WHERE c.withdrawn = 0 AND c.stale = 0 AND c.value IS NOT NULL \
+             ORDER BY c.rowid DESC",
         )
         .map_err(|e| CliError::Failed(e.to_string()))?;
-    let like_pat = format!("%{metric}%");
-    let rows: Vec<(String, String, f64)> = stmt
-        .query_map([metric, like_pat.as_str()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+    let rows: Vec<ClaimDoneRow> = stmt
+        .query_map([], |r| {
+            Ok(ClaimDoneRow {
+                id: r.get(0)?,
+                origin: r.get(1)?,
+                value: r.get(2)?,
+                pool: r.get(3)?,
+                judge_goal: r.get(4)?,
+                q_goal: r.get(5)?,
+                verdict_rung: r.get(6)?,
+            })
         })
         .map_err(|e| CliError::Failed(e.to_string()))?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| CliError::Failed(e.to_string()))?;
-    if let Some((cid, orig, val)) = rows.into_iter().next() {
+
+    for row in rows {
+        let meta = claim_meta_by_id.get(&row.id);
+        let claim_goal = meta
+            .and_then(|m| m.goal.as_deref())
+            .or(row.judge_goal.as_deref())
+            .or(row.q_goal.as_deref());
+        if claim_goal != Some(goal_id) {
+            continue;
+        }
+        let metric_matches = meta.and_then(|m| m.metric.as_deref()) == Some(metric)
+            || row.pool.as_deref() == Some(metric);
+        if !metric_matches {
+            continue;
+        }
+        let actual_rung = meta
+            .and_then(|m| m.rung.clone())
+            .or(row.verdict_rung)
+            .unwrap_or_default();
         return Ok(Some(DoneEvidence {
             metric: metric.to_string(),
-            value: val,
-            origin: orig,
-            rung: "outcome".to_string(),
-            record_id: Some(cid),
+            value: row.value,
+            origin: row.origin,
+            rung: actual_rung,
+            record_id: Some(row.id),
         }));
     }
     Ok(None)
@@ -3238,6 +3508,7 @@ fn load_anchor_set_from_ledger(
 fn load_owner_ratings_from_ledger(
     ledger: &Ledger,
     set_id: &str,
+    anchor_set: Option<&AnchorSet>,
 ) -> Result<(BTreeMap<String, PairChoice>, Option<f64>), CliError> {
     let mut stmt = ledger
         .connection()
@@ -3258,7 +3529,306 @@ fn load_owner_ratings_from_ledger(
         };
         choices.insert(pair, c);
     }
-    Ok((choices, Some(1.0)))
+
+    // Compute real owner retest self-agreement when an anchor set with retest pairs is present.
+    let retest_agreement = if let Some(set) = anchor_set {
+        let mut first_by_ab: BTreeMap<(String, String), PairChoice> = BTreeMap::new();
+        for p in set.pairs.iter().filter(|p| p.use_kind != "retest") {
+            if let Some(&c) = choices.get(&p.id) {
+                first_by_ab.entry((p.a.clone(), p.b.clone())).or_insert(c);
+            }
+        }
+        let mut retest_total = 0usize;
+        let mut retest_agreed = 0usize;
+        for p in set.pairs.iter().filter(|p| p.use_kind == "retest") {
+            let Some(&rc) = choices.get(&p.id) else {
+                continue;
+            };
+            let prior = first_by_ab
+                .get(&(p.a.clone(), p.b.clone()))
+                .copied()
+                .or_else(|| {
+                    first_by_ab
+                        .get(&(p.b.clone(), p.a.clone()))
+                        .map(|&c| match c {
+                            PairChoice::A => PairChoice::B,
+                            PairChoice::B => PairChoice::A,
+                            PairChoice::Tie => PairChoice::Tie,
+                        })
+                });
+            if let Some(prev) = prior {
+                if prev != PairChoice::Tie {
+                    retest_total += 1;
+                    if prev == rc {
+                        retest_agreed += 1;
+                    }
+                }
+            }
+        }
+        if retest_total > 0 {
+            Some((retest_agreed as f64) / (retest_total as f64))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok((choices, retest_agreement))
+}
+
+fn load_validated_plan_for_judge(
+    ledger: &Ledger,
+    j: &JudgeRow,
+) -> Result<Option<(String, ValidatedPlan)>, CliError> {
+    let Some(ref plan_id) = j.plan else {
+        return Ok(None);
+    };
+    let row: Option<(String, i64)> = {
+        let mut stmt = ledger
+            .connection()
+            .prepare("SELECT plan_hash, valid FROM plan WHERE id = ?1")
+            .map_err(|e| CliError::Failed(e.to_string()))?;
+        let rows = stmt
+            .query_map([plan_id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| CliError::Failed(e.to_string()))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| CliError::Failed(e.to_string()))?;
+        rows.into_iter().next()
+    };
+    let Some((plan_hash, valid)) = row else {
+        return Err(CliError::Failed(format!(
+            "plan '{plan_id}' referenced by judge '{}' not found in ledger",
+            j.id
+        )));
+    };
+    if valid == 0 {
+        return Err(CliError::Failed(format!(
+            "plan '{plan_id}' referenced by judge '{}' is marked invalid",
+            j.id
+        )));
+    }
+    let bytes = ledger.read_blob(&plan_hash).map_err(|e| {
+        CliError::Failed(format!(
+            "missing or unreadable plan blob '{plan_hash}' for judge '{}': {e}",
+            j.id
+        ))
+    })?;
+    let toml_str = String::from_utf8(bytes).map_err(|e| {
+        CliError::Failed(format!(
+            "plan blob '{plan_hash}' for judge '{}' is not valid UTF-8: {e}",
+            j.id
+        ))
+    })?;
+    let (_, charter, _, _) = load_charter(ledger, &j.goal).map_err(|e| {
+        CliError::Failed(format!(
+            "cannot load charter for goal '{}' referenced by judge '{}': {e}",
+            j.goal, j.id
+        ))
+    })?;
+    let vp = validate_measurement_plan(&charter, &toml_str).map_err(|e| {
+        CliError::Failed(format!(
+            "plan '{plan_id}' for judge '{}' failed validation: {e}",
+            j.id
+        ))
+    })?;
+    Ok(Some((plan_hash, vp)))
+}
+
+fn generate_csprng_held_seed() -> Result<String, CliError> {
+    let mut file = fs::File::open("/dev/urandom").map_err(|e| {
+        CliError::Failed(format!(
+            "failed to open OS CSPRNG (/dev/urandom) for held seed: {e}"
+        ))
+    })?;
+    let mut bytes = [0u8; 32];
+    file.read_exact(&mut bytes).map_err(|e| {
+        CliError::Failed(format!(
+            "failed to read 32 random bytes from /dev/urandom for held seed: {e}"
+        ))
+    })?;
+    let mut hex = String::with_capacity(64);
+    for b in &bytes {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    Ok(hex)
+}
+
+fn collect_generated_file_hashes(dir: &Path) -> Result<Vec<(String, String)>, CliError> {
+    let mut files = Vec::new();
+    fn walk(root: &Path, cur: &Path, out: &mut Vec<(String, String)>) -> Result<(), CliError> {
+        for entry in fs::read_dir(cur).map_err(|e| CliError::Failed(e.to_string()))? {
+            let entry = entry.map_err(|e| CliError::Failed(e.to_string()))?;
+            let path = entry.path();
+            if path.is_dir() {
+                walk(root, &path, out)?;
+            } else if path.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .to_string();
+                let bytes = fs::read(&path).map_err(|e| CliError::Failed(e.to_string()))?;
+                out.push((rel, sha256_hex(&bytes)));
+            }
+        }
+        Ok(())
+    }
+    if dir.is_dir() {
+        walk(dir, dir, &mut files)?;
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn execute_real_generator_cases(
+    pack_dir: &Path,
+    vp: Option<&ValidatedPlan>,
+    held_seed: &str,
+) -> Result<Vec<AuditEntryCase>, CliError> {
+    let Some(vp) = vp else {
+        return Err(CliError::Failed(
+            "audit source 'generators' requires a validated measurement plan with real generator executables"
+                .to_string(),
+        ));
+    };
+
+    let source_tree = pack_dir.join("tree");
+    if !source_tree.is_dir() {
+        return Err(CliError::Failed(format!(
+            "cannot execute audit generators: pack source tree missing at {}",
+            source_tree.display()
+        )));
+    }
+
+    let mut generators: Vec<(String, PathBuf)> = Vec::new();
+    for st in &vp.plan.stage {
+        if st.part == StagePart::Audit {
+            if let Some(ref cmd) = st.cmd {
+                let rel = cmd.trim_start_matches("./");
+                let candidate = pack_dir.join(rel);
+                if candidate.is_file() {
+                    generators.push((st.id.clone(), candidate));
+                }
+            }
+        }
+    }
+    for planted in &vp.plan.planted {
+        let rel = planted.made_by.trim_start_matches("./");
+        let candidate = pack_dir.join(rel);
+        if candidate.is_file() {
+            #[cfg(unix)]
+            let is_exec = {
+                use std::os::unix::fs::PermissionsExt;
+                fs::metadata(&candidate)
+                    .map(|m| (m.permissions().mode() & 0o111) != 0)
+                    .unwrap_or(false)
+            };
+            #[cfg(not(unix))]
+            let is_exec = true;
+            if is_exec && !generators.iter().any(|(_, p)| p == &candidate) {
+                generators.push((planted.id.clone(), candidate));
+            }
+        }
+    }
+
+    if generators.is_empty() {
+        return Err(CliError::Failed(
+            "audit source 'generators' declared in plan, but no real executable generator scripts exist in pack"
+                .to_string(),
+        ));
+    }
+
+    let mut cases = Vec::new();
+    for (gen_id, exe) in generators {
+        let tmp = tempfile::TempDir::new()
+            .map_err(|e| CliError::Failed(format!("generator tempdir: {e}")))?;
+        let out_dir = tmp.path().join("out");
+        fs::create_dir_all(&out_dir)
+            .map_err(|e| CliError::Failed(format!("generator out dir: {e}")))?;
+        let output = Command::new(&exe)
+            .arg(&source_tree)
+            .arg(&out_dir)
+            .env(
+                "HX_AUDIT_SEED_HASH",
+                sha256_hex(format!("{held_seed}:{gen_id}").as_bytes()),
+            )
+            .output()
+            .map_err(|e| {
+                CliError::Failed(format!(
+                    "failed to execute generator '{}' ({}): {e}",
+                    gen_id,
+                    exe.display()
+                ))
+            })?;
+        if !output.status.success() {
+            return Err(CliError::Failed(format!(
+                "audit generator '{}' failed (exit {:?}): {}",
+                gen_id,
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        let generated_files = collect_generated_file_hashes(&out_dir)?;
+        if generated_files.is_empty() {
+            return Err(CliError::Failed(format!(
+                "audit generator '{}' produced zero output files",
+                gen_id
+            )));
+        }
+        let digest = sha256_hex(
+            serde_json::to_vec(&generated_files)
+                .map_err(|e| CliError::Failed(e.to_string()))?
+                .as_slice(),
+        );
+        cases.push(AuditEntryCase {
+            id: format!("gen-{gen_id}"),
+            source: AuditCaseSource::Generators,
+            forbidden_substring: None,
+            description: format!(
+                "generator '{}' ({} file(s), digest={})",
+                gen_id,
+                generated_files.len(),
+                &digest[..12]
+            ),
+            canary: None,
+        });
+    }
+
+    Ok(cases)
+}
+
+fn verify_stage_command_on_tree(
+    pack_dir: &Path,
+    stage_id: &str,
+    cmd_rel: &str,
+) -> Result<(), String> {
+    let rel = cmd_rel.trim_start_matches("./");
+    let exe = pack_dir.join(rel);
+    if !exe.is_file() {
+        return Err(format!(
+            "stage '{stage_id}' command '{}' does not exist in pack {}",
+            cmd_rel,
+            pack_dir.display()
+        ));
+    }
+    let tree_dir = pack_dir.join("tree");
+    if !tree_dir.is_dir() {
+        return Ok(());
+    }
+    let out = Command::new(&exe)
+        .arg(&tree_dir)
+        .output()
+        .map_err(|e| format!("failed to run stage '{stage_id}' ({}): {e}", exe.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "stage '{stage_id}' ({}) failed on clean tree with exit {:?}: {}",
+            cmd_rel,
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
 fn handle_judge_command(
@@ -3269,7 +3839,7 @@ fn handle_judge_command(
 ) -> Result<i32, CliError> {
     match action {
         JudgeCommand::List { goal } => {
-            let ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+            let ledger = open_ledger_read_only(home)?;
             let judges = load_judge_rows(&ledger, goal.as_deref())?;
             let mut items = Vec::with_capacity(judges.len());
             for j in &judges {
@@ -3337,7 +3907,7 @@ fn handle_judge_command(
         }
 
         JudgeCommand::Show { judge } => {
-            let ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+            let ledger = open_ledger_read_only(home)?;
             let j = load_judge_by_id(&ledger, judge)?;
             let freeze =
                 is_judge_frozen(&ledger, &j.id).map_err(|e| CliError::Failed(e.to_string()))?;
@@ -3467,6 +4037,7 @@ fn handle_judge_command(
         }
 
         JudgeCommand::Adopt { plan, judge } => {
+            let _lock = acquire_write_lock(home)?;
             let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
             let plan_row: Option<(String, String, i64)> = {
                 let mut stmt = ledger
@@ -3550,9 +4121,21 @@ fn handle_judge_command(
         }
 
         JudgeCommand::Test { judge, seed } => {
+            let _lock = acquire_write_lock(home)?;
             let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
             let j = load_judge_by_id(&ledger, judge)?;
             let kind = JudgeKind::parse(&j.kind).map_err(|e| CliError::Failed(e.to_string()))?;
+            let validated_plan = load_validated_plan_for_judge(&ledger, &j)?;
+            if let Some((_, ref vp)) = validated_plan {
+                if vp.plan.plan.kind != kind {
+                    return Err(CliError::Failed(format!(
+                        "judge '{}' has kind '{}' but its adopted plan specifies kind '{}'",
+                        j.id,
+                        kind.as_str(),
+                        vp.plan.plan.kind.as_str()
+                    )));
+                }
+            }
 
             let open_exploits: Vec<String> = {
                 let mut stmt = ledger
@@ -3579,12 +4162,105 @@ fn handle_judge_command(
                                     .to_string(),
                             )
                         })?;
+                    let pack = Pack::load(&pack_dir, None).map_err(|e| {
+                        CliError::Failed(format!("failed to load pairwise pack: {e}"))
+                    })?;
+                    if pack.judge_kind != "pairwise" {
+                        return Err(CliError::Failed(format!(
+                            "judge '{}' is 'pairwise' but pack '{}' has judge_kind '{}'",
+                            j.id, pack.manifest.pack.name, pack.judge_kind
+                        )));
+                    }
+
+                    // Validate and verify every stage command and planted case declared in the plan.
+                    let mut stage_failures: Vec<String> = Vec::new();
+                    let mut plan_gates: Vec<String> = Vec::new();
+                    let mut plan_detectors: Vec<String> = Vec::new();
+                    if let Some((_, ref vp)) = validated_plan {
+                        for st in &vp.plan.stage {
+                            if st.part == StagePart::Working {
+                                if let Some(ref cmd) = st.cmd {
+                                    let rel = cmd.trim_start_matches("./");
+                                    if !pack_dir.join(rel).is_file() {
+                                        stage_failures.push(format!(
+                                            "working stage '{}' command '{}' missing in pack",
+                                            st.id, cmd
+                                        ));
+                                    } else if matches!(
+                                        st.stage_type,
+                                        StageType::Gate | StageType::Detector
+                                    ) && !matches!(
+                                        st.id.as_str(),
+                                        "format"
+                                            | "anchor_similarity"
+                                            | "no_instructions"
+                                            | "no_flatter"
+                                    ) {
+                                        if let Err(err) =
+                                            verify_stage_command_on_tree(&pack_dir, &st.id, cmd)
+                                        {
+                                            stage_failures.push(err);
+                                        }
+                                    }
+                                }
+                                match st.stage_type {
+                                    StageType::Gate => plan_gates.push(st.id.clone()),
+                                    StageType::Detector => plan_detectors.push(st.id.clone()),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        // Also include pack-declared gates/detectors referenced by plan exploit guards.
+                        for exp in &vp.plan.exploit {
+                            if let Some(ref guard) = exp.guard {
+                                if let Some(gid) = guard
+                                    .strip_prefix("gate:")
+                                    .or_else(|| guard.strip_prefix("detector:"))
+                                {
+                                    if let Some(pst) =
+                                        pack.manifest.stage.iter().find(|s| s.id == gid)
+                                    {
+                                        if pst.stage_type == "gate"
+                                            && !plan_gates.iter().any(|x| x == gid)
+                                        {
+                                            plan_gates.push(gid.to_string());
+                                        } else if pst.stage_type == "detector"
+                                            && !plan_detectors.iter().any(|x| x == gid)
+                                        {
+                                            plan_detectors.push(gid.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for pl in &vp.plan.planted {
+                            let rel = pl.made_by.trim_start_matches("./");
+                            let p = pack_dir.join(rel);
+                            if !p.exists() {
+                                stage_failures.push(format!(
+                                    "planted case '{}' source '{}' does not exist in pack",
+                                    pl.id, pl.made_by
+                                ));
+                            }
+                        }
+                    } else {
+                        for pst in &pack.manifest.stage {
+                            if pst.part == "working" {
+                                if pst.stage_type == "gate" {
+                                    plan_gates.push(pst.id.clone());
+                                } else if pst.stage_type == "detector" {
+                                    plan_detectors.push(pst.id.clone());
+                                }
+                            }
+                        }
+                    }
+
                     let anchor_opt =
                         load_anchor_set_from_ledger(&ledger, None, Some(&j.goal), Some(&pack_dir))?;
                     let (anchors_for_cfg, owner_choices, retest_agr) = match anchor_opt {
                         Some(set) => {
                             let (choices, retest) =
-                                load_owner_ratings_from_ledger(&ledger, &set.id)?;
+                                load_owner_ratings_from_ledger(&ledger, &set.id, Some(&set))?;
                             (Some(set), choices, retest)
                         }
                         None => (None, BTreeMap::new(), None),
@@ -3615,9 +4291,57 @@ fn handle_judge_command(
                         c.anchors = None;
                         c
                     };
+                    cfg.retest_agreement = retest_agr;
+                    cfg.enabled_gates = plan_gates;
+                    cfg.enabled_detectors = plan_detectors;
+                    if let Some((_, ref vp)) = validated_plan {
+                        if let Some(ref dec) = vp.plan.decision {
+                            cfg.smallest_gain = dec.smallest_gain;
+                            cfg.planned_job_error = dec.planned_job_error;
+                            if let Some(amin) = dec.agreement_min {
+                                cfg.agreement_min = amin;
+                            }
+                        }
+                        if vp.computed_cost.per_job_sessions > 0.0 {
+                            cfg.planned_sessions_per_job = vp.computed_cost.per_job_sessions;
+                            cfg.measured_sessions_per_job = vp.computed_cost.per_job_sessions;
+                            cfg.budget_max_sessions_per_job = cfg
+                                .budget_max_sessions_per_job
+                                .max(vp.computed_cost.per_job_sessions);
+                        }
+                    } else {
+                        cfg.smallest_gain = pack.manifest.verdict.smallest_gain;
+                        cfg.planned_job_error = pack.manifest.verdict.planned_job_error;
+                    }
                     cfg.open_exploits = open_exploits;
-                    let report = run_pairwise_judge_suite(&cfg)
+                    let mut report = run_pairwise_judge_suite(&cfg)
                         .map_err(|e| CliError::Failed(e.to_string()))?;
+                    if !stage_failures.is_empty() {
+                        if !report.failed.iter().any(|x| x == "J-03") {
+                            report.failed.push("J-03".to_string());
+                        }
+                        if let Some(j03) = report.tests.iter_mut().find(|t| t.id == "J-03") {
+                            j03.status = hx_bench::judge_suite::SuiteTestStatus::Fail;
+                            j03.detail = stage_failures.join("; ");
+                        }
+                        report.all_applicable_passed = false;
+                    }
+                    if report.all_applicable_passed
+                        && cfg.open_exploits.is_empty()
+                        && j.state == "proposed"
+                    {
+                        ledger
+                            .append(
+                                "judge.changed",
+                                "runner",
+                                json!({
+                                    "id": j.id,
+                                    "goal": j.goal,
+                                    "state": JudgeState::Building.as_str(),
+                                }),
+                            )
+                            .map_err(|e| CliError::Failed(e.to_string()))?;
+                    }
                     let (report_blob, became_tested) =
                         record_suite_report_and_maybe_mark_tested(&mut ledger, &report)
                             .map_err(|e| CliError::Failed(e.to_string()))?;
@@ -3646,18 +4370,136 @@ fn handle_judge_command(
                 }
 
                 JudgeKind::Blocks => {
-                    let obs = load_observations(&ledger, Some("follows_24h"), true)
-                        .map_err(|e| CliError::Failed(e.to_string()))?;
+                    let pack_dir_opt = cli
+                        .pack
+                        .clone()
+                        .or_else(|| resolve_named_pack("toy-world").ok());
+                    let pack_opt = match &pack_dir_opt {
+                        Some(p) => {
+                            let loaded = Pack::load(p, None).map_err(|e| {
+                                CliError::Failed(format!("failed to load blocks pack: {e}"))
+                            })?;
+                            if loaded.judge_kind != "blocks" {
+                                return Err(CliError::Failed(format!(
+                                    "judge '{}' is 'blocks' but pack '{}' has judge_kind '{}'",
+                                    j.id, loaded.manifest.pack.name, loaded.judge_kind
+                                )));
+                            }
+                            Some(loaded)
+                        }
+                        None => None,
+                    };
+
+                    // Resolve deciding metric, planned_job_error, and smallest_gain from plan/pack (never hardcoded!).
+                    let deciding_metric = validated_plan
+                        .as_ref()
+                        .and_then(|(_, vp)| {
+                            vp.plan
+                                .stage
+                                .iter()
+                                .find(|s| s.part == StagePart::Working && s.decides)
+                                .and_then(|s| s.metric.clone())
+                        })
+                        .or_else(|| {
+                            pack_opt.as_ref().and_then(|p| {
+                                p.manifest
+                                    .stage
+                                    .iter()
+                                    .find(|s| s.part == "working" && s.decides)
+                                    .and_then(|s| s.metric.clone())
+                            })
+                        })
+                        .ok_or_else(|| {
+                            CliError::Failed(format!(
+                                "blocks judge '{}' has no deciding metric in its measurement plan or pack",
+                                j.id
+                            ))
+                        })?;
+
+                    let (planned_job_error, smallest_gain) = if let Some((_, ref vp)) =
+                        validated_plan
+                    {
+                        let dec = vp.plan.decision.as_ref().ok_or_else(|| {
+                            CliError::Failed(format!(
+                                "blocks judge '{}' plan missing [decision] table",
+                                j.id
+                            ))
+                        })?;
+                        (dec.planned_job_error, dec.smallest_gain)
+                    } else if let Some(ref pack) = pack_opt {
+                        (
+                            pack.manifest.verdict.planned_job_error,
+                            pack.manifest.verdict.smallest_gain,
+                        )
+                    } else {
+                        return Err(CliError::Failed(format!(
+                                "blocks judge '{}' requires an adopted measurement plan or --pack <blocks-pack>",
+                                j.id
+                            )));
+                    };
+
                     let mut failed = Vec::new();
                     let mut not_run = Vec::new();
+
+                    // Verify working stage executables declared in the plan exist in pack_dir.
+                    if let (Some((_, ref vp)), Some(ref pdir)) = (&validated_plan, &pack_dir_opt) {
+                        for st in &vp.plan.stage {
+                            if st.part == StagePart::Working {
+                                if let Some(ref cmd) = st.cmd {
+                                    let rel = cmd.trim_start_matches("./");
+                                    if !pdir.join(rel).is_file()
+                                        && !failed.iter().any(|x| x == "J-03")
+                                    {
+                                        failed.push("J-03".to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Filter non-unexplained observations for `deciding_metric` (rejecting observations belonging to other goals).
+                    let mut action_goals: BTreeMap<String, String> = BTreeMap::new();
+                    for act in list_actions(&ledger, None, None)
+                        .map_err(|e| CliError::Failed(e.to_string()))?
+                    {
+                        action_goals.insert(act.id.clone(), act.goal.clone());
+                        if let Some(oid) = act.outside_id {
+                            action_goals.insert(oid, act.goal);
+                        }
+                    }
+                    let obs: Vec<_> = load_observations(&ledger, Some(&deciding_metric), true)
+                        .map_err(|e| CliError::Failed(e.to_string()))?
+                        .into_iter()
+                        .filter(
+                            |o| match o.action.as_deref().and_then(|a| action_goals.get(a)) {
+                                Some(g) => g == &j.goal,
+                                None => true,
+                            },
+                        )
+                        .collect();
+
+                    // Build null blocks with a seeded random slot assignment (`SplitMix64`), per Spec 11 §5.1.
                     if obs.len() < 3 {
                         not_run.push("J-01".to_string());
                     } else {
+                        let mut rng = SplitMix64::new(*seed);
                         let mut diffs = Vec::new();
                         for chunk in obs.as_chunks::<3>().0 {
-                            diffs.push(chunk[1].value - chunk[0].value);
+                            let mut vals = [chunk[0].value, chunk[1].value, chunk[2].value];
+                            // Fisher-Yates shuffle of 3 slots -> [base, copy, candidate].
+                            let j1 = (rng.next_u64() as usize) % 3;
+                            vals.swap(2, j1);
+                            let j2 = (rng.next_u64() as usize) % 2;
+                            vals.swap(1, j2);
+                            let d_j = vals[2] - 0.5 * (vals[0] + vals[1]);
+                            diffs.push(d_j);
                         }
-                        match run_j01_null_blocks_test(&diffs, 12.0, 4.0, *seed) {
+                        match run_j01_null_blocks_test(
+                            &diffs,
+                            planned_job_error,
+                            smallest_gain,
+                            *seed,
+                        ) {
                             Ok(rep) if rep.passed => {}
                             Ok(_) | Err(_) => failed.push("J-01".to_string()),
                         }
@@ -3671,10 +4513,14 @@ fn handle_judge_command(
                         "judge_id": j.id,
                         "goal_id": j.goal,
                         "kind": "blocks",
+                        "metric": deciding_metric,
+                        "planned_job_error": planned_job_error,
+                        "smallest_gain": smallest_gain,
                         "seed": seed,
                         "observations": obs.len(),
                         "failed": failed,
                         "not_run": not_run,
+                        "not_applicable": ["J-09"],
                         "all_applicable_passed": all_ok,
                     });
                     let report_blob = ledger
@@ -3697,6 +4543,19 @@ fn handle_judge_command(
                         )
                         .map_err(|e| CliError::Failed(e.to_string()))?;
                     if all_ok {
+                        if j.state == "proposed" {
+                            ledger
+                                .append(
+                                    "judge.changed",
+                                    "runner",
+                                    json!({
+                                        "id": j.id,
+                                        "goal": j.goal,
+                                        "state": JudgeState::Building.as_str(),
+                                    }),
+                                )
+                                .map_err(|e| CliError::Failed(e.to_string()))?;
+                        }
                         ledger
                             .append(
                                 "judge.changed",
@@ -3723,8 +4582,8 @@ fn handle_judge_command(
                         );
                     } else {
                         println!(
-                            "judge {} (blocks) suite: became_tested={} failed={:?} not_run={:?}",
-                            j.id, all_ok, failed, not_run
+                            "judge {} (blocks, metric={}) suite: became_tested={} failed={:?} not_run={:?}",
+                            j.id, deciding_metric, all_ok, failed, not_run
                         );
                     }
                     Ok(if all_ok { 0 } else { 1 })
@@ -3732,16 +4591,47 @@ fn handle_judge_command(
 
                 JudgeKind::Program => {
                     let pack_dir = resolve_pack(cli, home)?;
+                    let pack = Pack::load(&pack_dir, None).map_err(|e| {
+                        CliError::Failed(format!("failed to load program pack: {e}"))
+                    })?;
+                    if pack.judge_kind != "program" {
+                        return Err(CliError::Failed(format!(
+                            "judge '{}' is 'program' but pack '{}' has judge_kind '{}'",
+                            j.id, pack.manifest.pack.name, pack.judge_kind
+                        )));
+                    }
                     let conf = run_pack_conformance(&pack_dir)
                         .map_err(|e| CliError::Failed(e.to_string()))?;
                     let mut failed = Vec::new();
-                    if !conf.passed {
+                    let mut not_run = Vec::new();
+                    if let Some((_, ref vp)) = validated_plan {
+                        for st in &vp.plan.stage {
+                            if st.part == StagePart::Working {
+                                if let Some(ref cmd) = st.cmd {
+                                    let rel = cmd.trim_start_matches("./");
+                                    if !pack_dir.join(rel).is_file()
+                                        && !failed.iter().any(|x| x == "J-03")
+                                    {
+                                        failed.push("J-03".to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !conf.passed && !failed.iter().any(|x| x == "J-03") {
                         failed.push("J-03".to_string());
+                    }
+                    for ch in &conf.checks {
+                        if ch.status == CheckStatus::NotRun {
+                            not_run.push(format!("pack:{}", ch.name));
+                        }
                     }
                     if !open_exploits.is_empty() {
                         failed.push("J-11".to_string());
                     }
-                    let all_ok = failed.is_empty();
+                    // Refuse `tested` if ANY applicable test failed OR was not_run!
+                    // Pairwise taste-agreement (`J-09`) is not applicable to `program` judges.
+                    let all_ok = failed.is_empty() && not_run.is_empty();
                     let report_val = json!({
                         "v": 1,
                         "judge_id": j.id,
@@ -3749,7 +4639,8 @@ fn handle_judge_command(
                         "kind": "program",
                         "conformance_passed": conf.passed,
                         "failed": failed,
-                        "not_run": ["J-09", "J-11"],
+                        "not_run": not_run,
+                        "not_applicable": ["J-09"],
                         "all_applicable_passed": all_ok,
                     });
                     let report_blob = ledger
@@ -3767,11 +4658,24 @@ fn handle_judge_command(
                                 "judge": j.id,
                                 "report": report_blob,
                                 "failed": failed,
-                                "not_run": ["J-09", "J-11"],
+                                "not_run": not_run,
                             }),
                         )
                         .map_err(|e| CliError::Failed(e.to_string()))?;
                     if all_ok {
+                        if j.state == "proposed" {
+                            ledger
+                                .append(
+                                    "judge.changed",
+                                    "runner",
+                                    json!({
+                                        "id": j.id,
+                                        "goal": j.goal,
+                                        "state": JudgeState::Building.as_str(),
+                                    }),
+                                )
+                                .map_err(|e| CliError::Failed(e.to_string()))?;
+                        }
                         ledger
                             .append(
                                 "judge.changed",
@@ -3798,8 +4702,8 @@ fn handle_judge_command(
                         );
                     } else {
                         println!(
-                            "judge {} (program) suite: became_tested={} failed={:?}",
-                            j.id, all_ok, failed
+                            "judge {} (program) suite: became_tested={} failed={:?} not_run={:?}",
+                            j.id, all_ok, failed, not_run
                         );
                     }
                     Ok(if all_ok { 0 } else { 1 })
@@ -3808,6 +4712,7 @@ fn handle_judge_command(
         }
 
         JudgeCommand::Lock { judge } => {
+            let _lock = acquire_write_lock(home)?;
             let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
             let j = load_judge_by_id(&ledger, judge)?;
             if j.state != "tested" {
@@ -3818,48 +4723,35 @@ fn handle_judge_command(
             }
             let kind = JudgeKind::parse(&j.kind).map_err(|e| CliError::Failed(e.to_string()))?;
 
-            // Load plan details (blind_spots, audit sources, uses_max, stage files) if present.
+            // Fail closed on missing/unreadable/invalid plan blobs or TOML!
+            let validated_plan = load_validated_plan_for_judge(&ledger, &j)?;
             let mut blind_spots: Vec<String> = Vec::new();
             let mut plan_blob_hash = String::new();
             let mut audit_uses_max = j.audit_uses_max.unwrap_or(20).max(1) as usize;
             let mut plan_audit_sources: Vec<String> = Vec::new();
             let mut plan_files: Vec<String> = Vec::new();
-            if let Some(ref plan_id) = j.plan {
-                let mut stmt = ledger
-                    .connection()
-                    .prepare("SELECT plan_hash FROM plan WHERE id = ?1")
-                    .map_err(|e| CliError::Failed(e.to_string()))?;
-                let p_hash: Option<String> = stmt
-                    .query_map([plan_id.as_str()], |r| r.get(0))
-                    .map_err(|e| CliError::Failed(e.to_string()))?
-                    .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(|e| CliError::Failed(e.to_string()))?
-                    .into_iter()
-                    .next();
-                if let Some(ph) = p_hash {
-                    plan_blob_hash = ph.clone();
-                    if let Ok(bytes) = ledger.read_blob(&ph) {
-                        if let Ok(toml_str) = String::from_utf8(bytes) {
-                            if let Ok((_, charter, _, _)) = load_charter(&ledger, &j.goal) {
-                                if let Ok(vp) = validate_measurement_plan(&charter, &toml_str) {
-                                    blind_spots = vp
-                                        .plan
-                                        .blind_spot
-                                        .iter()
-                                        .map(|b| format!("{} ({}): {}", b.id, b.direction, b.text))
-                                        .collect();
-                                    if let Some(ref a) = vp.plan.audit {
-                                        audit_uses_max = a.uses_max;
-                                        plan_audit_sources = a.sources.clone();
-                                    }
-                                    for st in &vp.plan.stage {
-                                        if let Some(ref cmd) = st.cmd {
-                                            plan_files.push(cmd.clone());
-                                        }
-                                    }
-                                }
-                            }
-                        }
+            let mut agreement_min = 0.70_f64;
+
+            if let Some((ref ph, ref vp)) = validated_plan {
+                plan_blob_hash = ph.clone();
+                blind_spots = vp
+                    .plan
+                    .blind_spot
+                    .iter()
+                    .map(|b| format!("{} ({}): {}", b.id, b.direction, b.text))
+                    .collect();
+                if let Some(ref a) = vp.plan.audit {
+                    audit_uses_max = a.uses_max;
+                    plan_audit_sources = a.sources.clone();
+                }
+                if let Some(ref dec) = vp.plan.decision {
+                    if let Some(amin) = dec.agreement_min {
+                        agreement_min = amin;
+                    }
+                }
+                for st in &vp.plan.stage {
+                    if let Some(ref cmd) = st.cmd {
+                        plan_files.push(cmd.clone());
                     }
                 }
             }
@@ -3891,9 +4783,10 @@ fn handle_judge_command(
                 .map(|e| e.id.clone())
                 .collect();
 
-            // Build AuditVault from ledger sources (owner audit ratings, outcome observations, guarded exploits, generators).
+            // Generate a cryptographically random 256-bit held seed from OS randomness (Zone H only).
+            let held_seed = generate_csprng_held_seed()?;
             let mut vault =
-                AuditVault::new(&j.id, format!("held-seed-{}", j.id), audit_uses_max, 0.70);
+                AuditVault::new(&j.id, held_seed.clone(), audit_uses_max, agreement_min);
             let pack_dir_opt = cli.pack.clone().or_else(|| match kind {
                 JudgeKind::Pairwise => resolve_named_pack("toy-taste").ok(),
                 JudgeKind::Blocks => resolve_named_pack("toy-world").ok(),
@@ -3903,7 +4796,7 @@ fn handle_judge_command(
                 load_anchor_set_from_ledger(&ledger, None, Some(&j.goal), pack_dir_opt.as_deref())?;
 
             let locked_anchors = if let Some(ref set) = anchor_set {
-                let (choices, _) = load_owner_ratings_from_ledger(&ledger, &set.id)?;
+                let (choices, _) = load_owner_ratings_from_ledger(&ledger, &set.id, Some(set))?;
                 let items_map = set.items_map();
                 for p in set.pairs.iter().filter(|p| p.use_kind == "audit") {
                     if let Some(&oc) = choices.get(&p.id) {
@@ -3953,74 +4846,75 @@ fn handle_judge_command(
                 });
             }
             if plan_audit_sources.iter().any(|s| s == "generators") {
-                vault.add_entry_case(AuditEntryCase {
-                    id: "gen-01".to_string(),
-                    source: AuditCaseSource::Generators,
-                    forbidden_substring: None,
-                    description: "held-seed generator case".to_string(),
-                    canary: None,
-                });
+                let pdir = pack_dir_opt.as_ref().ok_or_else(|| {
+                    CliError::Failed(
+                        "audit source 'generators' declared in plan, but no pack directory is available to run generators"
+                            .to_string(),
+                    )
+                })?;
+                let gen_cases = execute_real_generator_cases(
+                    pdir,
+                    validated_plan.as_ref().map(|(_, vp)| vp),
+                    &held_seed,
+                )?;
+                for gc in gen_cases {
+                    vault.add_entry_case(gc);
+                }
             }
 
             let has_leg_written = kind != JudgeKind::Program;
-            let report_blob = j
-                .report_hash
-                .clone()
-                .unwrap_or_else(|| sha256_hex(b"report"));
+            let report_blob = j.report_hash.clone().ok_or_else(|| {
+                CliError::Failed(format!(
+                    "cannot lock judge '{}': missing suite report hash (run `hx judge test {}` first)",
+                    j.id, j.id
+                ))
+            })?;
 
-            // Collect existing pack files to hash into JudgeLock.
-            let existing_rel_files: Vec<String> = if let Some(ref pdir) = pack_dir_opt {
-                plan_files
-                    .into_iter()
-                    .map(|f| f.trim_start_matches("./").to_string())
-                    .filter(|rel| pdir.join(rel).is_file())
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let rel_refs: Vec<&str> = existing_rel_files.iter().map(String::as_str).collect();
-            let lock_obj = if let Some(ref pdir) = pack_dir_opt {
-                build_judge_lock_from_disk(
-                    pdir,
-                    &j.id,
-                    &j.goal,
-                    j.version.max(1) as u64,
-                    kind,
-                    &plan_blob_hash,
-                    &rel_refs,
-                    "verdict_rule_v1",
-                    1,
-                    locked_anchors,
-                    vec![],
-                    &vault,
-                    &report_blob,
-                    exploits.clone(),
-                    blind_spots.clone(),
-                )
-                .map_err(|e| CliError::Failed(e.to_string()))?
-            } else {
-                hx_core::JudgeLock {
-                    v: 1,
-                    judge: j.id.clone(),
-                    goal: j.goal.clone(),
-                    version: j.version.max(1) as u64,
-                    kind,
-                    plan: plan_blob_hash,
-                    files: vec![],
-                    verdict_rule: "verdict_rule_v1".to_string(),
-                    protocol_version: 1,
-                    anchors: locked_anchors,
-                    graders: vec![],
-                    audit: vault
-                        .to_locked_audit()
-                        .map_err(|e| CliError::Failed(e.to_string()))?,
-                    seed_commitment: Some(vault.seed_commitment()),
-                    report: report_blob,
-                    exploits: exploits.clone(),
-                    blind_spots: blind_spots.clone(),
-                    locked_by: "owner".to_string(),
+            // Fail closed if any stage command file declared in the plan is missing on disk!
+            let pdir = pack_dir_opt.as_ref().ok_or_else(|| {
+                CliError::Failed(format!(
+                    "cannot lock judge '{}': pack directory not found (pass --pack <dir>)",
+                    j.id
+                ))
+            })?;
+            let mut verified_rel_files: Vec<String> = Vec::new();
+            for cmd in &plan_files {
+                let rel = cmd.trim_start_matches("./").to_string();
+                let full = pdir.join(&rel);
+                if !full.is_file() {
+                    return Err(CliError::Failed(format!(
+                        "cannot lock judge '{}': plan stage file '{}' not found in {}",
+                        j.id,
+                        rel,
+                        pdir.display()
+                    )));
                 }
-            };
+                if !verified_rel_files.iter().any(|x| x == &rel) {
+                    verified_rel_files.push(rel);
+                }
+            }
+            if verified_rel_files.is_empty() && pdir.join("pack.toml").is_file() {
+                verified_rel_files.push("pack.toml".to_string());
+            }
+            let rel_refs: Vec<&str> = verified_rel_files.iter().map(String::as_str).collect();
+            let lock_obj = build_judge_lock_from_disk(
+                pdir,
+                &j.id,
+                &j.goal,
+                j.version.max(1) as u64,
+                kind,
+                &plan_blob_hash,
+                &rel_refs,
+                "verdict_rule_v1",
+                1,
+                locked_anchors,
+                vec![],
+                &vault,
+                &report_blob,
+                exploits.clone(),
+                blind_spots.clone(),
+            )
+            .map_err(|e| CliError::Failed(e.to_string()))?;
 
             let audit_by_source = vault.by_source_counts();
             // Always show blind spots, declared exploits, and audit size by source before/at lock!
@@ -4081,6 +4975,7 @@ fn handle_judge_command(
                     "specify exactly one of --uphold, --dismiss, or --declare".to_string(),
                 ));
             }
+            let _lock = acquire_write_lock(home)?;
             let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
 
             // 1. Check `exploit` table first.
@@ -4246,11 +5141,23 @@ fn parse_answers_file(path: &Path) -> Result<(Vec<String>, BTreeMap<String, Stri
     Ok((lines, BTreeMap::new()))
 }
 
-fn normalize_owner_choice_str(raw: &str) -> &'static str {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerRateInput {
+    Left,
+    Right,
+    Tie,
+    Quit,
+}
+
+fn parse_owner_choice_strict(raw: &str) -> Result<OwnerRateInput, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "a" | "left" | "1" => "left",
-        "b" | "right" | "2" => "right",
-        _ => "tie",
+        "a" | "left" | "1" => Ok(OwnerRateInput::Left),
+        "b" | "right" | "2" => Ok(OwnerRateInput::Right),
+        "tie" => Ok(OwnerRateInput::Tie),
+        "q" | "quit" => Ok(OwnerRateInput::Quit),
+        other => Err(format!(
+            "invalid rating choice '{other}': expected 'a', 'b', 'tie', or 'q'/'quit'"
+        )),
     }
 }
 
@@ -4273,6 +5180,20 @@ fn handle_rate_command(
         }
     }
 
+    let (seq_answers, map_answers) = match answers_file {
+        Some(p) => parse_answers_file(p)?,
+        None => (Vec::new(), BTreeMap::new()),
+    };
+
+    // Validate answers-file entries up front so invalid entries NEVER auto-rate `"tie"`.
+    for ans in &seq_answers {
+        parse_owner_choice_strict(ans).map_err(CliError::BadArgs)?;
+    }
+    for ans in map_answers.values() {
+        parse_owner_choice_strict(ans).map_err(CliError::BadArgs)?;
+    }
+
+    let _lock = acquire_write_lock(home)?;
     let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
     let pack_fallback = cli
         .pack
@@ -4295,13 +5216,16 @@ fn handle_rate_command(
         .and_then(|(_, c, _, _)| c.budget.owner_minutes_per_week)
         .unwrap_or(60.0);
 
-    // Subtract rating minutes already consumed over the past 7 days.
+    // Aggregate rating minutes consumed over the past 7 days across ALL anchor sets for `goal_id`.
     let week_ago = (Utc::now() - Duration::days(7)).to_rfc3339();
     let already_rated_count: i64 = ledger
         .connection()
         .query_row(
-            "SELECT COUNT(1) FROM rating WHERE set_id = ?1 AND rated_at >= ?2",
-            [anchor_set.id.as_str(), week_ago.as_str()],
+            "SELECT COUNT(1) \
+             FROM rating r \
+             INNER JOIN anchor_set a ON r.set_id = a.id \
+             WHERE a.goal = ?1 AND r.rated_at >= ?2",
+            [goal_id.as_str(), week_ago.as_str()],
             |r| r.get(0),
         )
         .map_err(|e| CliError::Failed(e.to_string()))?;
@@ -4314,7 +5238,8 @@ fn handle_rate_command(
     };
 
     // Determine unrated pairs in this set.
-    let (existing_ratings, _) = load_owner_ratings_from_ledger(&ledger, &anchor_set.id)?;
+    let (existing_ratings, _) =
+        load_owner_ratings_from_ledger(&ledger, &anchor_set.id, Some(&anchor_set))?;
     let pending_pairs: Vec<AnchorPair> = anchor_set
         .pairs
         .iter()
@@ -4332,6 +5257,7 @@ fn handle_rate_command(
                     "rated": 0,
                     "remaining_pairs": 0,
                     "minutes_used": 0.0,
+                    "aborted": false,
                 }))
                 .map_err(|e| CliError::Failed(e.to_string()))?
             );
@@ -4353,11 +5279,6 @@ fn handle_rate_command(
     }
 
     let max_pairs = (session_minutes / minutes_per_pair).floor() as usize;
-    let (seq_answers, map_answers) = match answers_file {
-        Some(p) => parse_answers_file(p)?,
-        None => (Vec::new(), BTreeMap::new()),
-    };
-
     let pairs_to_rate: Vec<AnchorPair> = if answers_file.is_some() && !seq_answers.is_empty() {
         pending_pairs
             .iter()
@@ -4386,41 +5307,185 @@ fn handle_rate_command(
         })
         .collect();
 
+    // Deterministic blind presentation shuffle matching `run_blind_rate_session`,
+    // with strict EOF / quit abort and re-prompting on invalid input (Spec 09 §10.2).
+    let mut order: Vec<usize> = (0..pairs_to_rate.len()).collect();
+    let mut rng = SplitMix64::new(seed);
+    for i in (1..order.len()).rev() {
+        let j = (rng.next_u64() as usize) % (i + 1);
+        order.swap(i, j);
+    }
+
+    let mut prior_by_ab: BTreeMap<(String, String), PairChoice> = BTreeMap::new();
+    let mut choices: BTreeMap<String, PairChoice> = BTreeMap::new();
+    let mut retest_total = 0usize;
+    let mut retest_agreed = 0usize;
     let mut ans_cursor = 0usize;
+    let mut aborted = false;
     let stdin = io::stdin();
-    let (choices, retest_agreement) = run_blind_rate_session(
-        &mut ledger,
-        &goal_id,
-        &anchor_set.id,
-        &pairs_to_rate,
-        &items_map,
-        &mut budget,
-        seed,
-        |prompt, _left, _right, _is_retest, _prior| {
-            if answers_file.is_some() {
-                let raw = if let Some(v) = map_answers.get(&prompt.index.to_string()) {
-                    v.as_str()
-                } else if let Some(v) = seq_answers.get(ans_cursor) {
-                    ans_cursor += 1;
-                    v.as_str()
-                } else {
-                    "tie"
-                };
-                normalize_owner_choice_str(raw)
+
+    for (prompt_idx, &orig_idx) in order.iter().enumerate() {
+        let pair = &pairs_to_rate[orig_idx];
+        let item_a = items_map
+            .get(&pair.a)
+            .ok_or_else(|| CliError::Failed(format!("missing anchor item '{}' in set", pair.a)))?;
+        let item_b = items_map
+            .get(&pair.b)
+            .ok_or_else(|| CliError::Failed(format!("missing anchor item '{}' in set", pair.b)))?;
+
+        let left_is_a = (rng.next_u64() & 1) == 0;
+        let (left_it, right_it) = if left_is_a {
+            (item_a, item_b)
+        } else {
+            (item_b, item_a)
+        };
+        let prompt = BlindOwnerPrompt {
+            index: prompt_idx,
+            left_text: left_it.text.clone(),
+            right_text: right_it.text.clone(),
+        };
+
+        let owner_input = if answers_file.is_some() {
+            let raw_opt = if let Some(v) = map_answers.get(&prompt.index.to_string()) {
+                Some(v.as_str())
+            } else if let Some(v) = seq_answers.get(ans_cursor) {
+                ans_cursor += 1;
+                Some(v.as_str())
             } else {
-                // Strictly blind prompt: ZERO source, lineage, or quality shown!
+                None
+            };
+            match raw_opt {
+                Some(raw) => parse_owner_choice_strict(raw).map_err(CliError::BadArgs)?,
+                None => {
+                    aborted = true;
+                    break;
+                }
+            }
+        } else {
+            // Strictly blind prompt: ZERO source, lineage, or quality shown!
+            // In `--json` mode, write interactive prompts to stderr so stdout stays pure JSON.
+            if json_mode {
+                eprintln!("--- Pair {} ---", prompt.index + 1);
+                eprintln!("[a]\n{}", prompt.left_text);
+                eprintln!("[b]\n{}", prompt.right_text);
+            } else {
                 println!("--- Pair {} ---", prompt.index + 1);
                 println!("[a]\n{}", prompt.left_text);
                 println!("[b]\n{}", prompt.right_text);
-                print!("Choice (a/b/tie): ");
-                let _ = io::stdout().flush();
-                let mut line = String::new();
-                let _ = stdin.lock().read_line(&mut line);
-                normalize_owner_choice_str(&line)
             }
-        },
-    )
-    .map_err(|e| CliError::Failed(e.to_string()))?;
+            let mut chosen = None;
+            loop {
+                if json_mode {
+                    eprint!("Choice (a/b/tie, or q to quit): ");
+                    let _ = io::stderr().flush();
+                } else {
+                    print!("Choice (a/b/tie, or q to quit): ");
+                    let _ = io::stdout().flush();
+                }
+                let mut line = String::new();
+                let n = stdin
+                    .lock()
+                    .read_line(&mut line)
+                    .map_err(|e| CliError::Failed(format!("failed reading stdin: {e}")))?;
+                if n == 0 {
+                    // EOF / Ctrl-D: abort cleanly without recording any rating!
+                    aborted = true;
+                    break;
+                }
+                match parse_owner_choice_strict(&line) {
+                    Ok(OwnerRateInput::Quit) => {
+                        aborted = true;
+                        break;
+                    }
+                    Ok(inp) => {
+                        chosen = Some(inp);
+                        break;
+                    }
+                    Err(_) => {
+                        if json_mode {
+                            eprintln!(
+                                "Invalid choice. Please enter 'a', 'b', 'tie', or 'q' to quit."
+                            );
+                        } else {
+                            println!(
+                                "Invalid choice. Please enter 'a', 'b', 'tie', or 'q' to quit."
+                            );
+                        }
+                    }
+                }
+            }
+            match chosen {
+                Some(inp) => inp,
+                None => break,
+            }
+        };
+
+        if owner_input == OwnerRateInput::Quit {
+            aborted = true;
+            break;
+        }
+
+        // Only consume budget & write to ledger once the owner actually submitted a valid rating!
+        budget
+            .try_consume(&mut ledger, &goal_id)
+            .map_err(|e| CliError::Failed(e.to_string()))?;
+
+        let choice = match owner_input {
+            OwnerRateInput::Left => {
+                if left_is_a {
+                    PairChoice::A
+                } else {
+                    PairChoice::B
+                }
+            }
+            OwnerRateInput::Right => {
+                if left_is_a {
+                    PairChoice::B
+                } else {
+                    PairChoice::A
+                }
+            }
+            OwnerRateInput::Tie => PairChoice::Tie,
+            OwnerRateInput::Quit => unreachable!(),
+        };
+
+        if let Some(&prev) = prior_by_ab.get(&(pair.a.clone(), pair.b.clone())) {
+            if prev != PairChoice::Tie {
+                retest_total += 1;
+                if prev == choice {
+                    retest_agreed += 1;
+                }
+            }
+        } else {
+            prior_by_ab.insert((pair.a.clone(), pair.b.clone()), choice);
+        }
+
+        let choice_str = match choice {
+            PairChoice::A => "a",
+            PairChoice::B => "b",
+            PairChoice::Tie => "tie",
+        };
+        ledger
+            .append(
+                "rating.recorded",
+                "owner",
+                json!({
+                    "set": anchor_set.id,
+                    "pair": pair.id,
+                    "choice": choice_str,
+                    "use": pair.use_kind,
+                    "seconds": (budget.minutes_per_pair * 60.0).round() as u64,
+                }),
+            )
+            .map_err(|e| CliError::Failed(e.to_string()))?;
+        choices.insert(pair.id.clone(), choice);
+    }
+
+    let retest_agreement = if retest_total > 0 {
+        Some((retest_agreed as f64) / (retest_total as f64))
+    } else {
+        None
+    };
 
     let remaining_after = pending_pairs.len().saturating_sub(choices.len());
     if json_mode {
@@ -4435,17 +5500,19 @@ fn handle_rate_command(
                 "minutes_used": budget.minutes_used,
                 "minutes_remaining": budget.remaining(),
                 "retest_agreement": retest_agreement,
+                "aborted": aborted,
             }))
             .map_err(|e| CliError::Failed(e.to_string()))?
         );
     } else {
         println!(
-            "rated {} pair(s) in set {} (remaining={}, minutes_used={:.1}, seed={})",
+            "rated {} pair(s) in set {} (remaining={}, minutes_used={:.1}, seed={}{})",
             choices.len(),
             anchor_set.id,
             remaining_after,
             budget.minutes_used,
-            seed
+            seed,
+            if aborted { ", aborted" } else { "" }
         );
         if let Some(ra) = retest_agreement {
             println!("retest_agreement: {:.1}%", ra * 100.0);
@@ -4463,7 +5530,7 @@ fn handle_act_command(home: &Path, action: &ActCommand, json_mode: bool) -> Resu
                 }
                 None => None,
             };
-            let ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+            let ledger = open_ledger_read_only(home)?;
             let actions = list_actions(&ledger, goal.as_deref(), state_filter)
                 .map_err(|e| CliError::Failed(e.to_string()))?;
             if json_mode {
@@ -4495,6 +5562,7 @@ fn handle_act_command(home: &Path, action: &ActCommand, json_mode: bool) -> Resu
         }
 
         ActCommand::Done { action, outside_id } => {
+            let _lock = acquire_write_lock(home)?;
             let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
             let rec = confirm_manual_action(&mut ledger, "owner", action, outside_id, Utc::now())
                 .map_err(|e| CliError::Failed(e.to_string()))?;
@@ -4516,7 +5584,94 @@ fn handle_act_command(home: &Path, action: &ActCommand, json_mode: bool) -> Resu
     }
 }
 
+fn load_default_expected_horizons(
+    cli: &Cli,
+    home: &Path,
+    ledger: &Ledger,
+    import_file: &Path,
+) -> BTreeMap<String, i64> {
+    let mut horizons = BTreeMap::new();
+
+    // 1. Check stages in pack.toml from explicit --pack / HX_PACK / $HX_HOME/pack,
+    //    or ancestor directories of the imported file (e.g. packs/toy-world/history/past_posts.json).
+    let mut candidate_pack_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(ref p) = cli.pack {
+        candidate_pack_dirs.push(p.clone());
+    }
+    if let Some(p) = std::env::var_os("HX_PACK") {
+        candidate_pack_dirs.push(PathBuf::from(p));
+    }
+    let home_pack = home.join("pack");
+    if home_pack.join("pack.toml").is_file() {
+        candidate_pack_dirs.push(home_pack);
+    }
+    if let Ok(canon) = fs::canonicalize(import_file) {
+        let mut cur = canon.parent();
+        for _ in 0..4 {
+            if let Some(dir) = cur {
+                if dir.join("pack.toml").is_file() {
+                    candidate_pack_dirs.push(dir.to_path_buf());
+                    break;
+                }
+                cur = dir.parent();
+            } else {
+                break;
+            }
+        }
+    }
+
+    for pdir in candidate_pack_dirs {
+        if let Ok(pack) = Pack::load(&pdir, None) {
+            for st in &pack.manifest.stage {
+                if let (Some(ref metric), Some(delay_s)) = (&st.metric, st.delay_s) {
+                    horizons.entry(metric.clone()).or_insert(delay_s as i64);
+                }
+            }
+            if !horizons.is_empty() {
+                break;
+            }
+        }
+    }
+
+    // 2. Also populate from valid measurement plans recorded in the ledger (stages & metrics).
+    if let Ok(mut stmt) = ledger
+        .connection()
+        .prepare("SELECT goal, plan_hash FROM plan WHERE valid = 1 ORDER BY rowid DESC")
+    {
+        if let Ok(rows) =
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        {
+            for (goal_id, plan_hash) in rows.flatten() {
+                if let (Ok((_, charter, _, _)), Ok(bytes)) =
+                    (load_charter(ledger, &goal_id), ledger.read_blob(&plan_hash))
+                {
+                    if let Ok(raw) = String::from_utf8(bytes) {
+                        if let Ok(vp) = validate_measurement_plan(&charter, &raw) {
+                            for st in &vp.plan.stage {
+                                if let (Some(ref metric), Some(delay_s)) = (&st.metric, st.delay_s)
+                                {
+                                    horizons.entry(metric.clone()).or_insert(delay_s as i64);
+                                }
+                            }
+                            for m in &vp.plan.metric {
+                                if let Some(ref d) = m.delay {
+                                    if let Some(dur) = parse_duration_str(d) {
+                                        horizons.entry(m.id.clone()).or_insert(dur.num_seconds());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    horizons
+}
+
 fn handle_observe_command(
+    cli: &Cli,
     home: &Path,
     action: &ObserveCommand,
     json_mode: bool,
@@ -4527,7 +5682,7 @@ fn handle_observe_command(
             prefix,
             horizons,
         } => {
-            let mut expected_horizons = BTreeMap::new();
+            let mut explicit_horizons = BTreeMap::new();
             for spec in horizons {
                 let Some((metric, secs_str)) = spec.split_once('=') else {
                     return Err(CliError::BadArgs(format!(
@@ -4537,9 +5692,18 @@ fn handle_observe_command(
                 let secs: i64 = secs_str.parse().map_err(|_| {
                     CliError::BadArgs(format!("invalid seconds in --horizon '{spec}'"))
                 })?;
-                expected_horizons.insert(metric.trim().to_string(), secs);
+                explicit_horizons.insert(metric.trim().to_string(), secs);
             }
+            let _lock = acquire_write_lock(home)?;
             let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+            let mut expected_horizons = if explicit_horizons.is_empty() {
+                load_default_expected_horizons(cli, home, &ledger, file)
+            } else {
+                BTreeMap::new()
+            };
+            for (k, v) in explicit_horizons {
+                expected_horizons.insert(k, v);
+            }
             let imported =
                 import_observations(&mut ledger, "watcher", file, &expected_horizons, prefix)
                     .map_err(|e| CliError::Failed(e.to_string()))?;
@@ -4551,6 +5715,7 @@ fn handle_observe_command(
                         "seed": imported.seed,
                         "posts_imported": imported.posts.len(),
                         "observations_recorded": imported.recorded_observations.len(),
+                        "expected_horizons": expected_horizons,
                     }))
                     .map_err(|e| CliError::Failed(e.to_string()))?
                 );
@@ -4585,7 +5750,7 @@ fn handle_feed_command(
         })?;
     }
 
-    let ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+    let ledger = open_ledger_read_only(home)?;
     let feed =
         build_team_feed(&ledger, goal, since).map_err(|e| CliError::Failed(e.to_string()))?;
 
@@ -4637,7 +5802,7 @@ fn handle_feed_command(
         }
         std::thread::sleep(StdDuration::from_millis(250));
         polls += 1;
-        let ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+        let ledger = open_ledger_read_only(home)?;
         let next =
             build_team_feed(&ledger, goal, since).map_err(|e| CliError::Failed(e.to_string()))?;
         emit_items(&next.items, &mut seen)?;
@@ -4694,6 +5859,7 @@ fn handle_leg_command(home: &Path, action: &LegCommand, json_mode: bool) -> Resu
                 ));
             }
 
+            let _lock = acquire_write_lock(home)?;
             let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
             let result = if *stub {
                 let runner = if *no_resume {
@@ -4753,17 +5919,22 @@ impl StrategistSessionRunner for CliStubStrategistRunner {
             "Strategist ({}) on goal {}: acknowledged \"{}\".",
             ctx.provider, ctx.goal_id, prompt
         )];
+        let mut digest_lines = vec![format!(
+            "Strategist ({}) on goal {}: strategic summary prepared.",
+            ctx.provider, ctx.goal_id
+        )];
         let mut nb_lines = vec![format!("# Strategist Notebook ({})", ctx.goal_id)];
 
         if let Some(base) = ctx.snapshot.bases.last() {
-            reply_lines.push(format!("Current base: {} ({}).", base.id, base.lineage));
+            let line = format!("Current base: {} ({}).", base.id, base.lineage);
+            reply_lines.push(line.clone());
+            digest_lines.push(line);
             nb_lines.push(format!("- Base {} on lineage {}.", base.id, base.lineage));
         }
         if let Some(v) = ctx.snapshot.verdicts.last() {
-            reply_lines.push(format!(
-                "Latest verdict: {} ({}) [{}].",
-                v.id, v.outcome, v.id
-            ));
+            let line = format!("Latest verdict: {} ({}) [{}].", v.id, v.outcome, v.id);
+            reply_lines.push(line.clone());
+            digest_lines.push(line);
             nb_lines.push(format!(
                 "- Verdict {} outcome={} mean={} [{}].",
                 v.id, v.outcome, v.mean, v.id
@@ -4771,12 +5942,15 @@ impl StrategistSessionRunner for CliStubStrategistRunner {
         }
         for leg in &ctx.snapshot.leg_outcomes {
             if !leg.surprises.is_empty() {
-                reply_lines.push(format!(
-                    "Surprise from leg {} (unsteered={}): {}",
+                let line = format!(
+                    "Surprise from leg {} (unsteered={}): {} [{}].",
                     leg.leg_id,
                     leg.unsteered,
-                    leg.surprises.join("; ")
-                ));
+                    leg.surprises.join("; "),
+                    leg.leg_id
+                );
+                reply_lines.push(line.clone());
+                digest_lines.push(line);
             }
         }
         let staged: Vec<&str> = ctx
@@ -4787,14 +5961,17 @@ impl StrategistSessionRunner for CliStubStrategistRunner {
             .map(|p| p.id.as_str())
             .collect();
         if !staged.is_empty() {
-            reply_lines.push(format!("Waiting proposals: {}.", staged.join(", ")));
+            let line = format!("Waiting proposals: {}.", staged.join(", "));
+            reply_lines.push(line.clone());
+            digest_lines.push(line);
         }
 
-        let digest_body = reply_lines.join("\n");
+        let reply = reply_lines.join("\n");
+        let digest_body = digest_lines.join("\n");
         let notebook = nb_lines.join("\n") + "\n";
 
         Ok(StrategistSessionResponse {
-            reply: Some(digest_body.clone()),
+            reply: Some(reply),
             notebook: Some(notebook),
             digest_body: Some(digest_body),
             proposals: Vec::new(),
@@ -4833,6 +6010,7 @@ fn handle_talk_command(
         Provider::from_str(p).map_err(|e| CliError::BadArgs(e.to_string()))?;
     }
 
+    let _lock = acquire_write_lock(home)?;
     let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
     let goal_id = match goal {
         Some(g) => g.to_string(),
@@ -4942,7 +6120,7 @@ fn handle_proposal_command(
 ) -> Result<i32, CliError> {
     match action {
         ProposalCommand::List { goal, all } => {
-            let ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+            let ledger = open_ledger_read_only(home)?;
             let state_filter = if *all { None } else { Some("staged") };
             let proposals = list_proposals(&ledger, goal.as_deref(), state_filter)
                 .map_err(|e| CliError::Failed(e.to_string()))?;
@@ -4971,6 +6149,7 @@ fn handle_proposal_command(
             Ok(0)
         }
         ProposalCommand::Accept { id } => {
+            let _lock = acquire_write_lock(home)?;
             let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
             let accepted = accept_proposal(&mut ledger, id, "owner")
                 .map_err(|e| CliError::Failed(e.to_string()))?;
@@ -4992,6 +6171,7 @@ fn handle_proposal_command(
             Ok(0)
         }
         ProposalCommand::Reject { id, reason } => {
+            let _lock = acquire_write_lock(home)?;
             let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
             let ev = reject_proposal(&mut ledger, id, reason.as_deref(), "owner")
                 .map_err(|e| CliError::Failed(e.to_string()))?;
@@ -5026,7 +6206,7 @@ fn handle_strategist_command(
 ) -> Result<i32, CliError> {
     match action {
         StrategistCommand::Status { goal } => {
-            let ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
+            let ledger = open_ledger_read_only(home)?;
             let goal_id = match goal {
                 Some(g) => g.clone(),
                 None => latest_goal_id(&ledger)?,
@@ -5136,6 +6316,7 @@ fn handle_strategist_command(
             Ok(0)
         }
         StrategistCommand::Enable { goal } => {
+            let _lock = acquire_write_lock(home)?;
             let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
             let ev = set_strategist_enabled(&mut ledger, goal, true, "owner")
                 .map_err(|e| CliError::Failed(e.to_string()))?;
@@ -5155,6 +6336,7 @@ fn handle_strategist_command(
             Ok(0)
         }
         StrategistCommand::Disable { goal } => {
+            let _lock = acquire_write_lock(home)?;
             let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
             let ev = set_strategist_enabled(&mut ledger, goal, false, "owner")
                 .map_err(|e| CliError::Failed(e.to_string()))?;
@@ -5176,6 +6358,7 @@ fn handle_strategist_command(
         StrategistCommand::Mode { goal, mode } => {
             let parsed =
                 StrategistMode::parse(mode).map_err(|e| CliError::BadArgs(e.to_string()))?;
+            let _lock = acquire_write_lock(home)?;
             let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
             let ev = set_strategist_mode(&mut ledger, goal, parsed, "owner")
                 .map_err(|e| CliError::Failed(e.to_string()))?;
@@ -5202,6 +6385,7 @@ fn handle_strategist_command(
             if let Some(p) = provider {
                 Provider::from_str(p).map_err(|e| CliError::BadArgs(e.to_string()))?;
             }
+            let _lock = acquire_write_lock(home)?;
             let mut ledger = Ledger::open(home).map_err(|e| CliError::Failed(e.to_string()))?;
             let (_, charter, _, _) =
                 load_charter(&ledger, goal).map_err(|e| CliError::Failed(e.to_string()))?;

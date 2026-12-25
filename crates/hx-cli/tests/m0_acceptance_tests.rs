@@ -162,9 +162,9 @@ fn hx_test_m0_toy_offline_tests_pass_and_real_data_tests_report_not_run() {
         );
     }
 
-    // Unknown test id exits 2 (bad CLI).
+    // Unknown test id exits 1 (Spec 09 §2: hx test uses only 0 and 1).
     let bad = run_hx(&["test", "m0", "M0-T99"]);
-    assert_eq!(bad.status.code(), Some(2));
+    assert_eq!(bad.status.code(), Some(1));
 }
 
 #[test]

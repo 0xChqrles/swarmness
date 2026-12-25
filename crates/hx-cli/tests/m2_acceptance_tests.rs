@@ -306,9 +306,9 @@ fn hx_test_m2_t01_through_t07_all_pass_via_cli() {
         }
     }
 
-    // Unknown M2 test id must exit 2.
+    // Unknown M2 test id must exit 1 (Spec 09 §2: hx test uses only 0 and 1).
     let bad = run_hx(&home, &["test", "m2", "M2-T99"]);
-    assert_eq!(bad.status.code(), Some(2));
+    assert_eq!(bad.status.code(), Some(1));
 }
 
 #[test]

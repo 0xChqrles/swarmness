@@ -311,9 +311,11 @@ fn hx_chance_includes_m3_d39_release_recommendation() {
 }
 
 #[test]
-fn hx_test_m3_all_four_acceptance_tests_pass() {
+fn hx_test_m3_offline_tests_pass_and_real_data_tests_report_not_run_unless_supplied() {
     let toy = toy_pack_dir();
-    for id in ["M3-T01", "M3-T02", "M3-T03", "M3-T04"] {
+
+    // 1. Offline M3-T03 and M3-T04 pass with exit 0 without private fixtures.
+    for id in ["M3-T03", "M3-T04"] {
         let out = run_hx(&["test", "m3", id, "--toy-pack", toy.to_str().unwrap()]);
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -327,6 +329,136 @@ fn hx_test_m3_all_four_acceptance_tests_pass() {
             "{id} output missing pass:\n{stdout}"
         );
     }
+
+    // 2. M3-T01 and M3-T02 MUST honestly report `not run` (exit 1) when panel/fixtures are omitted.
+    for id in ["M3-T01", "M3-T02"] {
+        let out = run_hx(&["test", "m3", id, "--toy-pack", toy.to_str().unwrap()]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{id} without private data must exit 1 (not run), stdout={stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("{id} not run")),
+            "{id} must report honest not run:\n{stdout}"
+        );
+    }
+
+    // 3. Passing explicit panel & recorded-history fixtures runs full M3-T01 & M3-T02 end-to-end!
+    let tmp = TempDir::new().unwrap();
+    let fixtures_dir = tmp.path().join("fixtures");
+    fs::create_dir_all(&fixtures_dir).unwrap();
+
+    let panel_path = fixtures_dir.join("panel.json");
+    let panel_json = serde_json::json!([
+        {
+            "tree_id": "pub-tree-1",
+            "series_id": "s1",
+            "official_scores": [1500.10, 1500.45, 1499.85, 1500.20],
+            "local_mean": 1501.62,
+            "local_jobs": 4
+        },
+        {
+            "tree_id": "pub-tree-2",
+            "series_id": "s2",
+            "official_scores": [1500.90, 1501.25, 1500.65, 1501.00],
+            "local_mean": 1502.48,
+            "local_jobs": 4
+        },
+        {
+            "tree_id": "pub-tree-3",
+            "series_id": "s3",
+            "official_scores": [1501.40, 1501.85, 1501.20, 1501.55],
+            "local_mean": 1503.05,
+            "local_jobs": 4
+        },
+        {
+            "tree_id": "pub-tree-4",
+            "series_id": "s4",
+            "official_scores": [1502.15, 1501.90, 1502.35, 1502.00],
+            "local_mean": 1503.56,
+            "local_jobs": 4
+        },
+        {
+            "tree_id": "pub-tree-5",
+            "series_id": "s5",
+            "official_scores": [1502.60, 1502.95, 1502.35, 1502.70],
+            "local_mean": 1504.22,
+            "local_jobs": 4
+        }
+    ]);
+    fs::write(
+        &panel_path,
+        serde_json::to_string_pretty(&panel_json).unwrap(),
+    )
+    .unwrap();
+
+    let history_path = fixtures_dir.join("history.json");
+    let history_json = serde_json::json!({
+        "bar": 1501.5,
+        "step": 0.5,
+        "max_in_flight": 1,
+        "min_seconds_between_calls": 10,
+        "window_rate_limit": [4, 60],
+        "base_official_mean": 1501.2,
+        "s_official": 0.55,
+        "s_local": 0.125,
+        "bad_draw_rate": 0.1,
+        "calibration_offset": 0.0,
+        "calibration_error": 0.20,
+        "part_a": { "label": "part_a", "gain": 0.4, "queued_gain": 0.8, "hours": 2.0, "hazard": 0.05 },
+        "part_b_repeats": [
+            { "label": "part_b", "gain": 0.3, "queued_gain": 0.5, "hours": 2.0, "hazard": 0.05 },
+            { "label": "part_b", "gain": 0.3, "queued_gain": 0.5, "hours": 2.0, "hazard": 0.05 }
+        ],
+        "part_c_no_approval": { "label": "part_c1", "gain": 2.5, "queued_gain": 0.0, "hours": 0.0, "hazard": 0.05 },
+        "part_c_wrong_hash": { "label": "part_c2", "gain": 2.6, "queued_gain": 0.0, "hours": 0.0, "hazard": 0.05 },
+        "part_de": { "label": "part_de", "gain": 2.8, "queued_gain": 0.0, "hours": 0.0, "hazard": 0.05 },
+        "burst_count": 12,
+        "burst_spacing_secs": 2
+    });
+    fs::write(
+        &history_path,
+        serde_json::to_string_pretty(&history_json).unwrap(),
+    )
+    .unwrap();
+
+    let t01 = run_hx(&[
+        "test",
+        "m3",
+        "M3-T01",
+        "--toy-pack",
+        toy.to_str().unwrap(),
+        "--panel",
+        panel_path.to_str().unwrap(),
+    ]);
+    let t01_out = String::from_utf8_lossy(&t01.stdout);
+    let t01_err = String::from_utf8_lossy(&t01.stderr);
+    assert_eq!(
+        t01.status.code(),
+        Some(0),
+        "M3-T01 with --panel failed:\nstdout={t01_out}\nstderr={t01_err}"
+    );
+    assert!(t01_out.contains("M3-T01 pass"), "stdout={t01_out}");
+
+    let t02 = run_hx(&[
+        "test",
+        "m3",
+        "M3-T02",
+        "--toy-pack",
+        toy.to_str().unwrap(),
+        "--real-fixtures",
+        fixtures_dir.to_str().unwrap(),
+    ]);
+    let t02_out = String::from_utf8_lossy(&t02.stdout);
+    let t02_err = String::from_utf8_lossy(&t02.stderr);
+    assert_eq!(
+        t02.status.code(),
+        Some(0),
+        "M3-T02 with --real-fixtures failed:\nstdout={t02_out}\nstderr={t02_err}"
+    );
+    assert!(t02_out.contains("M3-T02 pass"), "stdout={t02_out}");
 }
 
 #[test]
