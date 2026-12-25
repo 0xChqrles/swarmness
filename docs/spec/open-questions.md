@@ -10,18 +10,18 @@ When a question is answered, record the answer in [decisions.md](../decisions.md
 
 | | Question | Who answers | Blocks | Default meanwhile |
 |---|---|---|---|---|
-| [Q1](#q1) | Is round-the-clock use acceptable? | owner | M1-T05 and every unattended run | nothing unattended on a real plan; legs only under a live lease |
-| [Q2](#q2) | Plan tiers, verified account, switches off? | owner | D-01, D-02, and so M1 | no attestation, no `private` work; no overflow attestation, no leg |
-| [Q3](#q3) | Google on public trees only? | owner | the clearance table of M2 | Google is `open` only |
-| [Q4](#q4) | Where does the supervisor run? | owner | the unattended parts of M1 | none given by the issue |
+| [Q1](#q1) | Is round-the-clock use acceptable? | **closed 2026-12-25** (owner: yes, under lease & pacing) | — | unattended runs allowed under active `hx lease` and quota pacing |
+| [Q2](#q2) | Plan tiers, verified account, switches off? | owner (per-account `hx attest` before first live run) | D-01, D-02, and so M1 live runs | no attestation, no `private` work; no overflow attestation, no leg |
+| [Q3](#q3) | Google on public trees only? | **closed 2026-12-25** (owner: open-source-first; all 3 families on `open`) | — | all three families collaborate on `open` goals; `private` still requires `hx attest` |
+| [Q4](#q4) | Where does the supervisor run? | **closed 2026-12-25** (owner: portable macOS/Linux; owner runs on Linux VPS) | — | portable single binaries & service config across macOS and Linux |
 | [Q5](#q5) | OS user or virtual machine? | `hx doctor` (D-03) | the worker zone in M1 | a separate OS user |
 | [Q6](#q6) | Codex: `exec` or the app-server for legs? | builder, after D-09 | a second Codex leg | `exec` for work, the app-server for quota |
 | [Q7](#q7) | Is there a hidden error per job? | measurement (E0) | nothing; it sets the constants of the judge | plan with 0.25, take the error from the copy |
 | [Q8](#q8) | Do the release thresholds hold? | two or three more releases | nothing | 80 % and 50 % |
-| [Q9](#q9) | May a rented card be used? | owner | the pre-approved card of D25 | no rented card |
+| [Q9](#q9) | May a rented card be used? | **closed 2026-12-25** (owner: agnostic; $0 default, opt-in per user) | — | no rented card and $0 spend by default; opt-in only if explicitly pre-approved |
 | [Q10](#q10) | Start from the champion or a runner-up? | no source settles it | nothing | the champion |
-| [Q11](#q11) | API credits claimed, private lane? | owner | nothing | zero credits, no API key |
-| [Q12](#q12) | Publish this design before the current contest ends? | owner | making this repository public | keep the repository private |
+| [Q11](#q11) | API credits claimed, private lane? | **closed 2026-12-25** (owner: flat-rate CLIs only, zero API keys) | — | zero credits, no API key anywhere (D30) |
+| [Q12](#q12) | Publish this design before the current contest ends? | **closed 2026-12-25** (owner: yes, public open-source repo) | — | public open-source repository; private packs live outside this repo |
 
 Amended by D42 to D58 (any-goal judges). `Q13` to `Q19` come from the any-goal amendment, not from section 17 of the issue.
 
