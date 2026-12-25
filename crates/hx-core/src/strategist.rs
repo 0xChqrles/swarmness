@@ -18,7 +18,8 @@ use crate::charter::{load_charter, Charter, CharterState, StrategistMode};
 use crate::error::{HxCoreError, Result};
 use crate::ledger::{EventRecord, Ledger};
 use crate::privacy::{
-    compute_derived_class, compute_vendor_clearance, PrivacyClass, RecordClass, VendorClearance,
+    compute_derived_class, compute_vendor_clearance, effective_class_of_record, DispatchGate,
+    PrivacyClass, RecordClass, VendorClearance,
 };
 
 /// Maximum strategist-filed questions allowed in any rolling 24-hour window in `file` mode (D61).
@@ -208,24 +209,48 @@ impl HardLedgerHeader {
 pub fn build_hard_ledger_header(ledger: &Ledger, goal_id: &str) -> Result<HardLedgerHeader> {
     let (_goal_state, charter, _, _) = load_charter(ledger, goal_id)?;
     let conn = ledger.connection();
+    let multi_goal = is_multi_goal_ledger(conn)?;
 
-    let base_row: Option<(String, i64)> = conn
-        .query_row(
-            "SELECT id, owner_confirmed FROM base ORDER BY since DESC, id DESC LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let (confirmed_base, base_owner_confirmed) = match base_row {
-        Some((id, oc)) => (Some(id), oc != 0),
-        None => (None, false),
-    };
+    let mut confirmed_base = None;
+    let mut base_owner_confirmed = false;
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, owner_confirmed, verdict FROM base ORDER BY since DESC, id DESC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: String = r.get(0)?;
+            let oc: i64 = r.get(1)?;
+            let verdict_opt: Option<String> = r.get(2)?;
+            if base_belongs_to_goal(conn, &id, verdict_opt.as_deref(), goal_id, multi_goal)? {
+                confirmed_base = Some(id);
+                base_owner_confirmed = oc != 0;
+                break;
+            }
+        }
+    }
 
-    let provisional_pieces: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM piece WHERE state = 'provisional'",
-        [],
-        |r| r.get(0),
-    )?;
+    let mut provisional_pieces: usize = 0;
+    {
+        let mut stmt =
+            conn.prepare("SELECT question, verdict, base FROM piece WHERE state = 'provisional'")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let q_opt: Option<String> = r.get(0)?;
+            let v_opt: Option<String> = r.get(1)?;
+            let b_opt: Option<String> = r.get(2)?;
+            if piece_belongs_to_goal(
+                conn,
+                q_opt.as_deref(),
+                v_opt.as_deref(),
+                b_opt.as_deref(),
+                goal_id,
+                multi_goal,
+            )? {
+                provisional_pieces += 1;
+            }
+        }
+    }
 
     let judge_row: Option<(String, i64, Option<i64>)> = conn
         .query_row(
@@ -241,7 +266,8 @@ pub fn build_hard_ledger_header(ledger: &Ledger, goal_id: &str) -> Result<HardLe
         None => (None, 0, None),
     };
 
-    // Check judge-specific freeze first, then any evaluator-level freeze.
+    // Check judge-specific freeze first, then evaluator-level freeze scoped to this goal's
+    // evaluators (or global evaluator freeze when no per-goal evaluator mapping exists).
     let mut judge_frozen = false;
     let mut freeze_reason = None;
     if let Some(ref jid) = judge_id {
@@ -257,14 +283,25 @@ pub fn build_hard_ledger_header(ledger: &Ledger, goal_id: &str) -> Result<HardLe
     }
     if !judge_frozen {
         let mut stmt = conn.prepare(
-            "SELECT value FROM state \
+            "SELECT key, value FROM state \
              WHERE key LIKE 'freeze:%' AND key NOT LIKE 'freeze:judge:%' \
              ORDER BY since DESC",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
-            let raw: String = r.get(0)?;
+            let key: String = r.get(0)?;
+            let raw: String = r.get(1)?;
             if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(fg) = val.get("goal").and_then(Value::as_str) {
+                    if fg != goal_id {
+                        continue;
+                    }
+                }
+                if let Some(eval_id) = key.strip_prefix("freeze:") {
+                    if !evaluator_applies_to_goal(conn, eval_id, goal_id)? {
+                        continue;
+                    }
+                }
                 if val.get("frozen").and_then(Value::as_bool) == Some(true) {
                     judge_frozen = true;
                     freeze_reason = val
@@ -277,19 +314,34 @@ pub fn build_hard_ledger_header(ledger: &Ledger, goal_id: &str) -> Result<HardLe
         }
     }
 
-    let rel_row: Option<(Option<String>, Option<i64>)> = conn
-        .query_row(
-            "SELECT state, points FROM calibration WHERE kind = 'relation' \
-             ORDER BY at DESC, id DESC LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let (relation_state, relation_points) = match rel_row {
-        Some((Some(st), pts)) => (st, pts),
-        Some((None, pts)) => ("unproven".to_string(), pts),
-        None => ("none".to_string(), None),
-    };
+    let mut relation_state = "none".to_string();
+    let mut relation_points = None;
+    {
+        let mut stmt = conn.prepare(
+            "SELECT state, points, conditions, series, lineage FROM calibration \
+             WHERE kind = 'relation' ORDER BY at DESC, id DESC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let st_opt: Option<String> = r.get(0)?;
+            let pts: Option<i64> = r.get(1)?;
+            let cond_opt: Option<String> = r.get(2)?;
+            let series_json: String = r.get(3)?;
+            let lineage: String = r.get(4)?;
+            if calibration_belongs_to_goal(
+                conn,
+                cond_opt.as_deref(),
+                &series_json,
+                &lineage,
+                goal_id,
+                multi_goal,
+            )? {
+                relation_state = st_opt.unwrap_or_else(|| "unproven".to_string());
+                relation_points = pts;
+                break;
+            }
+        }
+    }
 
     let strategist_share_used = ledger
         .get_state(&format!("strategist_budget:{goal_id}"))?
@@ -301,7 +353,7 @@ pub fn build_hard_ledger_header(ledger: &Ledger, goal_id: &str) -> Result<HardLe
         goal_id: goal_id.to_string(),
         confirmed_base,
         base_owner_confirmed,
-        provisional_pieces: provisional_pieces.max(0) as usize,
+        provisional_pieces,
         judge_id,
         judge_frozen,
         freeze_reason,
@@ -312,6 +364,247 @@ pub fn build_hard_ledger_header(ledger: &Ledger, goal_id: &str) -> Result<HardLe
         strategist_share_used,
         strategist_share_limit: charter.budget.effective_strategist_share(),
     })
+}
+
+fn is_multi_goal_ledger(conn: &rusqlite::Connection) -> Result<bool> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM goal", [], |r| r.get(0))?;
+    Ok(count > 1)
+}
+
+fn goal_for_verdict(conn: &rusqlite::Connection, verdict_id: &str) -> Result<Option<String>> {
+    let row: Option<(Option<String>, String)> = conn
+        .query_row(
+            "SELECT q.goal, v.judge_lock \
+             FROM verdict v \
+             JOIN series s ON v.series = s.id \
+             LEFT JOIN question q ON s.question = q.id \
+             WHERE v.id = ?1",
+            [verdict_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((q_goal, judge_lock)) = row else {
+        return Ok(None);
+    };
+    if q_goal.is_some() {
+        return Ok(q_goal);
+    }
+    let j_goal: Option<String> = conn
+        .query_row(
+            "SELECT goal FROM judge WHERE lock_hash = ?1 ORDER BY version DESC LIMIT 1",
+            [&judge_lock],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(j_goal)
+}
+
+fn base_belongs_to_goal(
+    conn: &rusqlite::Connection,
+    base_id: &str,
+    verdict_opt: Option<&str>,
+    goal_id: &str,
+    multi_goal: bool,
+) -> Result<bool> {
+    if let Some(vid) = verdict_opt {
+        if let Some(vg) = goal_for_verdict(conn, vid)? {
+            return Ok(vg == goal_id);
+        }
+    }
+    let has_matching_q: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM question WHERE base = ?1 AND goal = ?2)",
+        rusqlite::params![base_id, goal_id],
+        |r| r.get(0),
+    )?;
+    if has_matching_q != 0 {
+        return Ok(true);
+    }
+    let has_other_q: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM question WHERE base = ?1 AND goal IS NOT NULL AND goal <> ?2)",
+        rusqlite::params![base_id, goal_id],
+        |r| r.get(0),
+    )?;
+    if has_other_q != 0 {
+        return Ok(false);
+    }
+    Ok(!multi_goal)
+}
+
+fn piece_belongs_to_goal(
+    conn: &rusqlite::Connection,
+    question_opt: Option<&str>,
+    verdict_opt: Option<&str>,
+    base_opt: Option<&str>,
+    goal_id: &str,
+    multi_goal: bool,
+) -> Result<bool> {
+    if let Some(qid) = question_opt {
+        let qg: Option<String> = conn
+            .query_row("SELECT goal FROM question WHERE id = ?1", [qid], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .flatten();
+        if let Some(g) = qg {
+            return Ok(g == goal_id);
+        }
+    }
+    if let Some(vid) = verdict_opt {
+        if let Some(vg) = goal_for_verdict(conn, vid)? {
+            return Ok(vg == goal_id);
+        }
+    }
+    if let Some(bid) = base_opt {
+        let b_verdict: Option<String> = conn
+            .query_row("SELECT verdict FROM base WHERE id = ?1", [bid], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .flatten();
+        return base_belongs_to_goal(conn, bid, b_verdict.as_deref(), goal_id, multi_goal);
+    }
+    Ok(!multi_goal)
+}
+
+fn evaluator_applies_to_goal(
+    conn: &rusqlite::Connection,
+    eval_id: &str,
+    goal_id: &str,
+) -> Result<bool> {
+    // If jobs on this evaluator are exclusively linked to other goals, do not bleed freeze across goals.
+    let has_own_job: i64 = conn.query_row(
+        "SELECT EXISTS(\
+            SELECT 1 FROM job j \
+            JOIN series s ON j.series = s.id \
+            JOIN question q ON s.question = q.id \
+            WHERE j.evaluator_id = ?1 AND q.goal = ?2\
+         )",
+        rusqlite::params![eval_id, goal_id],
+        |r| r.get(0),
+    )?;
+    if has_own_job != 0 {
+        return Ok(true);
+    }
+    let has_other_job: i64 = conn.query_row(
+        "SELECT EXISTS(\
+            SELECT 1 FROM job j \
+            JOIN series s ON j.series = s.id \
+            JOIN question q ON s.question = q.id \
+            WHERE j.evaluator_id = ?1 AND q.goal IS NOT NULL AND q.goal <> ?2\
+         )",
+        rusqlite::params![eval_id, goal_id],
+        |r| r.get(0),
+    )?;
+    Ok(has_other_job == 0)
+}
+
+fn calibration_belongs_to_goal(
+    conn: &rusqlite::Connection,
+    conditions_opt: Option<&str>,
+    series_json: &str,
+    lineage: &str,
+    goal_id: &str,
+    multi_goal: bool,
+) -> Result<bool> {
+    if let Some(cond_raw) = conditions_opt {
+        if let Ok(val) = serde_json::from_str::<Value>(cond_raw) {
+            if let Some(cg) = val.get("goal").and_then(Value::as_str) {
+                return Ok(cg == goal_id);
+            }
+        }
+    }
+    let series_ids: Vec<String> = serde_json::from_str(series_json).unwrap_or_default();
+    if !series_ids.is_empty() {
+        let mut saw_other = false;
+        for sid in &series_ids {
+            let row: Option<(Option<String>, String)> = conn
+                .query_row(
+                    "SELECT q.goal, s.judge_lock FROM series s \
+                     LEFT JOIN question q ON s.question = q.id \
+                     WHERE s.id = ?1",
+                    [sid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((qg, lock)) = row {
+                let resolved = match qg {
+                    Some(g) => Some(g),
+                    None => conn
+                        .query_row(
+                            "SELECT goal FROM judge WHERE lock_hash = ?1 ORDER BY version DESC LIMIT 1",
+                            [&lock],
+                            |r| r.get(0),
+                        )
+                        .optional()?,
+                };
+                if let Some(g) = resolved {
+                    if g == goal_id {
+                        return Ok(true);
+                    }
+                    saw_other = true;
+                }
+            }
+        }
+        if saw_other {
+            return Ok(false);
+        }
+    }
+
+    if !lineage.is_empty() {
+        let mut stmt = conn.prepare("SELECT id, verdict FROM base WHERE lineage = ?1")?;
+        let mut rows = stmt.query([lineage])?;
+        let mut saw_base = false;
+        while let Some(r) = rows.next()? {
+            saw_base = true;
+            let bid: String = r.get(0)?;
+            let bv: Option<String> = r.get(1)?;
+            if base_belongs_to_goal(conn, &bid, bv.as_deref(), goal_id, multi_goal)? {
+                return Ok(true);
+            }
+        }
+        if saw_base {
+            return Ok(false);
+        }
+    }
+
+    Ok(!multi_goal)
+}
+
+fn claim_belongs_to_goal(
+    conn: &rusqlite::Connection,
+    q_goal_opt: Option<&str>,
+    verdict_opt: Option<&str>,
+    judge_opt: Option<&str>,
+    base_opt: Option<&str>,
+    goal_id: &str,
+    multi_goal: bool,
+) -> Result<bool> {
+    if let Some(qg) = q_goal_opt {
+        return Ok(qg == goal_id);
+    }
+    if let Some(vid) = verdict_opt {
+        if let Some(vg) = goal_for_verdict(conn, vid)? {
+            return Ok(vg == goal_id);
+        }
+    }
+    if let Some(jid) = judge_opt {
+        let jg: Option<String> = conn
+            .query_row("SELECT goal FROM judge WHERE id = ?1", [jid], |r| r.get(0))
+            .optional()?;
+        if let Some(g) = jg {
+            return Ok(g == goal_id);
+        }
+    }
+    if let Some(bid) = base_opt {
+        let bv: Option<String> = conn
+            .query_row("SELECT verdict FROM base WHERE id = ?1", [bid], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .flatten();
+        return base_belongs_to_goal(conn, bid, bv.as_deref(), goal_id, multi_goal);
+    }
+    Ok(!multi_goal)
 }
 
 /// Prepends the freshly generated, immutable [`HardLedgerHeader`] to a strategist digest body.
@@ -572,8 +865,9 @@ pub fn export_filtered_ledger_for_strategist(
     let hard_header = build_hard_ledger_header(ledger, goal_id)?;
     let charter_val = serde_json::to_value(&charter)?;
     let conn = ledger.connection();
+    let multi_goal = is_multi_goal_ledger(conn)?;
 
-    // 1. Bases visible to clearance.
+    // 1. Bases scoped to `goal_id` and visible to clearance.
     let mut bases = Vec::new();
     {
         let mut stmt = conn.prepare(
@@ -583,6 +877,11 @@ pub fn export_filtered_ledger_for_strategist(
         )?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
+            let bid: String = r.get(0)?;
+            let verdict_opt: Option<String> = r.get(6)?;
+            if !base_belongs_to_goal(conn, &bid, verdict_opt.as_deref(), goal_id, multi_goal)? {
+                continue;
+            }
             let cls_s: String = r.get(7)?;
             let rc = RecordClass::from_parts(Some(&cls_s), None)?;
             if !provider_clearance.allows_record(&rc) {
@@ -591,13 +890,13 @@ pub fn export_filtered_ledger_for_strategist(
             let pieces_raw: String = r.get(5)?;
             let pieces: Vec<String> = serde_json::from_str(&pieces_raw).unwrap_or_default();
             bases.push(SnapshotBase {
-                id: r.get(0)?,
+                id: bid,
                 commit_hash: r.get(1)?,
                 origin: r.get(2)?,
                 lineage: r.get(3)?,
                 parent: r.get(4)?,
                 pieces,
-                verdict: r.get(6)?,
+                verdict: verdict_opt,
                 class: cls_s,
                 owner_confirmed: r.get::<_, i64>(8)? != 0,
                 audit_status: r.get(9)?,
@@ -606,27 +905,41 @@ pub fn export_filtered_ledger_for_strategist(
         }
     }
 
-    // 2. Verdicts visible to clearance (NEVER exploit series; respects D35 & sealed_to).
+    // 2. Decisive verdicts visible to clearance (NEVER exploit series, NEVER `continue`,
+    //    NEVER `break` legs; scoped to `goal_id`; respects D35 & sealed_to).
     let mut verdicts = Vec::new();
     if provider_clearance.clearance >= PrivacyClass::Private {
         let mut stmt = conn.prepare(
             "SELECT v.id, v.series, s.question, s.leg, COALESCE(q.unsteered, 0), \
                     v.outcome, v.mean, v.se, v.jobs_used, v.origin, v.rung, \
                     v.tripwire, v.mechanism_unknown, v.at, \
-                    q.class, q.sealed_to, q.goal \
+                    q.class, q.sealed_to, q.goal, v.judge_lock \
              FROM verdict v \
              JOIN series s ON v.series = s.id \
              LEFT JOIN question q ON s.question = q.id \
              WHERE s.use <> 'exploit' \
+               AND v.outcome <> 'continue' \
+               AND COALESCE(q.kind, '') <> 'break' \
              ORDER BY v.at ASC, v.id ASC",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let q_goal: Option<String> = r.get(16)?;
-            if let Some(ref qg) = q_goal {
-                if qg != goal_id {
-                    continue;
-                }
+            let judge_lock: String = r.get(17)?;
+            let resolved_goal = match q_goal {
+                Some(g) => Some(g),
+                None => conn
+                    .query_row(
+                        "SELECT goal FROM judge WHERE lock_hash = ?1 ORDER BY version DESC LIMIT 1",
+                        [&judge_lock],
+                        |r| r.get(0),
+                    )
+                    .optional()?,
+            };
+            match resolved_goal.as_deref() {
+                Some(g) if g != goal_id => continue,
+                None if multi_goal => continue,
+                _ => {}
             }
             let q_cls: Option<String> = r.get(14)?;
             let q_sealed: Option<String> = r.get(15)?;
@@ -654,7 +967,7 @@ pub fn export_filtered_ledger_for_strategist(
         }
     }
 
-    // 3. Unembargoed, non-withdrawn claims visible to clearance.
+    // 3. Unembargoed, non-withdrawn claims scoped to `goal_id` and visible to clearance.
     let mut claims = Vec::new();
     {
         let mut stmt = conn.prepare(
@@ -672,10 +985,19 @@ pub fn export_filtered_ledger_for_strategist(
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let q_goal: Option<String> = r.get(24)?;
-            if let Some(ref qg) = q_goal {
-                if qg != goal_id {
-                    continue;
-                }
+            let base_opt: Option<String> = r.get(4)?;
+            let verdict_opt: Option<String> = r.get(16)?;
+            let judge_opt: Option<String> = r.get(20)?;
+            if !claim_belongs_to_goal(
+                conn,
+                q_goal.as_deref(),
+                verdict_opt.as_deref(),
+                judge_opt.as_deref(),
+                base_opt.as_deref(),
+                goal_id,
+                multi_goal,
+            )? {
+                continue;
             }
             let origin: String = r.get(3)?;
             let cls_s: String = r.get(7)?;
@@ -696,7 +1018,7 @@ pub fn export_filtered_ledger_for_strategist(
                 kind: r.get(1)?,
                 statement: r.get(2)?,
                 origin,
-                base: r.get(4)?,
+                base: base_opt,
                 scope: r.get(5)?,
                 topics,
                 class: cls_s,
@@ -707,11 +1029,11 @@ pub fn export_filtered_ledger_for_strategist(
                 pool: r.get(13)?,
                 form: r.get(14)?,
                 killed_by: r.get(15)?,
-                verdict: r.get(16)?,
+                verdict: verdict_opt,
                 mechanism: r.get(17)?,
                 count_behind: r.get(18)?,
                 cheapest_test: r.get(19)?,
-                judge: r.get(20)?,
+                judge: judge_opt,
                 stage: r.get(21)?,
                 direction: r.get(22)?,
                 added_at: r.get(23)?,
@@ -751,10 +1073,10 @@ pub fn export_filtered_ledger_for_strategist(
             if q_kind == "break" {
                 continue;
             }
-            if let Some(ref qg) = q_goal {
-                if qg != goal_id {
-                    continue;
-                }
+            match q_goal.as_deref() {
+                Some(qg) if qg != goal_id => continue,
+                None if multi_goal => continue,
+                _ => {}
             }
             let rc = RecordClass::from_parts(Some(&q_cls), q_sealed.as_deref())?;
             if !provider_clearance.allows_record(&rc) {
@@ -829,9 +1151,9 @@ pub fn export_filtered_ledger_for_strategist(
         }
     }
 
-    // 5. Observations.
+    // 5. Observations (classified `Private`; gated on Private clearance and scoped to `goal_id`).
     let mut observations = Vec::new();
-    {
+    if provider_clearance.clearance >= PrivacyClass::Private {
         let mut stmt = conn.prepare(
             "SELECT o.id, o.metric, o.value, o.source, o.action, o.horizon_s, \
                     o.unexplained, o.read_at, a.goal \
@@ -842,10 +1164,11 @@ pub fn export_filtered_ledger_for_strategist(
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let a_goal: Option<String> = r.get(8)?;
-            if let Some(ref ag) = a_goal {
-                if !ag.is_empty() && ag != goal_id {
-                    continue;
-                }
+            let a_goal_clean = a_goal.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            match a_goal_clean {
+                Some(ag) if ag != goal_id => continue,
+                None if multi_goal => continue,
+                _ => {}
             }
             observations.push(SnapshotObservation {
                 id: r.get(0)?,
@@ -860,20 +1183,33 @@ pub fn export_filtered_ledger_for_strategist(
         }
     }
 
-    // 6. Relations & calibrations.
+    // 6. Relations & calibrations (gated on Private clearance and scoped to `goal_id`).
     let mut relations = Vec::new();
     if provider_clearance.clearance >= PrivacyClass::Private {
         let mut stmt = conn.prepare(
             "SELECT id, kind, lineage, from_metric, to_metric, slope, intercept, \
-                    residual, points, state, offset_value, error, at \
+                    residual, points, state, offset_value, error, at, conditions, series \
              FROM calibration ORDER BY at ASC, id ASC",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
+            let lineage: String = r.get(2)?;
+            let cond_opt: Option<String> = r.get(13)?;
+            let series_json: String = r.get(14)?;
+            if !calibration_belongs_to_goal(
+                conn,
+                cond_opt.as_deref(),
+                &series_json,
+                &lineage,
+                goal_id,
+                multi_goal,
+            )? {
+                continue;
+            }
             relations.push(SnapshotRelation {
                 id: r.get(0)?,
                 kind: r.get(1)?,
-                lineage: r.get(2)?,
+                lineage,
                 from_metric: r.get(3)?,
                 to_metric: r.get(4)?,
                 slope: r.get(5)?,
@@ -888,7 +1224,7 @@ pub fn export_filtered_ledger_for_strategist(
         }
     }
 
-    // 7. Open/active/waiting/blocked questions visible to clearance.
+    // 7. Open/active/waiting/blocked questions scoped to `goal_id` and visible to clearance.
     let mut open_questions = Vec::new();
     {
         let mut stmt = conn.prepare(
@@ -901,10 +1237,10 @@ pub fn export_filtered_ledger_for_strategist(
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let q_goal: Option<String> = r.get(15)?;
-            if let Some(ref qg) = q_goal {
-                if qg != goal_id {
-                    continue;
-                }
+            match q_goal.as_deref() {
+                Some(qg) if qg != goal_id => continue,
+                None if multi_goal => continue,
+                _ => {}
             }
             let cls_s: String = r.get(6)?;
             let sealed_to: Option<String> = r.get(7)?;
@@ -948,8 +1284,21 @@ pub fn export_filtered_ledger_for_strategist(
         })
         .collect();
 
-    // 9. Latest valid notebook for this goal.
-    let latest_notebook = load_latest_notebook(ledger, goal_id)?;
+    // 9. Latest valid notebook for this goal — validated against current `provider_clearance`
+    //    so switching providers never leaks prior `Sealed(prev_family)` or higher-class citations.
+    let latest_notebook = match load_latest_notebook(ledger, goal_id)? {
+        Some(nb)
+            if validate_strategist_notebook_with_clearance(
+                ledger,
+                &nb.text,
+                Some(provider_clearance),
+            )
+            .is_ok() =>
+        {
+            Some(nb)
+        }
+        _ => None,
+    };
 
     Ok(StrategistLedgerSnapshot {
         goal_id: goal_id.to_string(),
@@ -1109,6 +1458,9 @@ pub fn validate_strategist_notebook_with_clearance(
 
 /// Validates and stores a strategist notebook (and optional digest with immutable hard header)
 /// as content-addressed blobs, recording `strategist.noted` (`by: "runner"`).
+///
+/// Automatically resolves provider clearance from `strategist_run` (when `run_id` is recorded)
+/// and validates both `notebook_text` and any `digest_body`.
 pub fn record_strategist_notebook(
     ledger: &mut Ledger,
     goal_id: &str,
@@ -1117,7 +1469,44 @@ pub fn record_strategist_notebook(
     digest_body: Option<&str>,
     compacted: bool,
 ) -> Result<(EventRecord, String, Option<String>)> {
-    validate_strategist_notebook(ledger, notebook_text)?;
+    let clearance = ledger
+        .connection()
+        .query_row(
+            "SELECT provider FROM strategist_run WHERE id = ?1",
+            [run_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|prov| compute_vendor_clearance(ledger, &prov))
+        .transpose()?;
+
+    record_strategist_notebook_with_clearance(
+        ledger,
+        goal_id,
+        run_id,
+        notebook_text,
+        digest_body,
+        compacted,
+        clearance.as_ref(),
+    )
+}
+
+/// Validates (with explicit optional [`VendorClearance`]) and stores a strategist notebook
+/// and optional digest body as content-addressed blobs, recording `strategist.noted`.
+pub fn record_strategist_notebook_with_clearance(
+    ledger: &mut Ledger,
+    goal_id: &str,
+    run_id: &str,
+    notebook_text: &str,
+    digest_body: Option<&str>,
+    compacted: bool,
+    clearance: Option<&VendorClearance>,
+) -> Result<(EventRecord, String, Option<String>)> {
+    validate_strategist_notebook_with_clearance(ledger, notebook_text, clearance)?;
+    if let Some(body) = digest_body {
+        let cleaned_body = strip_forged_header_blocks(body);
+        validate_strategist_notebook_with_clearance(ledger, &cleaned_body, clearance)?;
+    }
 
     let notebook_hash = ledger.store_blob(notebook_text.as_bytes())?;
     let digest_hash = match digest_body {
@@ -1243,17 +1632,20 @@ fn verify_visible_notebook_record(
         )));
     }
     let conn = ledger.connection();
+
+    // Strategist-specific visibility guards (exploit, pre-verdict `continue`, `break` leg,
+    // non-work legs, embargoed legs/series/claims).
     match prefix {
         "c" => {
             #[allow(clippy::type_complexity)]
-            let row: Option<(String, Option<String>, Option<String>, i64)> = conn
+            let row: Option<(String, Option<String>, String, Option<String>, i64)> = conn
                 .query_row(
-                    "SELECT class, sealed_to, embargo, withdrawn FROM claim WHERE id = ?1",
+                    "SELECT class, sealed_to, origin, embargo, withdrawn FROM claim WHERE id = ?1",
                     [rec_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?;
-            let Some((cls_s, sealed_to, embargo, withdrawn)) = row else {
+            let Some((cls_s, sealed_to, origin, embargo, withdrawn)) = row else {
                 return Err(HxCoreError::Epistemic(format!(
                     "uncited_number: line {line_no} cites unknown claim '{rec_id}'"
                 )));
@@ -1263,53 +1655,117 @@ fn verify_visible_notebook_record(
                     "uncited_number: line {line_no} cites embargoed or withdrawn claim '{rec_id}'"
                 )));
             }
-            if let Some(vc) = clearance {
-                let rc = RecordClass::from_parts(Some(&cls_s), sealed_to.as_deref())?;
-                if !vc.allows_record(&rc) {
-                    return Err(HxCoreError::Epistemic(format!(
-                        "class: line {line_no} cites claim '{rec_id}' above provider clearance"
-                    )));
-                }
+            let rc = RecordClass::from_parts(Some(&cls_s), sealed_to.as_deref())?;
+            if origin == "measured" && rc == RecordClass::Open {
+                return Err(HxCoreError::Epistemic(format!(
+                    "class: line {line_no} cites D35 open measured claim '{rec_id}'"
+                )));
             }
         }
         "v" => {
-            let s_use: Option<String> = conn
+            let row: Option<(String, String, Option<String>)> = conn
                 .query_row(
-                    "SELECT s.use FROM verdict v JOIN series s ON v.series = s.id WHERE v.id = ?1",
+                    "SELECT s.use, v.outcome, q.kind \
+                     FROM verdict v \
+                     JOIN series s ON v.series = s.id \
+                     LEFT JOIN question q ON s.question = q.id \
+                     WHERE v.id = ?1",
                     [rec_id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            match s_use.as_deref() {
-                None => {
+            let Some((s_use, outcome, q_kind)) = row else {
+                return Err(HxCoreError::Epistemic(format!(
+                    "uncited_number: line {line_no} cites unknown verdict '{rec_id}'"
+                )));
+            };
+            if s_use == "exploit" || q_kind.as_deref() == Some("break") {
+                return Err(HxCoreError::Epistemic(format!(
+                    "uncited_number: line {line_no} cites restricted exploit/break verdict '{rec_id}'"
+                )));
+            }
+            if outcome == "continue" {
+                return Err(HxCoreError::Epistemic(format!(
+                    "uncited_number: line {line_no} cites pre-verdict continue look '{rec_id}' (D26)"
+                )));
+            }
+        }
+        "s" | "j" | "t" => {
+            let series_row: Option<(String, String, Option<String>, Option<String>)> = match prefix
+            {
+                "s" => conn
+                    .query_row(
+                        "SELECT s.id, s.use, q.kind, q.state \
+                         FROM series s LEFT JOIN question q ON s.question = q.id \
+                         WHERE s.id = ?1",
+                        [rec_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()?,
+                "j" => conn
+                    .query_row(
+                        "SELECT s.id, s.use, q.kind, q.state \
+                         FROM job j JOIN series s ON j.series = s.id \
+                         LEFT JOIN question q ON s.question = q.id \
+                         WHERE j.id = ?1",
+                        [rec_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()?,
+                "t" => conn
+                    .query_row(
+                        "SELECT s.id, s.use, q.kind, q.state \
+                         FROM trial t JOIN job j ON t.job = j.id \
+                         JOIN series s ON j.series = s.id \
+                         LEFT JOIN question q ON s.question = q.id \
+                         WHERE t.id = ?1",
+                        [rec_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()?,
+                _ => unreachable!(),
+            };
+            let Some((series_id, s_use, q_kind, q_state)) = series_row else {
+                return Err(HxCoreError::Epistemic(format!(
+                    "uncited_number: line {line_no} cites unknown measurement '{rec_id}'"
+                )));
+            };
+            if s_use == "exploit" || q_kind.as_deref() == Some("break") {
+                return Err(HxCoreError::Epistemic(format!(
+                    "uncited_number: line {line_no} cites restricted exploit/break measurement '{rec_id}'"
+                )));
+            }
+            if q_state.as_deref() != Some("closed") {
+                let has_decisive: i64 = conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM verdict WHERE series = ?1 AND outcome <> 'continue')",
+                    [&series_id],
+                    |r| r.get(0),
+                )?;
+                if has_decisive == 0 {
                     return Err(HxCoreError::Epistemic(format!(
-                        "uncited_number: line {line_no} cites unknown verdict '{rec_id}'"
+                        "uncited_number: line {line_no} cites pre-verdict measurement '{rec_id}' (D26)"
                     )));
                 }
-                Some("exploit") => {
-                    return Err(HxCoreError::Epistemic(format!(
-                        "uncited_number: line {line_no} cites restricted exploit verdict '{rec_id}'"
-                    )));
-                }
-                Some(_) => {}
             }
         }
         "l" => {
-            let row: Option<(Option<String>, String)> = conn
+            let row: Option<(Option<String>, String, Option<String>)> = conn
                 .query_row(
-                    "SELECT question, purpose FROM leg WHERE id = ?1",
+                    "SELECT l.question, l.purpose, q.kind \
+                     FROM leg l LEFT JOIN question q ON l.question = q.id \
+                     WHERE l.id = ?1",
                     [rec_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            let Some((q_opt, purpose)) = row else {
+            let Some((q_opt, purpose, q_kind)) = row else {
                 return Err(HxCoreError::Epistemic(format!(
                     "uncited_number: line {line_no} cites unknown leg '{rec_id}'"
                 )));
             };
-            if purpose != "work" {
+            if purpose != "work" || q_kind.as_deref() == Some("break") {
                 return Err(HxCoreError::Epistemic(format!(
-                    "uncited_number: line {line_no} cites non-work leg '{rec_id}'"
+                    "uncited_number: line {line_no} cites non-work or break leg '{rec_id}'"
                 )));
             }
             if let Some(qid) = q_opt {
@@ -1320,38 +1776,112 @@ fn verify_visible_notebook_record(
                 }
             }
         }
-        _ => {
-            let table = match prefix {
-                "q" => "question",
-                "t" => "trial",
-                "j" => "job",
-                "s" => "series",
-                "p" => "piece",
-                "b" => "base",
-                "x" => "calibration",
-                "u" => "public_item",
-                "r" => "release",
-                "g" => "goal",
-                "m" => "plan",
-                "k" => "judge",
-                "a" => "action",
-                "o" => "observation",
-                "pr" => "proposal",
-                "sr" => "strategist_run",
-                _ => {
+        "pr" => {
+            let goal_opt: Option<String> = conn
+                .query_row("SELECT goal FROM proposal WHERE id = ?1", [rec_id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let Some(gid) = goal_opt else {
+                return Err(HxCoreError::Epistemic(format!(
+                    "uncited_number: line {line_no} cites unknown proposal '{rec_id}'"
+                )));
+            };
+            if let Some(vc) = clearance {
+                let rc = effective_class_of_record(ledger, &gid)?;
+                if !vc.allows_record(&rc) {
                     return Err(HxCoreError::Epistemic(format!(
-                        "uncited_number: line {line_no} cites unknown record '{rec_id}'"
+                        "class: line {line_no} cites proposal '{rec_id}' above provider clearance"
                     )));
                 }
+            }
+            return Ok(());
+        }
+        "sr" => {
+            let goal_opt: Option<String> = conn
+                .query_row(
+                    "SELECT goal FROM strategist_run WHERE id = ?1",
+                    [rec_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(gid) = goal_opt else {
+                return Err(HxCoreError::Epistemic(format!(
+                    "uncited_number: line {line_no} cites unknown strategist run '{rec_id}'"
+                )));
             };
-            let sql = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id = ?1)");
-            let exists: i64 = conn.query_row(&sql, [rec_id], |r| r.get(0))?;
+            if let Some(vc) = clearance {
+                let rc = effective_class_of_record(ledger, &gid)?;
+                if !vc.allows_record(&rc) {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "class: line {line_no} cites strategist run '{rec_id}' above provider clearance"
+                    )));
+                }
+            }
+            return Ok(());
+        }
+        "r" => {
+            let exists: i64 = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM release WHERE id = ?1)",
+                [rec_id],
+                |r| r.get(0),
+            )?;
             if exists == 0 {
                 return Err(HxCoreError::Epistemic(format!(
-                    "uncited_number: line {line_no} cites unknown record '{rec_id}'"
+                    "uncited_number: line {line_no} cites unknown release '{rec_id}'"
+                )));
+            }
+            if let Some(vc) = clearance {
+                if vc.clearance < PrivacyClass::Private {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "class: line {line_no} cites release '{rec_id}' above provider clearance"
+                    )));
+                }
+            }
+            return Ok(());
+        }
+        "q" => {
+            let kind_opt: Option<String> = conn
+                .query_row("SELECT kind FROM question WHERE id = ?1", [rec_id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let Some(kind) = kind_opt else {
+                return Err(HxCoreError::Epistemic(format!(
+                    "uncited_number: line {line_no} cites unknown question '{rec_id}'"
+                )));
+            };
+            if kind == "break" {
+                return Err(HxCoreError::Epistemic(format!(
+                    "uncited_number: line {line_no} cites restricted break question '{rec_id}'"
                 )));
             }
         }
+        "p" | "b" | "x" | "u" | "g" | "m" | "k" | "a" | "o" => {
+            // Existence & class checked below via `effective_class_of_record` / `DispatchGate::check_record`.
+        }
+        _ => {
+            return Err(HxCoreError::Epistemic(format!(
+                "uncited_number: line {line_no} cites unknown record '{rec_id}'"
+            )));
+        }
+    }
+
+    // Route all standard ledger record prefixes through `DispatchGate::check_record`
+    // (when provider clearance is known) or `effective_class_of_record` (for existence/D35).
+    if let Some(vc) = clearance {
+        let gate = DispatchGate::from_vendor_clearance(vc, None, None);
+        gate.check_record(ledger, rec_id).map_err(|e| {
+            HxCoreError::Epistemic(format!(
+                "class: line {line_no} cites record '{rec_id}' denied by dispatch gate: {e}"
+            ))
+        })?;
+    } else {
+        effective_class_of_record(ledger, rec_id).map_err(|_| {
+            HxCoreError::Epistemic(format!(
+                "uncited_number: line {line_no} cites unknown record '{rec_id}'"
+            ))
+        })?;
     }
     Ok(())
 }
@@ -2060,7 +2590,17 @@ pub fn accept_proposal(
         )));
     }
     let action = ProposalAction::parse(&prop.action)?;
-    let (_goal_state, charter, _, _) = load_charter(ledger, &prop.goal)?;
+    let (goal_state, charter, _, _) = load_charter(ledger, &prop.goal)?;
+    if matches!(
+        goal_state,
+        CharterState::Done | CharterState::Ended | CharterState::Stopped
+    ) {
+        return Err(HxCoreError::Epistemic(format!(
+            "cannot accept proposal '{proposal_id}': goal '{}' is in terminal state '{}'",
+            prop.goal,
+            goal_state.as_str()
+        )));
+    }
 
     let question_id = match action {
         ProposalAction::Ask => {
@@ -2192,6 +2732,7 @@ pub fn accept_proposal(
                         "proposal '{proposal_id}' missing target question"
                     ))
                 })?;
+            verify_target_question_belongs_to_goal(ledger, &tq, &prop.goal, proposal_id)?;
             if is_question_unsteered(ledger, &tq)? {
                 return Err(HxCoreError::Epistemic(format!(
                     "unsteered_lane: cannot pin unsteered lane question '{tq}' via strategist proposal (D62)"
@@ -2215,6 +2756,7 @@ pub fn accept_proposal(
                         "proposal '{proposal_id}' missing target question"
                     ))
                 })?;
+            verify_target_question_belongs_to_goal(ledger, &tq, &prop.goal, proposal_id)?;
             if is_question_unsteered(ledger, &tq)? {
                 return Err(HxCoreError::Epistemic(format!(
                     "unsteered_lane: cannot drop unsteered lane question '{tq}' via strategist proposal (D62)"
@@ -2242,6 +2784,7 @@ pub fn accept_proposal(
                         "proposal '{proposal_id}' missing target question"
                     ))
                 })?;
+            verify_target_question_belongs_to_goal(ledger, &tq, &prop.goal, proposal_id)?;
             if is_question_unsteered(ledger, &tq)? {
                 return Err(HxCoreError::Epistemic(format!(
                     "unsteered_lane: cannot reopen unsteered lane question '{tq}' via strategist proposal (D62)"
@@ -2619,9 +3162,13 @@ fn validate_ask_admission(
         }
     }
 
-    // 4. Class inheritance (strictest of goal class and all sources; never downgrades).
+    // 4. Class inheritance (strictest of goal class, resolved_base, and all sources; never downgrades).
+    let mut class_sources = all_source_ids;
+    if let Some(ref base_id) = resolved_base {
+        class_sources.push(base_id.clone());
+    }
     let goal_rc = RecordClass::from_parts(Some(&charter.goal.class), None)?;
-    let derived_class = compute_derived_class(ledger, &all_source_ids, Some(goal_rc))?;
+    let derived_class = compute_derived_class(ledger, &class_sources, Some(goal_rc))?;
 
     // Check configured strategist provider clearance if one is named in the charter.
     if let Some(ref prov) = charter.strategist.provider {
@@ -2739,11 +3286,55 @@ impl TeamFeed {
 ///
 /// Strictly withholds any embargoed claim/card and any embargoed leg's card and numbers,
 /// and never reads `debrief`, `rating`, `anchor_set`, `exploit`, or raw vendor streams.
+fn verify_target_question_belongs_to_goal(
+    ledger: &Ledger,
+    question_id: &str,
+    goal_id: &str,
+    proposal_id: &str,
+) -> Result<()> {
+    let q_goal: Option<Option<String>> = ledger
+        .connection()
+        .query_row(
+            "SELECT goal FROM question WHERE id = ?1",
+            [question_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(opt_goal) = q_goal else {
+        return Err(HxCoreError::NotFound(format!(
+            "proposal '{proposal_id}' target question '{question_id}'"
+        )));
+    };
+    if opt_goal.as_deref() != Some(goal_id) {
+        return Err(HxCoreError::Epistemic(format!(
+            "proposal '{proposal_id}' target question '{question_id}' belongs to goal '{:?}', not '{goal_id}'",
+            opt_goal
+        )));
+    }
+    Ok(())
+}
+
+fn timestamp_is_before(ts: &str, cutoff: DateTime<Utc>) -> bool {
+    match DateTime::parse_from_rfc3339(ts) {
+        Ok(dt) => dt.with_timezone(&Utc) < cutoff,
+        Err(_) => ts < cutoff.to_rfc3339().as_str(),
+    }
+}
+
 pub fn build_team_feed(
     ledger: &Ledger,
     goal_id: Option<&str>,
     since_ts: Option<&str>,
 ) -> Result<TeamFeed> {
+    let since_dt = match since_ts.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => Some(
+            DateTime::parse_from_rfc3339(s)
+                .map(|dt| dt.with_timezone(&Utc))
+                .map_err(|e| HxCoreError::Epistemic(format!("invalid since_ts '{s}': {e}")))?,
+        ),
+        None => None,
+    };
+
     let conn = ledger.connection();
     let mut items: Vec<FeedItem> = Vec::new();
     let mut withheld_embargoed = 0usize;
@@ -2778,7 +3369,7 @@ pub fn build_team_feed(
                     continue;
                 }
             }
-            if since_ts.is_some_and(|s| ended_at.as_str() < s) {
+            if since_dt.is_some_and(|dt| timestamp_is_before(&ended_at, dt)) {
                 continue;
             }
             if is_leg_embargoed(ledger, &leg_id, &q_id)? {
@@ -2835,7 +3426,7 @@ pub fn build_team_feed(
         }
     }
 
-    // 2. Decisive verdicts (excluding `continue` and `exploit`).
+    // 2. Decisive verdicts (excluding `continue`, `exploit`, and `break` legs).
     {
         let mut stmt = conn.prepare(
             "SELECT v.id, v.series, s.question, q.goal, v.outcome, v.mean, v.se, \
@@ -2843,7 +3434,9 @@ pub fn build_team_feed(
              FROM verdict v \
              JOIN series s ON v.series = s.id \
              LEFT JOIN question q ON s.question = q.id \
-             WHERE s.use <> 'exploit' AND v.outcome <> 'continue' \
+             WHERE s.use <> 'exploit' \
+               AND v.outcome <> 'continue' \
+               AND COALESCE(q.kind, '') <> 'break' \
              ORDER BY v.at ASC, v.id ASC",
         )?;
         let mut rows = stmt.query([])?;
@@ -2865,7 +3458,7 @@ pub fn build_team_feed(
                     continue;
                 }
             }
-            if since_ts.is_some_and(|s| at.as_str() < s) {
+            if since_dt.is_some_and(|dt| timestamp_is_before(&at, dt)) {
                 continue;
             }
             let rung_str = rung.as_deref().unwrap_or("unspecified");
@@ -2930,7 +3523,7 @@ pub fn build_team_feed(
                     }
                 }
             }
-            if since_ts.is_some_and(|s| added_at.as_str() < s) {
+            if since_dt.is_some_and(|dt| timestamp_is_before(&added_at, dt)) {
                 continue;
             }
             if embargo.is_some() {
@@ -2977,7 +3570,7 @@ pub fn build_team_feed(
             let audit: Option<String> = r.get(6)?;
             let since: String = r.get(7)?;
 
-            if since_ts.is_some_and(|s| since.as_str() < s) {
+            if since_dt.is_some_and(|dt| timestamp_is_before(&since, dt)) {
                 continue;
             }
             items.push(FeedItem {
@@ -3029,7 +3622,7 @@ pub fn build_team_feed(
                     }
                 }
             }
-            if since_ts.is_some_and(|s| read_at.as_str() < s) {
+            if since_dt.is_some_and(|dt| timestamp_is_before(&read_at, dt)) {
                 continue;
             }
             items.push(FeedItem {
@@ -3052,7 +3645,7 @@ pub fn build_team_feed(
 
     // 6. Waiting strategist proposals (`state = 'staged'`).
     for prop in list_proposals(ledger, goal_id, Some("staged"))? {
-        if since_ts.is_some_and(|s| prop.created_at.as_str() < s) {
+        if since_dt.is_some_and(|dt| timestamp_is_before(&prop.created_at, dt)) {
             continue;
         }
         let stmt_preview = prop
@@ -3177,28 +3770,76 @@ fn extract_numbers_in_line(line: &str, known_hashes: &BTreeSet<String>) -> Vec<E
         }
 
         let b = bytes[i];
+        let prev_is_boundary = i == 0 || is_number_prefix_boundary(bytes[i - 1]);
+        let prev_is_underscore = i > 0 && bytes[i - 1] == b'_';
+
+        let is_signed_leading_dot = (b == b'+' || b == b'-')
+            && i + 2 < len
+            && bytes[i + 1] == b'.'
+            && bytes[i + 2].is_ascii_digit()
+            && (prev_is_boundary || prev_is_underscore);
+        let is_plain_leading_dot = b == b'.'
+            && i + 1 < len
+            && bytes[i + 1].is_ascii_digit()
+            && (prev_is_boundary || prev_is_underscore);
         let is_signed_digit = (b == b'+' || b == b'-')
             && i + 1 < len
             && bytes[i + 1].is_ascii_digit()
-            && (i == 0 || is_number_prefix_boundary(bytes[i - 1]));
-        let is_plain_digit =
-            b.is_ascii_digit() && (i == 0 || is_number_prefix_boundary(bytes[i - 1]));
+            && (prev_is_boundary || prev_is_underscore);
+        let is_plain_digit = b.is_ascii_digit() && (prev_is_boundary || prev_is_underscore);
 
-        if is_signed_digit || is_plain_digit {
+        if is_signed_leading_dot || is_plain_leading_dot || is_signed_digit || is_plain_digit {
             let start = i;
-            if b == b'+' || b == b'-' {
+            let is_signed = b == b'+' || b == b'-';
+            if is_signed {
                 i += 1;
             }
             let digits_start = i;
-            while i < len && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
             let mut has_dot = false;
-            if i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+            if i < len && bytes[i] == b'.' {
                 has_dot = true;
                 i += 1;
                 while i < len && bytes[i].is_ascii_digit() {
                     i += 1;
+                }
+            } else {
+                while i < len && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                    has_dot = true;
+                    i += 1;
+                    while i < len && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+            }
+
+            if !is_signed && !has_dot && !prev_is_underscore {
+                let mut hex_end = digits_start;
+                while hex_end < len && bytes[hex_end].is_ascii_alphanumeric() {
+                    hex_end += 1;
+                }
+                let full_tok = &line[digits_start..hex_end];
+                if is_exempt_hex_hash(full_tok, known_hashes) {
+                    i = hex_end;
+                    continue;
+                }
+            }
+
+            let mut has_exp = false;
+            if i < len && (bytes[i] == b'e' || bytes[i] == b'E') {
+                let mut exp_pos = i + 1;
+                if exp_pos < len && (bytes[exp_pos] == b'+' || bytes[exp_pos] == b'-') {
+                    exp_pos += 1;
+                }
+                let exp_digits_start = exp_pos;
+                while exp_pos < len && bytes[exp_pos].is_ascii_digit() {
+                    exp_pos += 1;
+                }
+                if exp_pos > exp_digits_start {
+                    has_exp = true;
+                    i = exp_pos;
                 }
             }
             let num_end = i;
@@ -3207,16 +3848,17 @@ fn extract_numbers_in_line(line: &str, known_hashes: &BTreeSet<String>) -> Vec<E
             while word_end < len && bytes[word_end].is_ascii_alphanumeric() {
                 word_end += 1;
             }
-            let full_word = &line[digits_start..word_end];
             let has_trailing_alpha = word_end > num_end;
 
-            if !has_dot && has_trailing_alpha && is_hex_hash_token(full_word) {
+            if prev_is_underscore && !has_dot && !has_exp {
                 i = word_end;
                 continue;
             }
 
             let raw = &line[start..num_end];
-            if !has_dot
+            if !is_signed
+                && !has_dot
+                && !has_exp
                 && !has_trailing_alpha
                 && is_commit_hash_context(line, start, raw, known_hashes)
             {
@@ -3224,7 +3866,7 @@ fn extract_numbers_in_line(line: &str, known_hashes: &BTreeSet<String>) -> Vec<E
             }
 
             if let Ok(val) = raw.parse::<f64>() {
-                if val.is_finite() {
+                if !val.is_nan() {
                     out.push(ExtractedNumber {
                         raw: raw.to_string(),
                         value: val,
@@ -3246,16 +3888,24 @@ fn is_number_prefix_boundary(b: u8) -> bool {
     !(b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
 }
 
-fn is_hex_hash_token(token: &str) -> bool {
-    if token.len() < 4 {
+fn is_exempt_hex_hash(token: &str, known_hashes: &BTreeSet<String>) -> bool {
+    if token.len() < 4 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
     let has_digit = token.bytes().any(|b| b.is_ascii_digit());
     let has_hex_letter = token
         .bytes()
         .any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F'));
-    let all_hex = token.bytes().all(|b| b.is_ascii_hexdigit());
-    all_hex && has_digit && has_hex_letter
+    if !(has_digit && has_hex_letter) {
+        return false;
+    }
+    if token.len() == 40 || token.len() == 64 {
+        return true;
+    }
+    if known_hashes.contains(token) {
+        return true;
+    }
+    token.len() >= 7 && known_hashes.iter().any(|h| h.starts_with(token))
 }
 
 fn is_commit_hash_context(

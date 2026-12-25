@@ -66,13 +66,47 @@ pub fn binomial_p_value_ge(k: usize, n: usize, p: f64) -> f64 {
 
     let ln_p = p.ln();
     let ln_q = (1.0 - p).ln();
-    let ln_n_fact = ln_factorial(n);
+
+    // Precompute ln(j!) for 0..=n in O(n) when n <= 10_000, avoiding O(n^2) recomputation.
+    let ln_fact_table: Option<Vec<f64>> = if n <= 10_000 {
+        let mut table = Vec::with_capacity(n + 1);
+        table.push(0.0);
+        if n >= 1 {
+            table.push(0.0);
+        }
+        let mut sum = 0.0_f64;
+        let mut c = 0.0_f64;
+        for j in 2..=n {
+            let x = (j as f64).ln();
+            let t = sum + x;
+            if sum.abs() >= x.abs() {
+                c += (sum - t) + x;
+            } else {
+                c += (x - t) + sum;
+            }
+            sum = t;
+            table.push(sum + c);
+        }
+        Some(table)
+    } else {
+        None
+    };
+
+    let get_ln_fact = |m: usize| -> f64 {
+        if let Some(ref table) = ln_fact_table {
+            table[m]
+        } else {
+            ln_factorial(m)
+        }
+    };
+
+    let ln_n_fact = get_ln_fact(n);
 
     // Sum log-probabilities from i = k..=n via log-sum-exp for maximum stability.
     let mut log_terms = Vec::with_capacity(n - k + 1);
     let mut max_log = f64::NEG_INFINITY;
     for i in k..=n {
-        let log_pmf = ln_n_fact - ln_factorial(i) - ln_factorial(n - i)
+        let log_pmf = ln_n_fact - get_ln_fact(i) - get_ln_fact(n - i)
             + (i as f64) * ln_p
             + ((n - i) as f64) * ln_q;
         if log_pmf > max_log {
@@ -153,6 +187,36 @@ pub fn evaluate_j09_agreement(
     retest_agreement: Option<f64>,
     agreement_min: f64,
 ) -> J09Report {
+    let best_trivial_rate = trivial_rates
+        .iter()
+        .copied()
+        .filter(|r| r.is_finite())
+        .fold(0.0_f64, f64::max)
+        .clamp(0.0, 1.0);
+
+    if owner_choices.len() != judge_choices.len() {
+        return J09Report {
+            status: J09Status::Fail,
+            non_tie_pairs: 0,
+            agreements: 0,
+            agreement_rate: 0.0,
+            agreement_min,
+            passes_agreement_min: false,
+            coin_p_value: 1.0,
+            beats_coin: false,
+            best_trivial_rate,
+            trivial_p_value: 1.0,
+            beats_trivial: false,
+            retest_agreement,
+            charter_unclear: false,
+            reasons: vec![format!(
+                "mismatched slice lengths: owner_choices has {}, judge_choices has {}",
+                owner_choices.len(),
+                judge_choices.len()
+            )],
+        };
+    }
+
     let mut non_tie_pairs = 0usize;
     let mut agreements = 0usize;
 
@@ -171,13 +235,6 @@ pub fn evaluate_j09_agreement(
     } else {
         0.0
     };
-
-    let best_trivial_rate = trivial_rates
-        .iter()
-        .copied()
-        .filter(|r| r.is_finite())
-        .fold(0.0_f64, f64::max)
-        .clamp(0.0, 1.0);
 
     let charter_unclear =
         retest_agreement.is_some_and(|r| !r.is_finite() || r + 1e-12 < agreement_min);

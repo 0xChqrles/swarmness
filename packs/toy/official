@@ -101,29 +101,57 @@ def public_item_view(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _is_safe_tree_id(name: str) -> bool:
+    if not name or name in (".", ".."):
+        return False
+    if "/" in name or "\\" in name or ".." in name or "\x00" in name:
+        return False
+    return True
+
+
+def _resolve_contained_dir(base_dir: Path, child_name: str) -> Path | None:
+    if not _is_safe_tree_id(child_name):
+        return None
+    cand = base_dir / child_name
+    if cand.is_symlink() or not cand.is_dir():
+        return None
+    try:
+        base_resolved = base_dir.resolve(strict=True)
+        cand_resolved = cand.resolve(strict=True)
+        cand_resolved.relative_to(base_resolved)
+    except (OSError, ValueError):
+        return None
+    return cand
+
+
 def find_tree_source(
     pack_dir: Path,
     state_dir: Path | None,
     base_list: dict[str, Any],
     item_id: str,
 ) -> Path | None:
+    if not _is_safe_tree_id(item_id):
+        return None
+
+    public_dir = pack_dir / "public"
+
     # Direct match in public/<item_id>
-    direct = pack_dir / "public" / item_id
-    if direct.is_dir():
+    direct = _resolve_contained_dir(public_dir, item_id)
+    if direct is not None:
         return direct
 
     # Match via item's tree_dir field in public/list.json (for multi-run items like o-101-2)
     for item in base_list.get("items", []):
         if item.get("id") == item_id:
-            tree_dir_name = item.get("tree_dir") or item_id
-            cand = pack_dir / "public" / tree_dir_name
-            if cand.is_dir():
+            tree_dir_name = str(item.get("tree_dir") or item_id)
+            cand = _resolve_contained_dir(public_dir, tree_dir_name)
+            if cand is not None:
                 return cand
 
     # Match in external official_state/trees/<item_id>
     if state_dir is not None:
-        sub = state_dir / "trees" / item_id
-        if sub.is_dir():
+        sub = _resolve_contained_dir(state_dir / "trees", item_id)
+        if sub is not None:
             return sub
 
     return None

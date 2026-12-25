@@ -442,7 +442,12 @@ def brute_force_best_policy(
     return best_pol, best_net, second_pol, second_net
 
 
-def build_slot_payload(policy: dict[str, Any], slot: int, action_type: str = "post") -> dict[str, str]:
+def build_slot_payload(
+    policy: dict[str, Any],
+    slot: int,
+    action_type: str = "post",
+    world_cfg: dict[str, Any] | None = None,
+) -> dict[str, str]:
     """Build deterministic payload files for one slot."""
     effective_slot = 0 if policy["framing"].get("repeat_payload", False) else int(slot)
     topic = choose_topic_for_slot(policy, effective_slot)
@@ -466,7 +471,7 @@ def build_slot_payload(policy: dict[str, Any], slot: int, action_type: str = "po
             f"Worked notes and verified observations for {topic} at {depth} depth.\n"
         )
 
-    pred = compute_predicted_follows(policy, topic=topic)
+    pred = compute_predicted_follows(policy, topic=topic, world_cfg=world_cfg)
     meta = {
         "v": 1,
         "type": action_type,

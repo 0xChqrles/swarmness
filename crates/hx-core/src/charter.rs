@@ -630,6 +630,7 @@ pub fn amend_charter(
     let mut data = json!({
         "id": goal_id,
         "charter": blob,
+        "class": new_charter.goal.class,
         "reason": reason,
     });
     if let Some(ref h) = new_charter.goal.horizon {

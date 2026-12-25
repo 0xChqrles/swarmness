@@ -341,10 +341,35 @@ pub fn fit_relation_with_min_points(
 
 fn count_recent_prediction_misses(valid: &[&RelationPoint], min_points: usize) -> usize {
     let n = valid.len();
-    let window_start = n.saturating_sub(5);
-    let last_five = &valid[window_start..];
+    if n == 0 {
+        return 0;
+    }
 
-    // If any of the last 5 points carries an explicit pre-recorded prediction, use those.
+    // Always sort chronologically with a deterministic total-order tie-breaker so the
+    // relation fit is strictly permutation-invariant regardless of input order.
+    let mut ordered: Vec<&RelationPoint> = valid.to_vec();
+    ordered.sort_by(|a, b| {
+        a.timestamp_s
+            .cmp(&b.timestamp_s)
+            .then_with(|| a.judge_version.cmp(&b.judge_version))
+            .then_with(|| a.x.total_cmp(&b.x))
+            .then_with(|| a.y.total_cmp(&b.y))
+            .then_with(|| {
+                a.predicted_y
+                    .unwrap_or(f64::NEG_INFINITY)
+                    .total_cmp(&b.predicted_y.unwrap_or(f64::NEG_INFINITY))
+            })
+            .then_with(|| {
+                a.predicted_half_width
+                    .unwrap_or(f64::NEG_INFINITY)
+                    .total_cmp(&b.predicted_half_width.unwrap_or(f64::NEG_INFINITY))
+            })
+    });
+
+    let window_start = n.saturating_sub(5);
+    let last_five = &ordered[window_start..];
+
+    // If any of the last 5 chronological points carries an explicit pre-recorded prediction, use those.
     let explicit_count = last_five
         .iter()
         .filter(|p| p.predicted_y.is_some() && p.predicted_half_width.is_some())
@@ -366,10 +391,6 @@ fn count_recent_prediction_misses(valid: &[&RelationPoint], min_points: usize) -
     if n <= min_points || min_points < 4 {
         return 0;
     }
-
-    // Sort a view chronologically by timestamp_s (stable for equal timestamps).
-    let mut ordered: Vec<&RelationPoint> = valid.to_vec();
-    ordered.sort_by_key(|p| p.timestamp_s);
 
     let check_start = n.saturating_sub(5).max(min_points);
     let mut misses = 0usize;

@@ -8,9 +8,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -640,6 +641,7 @@ pub struct Ledger {
     last_line_hash: String,
     id_counters: RefCell<HashMap<String, u64>>,
     last_repair: Option<TornLineRepair>,
+    read_only: bool,
 }
 
 impl Ledger {
@@ -679,6 +681,7 @@ impl Ledger {
             last_line_hash: log_last_hash,
             id_counters: RefCell::new(HashMap::new()),
             last_repair: repair,
+            read_only: false,
         };
 
         if needs_full_rebuild {
@@ -686,6 +689,7 @@ impl Ledger {
         } else if catchup_from_seq < log_last_seq {
             for (ev, line_hash) in &events {
                 if ev.seq > catchup_from_seq {
+                    validate_event_rules(&ledger.conn, &ev.event_type, &ev.by, &ev.data)?;
                     ledger.apply_event_in_tx(ev, line_hash)?;
                 }
             }
@@ -693,6 +697,66 @@ impl Ledger {
 
         ledger.seed_id_counters(&events);
         Ok(ledger)
+    }
+
+    /// Opens an existing ledger in strictly read-only mode so CLI read commands and
+    /// the TUI can inspect `view.sqlite` safely alongside a live supervisor.
+    ///
+    /// - Opens `ledger/view.sqlite` with `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`.
+    /// - Never creates directories, never scans/repairs `events.jsonl`, and never writes to SQLite.
+    /// - Refuses [`Ledger::append`], [`Ledger::rebuild`], and [`Ledger::store_blob`].
+    pub fn open_read_only(home_dir: &Path) -> Result<Self> {
+        let ledger_dir = home_dir.join("ledger");
+        let events_path = ledger_dir.join("events.jsonl");
+        let blobs_dir = ledger_dir.join("blobs");
+        let torn_dir = ledger_dir.join("torn");
+        let view_path = ledger_dir.join("view.sqlite");
+
+        if !view_path.exists() {
+            return Err(HxCoreError::io_path(
+                &view_path,
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "ledger view.sqlite does not exist",
+                ),
+            ));
+        }
+
+        let conn = Connection::open_with_flags(
+            &view_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_millis(500))?;
+        let _ = conn.execute_batch("PRAGMA query_only = ON;");
+
+        let last_seq = read_meta(&conn, "last_seq")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let last_line_hash = read_meta(&conn, "last_line_hash")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+
+        Ok(Self {
+            home_dir: home_dir.to_path_buf(),
+            events_path,
+            blobs_dir,
+            torn_dir,
+            view_path,
+            conn,
+            last_seq,
+            last_line_hash,
+            id_counters: RefCell::new(HashMap::new()),
+            last_repair: None,
+            read_only: true,
+        })
+    }
+
+    /// Returns `true` if this ledger handle was opened via [`Ledger::open_read_only`].
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Returns the deployment home directory passed to [`Ledger::open`].
@@ -743,6 +807,11 @@ impl Ledger {
     /// Stores `bytes` in `ledger/blobs/<ab>/<sha256>` atomically and read-only.
     /// Returns the lowercase hexadecimal SHA-256 digest.
     pub fn store_blob(&self, bytes: &[u8]) -> Result<String> {
+        if self.read_only {
+            return Err(HxCoreError::Epistemic(
+                "ledger is opened read-only; store_blob is not allowed".to_string(),
+            ));
+        }
         store_blob_in_dir(&self.blobs_dir, bytes)
     }
 
@@ -754,6 +823,11 @@ impl Ledger {
     /// Validates, stamps (`v: 1`, monotonic `seq`, harness UTC ISO-8601 `ts`),
     /// durably appends to `events.jsonl` (`fsync`), and updates the SQLite view.
     pub fn append(&mut self, event_type: &str, by: &str, data: Value) -> Result<EventRecord> {
+        if self.read_only {
+            return Err(HxCoreError::Epistemic(
+                "ledger is opened read-only; append is not allowed".to_string(),
+            ));
+        }
         validate_writer(by)?;
         validate_event_type(event_type)?;
         if !data.is_object() {
@@ -778,12 +852,20 @@ impl Ledger {
         let line = serde_json::to_string(&record)?;
         let line_hash = sha256_hex(line.as_bytes());
 
-        // Step 1: Append-first durable write to events.jsonl.
-        append_line_durable(&self.events_path, &line)?;
-
-        // Parse back from the persisted JSON line so SQLite receives the exact
+        // Parse back from the serialized JSON line so SQLite receives the exact
         // bit-for-bit EventRecord that `rebuild()` will read from `events.jsonl`.
         let persisted: EventRecord = serde_json::from_str(&line)?;
+
+        // Dry-run SQLite projection inside a rolled-back SAVEPOINT BEFORE writing
+        // to events.jsonl so FK/UNIQUE/CHECK/field errors can never poison the log.
+        {
+            let mut sp = self.conn.savepoint()?;
+            apply_event(&sp, &persisted)?;
+            sp.rollback()?;
+        }
+
+        // Step 1: Append-first durable write to events.jsonl.
+        append_line_durable(&self.events_path, &line)?;
 
         // Step 2: Update SQLite view in one transaction.
         self.apply_event_in_tx(&persisted, &line_hash)?;
@@ -798,6 +880,11 @@ impl Ledger {
     /// Detects and repairs a torn last line (recording `ledger.repaired`); rejects earlier corruption.
     /// Runs `hx_judge::judge` replay verification over every stored verdict (`02-data-model.md` §4).
     pub fn rebuild(&mut self) -> Result<RebuildReport> {
+        if self.read_only {
+            return Err(HxCoreError::Epistemic(
+                "ledger is opened read-only; rebuild is not allowed".to_string(),
+            ));
+        }
         let (events, repair) =
             scan_and_repair_log(&self.events_path, &self.blobs_dir, &self.torn_dir)?;
 
@@ -921,9 +1008,9 @@ impl Ledger {
         for job_id in job_ids {
             let mut rows = stmt.query([job_id])?;
             while let Some(row) = rows.next()? {
-                let Some(score) = row.get::<_, Option<f64>>(4)? else {
-                    continue;
-                };
+                // Preserve `score IS NULL` trials (e.g. interrupted or trace runs) as `f64::NAN`
+                // so `hx_judge` sees `interrupted`/`role` and excludes the job deterministically.
+                let score = row.get::<_, Option<f64>>(4)?.unwrap_or(f64::NAN);
                 let role_str: String = row.get(3)?;
                 let state_str: String = row.get(7)?;
                 let Some(role) = parse_judge_role(&role_str) else {
@@ -965,8 +1052,11 @@ impl Ledger {
         self.trials_for_jobs(&job_ids)
     }
 
-    /// Computes the ordered null history `c_j = mean(copy) - mean(base)` across all `done`
-    /// jobs on `(evaluator_id, protocol_version)` (`04-measuring-service.md` §8.3).
+    /// Computes the ordered null history `c_j` across all `done` jobs on
+    /// `(evaluator_id, protocol_version)` (`04-measuring-service.md` §8.3 & §17.2).
+    ///
+    /// Supports both three-arm (`Arms`) jobs (`c_j = mean(copy) - mean(base)`) and
+    /// M5 pairwise (`Halves`) jobs (`c_j = mean_pairs((half_a - half_b) / 2)`).
     pub fn null_history(&self, evaluator_id: &str, protocol_version: i64) -> Result<Vec<f64>> {
         let mut stmt = self.conn.prepare(
             "SELECT id FROM job \
@@ -980,7 +1070,14 @@ impl Ledger {
         let mut diffs = Vec::new();
         for job_id in job_ids {
             let trials = self.trials_for_jobs(std::slice::from_ref(&job_id))?;
-            let (summaries, _) = hx_judge::summarize_jobs(&trials);
+            let is_halves = trials
+                .iter()
+                .any(|t| matches!(t.role, hx_judge::ArmRole::HalfA | hx_judge::ArmRole::HalfB));
+            let (summaries, _) = if is_halves {
+                hx_judge::summarize_halves_jobs(&trials)
+            } else {
+                hx_judge::summarize_jobs(&trials)
+            };
             if let Some(summary) = summaries.into_iter().next() {
                 diffs.push(summary.c);
             }
@@ -988,7 +1085,37 @@ impl Ledger {
         Ok(diffs)
     }
 
-    /// Returns the most recent calibration record for `(lineage, evaluator_id)` if calibrated.
+    /// Computes the ordered null history `c_j` using an explicit [`hx_judge::ReduceKind`].
+    pub fn null_history_for_reduce(
+        &self,
+        evaluator_id: &str,
+        protocol_version: i64,
+        reduce: hx_judge::ReduceKind,
+    ) -> Result<Vec<f64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM job \
+             WHERE evaluator_id = ?1 AND protocol_version = ?2 AND state = 'done' \
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let job_ids: Vec<String> = stmt
+            .query_map(params![evaluator_id, protocol_version], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut diffs = Vec::new();
+        for job_id in job_ids {
+            let trials = self.trials_for_jobs(std::slice::from_ref(&job_id))?;
+            let (summaries, _) = match reduce {
+                hx_judge::ReduceKind::Arms => hx_judge::summarize_jobs(&trials),
+                hx_judge::ReduceKind::Halves => hx_judge::summarize_halves_jobs(&trials),
+            };
+            if let Some(summary) = summaries.into_iter().next() {
+                diffs.push(summary.c);
+            }
+        }
+        Ok(diffs)
+    }
+
+    /// Returns the most recent offset calibration record for `(lineage, evaluator_id)` if calibrated.
     pub fn latest_calibration(
         &self,
         lineage: &str,
@@ -1008,7 +1135,7 @@ impl Ledger {
             .conn
             .query_row(
                 "SELECT lineage, evaluator_id, local_mean, official_mean, offset_value, error, trees, series \
-                 FROM calibration WHERE lineage = ?1 AND evaluator_id = ?2 \
+                 FROM calibration WHERE lineage = ?1 AND evaluator_id = ?2 AND kind = 'offset' \
                  ORDER BY at DESC, id DESC LIMIT 1",
                 params![lineage, evaluator_id],
                 |r| {
@@ -1927,10 +2054,12 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
                     "only 'owner' may change a charter, got by='{by}' (D42)"
                 )));
             }
-            let _id = req_str(data, "id", event_type)?;
+            let id = req_str(data, "id", event_type)?;
             let has_any = data.get("state").is_some()
                 || data.get("done_rule").is_some()
                 || data.get("charter").is_some()
+                || data.get("class").is_some()
+                || data.get("horizon").is_some()
                 || data.get("reason").is_some();
             if !has_any {
                 return Err(HxCoreError::InvalidEvent {
@@ -1938,12 +2067,43 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
                     message: "charter.changed requires at least one optional field".to_string(),
                 });
             }
+            let cur_state_s: Option<String> = conn
+                .query_row("SELECT state FROM goal WHERE id = ?1", [id], |r| r.get(0))
+                .optional()?;
+            let Some(cur_state_s) = cur_state_s else {
+                return Err(HxCoreError::Epistemic(format!(
+                    "no_charter: charter.changed references unknown goal '{id}'"
+                )));
+            };
+            let cur_state = crate::charter::CharterState::parse(&cur_state_s)?;
+            if matches!(
+                cur_state,
+                crate::charter::CharterState::Done
+                    | crate::charter::CharterState::Ended
+                    | crate::charter::CharterState::Stopped
+            ) {
+                return Err(HxCoreError::Epistemic(format!(
+                    "cannot change goal '{id}' in terminal state '{}'",
+                    cur_state.as_str()
+                )));
+            }
             if let Some(state) = opt_str(data, "state") {
                 if !matches!(state, "active" | "done" | "ended" | "stopped") {
                     return Err(HxCoreError::Epistemic(format!(
                         "invalid charter.changed state '{state}'"
                     )));
                 }
+                let next_state = crate::charter::CharterState::parse(state)?;
+                if next_state != cur_state && !cur_state.can_transition_to(next_state) {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "invalid charter transition for goal '{id}': '{}' -> '{}'",
+                        cur_state.as_str(),
+                        next_state.as_str()
+                    )));
+                }
+            }
+            if let Some(cls) = opt_str(data, "class") {
+                crate::privacy::PrivacyClass::parse(cls)?;
             }
         }
         "plan.recorded" => {
@@ -2008,6 +2168,26 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
                         "invalid judge kind '{kind}'"
                     )));
                 }
+            }
+            let next_judge_state = crate::judge_plan::JudgeState::parse(state)?;
+            let cur_judge_state_opt: Option<String> = conn
+                .query_row("SELECT state FROM judge WHERE id = ?1", [id], |r| r.get(0))
+                .optional()?;
+            if let Some(cur_s) = cur_judge_state_opt {
+                let cur_judge_state = crate::judge_plan::JudgeState::parse(&cur_s)?;
+                if next_judge_state != cur_judge_state
+                    && !cur_judge_state.can_transition_to(next_judge_state)
+                {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "invalid judge transition for '{id}': '{}' -> '{}'",
+                        cur_judge_state.as_str(),
+                        next_judge_state.as_str()
+                    )));
+                }
+            } else if next_judge_state == crate::judge_plan::JudgeState::Superseded {
+                return Err(HxCoreError::Epistemic(format!(
+                    "cannot supersede nonexistent judge '{id}'"
+                )));
             }
             if state == "locked" {
                 let lock_hash = opt_nonempty_str(data, "lock_hash");
@@ -2262,7 +2442,7 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
                     "only 'owner' or 'release' may lower a class, got by='{by}'"
                 )));
             }
-            let _record = req_str(data, "record", event_type)?;
+            let record = req_str(data, "record", event_type)?;
             let from = req_str(data, "from", event_type)?;
             let to = req_str(data, "to", event_type)?;
             if opt_nonempty_str(data, "reason").is_none() {
@@ -2277,30 +2457,70 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
                     "class.lowered requires to ('{to}') < from ('{from}')"
                 )));
             }
+            // D35: a measured claim cannot be lowered to open.
+            if to_cls == crate::privacy::PrivacyClass::Open {
+                let claim_origin: Option<String> = conn
+                    .query_row("SELECT origin FROM claim WHERE id = ?1", [record], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                if claim_origin.as_deref() == Some("measured") {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "class: D35 refuses lowering measured claim '{record}' to 'open'"
+                    )));
+                }
+            }
         }
         "class.changed" => {
-            let _record = req_str(data, "record", event_type)?;
+            let record = req_str(data, "record", event_type)?;
             let from = req_str(data, "from", event_type)?;
             let to = req_str(data, "to", event_type)?;
             let from_cls = crate::privacy::PrivacyClass::parse(from)?;
             let to_cls = crate::privacy::PrivacyClass::parse(to)?;
-            if to_cls == crate::privacy::PrivacyClass::Sealed
-                && opt_nonempty_str(data, "sealed_to").is_none()
-            {
+            let new_sealed_to = opt_nonempty_str(data, "sealed_to");
+            if to_cls == crate::privacy::PrivacyClass::Sealed && new_sealed_to.is_none() {
                 return Err(HxCoreError::Epistemic(
                     "class.changed to 'sealed' requires non-empty 'sealed_to'".to_string(),
                 ));
             }
-            if to_cls < from_cls {
+            let resealing_family = from_cls == crate::privacy::PrivacyClass::Sealed
+                && to_cls == crate::privacy::PrivacyClass::Sealed
+                && {
+                    let cur_sealed: Option<String> = conn
+                        .query_row(
+                            "SELECT sealed_to FROM question WHERE id = ?1 \
+                             UNION ALL SELECT sealed_to FROM claim WHERE id = ?1 \
+                             UNION ALL SELECT sealed_to FROM piece WHERE id = ?1 \
+                             LIMIT 1",
+                            [record],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .flatten();
+                    cur_sealed.as_deref() != new_sealed_to
+                };
+            if to_cls < from_cls || resealing_family {
                 if !matches!(by, "owner" | "release") {
                     return Err(HxCoreError::Epistemic(format!(
-                        "only 'owner' or 'release' may lower a class, got by='{by}'"
+                        "only 'owner' or 'release' may lower or re-seal a class, got by='{by}'"
                     )));
                 }
                 if opt_nonempty_str(data, "reason").is_none() {
                     return Err(HxCoreError::Epistemic(
-                        "lowering a class requires a non-empty 'reason'".to_string(),
+                        "lowering or re-sealing a class requires a non-empty 'reason'".to_string(),
                     ));
+                }
+            }
+            if to_cls < from_cls && to_cls == crate::privacy::PrivacyClass::Open {
+                let claim_origin: Option<String> = conn
+                    .query_row("SELECT origin FROM claim WHERE id = ?1", [record], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                if claim_origin.as_deref() == Some("measured") {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "class: D35 refuses lowering measured claim '{record}' to 'open'"
+                    )));
                 }
             }
         }
@@ -2752,6 +2972,10 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
                     "UPDATE base SET class = ?1 WHERE id = ?2",
                     params![to_class, record_id],
                 )?;
+                conn.execute(
+                    "UPDATE goal SET class = ?1, changed_at = ?2 WHERE id = ?3",
+                    params![to_class, ts, record_id],
+                )?;
             }
         }
         "class.changed" => {
@@ -2778,6 +3002,10 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
                 conn.execute(
                     "UPDATE base SET class = ?1 WHERE id = ?2",
                     params![to_class, record_id],
+                )?;
+                conn.execute(
+                    "UPDATE goal SET class = ?1, changed_at = ?2 WHERE id = ?3",
+                    params![to_class, ts, record_id],
                 )?;
             }
         }
@@ -3578,7 +3806,8 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
                  done_rule = COALESCE(?3, done_rule), \
                  charter = COALESCE(?4, charter), \
                  horizon = COALESCE(?5, horizon), \
-                 changed_at = ?6 \
+                 class = COALESCE(?6, class), \
+                 changed_at = ?7 \
                  WHERE id = ?1",
                 params![
                     id,
@@ -3586,6 +3815,7 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
                     opt_json_str(d, "done_rule")?,
                     opt_str(d, "charter"),
                     opt_str(d, "horizon"),
+                    opt_str(d, "class"),
                     ts,
                 ],
             )?;

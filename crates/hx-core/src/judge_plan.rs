@@ -541,13 +541,34 @@ pub fn validate_measurement_plan(charter: &Charter, plan_toml: &str) -> Result<V
             target_metric.id
         )));
     }
+    if done_rule.origin != target_metric.origin.as_str() {
+        return Err(HxCoreError::Epistemic(format!(
+            "plan_invalid: done_rule: origin '{}' does not match metric '{}' origin '{}'",
+            done_rule.origin,
+            target_metric.id,
+            target_metric.origin.as_str()
+        )));
+    }
 
     // 4. One tripwire for every `[[limit]]` of the charter.
+    let mut seen_tripwire_ids: BTreeSet<&str> = BTreeSet::new();
     for tw in &plan.tripwire {
         if tw.id.trim().is_empty() || tw.stage.trim().is_empty() {
             return Err(HxCoreError::Epistemic(
                 "plan_invalid: tripwire: each tripwire requires non-empty id and stage".to_string(),
             ));
+        }
+        if !seen_tripwire_ids.insert(tw.id.as_str()) {
+            return Err(HxCoreError::Epistemic(format!(
+                "plan_invalid: tripwire: duplicate tripwire id '{}'",
+                tw.id
+            )));
+        }
+        if !stage_ids.contains(tw.stage.as_str()) {
+            return Err(HxCoreError::Epistemic(format!(
+                "plan_invalid: tripwire '{}': references unknown stage '{}'",
+                tw.id, tw.stage
+            )));
         }
         if !tw.max_loss.is_finite() || tw.max_loss < 0.0 {
             return Err(HxCoreError::Epistemic(format!(
@@ -1004,21 +1025,19 @@ impl JudgeLock {
 
     /// Verifies that every file listed in `self.files` exists under `pack_dir` with the exact
     /// recorded SHA-256 digest and executable bit (`lock_mismatch` on any change — M5-T10).
+    ///
+    /// Enforces relative-only, no-`..`, no-symlink (on any path component), and canonical
+    /// containment strictly inside `pack_dir`.
     pub fn verify_files_on_disk(&self, pack_dir: &Path) -> Result<()> {
         for entry in &self.files {
-            let full = pack_dir.join(&entry.path);
-            let meta = fs::metadata(&full).map_err(|_| {
-                HxCoreError::PackValidation(format!(
-                    "lock_mismatch: locked file '{}' missing on disk",
-                    entry.path
-                ))
-            })?;
-            if !meta.is_file() {
-                return Err(HxCoreError::PackValidation(format!(
-                    "lock_mismatch: locked path '{}' is not a regular file",
-                    entry.path
-                )));
-            }
+            let (full, meta) =
+                crate::pack::resolve_safe_pack_file(pack_dir, "lock_mismatch", &entry.path, false)
+                    .map_err(|e| {
+                        HxCoreError::PackValidation(format!(
+                            "lock_mismatch: locked file '{}' failed path/disk check: {e}",
+                            entry.path
+                        ))
+                    })?;
             let actual_x = is_executable_metadata(&meta);
             if actual_x != entry.x {
                 return Err(HxCoreError::PackValidation(format!(
@@ -1039,9 +1058,10 @@ impl JudgeLock {
     }
 
     /// Builds a [`LockedFileEntry`] by hashing a relative file path inside `pack_dir`.
+    /// Rejects absolute paths, `..`, symlinks, and any path escaping `pack_dir`.
     pub fn hash_file_on_disk(pack_dir: &Path, rel_path: &str) -> Result<LockedFileEntry> {
-        let full = pack_dir.join(rel_path);
-        let meta = fs::metadata(&full).map_err(|e| HxCoreError::io_path(&full, e))?;
+        let (full, meta) =
+            crate::pack::resolve_safe_pack_file(pack_dir, "judge_lock.file", rel_path, false)?;
         let bytes = fs::read(&full).map_err(|e| HxCoreError::io_path(&full, e))?;
         Ok(LockedFileEntry {
             path: rel_path.to_string(),

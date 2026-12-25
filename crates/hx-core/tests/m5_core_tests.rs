@@ -450,7 +450,27 @@ types = ["direct_message"]
     let err = check_goal_start_gate(&ledger, Some("g1"), "build", false).unwrap_err();
     assert!(err.to_string().contains("no_judge"), "{err}");
 
-    // 6. Lock judge -> `build` now starts!
+    // 6. Build -> test -> lock judge -> `build` now starts!
+    ledger
+        .append(
+            "judge.changed",
+            "runner",
+            json!({
+                "id": "k1", "goal": "g1", "state": "building", "version": 1,
+                "kind": "pairwise"
+            }),
+        )
+        .unwrap();
+    ledger
+        .append(
+            "judge.changed",
+            "bench",
+            json!({
+                "id": "k1", "goal": "g1", "state": "tested", "version": 1,
+                "kind": "pairwise"
+            }),
+        )
+        .unwrap();
     ledger
         .append(
             "judge.changed",
@@ -1450,9 +1470,31 @@ printf '{"v":1,"types":[{"type":"boost","modes":["interface"]}]}\n'
 
     // 3. `judge.lock` disk-hash verification (`lock_mismatch` on tampered file, M5-T10)!
     let dir_lock = TempDir::new().unwrap();
+    let pw_extra_placeholder = r#"
+[judge]
+kind = "pairwise"
+editable = ["judge/**"]
+
+[[stage]]
+id = "compare"
+type = "metric"
+part = "working"
+decides = true
+needs = "graders"
+"#;
+    create_m5_pack(
+        dir_lock.path(),
+        r#"["strategy/**"]"#,
+        pw_extra_placeholder,
+        None,
+        None,
+    );
     fs::create_dir_all(dir_lock.path().join("judge")).unwrap();
     fs::write(dir_lock.path().join("judge/criteria.md"), "Be vivid.\n").unwrap();
-    let entry = JudgeLock::hash_file_on_disk(dir_lock.path(), "judge/criteria.md").unwrap();
+    let entry_criteria =
+        JudgeLock::hash_file_on_disk(dir_lock.path(), "judge/criteria.md").unwrap();
+    let entry_check = JudgeLock::hash_file_on_disk(dir_lock.path(), "check").unwrap();
+    let entry_run = JudgeLock::hash_file_on_disk(dir_lock.path(), "run").unwrap();
     let lock_obj = JudgeLock {
         v: 1,
         judge: "k1".to_string(),
@@ -1460,7 +1502,7 @@ printf '{"v":1,"types":[{"type":"boost","modes":["interface"]}]}\n'
         version: 1,
         kind: JudgeKind::Pairwise,
         plan: "1".repeat(64),
-        files: vec![entry],
+        files: vec![entry_criteria, entry_check, entry_run],
         verdict_rule: "2".repeat(64),
         protocol_version: 1,
         anchors: Some(LockedAnchors {

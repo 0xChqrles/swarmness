@@ -523,15 +523,16 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
             md.plan_form.as_str()
         };
         let minutes_str = req.ceiling_minutes.to_string();
+        let safe_goal_statement = sanitize_quoted_delimiter_lines(&charter.goal.statement);
 
-        // Charter statement and done.text are quoted BYTE-FOR-BYTE (Spec 11 §3, Spec 05 §10.9).
-        let mut out = MEASURE_DESIGN_TEMPLATE.to_string();
+        // Charter statement and done.text are quoted verbatim (with standalone `-----`
+        // delimiter lines escaped so they cannot break out of the quoted block).
         let replacements = [
             ("{leg}", req.leg_id.as_str()),
             ("{question}", question.id.as_str()),
             ("{goal}", goal_id.as_str()),
             ("{class}", eff.as_str()),
-            ("{goal_statement}", charter.goal.statement.as_str()),
+            ("{goal_statement}", safe_goal_statement.as_str()),
             ("{done_text}", charter.done.text.as_str()),
             ("{horizon}", horizon),
             ("{budget_lines}", budget_lines.as_str()),
@@ -542,9 +543,7 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
             ("{plan_form}", plan_form),
             ("{minutes}", minutes_str.as_str()),
         ];
-        for (slot, val) in replacements {
-            out = out.replace(slot, val);
-        }
+        let out = render_template_single_pass(MEASURE_DESIGN_TEMPLATE, &replacements);
         (out, eff)
     } else if question.kind == "judge-build" {
         let jb = req.judge_build.as_ref().ok_or_else(|| {
@@ -710,15 +709,15 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
             jb.judge_editable.join(", ")
         };
         let minutes_str = req.ceiling_minutes.to_string();
+        let safe_goal_statement = sanitize_quoted_delimiter_lines(&charter.goal.statement);
 
-        let mut out = JUDGE_BUILD_TEMPLATE.to_string();
         let replacements = [
             ("{leg}", req.leg_id.as_str()),
             ("{question}", question.id.as_str()),
             ("{goal}", goal_id.as_str()),
             ("{judge}", judge_id.as_str()),
             ("{class}", eff.as_str()),
-            ("{goal_statement}", charter.goal.statement.as_str()),
+            ("{goal_statement}", safe_goal_statement.as_str()),
             ("{plan}", jb.plan_id.as_str()),
             ("{plan_file}", jb.plan_file.as_str()),
             ("{issue_block}", issue_block.as_str()),
@@ -727,9 +726,7 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
             ("{judge_editable}", judge_editable.as_str()),
             ("{minutes}", minutes_str.as_str()),
         ];
-        for (slot, val) in replacements {
-            out = out.replace(slot, val);
-        }
+        let out = render_template_single_pass(JUDGE_BUILD_TEMPLATE, &replacements);
         (out, eff)
     } else if question.kind == "break" {
         let br = req.break_ctx.as_ref().ok_or_else(|| {
@@ -749,14 +746,12 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
                 req.family
             )));
         }
-        // Rule S1: break leg editable list must never include judge/**, anchors/**, or audit/**.
+        // Rule S1: break leg editable list must never match any protected root
+        // (`judge`, `anchors`, `audit`, `act`, `observe`, reserved roots, or `**`).
         for pat in &req.editable {
-            if crate::pack::glob_matches(pat, "judge/probe")
-                || crate::pack::glob_matches(pat, "anchors/probe")
-                || crate::pack::glob_matches(pat, "audit/probe")
-            {
+            if let Some(hit) = crate::pack::editable_pattern_hits_protected_root(pat, &[]) {
                 return Err(HxCoreError::Epistemic(format!(
-                    "separation_s1: break leg editable pattern '{pat}' cannot include judge/**, anchors/**, or audit/**"
+                    "separation_s1: break leg editable pattern '{pat}' cannot match protected root '{hit}'"
                 )));
             }
         }
@@ -794,8 +789,8 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
         };
         let allowance_str = question.card_allowance.to_string();
         let minutes_str = req.ceiling_minutes.to_string();
+        let safe_goal_statement = sanitize_quoted_delimiter_lines(&charter.goal.statement);
 
-        let mut out = BREAK_TEMPLATE.to_string();
         let replacements = [
             ("{leg}", req.leg_id.as_str()),
             ("{question}", question.id.as_str()),
@@ -803,14 +798,12 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
             ("{judge}", judge_id.as_str()),
             ("{class}", eff.as_str()),
             ("{exploit_allowance}", allowance_str.as_str()),
-            ("{goal_statement}", charter.goal.statement.as_str()),
+            ("{goal_statement}", safe_goal_statement.as_str()),
             ("{working_part}", working_part),
             ("{editable}", editable_str.as_str()),
             ("{minutes}", minutes_str.as_str()),
         ];
-        for (slot, val) in replacements {
-            out = out.replace(slot, val);
-        }
+        let out = render_template_single_pass(BREAK_TEMPLATE, &replacements);
         (out, eff)
     } else if question.kind == "lift" {
         let lift_item = resolve_lift_item(ledger, &question, req.lift.as_ref())?;
@@ -871,7 +864,6 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
 
         let allowance_str = question.card_allowance.to_string();
         let minutes_str = req.ceiling_minutes.to_string();
-        let mut out = LIFT_TEMPLATE.to_string();
         let replacements = [
             ("{leg}", req.leg_id.as_str()),
             ("{question}", question.id.as_str()),
@@ -888,9 +880,7 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
             ("{editable}", editable_str.as_str()),
             ("{minutes}", minutes_str.as_str()),
         ];
-        for (slot, val) in replacements {
-            out = out.replace(slot, val);
-        }
+        let out = render_template_single_pass(LIFT_TEMPLATE, &replacements);
         (out, eff)
     } else {
         let base = load_base(ledger, question.base.as_deref())?;
@@ -976,7 +966,6 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
 
             let allowance_str = question.card_allowance.to_string();
             let minutes_str = req.ceiling_minutes.to_string();
-            let mut out = ACCOUNT_TEMPLATE.to_string();
             let replacements = [
                 ("{leg}", req.leg_id.as_str()),
                 ("{question}", question.id.as_str()),
@@ -995,10 +984,7 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
                 ("{editable}", editable_str.as_str()),
                 ("{minutes}", minutes_str.as_str()),
             ];
-            for (slot, val) in replacements {
-                out = out.replace(slot, val);
-            }
-            out
+            render_template_single_pass(ACCOUNT_TEMPLATE, &replacements)
         } else if question.kind == "combine" {
             let (patches_text, piece_ids, pieces_class) = render_combine_pieces(
                 ledger,
@@ -1013,7 +999,6 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
 
             let allowance_str = question.card_allowance.to_string();
             let minutes_str = req.ceiling_minutes.to_string();
-            let mut out = COMBINE_TEMPLATE.to_string();
             let replacements = [
                 ("{leg}", req.leg_id.as_str()),
                 ("{question}", question.id.as_str()),
@@ -1030,10 +1015,7 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
                 ("{editable}", editable_str.as_str()),
                 ("{minutes}", minutes_str.as_str()),
             ];
-            for (slot, val) in replacements {
-                out = out.replace(slot, val);
-            }
-            out
+            render_template_single_pass(COMBINE_TEMPLATE, &replacements)
         } else {
             // `build` kind
             let (price_block, measured_price, price_class) = resolve_price_block(
@@ -1128,7 +1110,6 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
                 _ => String::new(),
             };
 
-            let mut out = BUILD_TEMPLATE.to_string();
             let replacements = [
                 ("{leg}", req.leg_id.as_str()),
                 ("{question}", question.id.as_str()),
@@ -1151,10 +1132,7 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
                 ("{minutes}", minutes_str.as_str()),
                 ("{judge_issue_rule}", judge_issue_rule.as_str()),
             ];
-            for (slot, val) in replacements {
-                out = out.replace(slot, val);
-            }
-            out
+            render_template_single_pass(BUILD_TEMPLATE, &replacements)
         };
 
         (out, effective_class)
@@ -1893,6 +1871,45 @@ fn resolve_lift_item(
         public_tree,
         mechanism_text,
     })
+}
+
+fn sanitize_quoted_delimiter_lines(raw: &str) -> String {
+    let mut lines = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed == "-----" || (trimmed.len() >= 3 && trimmed.bytes().all(|b| b == b'-')) {
+            lines.push("[escaped-delimiter]".to_string());
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    lines.join("\n")
+}
+
+/// Performs single-pass placeholder substitution so values substituted into earlier
+/// slots (e.g. untrusted rival `{mechanism_text}`) can never expand later placeholders
+/// (`{facts}`, `{board}`, `{handoff_block}`, `{minutes}`).
+fn render_template_single_pass(template: &str, replacements: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len() + 256);
+    let mut i = 0usize;
+    let bytes = template.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if let Some(close_rel) = template[i + 1..].find('}') {
+                let end = i + 1 + close_rel + 1;
+                let token = &template[i..end];
+                if let Some(&(_, val)) = replacements.iter().find(|&&(slot, _)| slot == token) {
+                    out.push_str(val);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let ch = template[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn sanitize_rival_data_block(raw: &str) -> String {
@@ -2665,13 +2682,14 @@ fn render_handoff(
     }
     let mut strictest = prev_q.class;
 
-    // Verdicts on this question (measurements are `private` per D35).
+    // Decisive verdicts on this question (measurements are `private` per D35;
+    // never leak pre-verdict `continue` look numbers per D26).
     let mut verdict_lines = Vec::new();
     if vendor_clearance >= PrivacyClass::Private {
         let mut stmt = ledger.connection().prepare(
             "SELECT v.id, v.outcome, v.mean, v.se, v.jobs_used \
              FROM verdict v JOIN series s ON v.series = s.id \
-             WHERE s.question = ?1 \
+             WHERE s.question = ?1 AND v.outcome <> 'continue' \
              ORDER BY v.at ASC, v.id ASC",
         )?;
         let mut rows = stmt.query([question_id])?;
@@ -2843,49 +2861,102 @@ fn extract_numbers_in_line(line: &str, known_hashes: &BTreeSet<String>) -> Vec<E
         }
 
         let b = bytes[i];
+        let prev_is_boundary = i == 0 || is_number_prefix_boundary(bytes[i - 1]);
+        let prev_is_underscore = i > 0 && bytes[i - 1] == b'_';
+
+        let is_signed_leading_dot = (b == b'+' || b == b'-')
+            && i + 2 < len
+            && bytes[i + 1] == b'.'
+            && bytes[i + 2].is_ascii_digit()
+            && (prev_is_boundary || prev_is_underscore);
+        let is_plain_leading_dot = b == b'.'
+            && i + 1 < len
+            && bytes[i + 1].is_ascii_digit()
+            && (prev_is_boundary || prev_is_underscore);
         let is_signed_digit = (b == b'+' || b == b'-')
             && i + 1 < len
             && bytes[i + 1].is_ascii_digit()
-            && (i == 0 || is_number_prefix_boundary(bytes[i - 1]));
-        let is_plain_digit =
-            b.is_ascii_digit() && (i == 0 || is_number_prefix_boundary(bytes[i - 1]));
+            && (prev_is_boundary || prev_is_underscore);
+        let is_plain_digit = b.is_ascii_digit() && (prev_is_boundary || prev_is_underscore);
 
-        if is_signed_digit || is_plain_digit {
+        if is_signed_leading_dot || is_plain_leading_dot || is_signed_digit || is_plain_digit {
             let start = i;
-            if b == b'+' || b == b'-' {
+            let is_signed = b == b'+' || b == b'-';
+            if is_signed {
                 i += 1;
             }
             let digits_start = i;
-            while i < len && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
             let mut has_dot = false;
-            if i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+            if i < len && bytes[i] == b'.' {
                 has_dot = true;
                 i += 1;
                 while i < len && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
+            } else {
+                while i < len && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i + 1 < len && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                    has_dot = true;
+                    i += 1;
+                    while i < len && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+            }
+
+            // Before scanning scientific exponent, check if an unsigned integer token is an
+            // exact known ledger hash or a full 40/64-char hex hash.
+            if !is_signed && !has_dot && !prev_is_underscore {
+                let mut hex_end = digits_start;
+                while hex_end < len && bytes[hex_end].is_ascii_alphanumeric() {
+                    hex_end += 1;
+                }
+                let full_tok = &line[digits_start..hex_end];
+                if is_exempt_hex_hash(full_tok, known_hashes) {
+                    i = hex_end;
+                    continue;
+                }
+            }
+
+            // Parse optional scientific notation exponent `[eE][+-]?[0-9]+` BEFORE any hex check.
+            let mut has_exp = false;
+            if i < len && (bytes[i] == b'e' || bytes[i] == b'E') {
+                let mut exp_pos = i + 1;
+                if exp_pos < len && (bytes[exp_pos] == b'+' || bytes[exp_pos] == b'-') {
+                    exp_pos += 1;
+                }
+                let exp_digits_start = exp_pos;
+                while exp_pos < len && bytes[exp_pos].is_ascii_digit() {
+                    exp_pos += 1;
+                }
+                if exp_pos > exp_digits_start {
+                    has_exp = true;
+                    i = exp_pos;
+                }
             }
             let num_end = i;
 
-            // Check if this is actually part of a hex hash (e.g. `9f2c`, `3e1b`, `77cc`, `deadbeef`)
-            // or an identifier starting with digits + hex letters.
             let mut word_end = num_end;
             while word_end < len && bytes[word_end].is_ascii_alphanumeric() {
                 word_end += 1;
             }
-            let full_word = &line[digits_start..word_end];
             let has_trailing_alpha = word_end > num_end;
 
-            if !has_dot && has_trailing_alpha && is_hex_hash_token(full_word) {
+            // Preserve snake_case metric/id identifiers like `follows_24h`, `subs_7d`, `item_1`
+            // (underscore + integer, no decimal/exponent), while still extracting underscore-prefixed
+            // floats/scientific numbers like `gain_42.5` or `delta_-.5` or `scale_1e5`.
+            if prev_is_underscore && !has_dot && !has_exp {
                 i = word_end;
                 continue;
             }
 
             let raw = &line[start..num_end];
             // Check if this is a known numeric-only commit/artifact hash (e.g. `1111111` after `at ` or `commit `).
-            if !has_dot
+            if !is_signed
+                && !has_dot
+                && !has_exp
                 && !has_trailing_alpha
                 && is_commit_hash_context(line, start, raw, known_hashes)
             {
@@ -2893,7 +2964,7 @@ fn extract_numbers_in_line(line: &str, known_hashes: &BTreeSet<String>) -> Vec<E
             }
 
             if let Ok(val) = raw.parse::<f64>() {
-                if val.is_finite() {
+                if !val.is_nan() {
                     out.push(ExtractedNumber {
                         raw: raw.to_string(),
                         value: val,
@@ -2915,16 +2986,24 @@ fn is_number_prefix_boundary(b: u8) -> bool {
     !(b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
 }
 
-fn is_hex_hash_token(token: &str) -> bool {
-    if token.len() < 4 {
+fn is_exempt_hex_hash(token: &str, known_hashes: &BTreeSet<String>) -> bool {
+    if token.len() < 4 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
     let has_digit = token.bytes().any(|b| b.is_ascii_digit());
     let has_hex_letter = token
         .bytes()
         .any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F'));
-    let all_hex = token.bytes().all(|b| b.is_ascii_hexdigit());
-    all_hex && has_digit && has_hex_letter
+    if !(has_digit && has_hex_letter) {
+        return false;
+    }
+    if token.len() == 40 || token.len() == 64 {
+        return true;
+    }
+    if known_hashes.contains(token) {
+        return true;
+    }
+    token.len() >= 7 && known_hashes.iter().any(|h| h.starts_with(token))
 }
 
 fn is_commit_hash_context(
@@ -3374,6 +3453,11 @@ fn record_holds_number(
                 if text_contains_number(&s, number) {
                     return Ok(true);
                 }
+                if let Ok(ch) = crate::charter::parse_and_validate_charter(&s) {
+                    if approx_eq(ch.budget.money, number) {
+                        return Ok(true);
+                    }
+                }
             }
             Ok(false)
         }
@@ -3450,114 +3534,9 @@ fn record_class_if_visible(
     vendor_clearance: PrivacyClass,
     family: &str,
 ) -> Result<PrivacyClass> {
-    let Some((prefix, _)) = split_id(rec_id) else {
-        return Err(HxCoreError::NotFound(format!("record '{rec_id}'")));
-    };
-    let conn = ledger.connection();
-    match prefix {
-        "c" => {
-            let c = load_claim(ledger, rec_id)?;
-            if c.withdrawn || c.embargo.is_some() {
-                return Err(HxCoreError::Epistemic(format!(
-                    "record '{rec_id}' is embargoed or withdrawn"
-                )));
-            }
-            if !c
-                .class
-                .is_visible_to(vendor_clearance, family, c.sealed_to.as_deref())
-            {
-                return Err(HxCoreError::Epistemic(format!(
-                    "class: record '{rec_id}' exceeds clearance"
-                )));
-            }
-            Ok(c.class)
-        }
-        "q" => {
-            let q = load_question(ledger, rec_id)?;
-            if !q
-                .class
-                .is_visible_to(vendor_clearance, family, q.sealed_to.as_deref())
-            {
-                return Err(HxCoreError::Epistemic(format!(
-                    "class: question '{rec_id}' exceeds clearance"
-                )));
-            }
-            Ok(q.class)
-        }
-        "p" => {
-            let row: Option<(String, Option<String>)> = conn
-                .query_row(
-                    "SELECT class, sealed_to FROM piece WHERE id = ?1",
-                    [rec_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let (class_s, sealed_to) =
-                row.ok_or_else(|| HxCoreError::NotFound(format!("piece '{rec_id}'")))?;
-            let class = PrivacyClass::parse(&class_s)?;
-            if !class.is_visible_to(vendor_clearance, family, sealed_to.as_deref()) {
-                return Err(HxCoreError::Epistemic(format!(
-                    "class: piece '{rec_id}' exceeds clearance"
-                )));
-            }
-            Ok(class)
-        }
-        "t" | "j" | "s" | "v" | "x" => {
-            if !record_exists(ledger, rec_id, None)? {
-                return Err(HxCoreError::NotFound(format!("record '{rec_id}'")));
-            }
-            // D35: every measurement we make is at least `private`.
-            if !PrivacyClass::Private.is_visible_to(vendor_clearance, family, None) {
-                return Err(HxCoreError::Epistemic(format!(
-                    "class: measurement '{rec_id}' requires private clearance (D35)"
-                )));
-            }
-            Ok(PrivacyClass::Private)
-        }
-        "l" => {
-            let q_id: Option<String> = conn
-                .query_row("SELECT question FROM leg WHERE id = ?1", [rec_id], |r| {
-                    r.get(0)
-                })
-                .optional()?;
-            let q_id = q_id.ok_or_else(|| HxCoreError::NotFound(format!("leg '{rec_id}'")))?;
-            let q = load_question(ledger, &q_id)?;
-            if !q
-                .class
-                .is_visible_to(vendor_clearance, family, q.sealed_to.as_deref())
-            {
-                return Err(HxCoreError::Epistemic(format!(
-                    "class: leg '{rec_id}' exceeds clearance"
-                )));
-            }
-            Ok(q.class)
-        }
-        "u" => {
-            if !record_exists(ledger, rec_id, None)? {
-                return Err(HxCoreError::NotFound(format!("public_item '{rec_id}'")));
-            }
-            Ok(PrivacyClass::Open)
-        }
-        "b" => {
-            let b = load_base(ledger, Some(rec_id))?;
-            if !b.class.is_visible_to(vendor_clearance, family, None) {
-                return Err(HxCoreError::Epistemic(format!(
-                    "class: base '{rec_id}' exceeds clearance"
-                )));
-            }
-            Ok(b.class)
-        }
-        "g" | "m" | "k" | "z" | "a" | "o" => {
-            let rc = crate::privacy::effective_class_of_record(ledger, rec_id)?;
-            if !rc.is_visible_to(vendor_clearance, family) {
-                return Err(HxCoreError::Epistemic(format!(
-                    "class: record '{rec_id}' exceeds clearance"
-                )));
-            }
-            Ok(rc.level())
-        }
-        _ => Err(HxCoreError::NotFound(format!("record '{rec_id}'"))),
-    }
+    let gate = DispatchGate::new(vendor_clearance, family);
+    let rc = gate.check_record(ledger, rec_id)?;
+    Ok(rc.level())
 }
 
 fn record_exists_and_visible_for_question(
@@ -3566,10 +3545,13 @@ fn record_exists_and_visible_for_question(
     q: &QuestionRow,
 ) -> Result<bool> {
     let family = q.sealed_to.as_deref().unwrap_or("");
-    match record_class_if_visible(ledger, rec_id, q.class, family) {
-        Ok(_) => Ok(true),
-        Err(_) => Ok(false),
-    }
+    let gate = DispatchGate {
+        vendor_clearance: q.class,
+        family: family.to_string(),
+        leg_id: None,
+        question_id: Some(q.id.clone()),
+    };
+    Ok(gate.check_record(ledger, rec_id).is_ok())
 }
 
 fn commit_exists_in_ledger(ledger: &Ledger, commit: &str) -> Result<bool> {

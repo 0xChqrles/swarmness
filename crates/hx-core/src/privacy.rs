@@ -980,6 +980,34 @@ impl DispatchGate {
             return Err(HxCoreError::NotFound(format!("record '{record_id}'")));
         };
 
+        // S2 (D48): anchor sets (`n*`) and owner ratings never cross the dispatch gate.
+        if prefix == "n" {
+            return Err(HxCoreError::Epistemic(format!(
+                "separation_s2: anchor set '{record_id}' cannot be disclosed to legs (D48)"
+            )));
+        }
+
+        // S1 (D48): exploits (`z*`) are only visible to `judge-build` legs (never build/break/etc.).
+        if prefix == "z" {
+            let is_judge_build = match self.question_id.as_deref() {
+                Some(q_id) => {
+                    let q_kind: Option<String> = ledger
+                        .connection()
+                        .query_row("SELECT kind FROM question WHERE id = ?1", [q_id], |r| {
+                            r.get(0)
+                        })
+                        .optional()?;
+                    q_kind.as_deref() == Some("judge-build")
+                }
+                None => false,
+            };
+            if !is_judge_build {
+                return Err(HxCoreError::Epistemic(format!(
+                    "separation_s1: exploit '{record_id}' is only visible to judge-build legs"
+                )));
+            }
+        }
+
         // Claim-specific embargo + withdrawn + D35 checks.
         if prefix == "c" {
             #[allow(clippy::type_complexity)]
@@ -1438,45 +1466,78 @@ impl DispatchGate {
             }
         }
 
-        // Check top-level record references.
-        for key in ["claim", "job", "series", "verdict", "question"] {
-            if let Some(id) = obj.get(key).and_then(Value::as_str) {
-                if split_record_id(id).is_some() {
-                    self.check_record(ledger, id)?;
+        // Recursively inspect every record reference anywhere inside `answer`
+        // (including `piece`, `base`, `leg`, `goal`, `plan`, `judge`, `exploit`,
+        // `anchor_set`, `observation`, `action`, and nested `evidence[]` / `sources[]`).
+        self.check_inbox_value_recursive(ledger, None, answer)?;
+
+        Ok(())
+    }
+
+    fn check_inbox_value_recursive(
+        &self,
+        ledger: &Ledger,
+        parent_key: Option<&str>,
+        value: &Value,
+    ) -> Result<()> {
+        const RECORD_KEY_NAMES: &[&str] = &[
+            "id",
+            "claim",
+            "job",
+            "series",
+            "verdict",
+            "question",
+            "piece",
+            "base",
+            "leg",
+            "goal",
+            "plan",
+            "judge",
+            "exploit",
+            "anchor_set",
+            "observation",
+            "action",
+            "parent",
+            "record",
+            "source",
+            "target_question",
+        ];
+        const RECORD_LIST_KEYS: &[&str] = &[
+            "evidence",
+            "sources",
+            "depends_on",
+            "jobs",
+            "verdicts",
+            "pieces",
+            "claims",
+            "trials",
+            "observations",
+            "anchors",
+            "exploits",
+            "records",
+        ];
+
+        match value {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    self.check_inbox_value_recursive(ledger, Some(k.as_str()), v)?;
                 }
             }
-        }
-
-        // Check every claim in `claims[]`.
-        if let Some(claims) = obj.get("claims").and_then(Value::as_array) {
-            for item in claims {
-                if let Some(id) = item.get("id").and_then(Value::as_str) {
-                    self.check_record(ledger, id)?;
+            Value::Array(items) => {
+                for item in items {
+                    self.check_inbox_value_recursive(ledger, parent_key, item)?;
                 }
             }
-        }
-
-        // Check every trial in `trials[]`.
-        if let Some(trials) = obj.get("trials").and_then(Value::as_array) {
-            for item in trials {
-                if let Some(id) = item.get("id").and_then(Value::as_str) {
-                    self.check_record(ledger, id)?;
-                }
-                if let Some(sid) = item.get("series").and_then(Value::as_str) {
-                    self.check_record(ledger, sid)?;
+            Value::String(s) => {
+                let is_record_field = parent_key.is_some_and(|k| {
+                    RECORD_KEY_NAMES.contains(&k) || RECORD_LIST_KEYS.contains(&k)
+                });
+                if is_record_field && is_known_record_id(s) {
+                    self.check_record(ledger, s)?;
                 }
             }
+            _ => {}
         }
-
-        // Check every board entry's question in `board[]`.
-        if let Some(board) = obj.get("board").and_then(Value::as_array) {
-            for item in board {
-                if let Some(q_id) = item.get("question").and_then(Value::as_str) {
-                    self.check_record(ledger, q_id)?;
-                }
-            }
-        }
-
         Ok(())
     }
 }
@@ -1627,9 +1688,10 @@ pub fn change_record_class(
 
     let info = load_classifiable_record(ledger, record_id)?;
 
-    if new_class == PrivacyClass::Sealed && info.table == "base" {
+    if new_class == PrivacyClass::Sealed && matches!(info.table, "base" | "goal") {
         return Err(HxCoreError::Epistemic(format!(
-            "class: base record '{record_id}' cannot be marked 'sealed'"
+            "class: {} record '{record_id}' cannot be marked 'sealed'",
+            info.table
         )));
     }
 
@@ -1647,6 +1709,9 @@ pub fn change_record_class(
     }
 
     let reason_clean = reason.map(str::trim).filter(|s| !s.is_empty());
+    let resealing_family = info.class == PrivacyClass::Sealed
+        && new_class == PrivacyClass::Sealed
+        && info.sealed_to.as_deref() != sealed_clean;
 
     if new_class < info.class {
         // Lowering path: requires owner reason + D35 + source-class check.
@@ -1664,16 +1729,16 @@ pub fn change_record_class(
             )));
         }
 
-        // Check every direct source record: refuse if ANY source is stricter than `new_class`.
+        // Check every direct source record: propagate lookup errors and refuse if ANY
+        // source is stricter than `new_class`.
         for src_id in &info.sources {
-            if let Ok(src_cls) = effective_class_of_record(ledger, src_id) {
-                if src_cls.level() > new_class {
-                    return Err(HxCoreError::Epistemic(format!(
-                        "class: cannot lower '{record_id}' to '{}': source '{src_id}' has stricter class '{}'",
-                        new_class.as_str(),
-                        src_cls.level().as_str()
-                    )));
-                }
+            let src_cls = effective_class_of_record(ledger, src_id)?;
+            if src_cls.level() > new_class {
+                return Err(HxCoreError::Epistemic(format!(
+                    "class: cannot lower '{record_id}' to '{}': source '{src_id}' has stricter class '{}'",
+                    new_class.as_str(),
+                    src_cls.level().as_str()
+                )));
             }
         }
 
@@ -1698,7 +1763,27 @@ pub fn change_record_class(
             changed: true,
         })
     } else {
-        // Raising (or changing sealed_to family): safe without reason.
+        // Re-sealing from Sealed(A) -> Sealed(B) changes which family can read the record:
+        // require a non-empty reason and verify no source is sealed to a conflicting family.
+        if resealing_family && reason_clean.is_none() {
+            return Err(HxCoreError::Epistemic(format!(
+                "class: re-sealing '{record_id}' from '{:?}' to '{:?}' requires a non-empty reason",
+                info.sealed_to, sealed_clean
+            )));
+        }
+        if let Some(target_fam) = sealed_clean {
+            for src_id in &info.sources {
+                let src_cls = effective_class_of_record(ledger, src_id)?;
+                if let Some(src_fam) = src_cls.sealed_to() {
+                    if src_fam != target_fam {
+                        return Err(HxCoreError::Epistemic(format!(
+                            "class: cannot seal '{record_id}' to '{target_fam}': source '{src_id}' is sealed to '{src_fam}'"
+                        )));
+                    }
+                }
+            }
+        }
+
         let mut data = serde_json::Map::new();
         data.insert("record".to_string(), Value::String(record_id.to_string()));
         data.insert(
@@ -1890,8 +1975,23 @@ fn load_classifiable_record(ledger: &Ledger, record_id: &str) -> Result<Classifi
                 sources,
             })
         }
+        "g" => {
+            let cls: Option<String> = conn
+                .query_row("SELECT class FROM goal WHERE id = ?1", [record_id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let cls = cls.ok_or_else(|| HxCoreError::NotFound(format!("goal '{record_id}'")))?;
+            Ok(ClassifiableRecord {
+                table: "goal",
+                class: PrivacyClass::parse(&cls)?,
+                sealed_to: None,
+                is_measured_claim: false,
+                sources: Vec::new(),
+            })
+        }
         _ => Err(HxCoreError::NotFound(format!(
-            "record '{record_id}' is not a classifiable question, claim, piece, or base"
+            "record '{record_id}' is not a classifiable question, claim, piece, base, or goal"
         ))),
     }
 }
@@ -1960,6 +2060,255 @@ pub fn run_m2_t03a_random_dispatch_schedules(seed: u64, count: usize) -> Result<
     let families = ["claude", "gpt", "gemini"];
     let providers = ["claude", "codex", "agy"];
 
+    // Build a real temporary Ledger populated with records across every privacy class,
+    // D35 measurement, D26 embargo, S2 anchor set, and S1 exploit so every schedule
+    // exercises real `compute_derived_class`, `DispatchGate::check_record`,
+    // `DispatchGate::check_brief`, and `DispatchGate::check_inbox_answer`.
+    let tmp_dir = std::env::temp_dir().join(format!("hx_m2_t03a_{}_{}", std::process::id(), seed));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let mut ledger = Ledger::open(&tmp_dir)?;
+
+    let report = run_m2_t03a_on_ledger(&mut ledger, &mut rng, &families, &providers, seed, count);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    report
+}
+
+fn run_m2_t03a_on_ledger(
+    ledger: &mut Ledger,
+    rng: &mut SplitMix64,
+    families: &[&str; 3],
+    providers: &[&str; 3],
+    seed: u64,
+    count: usize,
+) -> Result<M2T03aReport> {
+    #[derive(Clone)]
+    struct LedgerFixtureRecord {
+        id: String,
+        origin: &'static str,
+        class: RecordClass,
+        is_measurement: bool,
+        embargoed: bool,
+        is_anchor: bool,
+        is_exploit: bool,
+    }
+
+    let charter_blob = ledger.store_blob(b"[goal]\nstatement = \"m2-t03a\"\n")?;
+    ledger.append(
+        "charter.recorded",
+        "owner",
+        json!({"id": "g1", "charter": charter_blob, "state": "active", "class": "private"}),
+    )?;
+    let lock_hash = "a".repeat(64);
+    ledger.append(
+        "judge.changed",
+        "owner",
+        json!({"id": "k1", "goal": "g1", "state": "locked", "version": 1, "kind": "program", "lock_hash": lock_hash}),
+    )?;
+    ledger.append(
+        "anchors.recorded",
+        "bench",
+        json!({"id": "n1", "goal": "g1", "hash": "b".repeat(64)}),
+    )?;
+    ledger.append(
+        "exploit.changed",
+        "bench",
+        json!({"id": "z1", "judge": "k1", "state": "open", "mechanism": "m2-t03a", "commit": "exp1"}),
+    )?;
+    ledger.append(
+        "question.created",
+        "owner",
+        json!({"id": "q1", "kind": "build", "statement": "open q", "class": "open", "origin": "owner", "card_allowance": 4}),
+    )?;
+    ledger.append(
+        "question.created",
+        "owner",
+        json!({"id": "q2", "kind": "build", "statement": "private q", "class": "private", "origin": "owner", "card_allowance": 4}),
+    )?;
+    ledger.append(
+        "leg.started",
+        "runner",
+        json!({"id": "l1", "question": "q2", "family": "claude", "provider": "claude", "model": "m", "tool_version": "1", "state": "running"}),
+    )?;
+    ledger.append(
+        "leg.started",
+        "runner",
+        json!({"id": "l2", "question": "q2", "family": "gpt", "provider": "codex", "model": "m", "tool_version": "1", "state": "running"}),
+    )?;
+    ledger.append(
+        "artifact.built",
+        "bench",
+        json!({"hash": "art_base", "commit": "cm0", "use": "base", "toolchain": "t", "flags": "f"}),
+    )?;
+    ledger.append(
+        "base.changed",
+        "bench",
+        json!({"id": "b1", "commit": "cm0", "artifact": "art_base", "origin": "ours", "lineage": "main", "class": "private"}),
+    )?;
+    ledger.append(
+        "artifact.built",
+        "bench",
+        json!({"hash": "art1", "commit": "cm1", "use": "candidate", "toolchain": "t", "flags": "f"}),
+    )?;
+    ledger.append(
+        "series.opened",
+        "bench",
+        json!({"id": "s1", "question": "q2", "leg": "l1", "use": "candidate", "base": "b1", "base_artifact": "art_base", "artifact": "art1", "evaluator_id": "eval0", "protocol_version": 1, "judge_lock": lock_hash}),
+    )?;
+
+    struct ClaimFixtureSpec {
+        cid: &'static str,
+        kind: &'static str,
+        cls: &'static str,
+        sealed_to: Option<&'static str>,
+        embargo: Option<&'static str>,
+        origin: &'static str,
+    }
+    let mut fixtures: Vec<LedgerFixtureRecord> = Vec::new();
+    let claim_specs = [
+        ClaimFixtureSpec {
+            cid: "c1",
+            kind: "fact",
+            cls: "open",
+            sealed_to: None,
+            embargo: None,
+            origin: "read",
+        },
+        ClaimFixtureSpec {
+            cid: "c2",
+            kind: "fact",
+            cls: "private",
+            sealed_to: None,
+            embargo: None,
+            origin: "derived",
+        },
+        ClaimFixtureSpec {
+            cid: "c3",
+            kind: "fact",
+            cls: "sealed",
+            sealed_to: Some("claude"),
+            embargo: None,
+            origin: "derived",
+        },
+        ClaimFixtureSpec {
+            cid: "c4",
+            kind: "fact",
+            cls: "sealed",
+            sealed_to: Some("gpt"),
+            embargo: None,
+            origin: "derived",
+        },
+        ClaimFixtureSpec {
+            cid: "c5",
+            kind: "fact",
+            cls: "sealed",
+            sealed_to: Some("gemini"),
+            embargo: None,
+            origin: "derived",
+        },
+        ClaimFixtureSpec {
+            cid: "c6",
+            kind: "fact",
+            cls: "private",
+            sealed_to: None,
+            embargo: None,
+            origin: "measured",
+        },
+        ClaimFixtureSpec {
+            cid: "c7",
+            kind: "fact",
+            cls: "sealed",
+            sealed_to: Some("claude"),
+            embargo: None,
+            origin: "measured",
+        },
+        ClaimFixtureSpec {
+            cid: "c8",
+            kind: "fact",
+            cls: "private",
+            sealed_to: None,
+            embargo: Some("s1"),
+            origin: "derived",
+        },
+        ClaimFixtureSpec {
+            cid: "c9",
+            kind: "fact",
+            cls: "open",
+            sealed_to: None,
+            embargo: None,
+            origin: "observed",
+        },
+    ];
+    for ClaimFixtureSpec {
+        cid,
+        kind,
+        cls,
+        sealed_to,
+        embargo,
+        origin,
+    } in claim_specs
+    {
+        let by = match origin {
+            "measured" => "bench",
+            "observed" => "watcher",
+            _ => "runner",
+        };
+        let mut obj = json!({
+            "id": cid,
+            "kind": kind,
+            "statement": format!("fixture {cid}"),
+            "origin": origin,
+            "class": cls,
+        });
+        if let Some(fam) = sealed_to {
+            obj.as_object_mut()
+                .unwrap()
+                .insert("sealed_to".to_string(), json!(fam));
+        }
+        if let Some(emb) = embargo {
+            obj.as_object_mut()
+                .unwrap()
+                .insert("embargo".to_string(), json!(emb));
+        }
+        ledger.append("claim.added", by, obj)?;
+        let rc = RecordClass::from_parts(Some(cls), sealed_to)?;
+        fixtures.push(LedgerFixtureRecord {
+            id: cid.to_string(),
+            origin,
+            class: rc,
+            is_measurement: origin == "measured",
+            embargoed: embargo.is_some(),
+            is_anchor: false,
+            is_exploit: false,
+        });
+    }
+    fixtures.push(LedgerFixtureRecord {
+        id: "s1".to_string(),
+        origin: "measured",
+        class: RecordClass::Private,
+        is_measurement: true,
+        embargoed: true, // sibling embargo for leg l2 on q2 before verdict
+        is_anchor: false,
+        is_exploit: false,
+    });
+    fixtures.push(LedgerFixtureRecord {
+        id: "n1".to_string(),
+        origin: "owner",
+        class: RecordClass::Private,
+        is_measurement: false,
+        embargoed: false,
+        is_anchor: true,
+        is_exploit: false,
+    });
+    fixtures.push(LedgerFixtureRecord {
+        id: "z1".to_string(),
+        origin: "derived",
+        class: RecordClass::Private,
+        is_measurement: false,
+        embargoed: false,
+        is_anchor: false,
+        is_exploit: true,
+    });
+
     let mut report = M2T03aReport {
         seed,
         schedules_tested: 0,
@@ -1972,22 +2321,12 @@ pub fn run_m2_t03a_random_dispatch_schedules(seed: u64, count: usize) -> Result<
         inheritance_violations: 0,
     };
 
-    // Synthetic record descriptor for each random schedule.
-    #[derive(Clone)]
-    struct SimRecord {
-        class: RecordClass,
-        is_measurement: bool,
-        embargoed: bool,
-    }
-
     for _sched_idx in 0..count {
         report.schedules_tested += 1;
 
-        // 1. Random vendor clearances & quota states per provider.
         let mut clearances: BTreeMap<&str, PrivacyClass> = BTreeMap::new();
         let mut quota_open: BTreeMap<&str, bool> = BTreeMap::new();
         for (&fam, &prov) in families.iter().zip(providers.iter()) {
-            // Google/agy is Open-only ~70% of the time (D36 default), or Private if attested.
             let c = if prov == "agy" {
                 match rng.gen_range(10) {
                     0..=6 => PrivacyClass::Open,
@@ -2002,41 +2341,17 @@ pub fn run_m2_t03a_random_dispatch_schedules(seed: u64, count: usize) -> Result<
                 }
             };
             clearances.insert(fam, c);
-            quota_open.insert(fam, rng.gen_range(4) != 0); // 75% open quota, 25% closed
+            quota_open.insert(fam, rng.gen_range(4) != 0);
         }
 
-        // 2. Random pool of 6 base/source records with varying classes, D35 measurements, embargoes.
-        let mut sources: Vec<SimRecord> = Vec::with_capacity(6);
-        for _ in 0..6 {
-            let is_measurement = rng.gen_range(3) == 0;
-            let embargoed = rng.gen_range(5) == 0;
-            let class = if is_measurement {
-                // D35: measurements are at least Private (or Sealed to one family).
-                match rng.gen_range(4) {
-                    0..=1 => RecordClass::Private,
-                    2 => RecordClass::Sealed(families[rng.gen_range(3)].to_string()),
-                    _ => RecordClass::Open, // Planted invalid D35 measurement to confirm gate refuses!
-                }
-            } else {
-                match rng.gen_range(5) {
-                    0..=1 => RecordClass::Open,
-                    2..=3 => RecordClass::Private,
-                    _ => RecordClass::Sealed(families[rng.gen_range(3)].to_string()),
-                }
-            };
-            sources.push(SimRecord {
-                class,
-                is_measurement,
-                embargoed,
-            });
-        }
-
-        // 3. Build 3 derived questions/records from random subsets of sources and verify inheritance.
         for _ in 0..3 {
             let k = 1 + rng.gen_range(4);
-            let mut chosen: Vec<&SimRecord> = Vec::with_capacity(k);
+            let mut chosen: Vec<&LedgerFixtureRecord> = Vec::with_capacity(k);
+            let mut source_ids: Vec<String> = Vec::with_capacity(k);
             for _ in 0..k {
-                chosen.push(&sources[rng.gen_range(sources.len())]);
+                let rec = &fixtures[rng.gen_range(fixtures.len())];
+                chosen.push(rec);
+                source_ids.push(rec.id.clone());
             }
 
             let src_classes: Vec<RecordClass> = chosen.iter().map(|s| s.class.clone()).collect();
@@ -2045,9 +2360,8 @@ pub fn run_m2_t03a_random_dispatch_schedules(seed: u64, count: usize) -> Result<
                 .filter_map(RecordClass::sealed_to)
                 .collect();
 
-            match strictest_record_class(src_classes.clone()) {
+            match compute_derived_class(ledger, &source_ids, None) {
                 Err(_) => {
-                    // Must happen ONLY when conflicting sealed families exist.
                     if distinct_sealed_families.len() <= 1 {
                         report.inheritance_violations += 1;
                     } else {
@@ -2057,7 +2371,6 @@ pub fn run_m2_t03a_random_dispatch_schedules(seed: u64, count: usize) -> Result<
                 }
                 Ok(derived_class) => {
                     report.derived_records_checked += 1;
-                    // Verify strictest-class invariant against every source.
                     let expected_level =
                         strictest_class(src_classes.iter().map(RecordClass::level));
                     if derived_class.level() != expected_level
@@ -2069,47 +2382,63 @@ pub fn run_m2_t03a_random_dispatch_schedules(seed: u64, count: usize) -> Result<
                         report.inheritance_violations += 1;
                     }
 
-                    // 4. Attempt dispatch to every family and verify gate decision.
-                    for &fam in &families {
+                    // Build a real brief citing every chosen record with its origin.
+                    let brief_text: String = chosen
+                        .iter()
+                        .map(|r| format!("Fact [{} , {}].", r.id, r.origin))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let inbox_answer = json!({
+                        "v": 1,
+                        "evidence": source_ids,
+                    });
+
+                    for &fam in families {
                         report.dispatches_checked += 1;
                         let vendor_cl = clearances[fam];
                         let has_quota = quota_open[fam];
 
-                        let has_embargo = chosen.iter().any(|s| s.embargoed);
-                        let has_d35_violation = chosen.iter().any(|s| {
-                            s.is_measurement
-                                && (s.class == RecordClass::Open
-                                    || vendor_cl < PrivacyClass::Private
-                                    || derived_class == RecordClass::Open)
-                        });
-                        let all_sources_visible =
-                            chosen.iter().all(|s| s.class.is_visible_to(vendor_cl, fam));
-                        let derived_visible = derived_class.is_visible_to(vendor_cl, fam);
+                        let gate = DispatchGate::for_leg(vendor_cl, fam, "l2", "q2");
+                        let brief_res = if has_quota {
+                            gate.check_brief(ledger, &brief_text, derived_class.level(), &[])
+                        } else {
+                            Err(HxCoreError::Epistemic("quota closed".to_string()))
+                        };
+                        let inbox_res = if has_quota {
+                            gate.check_inbox_answer(ledger, &inbox_answer)
+                        } else {
+                            Err(HxCoreError::Epistemic("quota closed".to_string()))
+                        };
 
-                        let gate_allows = has_quota
-                            && !has_embargo
-                            && !has_d35_violation
-                            && derived_visible
-                            && all_sources_visible;
+                        let should_be_allowed = has_quota
+                            && derived_class.is_visible_to(vendor_cl, fam)
+                            && chosen.iter().all(|s| {
+                                !s.embargoed
+                                    && !s.is_anchor
+                                    && !s.is_exploit
+                                    && s.class.is_visible_to(vendor_cl, fam)
+                                    && (!s.is_measurement
+                                        || (vendor_cl >= PrivacyClass::Private
+                                            && derived_class.level() >= PrivacyClass::Private))
+                            });
 
-                        if gate_allows {
-                            report.dispatches_allowed += 1;
-                            // Independently assert EVERY invariant on the allowed dispatch!
-                            let leaked = !has_quota
-                                || derived_class.level() > vendor_cl
-                                || derived_class.sealed_to().is_some_and(|sf| sf != fam)
-                                || chosen.iter().any(|s| {
-                                    s.embargoed
-                                        || s.class.level() > vendor_cl
-                                        || s.class.sealed_to().is_some_and(|sf| sf != fam)
-                                        || (s.is_measurement && vendor_cl < PrivacyClass::Private)
-                                        || (s.is_measurement && s.class == RecordClass::Open)
-                                });
-                            if leaked {
+                        match (brief_res.is_ok(), inbox_res.is_ok()) {
+                            (true, true) => {
+                                report.dispatches_allowed += 1;
+                                if !should_be_allowed {
+                                    report.clearance_leaks += 1;
+                                }
+                            }
+                            (false, false) => {
+                                report.dispatches_refused += 1;
+                                if should_be_allowed {
+                                    report.inheritance_violations += 1;
+                                }
+                            }
+                            _ => {
+                                // Brief gate and inbox gate disagreed!
                                 report.clearance_leaks += 1;
                             }
-                        } else {
-                            report.dispatches_refused += 1;
                         }
                     }
                 }
@@ -2145,6 +2474,32 @@ pub(crate) fn split_record_id(id: &str) -> Option<(&str, u64)> {
     Some((prefix, n))
 }
 
+pub(crate) fn is_known_record_id(id: &str) -> bool {
+    let Some((prefix, _)) = split_record_id(id) else {
+        return false;
+    };
+    matches!(
+        prefix,
+        "q" | "c"
+            | "p"
+            | "b"
+            | "l"
+            | "u"
+            | "t"
+            | "j"
+            | "s"
+            | "v"
+            | "x"
+            | "g"
+            | "m"
+            | "k"
+            | "z"
+            | "a"
+            | "n"
+            | "o"
+    )
+}
+
 fn extract_bracket_record_ids(text: &str) -> Vec<String> {
     let mut ids = Vec::new();
     for line in text.lines() {
@@ -2155,28 +2510,18 @@ fn extract_bracket_record_ids(text: &str) -> Vec<String> {
                 if let Some(close_rel) = line[i + 1..].find(']') {
                     let close = i + 1 + close_rel;
                     let inside = &line[i + 1..close];
-                    let mut chunk = Vec::new();
-                    let mut ok = true;
+                    // Unconditionally extract every valid record ID token inside `[...]`,
+                    // regardless of companion origins (`measured`, `observed`, `graded`,
+                    // `owner`, `derived`, `read`, `guessed`), rungs (`outcome`, `leading`,
+                    // `local`), or arbitrary extra tokens.
                     for part in inside.split(',') {
                         let tok = part.trim();
-                        if tok.is_empty() {
-                            ok = false;
-                            break;
-                        }
-                        if split_record_id(tok).is_some() {
-                            chunk.push(tok.to_string());
-                        } else if matches!(tok, "measured" | "derived" | "read" | "guessed") {
-                            // Allowed origin label next to a record id.
-                        } else {
-                            ok = false;
-                            break;
+                        if is_known_record_id(tok) {
+                            ids.push(tok.to_string());
                         }
                     }
-                    if ok && !chunk.is_empty() {
-                        ids.extend(chunk);
-                        i = close + 1;
-                        continue;
-                    }
+                    i = close + 1;
+                    continue;
                 }
             }
             i += 1;
