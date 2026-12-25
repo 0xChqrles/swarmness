@@ -117,7 +117,7 @@ fn creates_all_17_sqlite_tables() {
         .collect();
 
     let expected: BTreeSet<String> = all_table_names().keys().map(|s| (*s).to_string()).collect();
-    assert_eq!(expected.len(), 25);
+    assert_eq!(expected.len(), 28);
     assert_eq!(found, expected);
     assert!(ledger.verify().unwrap());
 }

@@ -11,6 +11,7 @@ pub mod ledger;
 pub mod pack;
 pub mod privacy;
 pub mod reopen;
+pub mod strategist;
 
 pub use brief::{
     compile_brief, normalized_brief_hash_without_leg, validate_brief_citations,
@@ -29,7 +30,8 @@ pub use charter::{
     amend_charter, charter_from_pack, check_goal_start_gate, close_charter, load_charter,
     parse_and_validate_charter, record_charter, validate_charter, validate_charter_for_taste_goal,
     ActionMode, Charter, CharterAction, CharterBudget, CharterDone, CharterForbidden, CharterGoal,
-    CharterLimit, CharterState, DoneEvidence, DoneRule, TasteOf,
+    CharterLimit, CharterState, CharterStrategist, DoneEvidence, DoneRule, StrategistMode, TasteOf,
+    DEFAULT_STRATEGIST_SHARE,
 };
 pub use error::{HxCoreError, Result};
 pub use fixtures::{
@@ -70,6 +72,18 @@ pub use privacy::{
 };
 pub use reopen::{
     check_and_file_reopens, reopen_context_for_question, DEFAULT_REOPEN_CARD_ALLOWANCE,
+};
+pub use strategist::{
+    accept_proposal, build_hard_ledger_header, build_team_feed, effective_strategist_mode,
+    export_filtered_ledger_for_strategist, is_question_unsteered, is_strategist_enabled,
+    list_proposals, prepend_hard_ledger_header, record_strategist_notebook, reject_proposal,
+    requires_unsteered_lane, set_strategist_enabled, set_strategist_mode, stage_or_file_proposal,
+    validate_strategist_notebook, validate_strategist_notebook_with_clearance, AcceptedProposal,
+    FeedItem, HardLedgerHeader, ProposalAction, ProposalOutcome, ProposalRecord, ProposalRequest,
+    SnapshotBase, SnapshotClaim, SnapshotLegOutcome, SnapshotNotebook, SnapshotObservation,
+    SnapshotProposal, SnapshotQuestion, SnapshotRelation, SnapshotVerdict,
+    StrategistLedgerSnapshot, TeamFeed, DEFAULT_STRATEGIST_CARD_ALLOWANCE,
+    FILE_MODE_MAX_OPEN_QUEUE, FILE_MODE_MAX_PER_24H, HARD_HEADER_BEGIN, HARD_HEADER_END,
 };
 
 /// Returns the crate version string.
