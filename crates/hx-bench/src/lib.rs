@@ -8,6 +8,8 @@ pub mod doctor;
 pub mod eval_agent;
 pub mod filedrop;
 pub mod host_faults;
+pub mod morning;
+pub mod supervisor;
 pub mod worker_zone;
 
 /// Returns the crate version string.

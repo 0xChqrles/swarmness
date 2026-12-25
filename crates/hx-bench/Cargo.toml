@@ -20,6 +20,7 @@ chrono = { workspace = true }
 clap = { workspace = true }
 fs2 = { workspace = true }
 hex = { workspace = true }
+hx-adapters = { workspace = true }
 hx-core = { workspace = true }
 hx-judge = { workspace = true }
 rusqlite = { workspace = true }

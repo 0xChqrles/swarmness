@@ -81,6 +81,15 @@ pub enum BenchError {
 
     #[error("environment policy violation: {0}")]
     EnvViolation(String),
+
+    #[error("adapter error: {0}")]
+    Adapter(#[from] hx_adapters::AdapterError),
+
+    #[error("another supervisor instance already holds the lockfile")]
+    SupervisorAlreadyRunning,
+
+    #[error("control request refused: {0}")]
+    Refused(String),
 }
 
 /// Result alias for `hx-bench`.

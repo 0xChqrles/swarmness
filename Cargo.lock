@@ -365,8 +365,10 @@ dependencies = [
  "clap",
  "fs2",
  "hex",
+ "hx-adapters",
  "hx-core",
  "hx-judge",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
@@ -380,6 +382,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "clap",
+ "hx-adapters",
  "hx-bench",
  "hx-core",
  "hx-judge",
