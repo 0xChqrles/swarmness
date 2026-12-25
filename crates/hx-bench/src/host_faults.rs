@@ -13,6 +13,10 @@ use serde_json::json;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(not(any(
+    target_os = "macos",
+    all(target_os = "linux", target_pointer_width = "64")
+)))]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -488,44 +492,145 @@ pub trait DiskSpaceProbe: Send + Sync {
     fn usage(&self, path: &Path) -> Result<DiskUsage>;
 }
 
-/// Portable OS disk probe using POSIX `df -Pk`.
+/// Portable OS disk probe using POSIX `statvfs` (with safe `df -Pk` fallback on non-Unix).
 pub struct SystemDiskSpaceProbe;
+
+#[cfg(target_os = "macos")]
+fn statvfs_usage(path: &Path) -> Result<DiskUsage> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct Statvfs {
+        f_bsize: std::ffi::c_ulong,
+        f_frsize: std::ffi::c_ulong,
+        f_blocks: u32,
+        f_bfree: u32,
+        f_bavail: u32,
+        f_files: u32,
+        f_ffree: u32,
+        f_favail: u32,
+        f_fsid: std::ffi::c_ulong,
+        f_flag: std::ffi::c_ulong,
+        f_namemax: std::ffi::c_ulong,
+    }
+
+    extern "C" {
+        fn statvfs(path: *const std::ffi::c_char, buf: *mut Statvfs) -> std::ffi::c_int;
+    }
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| BenchError::Io(std::io::Error::other("path contains interior NUL byte")))?;
+    let mut buf = std::mem::MaybeUninit::<Statvfs>::zeroed();
+    let rc = unsafe { statvfs(c_path.as_ptr(), buf.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(BenchError::Io(std::io::Error::last_os_error()));
+    }
+    let st = unsafe { buf.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
+    let unit = if st.f_frsize > 0 {
+        st.f_frsize as u64
+    } else {
+        st.f_bsize as u64
+    };
+    Ok(DiskUsage {
+        total_bytes: u64::from(st.f_blocks).saturating_mul(unit),
+        available_bytes: u64::from(st.f_bavail).saturating_mul(unit),
+    })
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn statvfs_usage(path: &Path) -> Result<DiskUsage> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct Statvfs {
+        f_bsize: std::ffi::c_ulong,
+        f_frsize: std::ffi::c_ulong,
+        f_blocks: u64,
+        f_bfree: u64,
+        f_bavail: u64,
+        f_files: u64,
+        f_ffree: u64,
+        f_favail: u64,
+        f_fsid: std::ffi::c_ulong,
+        f_flag: std::ffi::c_ulong,
+        f_namemax: std::ffi::c_ulong,
+        __f_spare: [std::ffi::c_int; 6],
+    }
+
+    extern "C" {
+        fn statvfs(path: *const std::ffi::c_char, buf: *mut Statvfs) -> std::ffi::c_int;
+    }
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| BenchError::Io(std::io::Error::other("path contains interior NUL byte")))?;
+    let mut buf = std::mem::MaybeUninit::<Statvfs>::zeroed();
+    let rc = unsafe { statvfs(c_path.as_ptr(), buf.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(BenchError::Io(std::io::Error::last_os_error()));
+    }
+    let st = unsafe { buf.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
+    let unit = if st.f_frsize > 0 {
+        st.f_frsize as u64
+    } else {
+        st.f_bsize as u64
+    };
+    Ok(DiskUsage {
+        total_bytes: st.f_blocks.saturating_mul(unit),
+        available_bytes: st.f_bavail.saturating_mul(unit),
+    })
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    all(target_os = "linux", target_pointer_width = "64")
+)))]
+fn statvfs_usage(path: &Path) -> Result<DiskUsage> {
+    let out = Command::new("df")
+        .arg("-Pk")
+        .arg("--")
+        .arg(path)
+        .stdin(Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        return Err(BenchError::Io(std::io::Error::other(format!(
+            "df -Pk failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // Join all data lines after the header to tolerate wrapped lines and spaces in filesystem/mount names:
+    // locate the `<total_kb> <used_kb> <avail_kb> <pct%>` tuple robustly.
+    let tokens: Vec<&str> = stdout
+        .lines()
+        .skip(1)
+        .flat_map(str::split_whitespace)
+        .collect();
+    for i in 0..tokens.len().saturating_sub(3) {
+        if tokens[i + 3].ends_with('%') {
+            if let (Ok(total_kb), Ok(_used_kb), Ok(avail_kb)) = (
+                tokens[i].parse::<u64>(),
+                tokens[i + 1].parse::<u64>(),
+                tokens[i + 2].parse::<u64>(),
+            ) {
+                return Ok(DiskUsage {
+                    total_bytes: total_kb.saturating_mul(1024),
+                    available_bytes: avail_kb.saturating_mul(1024),
+                });
+            }
+        }
+    }
+    Err(BenchError::Io(std::io::Error::other(
+        "unexpected df -Pk output",
+    )))
+}
 
 impl DiskSpaceProbe for SystemDiskSpaceProbe {
     fn usage(&self, path: &Path) -> Result<DiskUsage> {
-        let out = Command::new("df")
-            .arg("-Pk")
-            .arg(path)
-            .stdin(Stdio::null())
-            .output()?;
-        if !out.status.success() {
-            return Err(BenchError::Io(std::io::Error::other(format!(
-                "df -Pk failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ))));
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let data_line = stdout
-            .lines()
-            .skip(1)
-            .find(|l| !l.trim().is_empty())
-            .ok_or_else(|| BenchError::Io(std::io::Error::other("unexpected df output")))?;
-        let cols: Vec<&str> = data_line.split_whitespace().collect();
-        if cols.len() < 4 {
-            return Err(BenchError::Io(std::io::Error::other(
-                "unexpected df column count",
-            )));
-        }
-        let total_kb: u64 = cols[1]
-            .parse()
-            .map_err(|e| BenchError::Io(std::io::Error::other(format!("df total parse: {e}"))))?;
-        let avail_kb: u64 = cols[3]
-            .parse()
-            .map_err(|e| BenchError::Io(std::io::Error::other(format!("df avail parse: {e}"))))?;
-        Ok(DiskUsage {
-            total_bytes: total_kb.saturating_mul(1024),
-            available_bytes: avail_kb.saturating_mul(1024),
-        })
+        statvfs_usage(path)
     }
 }
 
@@ -631,18 +736,12 @@ impl DiskWatermarkManager {
             });
         }
 
-        // Above watermark: stop new legs and emit `disk_low` alert.
-        let alert_outcome = alerts.emit(AlertCode::DiskLow, None, now, Some(ledger))?;
-        let alert_emitted = !matches!(
-            alert_outcome,
-            crate::alerts::AlertDispatchOutcome::Deduplicated
-        );
-
         let mut deleted_clones = Vec::new();
         let mut dropped_blobs = Vec::new();
         let mut bytes_freed = 0u64;
 
-        // Step 1: Delete closed/lost leg clones first (oldest ended first).
+        // Step 1: Delete closed/lost leg clones FIRST (oldest ended first) BEFORE appending
+        // `alert.sent` to the ledger so an ENOSPC disk does not deadlock before reclaiming space!
         let closed_legs = query_closed_legs_oldest_first(ledger)?;
         for leg_id in closed_legs {
             let current = probe.usage(volume_path)?;
@@ -657,6 +756,13 @@ impl DiskWatermarkManager {
                 deleted_clones.push(leg_id);
             }
         }
+
+        // Above watermark: emit `disk_low` alert after reclaiming closed clone space.
+        let alert_outcome = alerts.emit(AlertCode::DiskLow, None, now, Some(ledger))?;
+        let alert_emitted = !matches!(
+            alert_outcome,
+            crate::alerts::AlertDispatchOutcome::Deduplicated
+        );
 
         // Step 2: If still above target watermark, delete oldest `raw_stream` blobs ONLY.
         let after_clones = probe.usage(volume_path)?;
@@ -673,7 +779,7 @@ impl DiskWatermarkManager {
                 if protected.contains(&hash) || already_dropped.contains(&hash) {
                     continue;
                 }
-                if hash.len() < 4 {
+                if !is_valid_sha256_hex(&hash) {
                     continue;
                 }
                 let blob_path = ledger.blobs_dir().join(&hash[..2]).join(&hash);
@@ -753,8 +859,10 @@ fn query_raw_stream_blobs_oldest_first(ledger: &Ledger) -> Result<Vec<String>> {
     Ok(rows)
 }
 
-/// Collect every evidence blob hash that must NEVER be deleted by disk cleanup
-/// (`brief`, `result`, `normal_stream`, `trial` telemetry, `job` raw trials, `piece` patches).
+/// Collect every evidence blob hash that must NEVER be deleted by disk cleanup.
+///
+/// Covers all non-`raw_stream` blob columns across all SQLite tables (M0–M6) AND all
+/// non-`leg.ended.raw` blob fields in `events.jsonl` (aligned with `hx_core::Ledger::verify`).
 fn collect_protected_evidence_hashes(ledger: &Ledger) -> Result<BTreeSet<String>> {
     let mut protected = BTreeSet::new();
     let conn = ledger.connection();
@@ -763,9 +871,22 @@ fn collect_protected_evidence_hashes(ledger: &Ledger) -> Result<BTreeSet<String>
         "SELECT brief_hash FROM leg WHERE brief_hash IS NOT NULL",
         "SELECT result_hash FROM leg WHERE result_hash IS NOT NULL",
         "SELECT stream_hash FROM leg WHERE stream_hash IS NOT NULL",
-        "SELECT telemetry_hash FROM trial WHERE telemetry_hash IS NOT NULL",
+        "SELECT log_hash FROM artifact WHERE log_hash IS NOT NULL",
         "SELECT raw_hash FROM job WHERE raw_hash IS NOT NULL",
+        "SELECT telemetry_hash FROM trial WHERE telemetry_hash IS NOT NULL",
+        "SELECT grades_hash FROM trial WHERE grades_hash IS NOT NULL",
+        "SELECT body_hash FROM request WHERE body_hash IS NOT NULL",
+        "SELECT note_hash FROM public_item WHERE note_hash IS NOT NULL",
         "SELECT patch_hash FROM piece WHERE patch_hash IS NOT NULL AND patch_hash <> ''",
+        "SELECT export_report_hash FROM release WHERE export_report_hash IS NOT NULL",
+        "SELECT charter FROM goal WHERE charter IS NOT NULL",
+        "SELECT plan_hash FROM plan WHERE plan_hash IS NOT NULL",
+        "SELECT lock_hash FROM judge WHERE lock_hash IS NOT NULL",
+        "SELECT report_hash FROM judge WHERE report_hash IS NOT NULL",
+        "SELECT set_hash FROM anchor_set WHERE set_hash IS NOT NULL",
+        "SELECT notebook_hash FROM strategist_run WHERE notebook_hash IS NOT NULL",
+        "SELECT digest_hash FROM strategist_run WHERE digest_hash IS NOT NULL",
+        "SELECT transcript_hash FROM debrief WHERE transcript_hash IS NOT NULL",
     ];
     for sql in queries {
         let mut stmt = conn
@@ -781,7 +902,46 @@ fn collect_protected_evidence_hashes(ledger: &Ledger) -> Result<BTreeSet<String>
             }
         }
     }
+
+    // Also protect every non-`raw_stream` blob hash referenced directly by events (pack config,
+    // doctor evidence, repaired fragments, experiment blobs, judge.tested reports, etc.).
+    for ev in ledger.all_events()? {
+        let protected_fields: &[&str] = match ev.event_type.as_str() {
+            "ledger.repaired" => &["fragment"],
+            "supervisor.started" => &["settings"],
+            "pack.loaded" => &["config"],
+            "doctor.recorded" => &["evidence"],
+            "leg.started" => &["brief"],
+            "leg.ended" => &["result", "stream"], // intentionally excludes `raw` (`raw_stream`)
+            "artifact.built" | "artifact.checked" => &["log"],
+            "job.changed" => &["raw"],
+            "trial.recorded" => &["telemetry", "grades"],
+            "piece.changed" => &["patch"],
+            "public.seen" => &["note"],
+            "release.changed" => &["export_report"],
+            "experiment.changed" => &["plan", "assignment", "result"],
+            "charter.recorded" | "charter.changed" => &["charter"],
+            "plan.recorded" => &["plan"],
+            "judge.changed" => &["lock", "report"],
+            "judge.tested" => &["report"],
+            "strategist.noted" => &["notebook", "digest"],
+            "debrief.recorded" => &["transcript"],
+            _ => &[],
+        };
+        for &field in protected_fields {
+            if let Some(s) = ev.data.get(field).and_then(|v| v.as_str()) {
+                if is_valid_sha256_hex(s) {
+                    protected.insert(s.to_string());
+                }
+            }
+        }
+    }
+
     Ok(protected)
+}
+
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn collect_dropped_blob_hashes(ledger: &Ledger) -> Result<BTreeSet<String>> {

@@ -4,6 +4,7 @@
 //! and `public.copied` in the ledger (treating rival text strictly as data), and
 //! automatically files `open` `lift` questions for new public items with a stated mechanism.
 
+use crate::alerts::{AlertCode, AlertDispatcher, AlertSink};
 use crate::bench::{BenchService, OfficialItem, OfficialReadOutput};
 use crate::common::{atomic_write_json, BenchError, Result};
 use chrono::{DateTime, Utc};
@@ -13,7 +14,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::{Duration as StdDuration, Instant};
+
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
+/// Default bounded timeout for `./official read` subprocess calls (60 seconds).
+pub const DEFAULT_OFFICIAL_READ_TIMEOUT: StdDuration = StdDuration::from_secs(60);
+
+/// Maximum bytes read from stdout/stderr of `./official read` (16 MiB).
+const MAX_OFFICIAL_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Abstraction over the pack's `official` executable so the watcher works with both
 /// `BenchService` (real/toy packs) and fault-injected mock clients in tests.
@@ -32,6 +44,7 @@ pub trait OfficialClient {
 pub struct BenchOfficialClient<'a> {
     bench: &'a mut BenchService,
     min_interval_s: u64,
+    timeout: StdDuration,
 }
 
 impl<'a> BenchOfficialClient<'a> {
@@ -40,11 +53,17 @@ impl<'a> BenchOfficialClient<'a> {
         Self {
             bench,
             min_interval_s,
+            timeout: DEFAULT_OFFICIAL_READ_TIMEOUT,
         }
     }
 
     pub fn with_min_interval(mut self, seconds: u64) -> Self {
         self.min_interval_s = seconds;
+        self
+    }
+
+    pub fn with_timeout(mut self, timeout: StdDuration) -> Self {
+        self.timeout = timeout.max(StdDuration::from_millis(50));
         self
     }
 
@@ -55,10 +74,6 @@ impl<'a> BenchOfficialClient<'a> {
 
 impl OfficialClient for BenchOfficialClient<'_> {
     fn read_list(&mut self) -> Result<OfficialReadOutput> {
-        // Call the pack executable without double-writing bar.read (watcher writes bar.read
-        // together with bar history tracking). Actually BenchService::read_official writes bar.read,
-        // so we call it and let the watcher avoid duplicating bar.read when using BenchOfficialClient.
-        // To keep ownership clean and single-source, use the direct subprocess helper here.
         let scratch = crate::common::ScratchDir::new("watcher-official-read")?;
         let env = crate::common::build_step_env(
             &crate::common::default_safe_path(),
@@ -67,24 +82,75 @@ impl OfficialClient for BenchOfficialClient<'_> {
             None,
         )?;
         let exe = self.bench.core_pack().official_path.clone();
-        let output = std::process::Command::new(&exe)
-            .arg("read")
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("read")
             .current_dir(scratch.path())
             .env_clear()
             .envs(&env)
             .stdin(std::process::Stdio::null())
-            .output()?;
-        if !output.status.success() {
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let mut child = cmd.spawn()?;
+        let child_pid = child.id();
+
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdout_handle = std::thread::spawn(move || -> Vec<u8> {
+            let mut buf = Vec::new();
+            if let Some(p) = stdout_pipe {
+                let _ = p.take(MAX_OFFICIAL_OUTPUT_BYTES).read_to_end(&mut buf);
+            }
+            buf
+        });
+        let stderr_handle = std::thread::spawn(move || -> Vec<u8> {
+            let mut buf = Vec::new();
+            if let Some(p) = stderr_pipe {
+                let _ = p.take(MAX_OFFICIAL_OUTPUT_BYTES).read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let deadline = Instant::now() + self.timeout;
+        let status = loop {
+            match child.try_wait()? {
+                Some(st) => break st,
+                None => {
+                    if Instant::now() >= deadline {
+                        #[cfg(unix)]
+                        let _ = hx_adapters::adapter::stop_process_group(
+                            child_pid,
+                            StdDuration::from_millis(200),
+                        );
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = stdout_handle.join();
+                        let _ = stderr_handle.join();
+                        return Err(BenchError::EvaluatorUnavailable(format!(
+                            "official read timed out after {}ms",
+                            self.timeout.as_millis()
+                        )));
+                    }
+                    std::thread::sleep(StdDuration::from_millis(10));
+                }
+            }
+        };
+
+        let stdout = stdout_handle.join().unwrap_or_default();
+        let stderr = stderr_handle.join().unwrap_or_default();
+        if !status.success() {
             return Err(BenchError::EvaluatorUnavailable(format!(
                 "official read failed (status {:?}): {}",
-                output.status.code(),
-                String::from_utf8_lossy(&output.stderr)
+                status.code(),
+                String::from_utf8_lossy(&stderr)
             )));
         }
-        let parsed: OfficialReadOutput = serde_json::from_slice(&output.stdout).map_err(|e| {
+        let parsed: OfficialReadOutput = serde_json::from_slice(&stdout).map_err(|e| {
             BenchError::PackContract(format!(
                 "invalid official read JSON: {e}; stdout={}",
-                String::from_utf8_lossy(&output.stdout)
+                String::from_utf8_lossy(&stdout)
             ))
         })?;
         if parsed.v != 1 {
@@ -212,7 +278,10 @@ impl PublicWatcher {
         fs::create_dir_all(home_dir.join("public_trees"))?;
         let state_path = home_dir.join("watcher_state.json");
         let state = if state_path.exists() {
-            serde_json::from_str(&fs::read_to_string(&state_path)?)?
+            fs::read_to_string(&state_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<WatcherState>(&raw).ok())
+                .unwrap_or_default()
         } else {
             WatcherState::default()
         };
@@ -252,11 +321,24 @@ impl PublicWatcher {
         ledger: &mut Ledger,
         now: DateTime<Utc>,
     ) -> Result<PollOutcome> {
+        self.poll_with_alerts::<crate::alerts::MemoryAlertSink>(client, ledger, now, None)
+    }
+
+    /// Run one watcher polling round at `now`, optionally delivering `AlertCode::BarMoved`
+    /// through `alerts` when the official bar or step changes from a previously observed reading.
+    pub fn poll_with_alerts<S: AlertSink>(
+        &mut self,
+        client: &mut dyn OfficialClient,
+        ledger: &mut Ledger,
+        now: DateTime<Utc>,
+        alerts: Option<&mut AlertDispatcher<S>>,
+    ) -> Result<PollOutcome> {
         let min_interval = client.min_seconds_between_calls() as i64;
         if min_interval > 0 {
             if let Some(last) = self.state.last_call_at {
                 let elapsed = (now - last).num_seconds();
-                if elapsed < min_interval {
+                // Handle backward clock jumps (`elapsed < 0`) by proceeding instead of freezing.
+                if elapsed >= 0 && elapsed < min_interval {
                     return Ok(PollOutcome::RateLimited {
                         retry_after_s: min_interval - elapsed,
                         last_call_at: last,
@@ -302,6 +384,7 @@ impl PublicWatcher {
             }
             ledger.append("bar.read", "watcher", bar_ev)?;
 
+            let had_prev_bar = self.state.last_bar.is_some() || self.state.last_step.is_some();
             let bar_changed =
                 self.state.last_bar != Some(bar) || self.state.last_step != Some(step);
             if bar_changed || self.state.bar_history.is_empty() {
@@ -314,6 +397,24 @@ impl PublicWatcher {
             }
             self.state.last_bar = Some(bar);
             self.state.last_step = Some(step);
+
+            if had_prev_bar && bar_changed {
+                if let Some(dispatcher) = alerts {
+                    // Resolve prior BarMoved so each distinct bar move alerts once.
+                    dispatcher.resolve(AlertCode::BarMoved, None);
+                    dispatcher.emit(AlertCode::BarMoved, None, now, Some(ledger))?;
+                } else {
+                    ledger.append(
+                        "alert.sent",
+                        "watcher",
+                        json!({
+                            "code": AlertCode::BarMoved.as_str(),
+                            "text": AlertCode::BarMoved.fixed_text(),
+                            "delivered": false,
+                        }),
+                    )?;
+                }
+            }
         }
 
         // 2. Group official runs by `tree` hash (`public_item` has UNIQUE(tree)).
@@ -725,20 +826,29 @@ pub fn file_lift_question_if_admitted(
         return Ok(None);
     }
 
-    // 2. Closure check: active closure on current base covering this item/tree.
-    let closed_match: Option<String> = ledger
-        .connection()
-        .query_row(
-            "SELECT id FROM claim \
-             WHERE kind = 'closure' AND withdrawn = 0 AND reopened_by IS NULL \
-               AND (COALESCE(form, '') LIKE ?1 OR COALESCE(scope, '') LIKE ?1) \
-               AND (?2 IS NULL OR base IS NULL OR base = ?2) \
-             LIMIT 1",
-            params![format!("%{public_item_id}%"), current_base],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+    // 2. Closure check: active closure on current base covering this exact item ID or tree hash.
+    //    Uses token-boundary matching so `u1` never falsely collides with `u10`.
+    let closed_match = {
+        let mut stmt = ledger
+            .connection()
+            .prepare(
+                "SELECT id, COALESCE(form, ''), COALESCE(scope, '') FROM claim \
+                 WHERE kind = 'closure' AND withdrawn = 0 AND reopened_by IS NULL \
+                   AND (?1 IS NULL OR base IS NULL OR base = ?1)",
+            )
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map([current_base], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        rows.into_iter().find(|(_, form, scope)| {
+            contains_token(form, public_item_id)
+                || contains_token(scope, public_item_id)
+                || contains_token(form, tree_hash)
+                || contains_token(scope, tree_hash)
+        })
+    };
     if closed_match.is_some() {
         return Ok(None);
     }
@@ -852,6 +962,18 @@ fn detect_and_record_copies(
     Ok(detected)
 }
 
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut idx = max_bytes.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
 fn contains_token(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return false;
@@ -859,15 +981,19 @@ fn contains_token(haystack: &str, needle: &str) -> bool {
     let bytes = haystack.as_bytes();
     let nlen = needle.len();
     let mut start = 0usize;
-    while let Some(pos) = haystack[start..].find(needle) {
+    while start < haystack.len() {
+        let Some(pos) = haystack[start..].find(needle) else {
+            break;
+        };
         let abs = start + pos;
-        let before_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let before_ok = abs == 0 || !is_word_byte(bytes[abs - 1]);
         let after_idx = abs + nlen;
-        let after_ok = after_idx >= bytes.len() || !bytes[after_idx].is_ascii_alphanumeric();
+        let after_ok = after_idx >= bytes.len() || !is_word_byte(bytes[after_idx]);
         if before_ok && after_ok {
             return true;
         }
-        start = abs + 1;
+        let step = haystack[abs..].chars().next().map_or(1, char::len_utf8);
+        start = abs + step;
     }
     false
 }
@@ -895,7 +1021,8 @@ fn collect_small_text_files(dir: &Path, out: &mut String, budget: usize) {
                         if text.len() <= remaining {
                             out.push_str(&text);
                         } else {
-                            out.push_str(&text[..remaining.min(text.len())]);
+                            let cut = floor_char_boundary(&text, remaining);
+                            out.push_str(&text[..cut]);
                         }
                         out.push('\n');
                     }
@@ -933,12 +1060,13 @@ fn sanitize_tree_dir_name(tree_hash: &str) -> String {
     let cleaned: String = tree_hash
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .take(64)
+        .take(48)
         .collect();
+    let suffix = &hx_core::sha256_hex(tree_hash.as_bytes())[..12];
     if cleaned.is_empty() {
-        "tree".to_string()
+        format!("tree-{suffix}")
     } else {
-        cleaned
+        format!("{cleaned}-{suffix}")
     }
 }
 

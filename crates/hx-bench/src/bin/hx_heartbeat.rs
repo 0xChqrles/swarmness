@@ -11,11 +11,53 @@
 
 use chrono::{DateTime, Utc};
 use clap::Parser;
+use fs2::FileExt;
 use hx_bench::alerts::{
-    CommandAlertSink, FileAlertSink, HeartbeatCheckResult, HeartbeatWatcher,
-    HeartbeatWatcherConfig, DEFAULT_HEARTBEAT_GRACE_MINUTES,
+    AlertPayload, AlertSink, CommandAlertSink, FileAlertSink, HeartbeatCheckResult,
+    HeartbeatWatcher, HeartbeatWatcherConfig, DEFAULT_HEARTBEAT_GRACE_MINUTES,
 };
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::path::{Path, PathBuf};
+
+/// Delivers to all configured sinks so `--alert-file` is honored even when `--alert-cmd` is set.
+struct MultiAlertSink {
+    sinks: Vec<Box<dyn AlertSink>>,
+}
+
+impl AlertSink for MultiAlertSink {
+    fn send(&self, alert: &AlertPayload) -> std::result::Result<(), String> {
+        let mut errors = Vec::new();
+        for sink in &self.sinks {
+            if let Err(e) = sink.send(alert) {
+                errors.push(e);
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+}
+
+fn lock_state_file(state_file: &Path) -> std::io::Result<File> {
+    if let Some(parent) = state_file.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let mut lock_os = state_file.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)?;
+    file.lock_exclusive()?;
+    Ok(file)
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -101,6 +143,17 @@ fn run(cli: Cli) -> i32 {
         grace_minutes: cli.grace_minutes,
     };
 
+    let _state_lock = match cli.state_file {
+        Some(ref sf) => match lock_state_file(sf) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                eprintln!("error: lock state file '{}': {e}", sf.display());
+                return 2;
+            }
+        },
+        None => None,
+    };
+
     let mut watcher = match HeartbeatWatcher::new(config, cli.state_file) {
         Ok(w) => w,
         Err(e) => {
@@ -109,16 +162,20 @@ fn run(cli: Cli) -> i32 {
         }
     };
 
-    let result = if let Some(cmd) = cli.alert_cmd {
-        let sink = CommandAlertSink::new(cmd, Vec::new());
-        watcher.check_at(now, &events_path, &sink)
-    } else {
-        let alert_file = cli
-            .alert_file
-            .unwrap_or_else(|| PathBuf::from("hx-heartbeat-alerts.jsonl"));
-        let sink = FileAlertSink::new(alert_file);
-        watcher.check_at(now, &events_path, &sink)
-    };
+    let mut sinks: Vec<Box<dyn AlertSink>> = Vec::new();
+    if let Some(cmd) = cli.alert_cmd {
+        sinks.push(Box::new(CommandAlertSink::new(cmd, Vec::new())));
+    }
+    if let Some(alert_file) = cli.alert_file {
+        sinks.push(Box::new(FileAlertSink::new(alert_file)));
+    }
+    if sinks.is_empty() {
+        sinks.push(Box::new(FileAlertSink::new(PathBuf::from(
+            "hx-heartbeat-alerts.jsonl",
+        ))));
+    }
+    let sink = MultiAlertSink { sinks };
+    let result = watcher.check_at(now, &events_path, &sink);
 
     match result {
         Ok(res) => {
