@@ -11,7 +11,7 @@ use ratatui::Frame;
 use serde_json::Value;
 
 use crate::app::{App, ClickTarget, DecisionTab, InputMode};
-use crate::data::PendingApproval;
+use crate::data::{format_route_proposal_summary, PendingApproval};
 use crate::theme::{
     accent_card_block, card_block, header_style, muted_style, pill, precision_bar_spans,
     secondary_style, selected_style, soft_pill, state_pill, styled_citation_spans, tail_window,
@@ -135,12 +135,22 @@ fn render_proposals(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             let abs_idx = start + rel_idx;
             let is_sel = abs_idx == app.proposal_idx;
             let prefix = if is_sel { "▸ " } else { "  " };
-            let preview = p
-                .payload
-                .get("statement")
-                .and_then(Value::as_str)
-                .or(p.question.as_deref())
-                .unwrap_or("");
+            let is_route = p.action == "route";
+            let preview_owned = if is_route {
+                format_route_proposal_summary(&p.payload)
+            } else {
+                p.payload
+                    .get("statement")
+                    .and_then(Value::as_str)
+                    .or(p.question.as_deref())
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let action_badge = if is_route {
+                pill("ROUTE", ACCENT_CYAN)
+            } else {
+                soft_pill(p.action.to_uppercase(), SEM_VIOLET)
+            };
             let w = list_inner.width.saturating_sub(18).max(8) as usize;
             lines.push(Line::from(vec![
                 Span::styled(
@@ -149,10 +159,10 @@ fn render_proposals(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
                         .fg(if is_sel { ACCENT_CYAN } else { TEXT_SECONDARY })
                         .add_modifier(Modifier::BOLD),
                 ),
-                soft_pill(p.action.to_uppercase(), SEM_VIOLET),
+                action_badge,
                 Span::styled(format!(" {} ", p.id), Style::default().fg(ACCENT_CYAN)),
                 Span::styled(
-                    truncate_ellipsis(preview, w),
+                    truncate_ellipsis(&preview_owned, w),
                     if is_sel {
                         selected_style()
                     } else {
@@ -190,22 +200,6 @@ fn render_proposals(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     frame.render_widget(det_block, split[1]);
 
     if let Some(p) = app.snapshot.waiting_proposals.get(app.proposal_idx) {
-        let kind = p
-            .payload
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or(&p.action);
-        let stmt = p
-            .payload
-            .get("statement")
-            .and_then(Value::as_str)
-            .unwrap_or("(target action)");
-        let cost = p
-            .payload
-            .get("card_allowance")
-            .and_then(Value::as_i64)
-            .map(|c| format!("{c} cards max"))
-            .unwrap_or_else(|| "0 cards (queue edit)".to_string());
         let sources: Vec<String> = p
             .payload
             .get("sources")
@@ -223,66 +217,167 @@ fn render_proposals(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             sources.join(" ")
         };
 
-        let mut lines = vec![
-            Line::from(vec![
-                Span::styled(" ID: ", muted_style()),
-                Span::styled(
-                    p.id.clone(),
-                    Style::default()
-                        .fg(ACCENT_CYAN)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled("   Goal: ", muted_style()),
-                Span::styled(p.goal.clone(), Style::default().fg(TEXT_PRIMARY)),
-                Span::styled("   Kind: ", muted_style()),
-                soft_pill(kind.to_uppercase(), SEM_VIOLET),
-            ]),
-            Line::from(vec![
-                Span::styled(" Cost: ", muted_style()),
-                Span::styled(cost, Style::default().fg(SEM_GOLD)),
-                Span::styled("   Class: ", muted_style()),
-                Span::styled(
-                    p.payload
-                        .get("class")
-                        .and_then(Value::as_str)
-                        .unwrap_or("private")
-                        .to_string(),
-                    secondary_style(),
-                ),
-            ]),
-            Line::from(styled_citation_spans(
+        let lines = if p.action == "route" {
+            let summary = format_route_proposal_summary(&p.payload);
+            let qkind = p
+                .payload
+                .get("question_kind")
+                .and_then(Value::as_str)
+                .unwrap_or("*");
+            let tag = p.payload.get("tag").and_then(Value::as_str);
+            let fallback = p
+                .payload
+                .get("fallback")
+                .and_then(Value::as_str)
+                .unwrap_or("auto");
+            let note = p
+                .payload
+                .get("note")
+                .and_then(Value::as_str)
+                .unwrap_or("Smart routing override proposal");
+            let fb_color = if fallback == "wait" {
+                SEM_AMBER
+            } else {
+                SEM_EMERALD
+            };
+            let mut rlines = vec![
+                Line::from(vec![
+                    Span::styled(" ID: ", muted_style()),
+                    Span::styled(
+                        p.id.clone(),
+                        Style::default()
+                            .fg(ACCENT_CYAN)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("   Goal: ", muted_style()),
+                    Span::styled(p.goal.clone(), Style::default().fg(TEXT_PRIMARY)),
+                    Span::raw("   "),
+                    pill("ROUTE", ACCENT_CYAN),
+                ]),
+                Line::from(vec![
+                    Span::styled(" Rule: ", muted_style()),
+                    Span::styled(
+                        summary,
+                        Style::default()
+                            .fg(ACCENT_CYAN)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled(" Task Kind: ", muted_style()),
+                    Span::styled(qkind.to_string(), Style::default().fg(TEXT_PRIMARY)),
+                    Span::styled("   Fallback: ", muted_style()),
+                    soft_pill(fallback.to_uppercase(), fb_color),
+                ]),
+            ];
+            if let Some(t) = tag {
+                rlines.push(Line::from(vec![
+                    Span::styled(" Tag: ", muted_style()),
+                    Span::styled(t.to_string(), Style::default().fg(SEM_GOLD)),
+                ]));
+            }
+            rlines.push(Line::from(styled_citation_spans(
                 &format!(" Cited Records: {src_line}"),
                 secondary_style(),
-            )),
-            Line::from(""),
-            Line::from(Span::styled(
-                " Target Statement (zero method prose):",
-                Style::default()
-                    .fg(TEXT_PRIMARY)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(styled_citation_spans(
-                &format!(" {stmt}"),
+            )));
+            rlines.push(Line::from(""));
+            rlines.push(Line::from(Span::styled(
+                format!(" {note}"),
                 Style::default().fg(TEXT_PRIMARY),
-            )),
-            Line::from(""),
-            Line::from(vec![
+            )));
+            rlines.push(Line::from(Span::styled(
+                " Unsteered exploratory lane remains exempt (D62).",
+                muted_style(),
+            )));
+            rlines.push(Line::from(""));
+            rlines.push(Line::from(vec![
                 Span::raw(" "),
                 pill("a", SEM_EMERALD),
-                Span::styled(" Accept as Owner   ", Style::default().fg(SEM_EMERALD)),
+                Span::styled(" Accept Routing Rule   ", Style::default().fg(SEM_EMERALD)),
                 pill("x", SEM_CRIMSON),
                 Span::styled(" Reject w/ Reason", Style::default().fg(SEM_CRIMSON)),
-            ]),
-        ];
-        if let Some(ref tq) = p.question {
-            lines.insert(
-                2,
+            ]));
+            rlines
+        } else {
+            let kind = p
+                .payload
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or(&p.action);
+            let stmt = p
+                .payload
+                .get("statement")
+                .and_then(Value::as_str)
+                .unwrap_or("(target action)");
+            let cost = p
+                .payload
+                .get("card_allowance")
+                .and_then(Value::as_i64)
+                .map(|c| format!("{c} cards max"))
+                .unwrap_or_else(|| "0 cards (queue edit)".to_string());
+
+            let mut qlines = vec![
                 Line::from(vec![
-                    Span::styled(" Target Question: ", muted_style()),
-                    Span::styled(tq.clone(), Style::default().fg(ACCENT_CYAN)),
+                    Span::styled(" ID: ", muted_style()),
+                    Span::styled(
+                        p.id.clone(),
+                        Style::default()
+                            .fg(ACCENT_CYAN)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("   Goal: ", muted_style()),
+                    Span::styled(p.goal.clone(), Style::default().fg(TEXT_PRIMARY)),
+                    Span::styled("   Kind: ", muted_style()),
+                    soft_pill(kind.to_uppercase(), SEM_VIOLET),
                 ]),
-            );
-        }
+                Line::from(vec![
+                    Span::styled(" Cost: ", muted_style()),
+                    Span::styled(cost, Style::default().fg(SEM_GOLD)),
+                    Span::styled("   Class: ", muted_style()),
+                    Span::styled(
+                        p.payload
+                            .get("class")
+                            .and_then(Value::as_str)
+                            .unwrap_or("private")
+                            .to_string(),
+                        secondary_style(),
+                    ),
+                ]),
+                Line::from(styled_citation_spans(
+                    &format!(" Cited Records: {src_line}"),
+                    secondary_style(),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    " Target Statement (zero method prose):",
+                    Style::default()
+                        .fg(TEXT_PRIMARY)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(styled_citation_spans(
+                    &format!(" {stmt}"),
+                    Style::default().fg(TEXT_PRIMARY),
+                )),
+                Line::from(""),
+                Line::from(vec![
+                    Span::raw(" "),
+                    pill("a", SEM_EMERALD),
+                    Span::styled(" Accept as Owner   ", Style::default().fg(SEM_EMERALD)),
+                    pill("x", SEM_CRIMSON),
+                    Span::styled(" Reject w/ Reason", Style::default().fg(SEM_CRIMSON)),
+                ]),
+            ];
+            if let Some(ref tq) = p.question {
+                qlines.insert(
+                    2,
+                    Line::from(vec![
+                        Span::styled(" Target Question: ", muted_style()),
+                        Span::styled(tq.clone(), Style::default().fg(ACCENT_CYAN)),
+                    ]),
+                );
+            }
+            qlines
+        };
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), det_inner);
     }
 

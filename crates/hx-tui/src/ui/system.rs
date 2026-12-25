@@ -1,5 +1,6 @@
-//! `[6] System` — Bench Queue Metrics, `hx doctor` D-01..D-25 Grid, Attestations,
-//! and Interactive Owner Controls (`[L]` lease +12h, `[P]` pause/resume, `[S]` STOP modal, `[r]` refresh).
+//! `[6] System` — Bench Queue Metrics, Interactive Owner Controls, Multi-Account Subscription Pools
+//! (`j/k` select, `[/]` ±5% cap, `Space` toggle, `+/-` fleet dial), Smart Routing Rules, and
+//! `hx doctor` D-01..D-25 Matrix.
 
 use chrono::Duration;
 use hx_bench::morning::format_duration_short;
@@ -9,25 +10,29 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::app::App;
+use crate::app::{App, ClickTarget};
+use crate::data::format_routing_rule_target;
 use crate::theme::{
-    card_block, muted_style, pill, secondary_style, soft_pill, truncate_ellipsis, ACCENT_CYAN,
-    SEM_AMBER, SEM_CRIMSON, SEM_EMERALD, SEM_GOLD, SEM_VIOLET, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    card_block, muted_style, pill, precision_bar_spans, secondary_style, selected_style, soft_pill,
+    truncate_ellipsis, ACCENT_CYAN, SEM_AMBER, SEM_CRIMSON, SEM_EMERALD, SEM_GOLD, SEM_VIOLET,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
-pub fn render(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let top_h = if area.height >= 26 {
-        9
-    } else if area.height >= 16 {
-        7
+pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    let (top_h, pools_h, min_doc) = if area.height >= 28 {
+        (7, 10, 9)
+    } else if area.height >= 18 {
+        (6, 8, 5)
     } else {
-        5
+        (3, 3, 2)
     };
-    let min_doc = if area.height < 16 { 3 } else { 8 };
     let rows = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(top_h), Constraint::Min(min_doc)])
+        .constraints([
+            Constraint::Length(top_h),
+            Constraint::Length(pools_h),
+            Constraint::Min(min_doc),
+        ])
         .split(area);
 
     let top_cols = Layout::default()
@@ -37,7 +42,16 @@ pub fn render(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
     render_bench_metrics(frame, app, top_cols[0]);
     render_owner_controls(frame, app, top_cols[1]);
-    render_doctor_grid(frame, app, rows[1]);
+
+    let mid_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+        .split(rows[1]);
+    render_subscription_pools(frame, app, mid_cols[0]);
+    render_smart_routing(frame, app, mid_cols[1]);
+
+    app.system_doctor_rect = Some(rows[2]);
+    render_doctor_grid(frame, app, rows[2]);
 }
 
 fn render_bench_metrics(frame: &mut Frame<'_>, app: &App, area: Rect) {
@@ -298,6 +312,253 @@ fn render_owner_controls(frame: &mut Frame<'_>, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
+fn render_subscription_pools(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
+    let active_legs = app
+        .snapshot
+        .status
+        .as_ref()
+        .map(|s| s.active_legs)
+        .unwrap_or(0);
+    let max_legs = app.snapshot.fleet_config.max_total_legs;
+    let wide_title = area.width >= 66;
+
+    let mut title_spans = vec![
+        Span::styled(
+            " SUBSCRIPTION POOLS ",
+            Style::default()
+                .fg(ACCENT_CYAN)
+                .add_modifier(Modifier::BOLD),
+        ),
+        soft_pill(format!("FLEET {active_legs}/{max_legs}"), SEM_EMERALD),
+        Span::raw(" "),
+    ];
+    if wide_title {
+        title_spans.push(Span::styled(
+            "[/] ±5% • Spc On/Off • +/- Fleet ",
+            muted_style(),
+        ));
+    }
+
+    let block = card_block(
+        Line::from(title_spans),
+        true,
+        app.anim.flash_intensity("pools"),
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if app.snapshot.slots.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " No subscription slots configured.",
+                muted_style(),
+            ))),
+            inner,
+        );
+        return;
+    }
+
+    let total = app.snapshot.slots.len();
+    let reserve_hint = inner.height >= 5;
+    let visible = inner
+        .height
+        .saturating_sub(if reserve_hint { 1 } else { 0 })
+        .max(1) as usize;
+    let start = app
+        .slot_idx
+        .saturating_sub(visible / 2)
+        .min(total.saturating_sub(visible));
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut y = inner.y;
+    let show_extra = inner.width >= 60;
+
+    for (rel_idx, st) in app
+        .snapshot
+        .slots
+        .iter()
+        .skip(start)
+        .take(visible)
+        .enumerate()
+    {
+        let abs_idx = start + rel_idx;
+        let is_sel = abs_idx == app.slot_idx;
+        let used = app
+            .anim
+            .spring_value(&format!("slot_used:{}", st.slot.slot_id), st.used_fraction);
+        let share = app.anim.spring_value(
+            &format!("slot_share:{}", st.slot.slot_id),
+            st.slot.share_pct / 100.0,
+        );
+        let fill = if !st.slot.enabled {
+            TEXT_MUTED
+        } else if used >= share {
+            SEM_CRIMSON
+        } else if used >= (share - 0.14).max(0.0) {
+            SEM_AMBER
+        } else {
+            SEM_EMERALD
+        };
+
+        let prefix = if is_sel { "▸ " } else { "  " };
+        let id_str = format!("{:<10} ", truncate_ellipsis(&st.slot.slot_id, 10));
+        let bar_w = if show_extra {
+            inner.width.saturating_sub(42).clamp(8, 20) as usize
+        } else {
+            inner.width.saturating_sub(28).clamp(5, 16) as usize
+        };
+
+        let mut row_spans = vec![
+            Span::styled(
+                prefix,
+                Style::default()
+                    .fg(if is_sel { ACCENT_CYAN } else { TEXT_MUTED })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                id_str,
+                if is_sel {
+                    selected_style()
+                } else if st.slot.enabled {
+                    Style::default()
+                        .fg(TEXT_PRIMARY)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    muted_style()
+                },
+            ),
+        ];
+        row_spans.extend(precision_bar_spans(
+            used,
+            bar_w,
+            fill,
+            Some(share),
+            SEM_GOLD,
+        ));
+        row_spans.push(Span::styled(
+            format!(" {:>3.0}% ", share * 100.0),
+            Style::default()
+                .fg(if is_sel { SEM_GOLD } else { TEXT_PRIMARY })
+                .add_modifier(Modifier::BOLD),
+        ));
+        row_spans.push(if st.slot.enabled {
+            soft_pill("ON", SEM_EMERALD)
+        } else {
+            pill("OFF", SEM_CRIMSON)
+        });
+        if show_extra {
+            row_spans.push(Span::styled(
+                format!("  u:{:>2.0}% hd:{:.2}", used * 100.0, st.headroom_score),
+                secondary_style(),
+            ));
+        }
+
+        lines.push(Line::from(row_spans));
+        if y < inner.y + inner.height {
+            app.hitboxes.push((
+                Rect::new(inner.x, y, inner.width, 1),
+                ClickTarget::SlotRow(abs_idx),
+            ));
+            y += 1;
+        }
+    }
+
+    if reserve_hint && lines.len() < inner.height as usize {
+        let hint = if inner.width < 52 {
+            " [/] ±5% • Spc On/Off • +/- Fleet"
+        } else {
+            " j/k Slot • [/] Cap ±5% • Spc On/Off • +/- Fleet"
+        };
+        lines.push(Line::from(Span::styled(hint, muted_style())));
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_smart_routing(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let auto_bal = app.snapshot.fleet_config.auto_balance;
+    let block = card_block(
+        Line::from(vec![
+            Span::styled(
+                " SMART ROUTING ",
+                Style::default().fg(SEM_VIOLET).add_modifier(Modifier::BOLD),
+            ),
+            if auto_bal {
+                soft_pill("AUTO", SEM_EMERALD)
+            } else {
+                soft_pill("MANUAL", SEM_AMBER)
+            },
+            Span::raw(" "),
+        ]),
+        false,
+        app.anim.flash_intensity("pools"),
+    );
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let mut lines: Vec<Line<'static>> = vec![Line::from(vec![
+        Span::raw(" "),
+        soft_pill("Usage Auto-Balance (default)", ACCENT_CYAN),
+    ])];
+
+    if app.snapshot.routing_rules.is_empty() {
+        lines.push(Line::from(Span::styled(
+            " No explicit rules (100% auto-balance)",
+            muted_style(),
+        )));
+    } else {
+        let narrow = inner.width < 38;
+        let max_rules = inner.height.saturating_sub(1).max(1) as usize;
+        for rule in app.snapshot.routing_rules.iter().take(max_rules) {
+            let target = format_routing_rule_target(rule);
+            let fb_color = if rule.fallback.as_str() == "wait" {
+                SEM_AMBER
+            } else {
+                TEXT_SECONDARY
+            };
+            if narrow {
+                let text = format!(
+                    "▸ {}→{} [{}]",
+                    rule.question_kind,
+                    target,
+                    rule.fallback.as_str()
+                );
+                lines.push(Line::from(Span::styled(
+                    truncate_ellipsis(&text, inner.width as usize),
+                    Style::default().fg(if rule.enabled {
+                        TEXT_PRIMARY
+                    } else {
+                        TEXT_MUTED
+                    }),
+                )));
+            } else {
+                lines.push(Line::from(vec![
+                    Span::styled(" ▸ ", Style::default().fg(ACCENT_CYAN)),
+                    Span::styled(
+                        rule.question_kind.clone(),
+                        Style::default()
+                            .fg(ACCENT_CYAN)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(" -> ", muted_style()),
+                    Span::styled(
+                        target,
+                        Style::default()
+                            .fg(SEM_EMERALD)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" [{}]", rule.fallback.as_str()),
+                        Style::default().fg(fb_color),
+                    ),
+                ]));
+            }
+        }
+    }
+
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
 fn render_doctor_grid(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let yes_cnt = app
         .snapshot
@@ -305,6 +566,11 @@ fn render_doctor_grid(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .iter()
         .filter(|r| r.claude == "yes" || r.codex == "yes" || r.agy == "yes")
         .count();
+    let scroll_hint = if area.width < 92 {
+        " J/K "
+    } else {
+        "  J/K/PgDn Scroll "
+    };
     let block = card_block(
         Line::from(vec![
             Span::styled(
@@ -317,9 +583,9 @@ fn render_doctor_grid(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 format!("{yes_cnt}/{} CHECKED", app.snapshot.doctor_rows.len()),
                 SEM_EMERALD,
             ),
-            Span::styled("  j/k Scroll ", muted_style()),
+            Span::styled(scroll_hint, muted_style()),
         ]),
-        true,
+        false,
         0.0,
     );
     let inner = block.inner(area);

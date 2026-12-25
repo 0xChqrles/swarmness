@@ -11,6 +11,7 @@ use std::fs;
 use std::path::Path;
 
 use chrono::{DateTime, Duration, Utc};
+use hx_adapters::quota::slot_headroom_score;
 use hx_bench::debrief::DebriefTranscriptLine;
 use hx_bench::doctor::{
     load_attest_store_from_ledger, run_doctor, DoctorConfig, DoctorItemSpec, Provider, DOCTOR_ITEMS,
@@ -18,8 +19,9 @@ use hx_bench::doctor::{
 use hx_bench::morning::{read_status_view, StatusView};
 use hx_core::{
     build_hard_ledger_header, build_team_feed, effective_strategist_mode, is_strategist_enabled,
-    list_proposals, load_charter, sha256_hex, HardLedgerHeader, Ledger, ProposalRecord,
-    StrategistMode, TeamFeed,
+    list_effective_provider_slots, list_proposals, list_routing_rules, load_charter,
+    load_fleet_config, sha256_hex, FleetResourceConfig, HardLedgerHeader, Ledger, ProposalRecord,
+    ProviderSlot, RoutingRule, StrategistMode, TeamFeed,
 };
 use hx_judge::SplitMix64;
 use hx_release::actuator::{list_actions, ActionRecord};
@@ -138,11 +140,85 @@ pub struct DoctorGridRow {
     pub agy: String,
 }
 
+/// One effective subscription slot enriched with latest quota telemetry and D66 headroom score.
+#[derive(Debug, Clone)]
+pub struct SlotTelemetry {
+    pub slot: ProviderSlot,
+    pub used_fraction: f64,
+    pub window: String,
+    pub resets_at: Option<String>,
+    pub seconds_until_reset: Option<i64>,
+    pub headroom_score: f64,
+}
+
+/// Formats a compact target summary for a [`RoutingRule`] (slot / family / model).
+pub fn format_routing_rule_target(rule: &RoutingRule) -> String {
+    let mut parts = Vec::new();
+    if let Some(ref s) = rule.preferred_slot {
+        parts.push(s.clone());
+    }
+    if let Some(ref f) = rule.preferred_family {
+        parts.push(format!("fam:{f}"));
+    }
+    if let Some(ref m) = rule.preferred_model {
+        parts.push(m.clone());
+    }
+    if parts.is_empty() {
+        "auto".to_string()
+    } else {
+        parts.join("/")
+    }
+}
+
+/// Formats a compact summary (`kind -> target [auto|wait]`) for a `route` proposal payload.
+pub fn format_route_proposal_summary(payload: &Value) -> String {
+    let kind = payload
+        .get("question_kind")
+        .or_else(|| payload.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("*");
+    let mut parts = Vec::new();
+    if let Some(s) = payload
+        .get("preferred_slot")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(s.to_string());
+    }
+    if let Some(f) = payload
+        .get("preferred_family")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("fam:{f}"));
+    }
+    if let Some(m) = payload
+        .get("preferred_model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(m.to_string());
+    }
+    let target = if parts.is_empty() {
+        "auto".to_string()
+    } else {
+        parts.join("/")
+    };
+    let fallback = payload
+        .get("fallback")
+        .and_then(Value::as_str)
+        .unwrap_or("auto");
+    format!("{kind} -> {target} [{fallback}]")
+}
+
 /// Complete read-only Mission Control snapshot loaded from `$HX_HOME`.
 #[derive(Debug, Clone)]
 pub struct MissionSnapshot {
     pub initialized: bool,
     pub status: Option<StatusView>,
+    pub slots: Vec<SlotTelemetry>,
+    pub routing_rules: Vec<RoutingRule>,
+    pub fleet_config: FleetResourceConfig,
     pub active_goal_id: Option<String>,
     pub active_goal_statement: Option<String>,
     pub active_goal_state: Option<String>,
@@ -172,6 +248,9 @@ impl MissionSnapshot {
         Self {
             initialized: false,
             status: None,
+            slots: Vec::new(),
+            routing_rules: Vec::new(),
+            fleet_config: FleetResourceConfig::default(),
             active_goal_id: None,
             active_goal_statement: None,
             active_goal_state: None,
@@ -361,12 +440,20 @@ pub fn load_snapshot_result(home: &Path) -> Result<MissionSnapshot, String> {
     // Legs roster + debrief studio data.
     let legs = load_legs_roster(&ledger);
 
+    // Multi-account subscription pools, active routing rules, and fleet dial (strictly read-only).
+    let slots = load_slots_telemetry(&ledger, now);
+    let routing_rules = list_routing_rules(&ledger).unwrap_or_default();
+    let fleet_config = load_fleet_config(&ledger).unwrap_or_default();
+
     // Doctor D-01..D-25 grid (from recorded ledger doctor state, falling back to offline no-PATH check).
     let doctor_rows = load_doctor_grid(&ledger);
 
     Ok(MissionSnapshot {
         initialized: true,
         status: Some(status),
+        slots,
+        routing_rules,
+        fleet_config,
         active_goal_id,
         active_goal_statement,
         active_goal_state,
@@ -1028,6 +1115,78 @@ fn load_leg_debrief_history(ledger: &Ledger, leg_id: &str) -> Vec<DebriefTranscr
         }
     }
     out
+}
+
+fn load_slots_telemetry(ledger: &Ledger, now: DateTime<Utc>) -> Vec<SlotTelemetry> {
+    let effective = list_effective_provider_slots(ledger).unwrap_or_default();
+
+    // Load latest quota_sample per (provider, win) strictly read-only.
+    let mut latest_by_prov_win: BTreeMap<(String, String), (f64, Option<String>)> = BTreeMap::new();
+    if let Ok(mut stmt) = ledger
+        .connection()
+        .prepare("SELECT provider, win, used, resets_at FROM quota_sample ORDER BY seq DESC")
+    {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, f64>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        }) {
+            for (prov, win, used, resets_at) in rows.flatten() {
+                latest_by_prov_win
+                    .entry((prov, win))
+                    .or_insert((used, resets_at));
+            }
+        }
+    }
+
+    let pick_sample = |key: &str| -> Option<(String, f64, Option<String>)> {
+        latest_by_prov_win
+            .iter()
+            .filter(|((p, _), _)| p == key)
+            .max_by(|((_, w1), (u1, _)), ((_, w2), (u2, _))| {
+                u1.total_cmp(u2).then_with(|| w1.cmp(w2))
+            })
+            .map(|((_, w), (u, r))| (w.clone(), *u, r.clone()))
+    };
+
+    effective
+        .into_iter()
+        .map(|slot| {
+            let (window, used_fraction, resets_at) = pick_sample(&slot.slot_id)
+                .or_else(|| pick_sample(&slot.vendor))
+                .unwrap_or_else(|| ("5h".to_string(), 0.0, None));
+            let seconds_until_reset = resets_at
+                .as_deref()
+                .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+                .map(|dt| (dt.with_timezone(&Utc) - now).num_seconds().max(0));
+            let window_duration_secs = match window.as_str() {
+                "5h" => Some(5 * 3600),
+                "weekly" | "week" | "7d" | "seven_day" => Some(7 * 86_400),
+                _ => None,
+            };
+            let headroom_score = if slot.enabled {
+                slot_headroom_score(
+                    used_fraction,
+                    slot.share_pct,
+                    seconds_until_reset,
+                    window_duration_secs,
+                )
+            } else {
+                0.0
+            };
+            SlotTelemetry {
+                slot,
+                used_fraction,
+                window,
+                resets_at,
+                seconds_until_reset,
+                headroom_score,
+            }
+        })
+        .collect()
 }
 
 fn load_doctor_grid(ledger: &Ledger) -> Vec<DoctorGridRow> {

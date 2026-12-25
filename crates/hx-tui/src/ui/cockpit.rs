@@ -13,8 +13,8 @@ use ratatui::Frame;
 use crate::app::{item_has_surprise, App, ClickTarget};
 use crate::theme::{
     card_block, muted_style, pill, precision_bar_spans, secondary_style, selected_style, soft_pill,
-    sparkline_string, state_pill, take_chars, truncate_ellipsis, ACCENT_CYAN, SEM_AMBER,
-    SEM_CRIMSON, SEM_EMERALD, SEM_GOLD, SEM_VIOLET, TEXT_PRIMARY, TEXT_SECONDARY,
+    sparkline_string, state_pill, take_chars, truncate_ellipsis, ACCENT_CYAN, INK_DARK, SEM_AMBER,
+    SEM_CRIMSON, SEM_EMERALD, SEM_GOLD, SEM_VIOLET, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
@@ -369,7 +369,7 @@ fn render_quota_pacing(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let title = if area.width < 32 {
         " QUOTA "
     } else {
-        " 3-FAMILY QUOTA PACING "
+        " SUBSCRIPTION QUOTA PACING "
     };
     let block = card_block(
         Line::from(vec![
@@ -382,16 +382,115 @@ fn render_quota_pacing(frame: &mut Frame<'_>, app: &App, area: Rect) {
             Span::styled("│=Q ", muted_style()),
         ]),
         false,
-        app.anim.flash_intensity("cockpit"),
+        app.anim
+            .flash_intensity("cockpit")
+            .max(app.anim.flash_intensity("pools")),
     );
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let reserve_threshold = 1.0 - DEFAULT_RESERVE_Q;
-    let bar_w = inner.width.saturating_sub(22).clamp(6, 16) as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let narrow = inner.width < 32;
 
-    if let Some(ref status) = app.snapshot.status {
+    if !app.snapshot.slots.is_empty() {
+        for st in &app.snapshot.slots {
+            let used = app
+                .anim
+                .spring_value(&format!("slot_used:{}", st.slot.slot_id), st.used_fraction);
+            let share_frac = app.anim.spring_value(
+                &format!("slot_share:{}", st.slot.slot_id),
+                st.slot.share_pct / 100.0,
+            );
+            let fill = if !st.slot.enabled {
+                TEXT_MUTED
+            } else if used >= share_frac {
+                SEM_CRIMSON
+            } else if used >= (share_frac - 0.14).max(0.0) {
+                SEM_AMBER
+            } else {
+                SEM_EMERALD
+            };
+
+            if narrow {
+                let bar_w = inner.width.saturating_sub(18).clamp(4, 16) as usize;
+                let id_col = format!("{:<10} ", truncate_ellipsis(&st.slot.slot_id, 10));
+                let pct_num = (used * 100.0).round().clamp(0.0, 100.0);
+                let pct_txt = if pct_num >= 100.0 {
+                    "100%".to_string()
+                } else {
+                    format!(" {:>2.0}%", pct_num)
+                };
+                let status_span = if st.slot.enabled {
+                    Span::styled(
+                        " ON",
+                        Style::default()
+                            .fg(SEM_EMERALD)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    Span::styled(
+                        "OFF",
+                        Style::default()
+                            .bg(SEM_CRIMSON)
+                            .fg(INK_DARK)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                };
+                let mut row = vec![Span::styled(
+                    id_col,
+                    Style::default()
+                        .fg(if st.slot.enabled {
+                            TEXT_PRIMARY
+                        } else {
+                            TEXT_MUTED
+                        })
+                        .add_modifier(Modifier::BOLD),
+                )];
+                row.extend(precision_bar_spans(
+                    used,
+                    bar_w,
+                    fill,
+                    Some(share_frac),
+                    SEM_GOLD,
+                ));
+                row.push(Span::styled(pct_txt, Style::default().fg(fill)));
+                row.push(status_span);
+                lines.push(Line::from(row));
+            } else {
+                let bar_w = inner.width.saturating_sub(28).clamp(6, 16) as usize;
+                let id_col = format!(" {:<10} ", truncate_ellipsis(&st.slot.slot_id, 10));
+                let mut row = vec![Span::styled(
+                    id_col,
+                    Style::default()
+                        .fg(if st.slot.enabled {
+                            TEXT_PRIMARY
+                        } else {
+                            TEXT_MUTED
+                        })
+                        .add_modifier(Modifier::BOLD),
+                )];
+                row.extend(precision_bar_spans(
+                    used,
+                    bar_w,
+                    fill,
+                    Some(share_frac),
+                    SEM_GOLD,
+                ));
+                row.push(Span::styled(
+                    format!(" {:>3.0}/{:<2.0}% ", used * 100.0, share_frac * 100.0),
+                    Style::default().fg(fill),
+                ));
+                row.push(if st.slot.enabled {
+                    soft_pill("ON", SEM_EMERALD)
+                } else {
+                    pill("OFF", SEM_CRIMSON)
+                });
+                lines.push(Line::from(row));
+            }
+        }
+    } else if let Some(ref status) = app.snapshot.status {
+        let reserve_threshold = 1.0 - DEFAULT_RESERVE_Q;
+        let bar_w = inner.width.saturating_sub(22).clamp(6, 16) as usize;
         if status.quota.is_empty() {
             lines.push(Line::from(Span::styled(
                 " No quota samples recorded yet.",
@@ -427,18 +526,66 @@ fn render_quota_pacing(frame: &mut Frame<'_>, app: &App, area: Rect) {
                     Style::default().fg(fill),
                 ));
                 lines.push(Line::from(row));
-                if inner.height >= 12 {
-                    let dist = q
-                        .distance_to_pace
-                        .map(|d| format!("pace {:+.0}%", d * 100.0))
-                        .unwrap_or_else(|| format!("state: {}", q.state));
-                    lines.push(Line::from(Span::styled(
-                        format!("            {dist}"),
-                        muted_style(),
-                    )));
-                }
             }
         }
+    }
+
+    // Compact footer: AUTO-BALANCE + rule count + FLEET: active/max
+    let active_legs = app
+        .snapshot
+        .status
+        .as_ref()
+        .map(|s| s.active_legs)
+        .unwrap_or(0);
+    let max_legs = app.snapshot.fleet_config.max_total_legs;
+    let rule_cnt = app
+        .snapshot
+        .routing_rules
+        .iter()
+        .filter(|r| r.enabled)
+        .count();
+    let mode_label = if app.snapshot.fleet_config.auto_balance {
+        "AUTO-BALANCE"
+    } else {
+        "MANUAL"
+    };
+
+    if (lines.len() + 2) < inner.height as usize {
+        lines.push(Line::from(""));
+    }
+    if inner.width < 34 {
+        lines.push(Line::from(vec![
+            soft_pill(mode_label, ACCENT_CYAN),
+            Span::styled(format!(" {rule_cnt}r"), secondary_style()),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("FLEET: ", muted_style()),
+            Span::styled(
+                format!("{active_legs}/{max_legs}"),
+                Style::default()
+                    .fg(SEM_EMERALD)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    } else {
+        lines.push(Line::from(vec![
+            Span::raw(" "),
+            soft_pill(mode_label, ACCENT_CYAN),
+            Span::styled(
+                format!(
+                    " {rule_cnt} rule{} │ ",
+                    if rule_cnt == 1 { "" } else { "s" }
+                ),
+                secondary_style(),
+            ),
+            Span::styled("FLEET: ", muted_style()),
+            Span::styled(
+                format!("{active_legs}/{max_legs}"),
+                Style::default()
+                    .fg(SEM_EMERALD)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
     }
 
     frame.render_widget(Paragraph::new(lines), inner);
