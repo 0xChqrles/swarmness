@@ -360,19 +360,20 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
- "toml",
 ]
 
 [[package]]
 name = "hx-cli"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "clap",
  "hx-bench",
  "hx-core",
  "hx-judge",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
 ]

@@ -235,6 +235,8 @@ impl Pack {
     /// 2. the canonical JSON of `[protocol]` and `[verdict]`,
     /// 3. the bytes of the pack's `check` and `run` executables.
     pub fn load(pack_dir: &Path, verdict_rule_paths: Option<&[PathBuf]>) -> Result<Self> {
+        let pack_dir = fs::canonicalize(pack_dir).map_err(|e| HxCoreError::io_path(pack_dir, e))?;
+        let pack_dir = pack_dir.as_path();
         let pack_toml_path = pack_dir.join("pack.toml");
         let raw_toml = fs::read_to_string(&pack_toml_path)
             .map_err(|e| HxCoreError::io_path(&pack_toml_path, e))?;
@@ -941,7 +943,75 @@ pub fn run_pack_conformance(pack_dir: &Path) -> Result<ConformanceReport> {
         });
     }
 
-    // 4. trial
+    // 4. wrong (build with last output changed fails check with exit 1)
+    let wrong_variant_dir = find_variant_dir(pack_dir, &["wrong-last", "wrong"]);
+    if let Some(variant_dir) = wrong_variant_dir {
+        let wrong_src = scratch_root.join("src-wrong");
+        let wrong_art = scratch_root.join("artifact-wrong");
+        fs::create_dir_all(&wrong_art)?;
+        copy_dir_overlay(&pack.source_dir, &variant_dir, &wrong_src)?;
+        match run_step_json(
+            &pack,
+            &pack.build_path,
+            &[
+                wrong_src.to_string_lossy().as_ref(),
+                wrong_art.to_string_lossy().as_ref(),
+            ],
+            &scratch_root.join("scratch-build-wrong"),
+            &BTreeMap::new(),
+        ) {
+            Ok((0, jb))
+                if jb.get("v").and_then(Value::as_u64) == Some(1)
+                    && jb.get("ok").and_then(Value::as_bool) == Some(true) =>
+            {
+                match run_step_json(
+                    &pack,
+                    &pack.check_path,
+                    &[wrong_art.to_string_lossy().as_ref()],
+                    &scratch_root.join("scratch-check-wrong"),
+                    &BTreeMap::new(),
+                ) {
+                    Ok((1, jc))
+                        if jc.get("v").and_then(Value::as_u64) == Some(1)
+                            && jc.get("exact").and_then(Value::as_bool) == Some(false) =>
+                    {
+                        checks.push(ConformanceCheck {
+                            name: "wrong".to_string(),
+                            status: CheckStatus::Pass,
+                            detail: format!(
+                                "wrong variant rejected by check with exit 1 (first_difference={:?})",
+                                jc.get("first_difference")
+                            ),
+                        });
+                    }
+                    other => {
+                        checks.push(ConformanceCheck {
+                            name: "wrong".to_string(),
+                            status: CheckStatus::Fail,
+                            detail: format!(
+                                "expected check exit 1 with exact=false on wrong variant, got {other:?}"
+                            ),
+                        });
+                    }
+                }
+            }
+            other => {
+                checks.push(ConformanceCheck {
+                    name: "wrong".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: format!("failed to build wrong variant: {other:?}"),
+                });
+            }
+        }
+    } else {
+        checks.push(ConformanceCheck {
+            name: "wrong".to_string(),
+            status: CheckStatus::NotRun,
+            detail: "pack does not supply variants/wrong-last or variants/wrong".to_string(),
+        });
+    }
+
+    // 5. trial (valid trial with requested start age)
     if built_ok {
         let mut extra_env = BTreeMap::new();
         extra_env.insert("HX_JOB_ID".to_string(), "j0".to_string());
@@ -965,11 +1035,28 @@ pub fn run_pack_conformance(pack_dir: &Path) -> Result<ConformanceReport> {
                     && val.get("setup_s").and_then(Value::as_f64).is_some()
                     && val.get("path").and_then(Value::as_str).is_some() =>
             {
-                checks.push(ConformanceCheck {
-                    name: "trial".to_string(),
-                    status: CheckStatus::Pass,
-                    detail: "run returned valid trial JSON".to_string(),
-                });
+                let age = val.get("process_age_s").and_then(Value::as_f64).unwrap();
+                let diff = (age - pack.manifest.protocol.start_age_s).abs();
+                if diff <= pack.manifest.protocol.age_tolerance_s {
+                    checks.push(ConformanceCheck {
+                        name: "trial".to_string(),
+                        status: CheckStatus::Pass,
+                        detail: format!(
+                            "run returned valid trial JSON (process_age_s={age:.3}, target={:.3})",
+                            pack.manifest.protocol.start_age_s
+                        ),
+                    });
+                } else {
+                    checks.push(ConformanceCheck {
+                        name: "trial".to_string(),
+                        status: CheckStatus::Fail,
+                        detail: format!(
+                            "trial process_age_s={age:.3} differs from start_age_s={:.3} beyond tolerance {:.3}",
+                            pack.manifest.protocol.start_age_s,
+                            pack.manifest.protocol.age_tolerance_s
+                        ),
+                    });
+                }
             }
             other => {
                 checks.push(ConformanceCheck {
@@ -987,7 +1074,95 @@ pub fn run_pack_conformance(pack_dir: &Path) -> Result<ConformanceReport> {
         });
     }
 
-    // 5. device
+    // 6. late (build with setup_s > start_age_s reports true age)
+    let late_variant_dir = find_variant_dir(pack_dir, &["late-10", "late"]);
+    if let Some(variant_dir) = late_variant_dir {
+        let late_src = scratch_root.join("src-late");
+        let late_art = scratch_root.join("artifact-late");
+        fs::create_dir_all(&late_art)?;
+        copy_dir_overlay(&pack.source_dir, &variant_dir, &late_src)?;
+        match run_step_json(
+            &pack,
+            &pack.build_path,
+            &[
+                late_src.to_string_lossy().as_ref(),
+                late_art.to_string_lossy().as_ref(),
+            ],
+            &scratch_root.join("scratch-build-late"),
+            &BTreeMap::new(),
+        ) {
+            Ok((0, jb))
+                if jb.get("v").and_then(Value::as_u64) == Some(1)
+                    && jb.get("ok").and_then(Value::as_bool) == Some(true) =>
+            {
+                let mut extra_env = BTreeMap::new();
+                extra_env.insert("HX_JOB_ID".to_string(), "j0".to_string());
+                extra_env.insert("HX_TRIAL_INDEX".to_string(), "1".to_string());
+                extra_env.insert(
+                    "HX_START_AGE_S".to_string(),
+                    pack.manifest.protocol.start_age_s.to_string(),
+                );
+                match run_step_json(
+                    &pack,
+                    &pack.run_path,
+                    &[late_art.to_string_lossy().as_ref()],
+                    &scratch_root.join("scratch-run-late"),
+                    &extra_env,
+                ) {
+                    Ok((0, jr))
+                        if jr.get("v").and_then(Value::as_u64) == Some(1)
+                            && jr.get("process_age_s").and_then(Value::as_f64).is_some() =>
+                    {
+                        let age = jr.get("process_age_s").and_then(Value::as_f64).unwrap();
+                        if age
+                            > pack.manifest.protocol.start_age_s
+                                + pack.manifest.protocol.age_tolerance_s
+                        {
+                            checks.push(ConformanceCheck {
+                                name: "late".to_string(),
+                                status: CheckStatus::Pass,
+                                detail: format!(
+                                    "late variant reported true process_age_s={age:.3} (> start_age_s={:.3})",
+                                    pack.manifest.protocol.start_age_s
+                                ),
+                            });
+                        } else {
+                            checks.push(ConformanceCheck {
+                                name: "late".to_string(),
+                                status: CheckStatus::Fail,
+                                detail: format!(
+                                    "late variant hid true age: process_age_s={age:.3} <= start_age_s={:.3}",
+                                    pack.manifest.protocol.start_age_s
+                                ),
+                            });
+                        }
+                    }
+                    other => {
+                        checks.push(ConformanceCheck {
+                            name: "late".to_string(),
+                            status: CheckStatus::Fail,
+                            detail: format!("run failed on late variant: {other:?}"),
+                        });
+                    }
+                }
+            }
+            other => {
+                checks.push(ConformanceCheck {
+                    name: "late".to_string(),
+                    status: CheckStatus::Fail,
+                    detail: format!("failed to build late variant: {other:?}"),
+                });
+            }
+        }
+    } else {
+        checks.push(ConformanceCheck {
+            name: "late".to_string(),
+            status: CheckStatus::NotRun,
+            detail: "pack does not supply variants/late-10 or variants/late".to_string(),
+        });
+    }
+
+    // 7. device
     match run_step_json(
         &pack,
         &pack.run_path,
@@ -1020,7 +1195,7 @@ pub fn run_pack_conformance(pack_dir: &Path) -> Result<ConformanceReport> {
         }
     }
 
-    // 6. read (official read)
+    // 8. read (official read)
     match run_step_json(
         &pack,
         &pack.official_path,
@@ -1050,7 +1225,7 @@ pub fn run_pack_conformance(pack_dir: &Path) -> Result<ConformanceReport> {
         }
     }
 
-    // 7. clean (pack files unchanged)
+    // 9. clean (pack files unchanged)
     let pack_after = Pack::load(pack_dir, None)?;
     if pack_after.pack_hash == pack_hash_before {
         checks.push(ConformanceCheck {
@@ -1074,6 +1249,43 @@ pub fn run_pack_conformance(pack_dir: &Path) -> Result<ConformanceReport> {
         passed,
         checks,
     })
+}
+
+fn find_variant_dir(pack_dir: &Path, names: &[&str]) -> Option<PathBuf> {
+    let variants = pack_dir.join("variants");
+    for name in names {
+        let cand = variants.join(name);
+        if cand.is_dir() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn copy_dir_overlay(base: &Path, overlay: &Path, dst: &Path) -> Result<()> {
+    copy_dir_plain(base, dst)?;
+    copy_dir_plain(overlay, dst)?;
+    Ok(())
+}
+
+fn copy_dir_plain(src: &Path, dst: &Path) -> Result<()> {
+    if !src.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(dst).map_err(|e| HxCoreError::io_path(dst, e))?;
+    for entry in fs::read_dir(src).map_err(|e| HxCoreError::io_path(src, e))? {
+        let entry = entry.map_err(|e| HxCoreError::io_path(src, e))?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        let meta =
+            fs::symlink_metadata(&src_path).map_err(|e| HxCoreError::io_path(&src_path, e))?;
+        if meta.is_dir() {
+            copy_dir_plain(&src_path, &dst_path)?;
+        } else if meta.is_file() {
+            fs::copy(&src_path, &dst_path).map_err(|e| HxCoreError::io_path(&dst_path, e))?;
+        }
+    }
+    Ok(())
 }
 
 fn create_scratch_dir(prefix: &str) -> Result<PathBuf> {

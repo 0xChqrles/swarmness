@@ -1137,3 +1137,110 @@ fn meta_mismatch_triggers_automatic_view_rebuild_on_open() {
     let bar = reopened.get_state("bar").unwrap().unwrap();
     assert_eq!(bar["bar"], json!(1500.0));
 }
+
+#[test]
+fn rebuild_verifies_verdicts_by_replaying_pure_judge() {
+    let dir = TempDir::new().unwrap();
+    let mut ledger = Ledger::open(dir.path()).unwrap();
+    let (base_art, cand_art, s_id) = setup_base_and_series(&mut ledger);
+
+    let arms = json!([
+        {"name": "a", "role": "base", "artifact": base_art},
+        {"name": "b", "role": "copy", "artifact": base_art},
+        {"name": "c", "role": "candidate", "artifact": cand_art}
+    ]);
+
+    let j1 = ledger.next_id("j").unwrap();
+    let j2 = ledger.next_id("j").unwrap();
+    for j in [&j1, &j2] {
+        ledger
+            .append(
+                "job.created",
+                "bench",
+                json!({
+                    "id": j,
+                    "series": s_id,
+                    "state": "queued",
+                    "priority": 5,
+                    "commit": "2222222",
+                    "arms": arms,
+                    "order": ["a", "a", "b", "c"]
+                }),
+            )
+            .unwrap();
+        ledger
+            .append("job.changed", "bench", json!({"id": j, "state": "running"}))
+            .unwrap();
+        for (idx, arm, art, score) in [
+            (1, "a", &base_art, 1500.0),
+            (2, "b", &base_art, 1500.0),
+            (3, "c", &cand_art, 1501.0),
+        ] {
+            let tid = ledger.next_id("t").unwrap();
+            ledger
+                .append(
+                    "trial.recorded",
+                    "bench",
+                    json!({
+                        "id": tid,
+                        "job": j,
+                        "index": idx,
+                        "arm": arm,
+                        "artifact": art,
+                        "lead_in": false,
+                        "score": score,
+                        "process_age_s": 5.0,
+                        "setup_s": 1.0,
+                        "path": "fast"
+                    }),
+                )
+                .unwrap();
+        }
+        ledger
+            .append("job.changed", "bench", json!({"id": j, "state": "done"}))
+            .unwrap();
+    }
+
+    let trials = ledger.trials_for_series(&s_id).unwrap();
+    let plan = hx_judge::VerdictPlan::default_planned();
+    let v = hx_judge::judge(&trials, &plan);
+    assert_eq!(v.outcome, hx_judge::Outcome::Accepted);
+
+    let vid = ledger.next_id("v").unwrap();
+    ledger
+        .append(
+            "verdict.recorded",
+            "bench",
+            json!({
+                "id": vid,
+                "series": s_id,
+                "outcome": v.outcome.as_str(),
+                "mean": v.mean.unwrap(),
+                "se": v.se.unwrap(),
+                "jobs": v.jobs,
+                "plan": v.plan,
+                "protocol_version": 1,
+                "judge_lock": LOCK_A,
+                "origin": "measured"
+            }),
+        )
+        .unwrap();
+
+    // Clean rebuild produces zero replay mismatches.
+    let report = ledger.rebuild().unwrap();
+    assert!(
+        report.verdict_mismatches.is_empty(),
+        "unexpected replay mismatches: {:?}",
+        report.verdict_mismatches
+    );
+
+    // Tampering with a stored verdict row is caught by verify_verdicts_replay().
+    ledger
+        .connection()
+        .execute("UPDATE verdict SET outcome = 'worse' WHERE id = ?1", [&vid])
+        .unwrap();
+    let mismatches = ledger.verify_verdicts_replay().unwrap();
+    assert_eq!(mismatches.len(), 1);
+    assert_eq!(mismatches[0].verdict_id, vid);
+    assert!(mismatches[0].detail.contains("outcome"));
+}

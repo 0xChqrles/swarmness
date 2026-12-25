@@ -413,6 +413,15 @@ pub struct TornLineRepair {
     pub repair_event_seq: u64,
 }
 
+/// Difference detected when replaying a stored verdict through `hx_judge::judge`
+/// (`docs/spec/02-data-model.md` §4, M0-T08).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VerdictReplayMismatch {
+    pub verdict_id: String,
+    pub series_id: String,
+    pub detail: String,
+}
+
 /// Summary returned by [`Ledger::rebuild`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RebuildReport {
@@ -420,6 +429,7 @@ pub struct RebuildReport {
     pub last_seq: u64,
     pub last_line_hash: String,
     pub torn_line: Option<TornLineRepair>,
+    pub verdict_mismatches: Vec<VerdictReplayMismatch>,
 }
 
 type TaggedEvent = (EventRecord, String);
@@ -582,17 +592,22 @@ impl Ledger {
         // Step 1: Append-first durable write to events.jsonl.
         append_line_durable(&self.events_path, &line)?;
 
-        // Step 2: Update SQLite view in one transaction.
-        self.apply_event_in_tx(&record, &line_hash)?;
-        self.last_seq = record.seq;
-        self.last_line_hash = line_hash;
-        self.observe_event_ids(&record);
+        // Parse back from the persisted JSON line so SQLite receives the exact
+        // bit-for-bit EventRecord that `rebuild()` will read from `events.jsonl`.
+        let persisted: EventRecord = serde_json::from_str(&line)?;
 
-        Ok(record)
+        // Step 2: Update SQLite view in one transaction.
+        self.apply_event_in_tx(&persisted, &line_hash)?;
+        self.last_seq = persisted.seq;
+        self.last_line_hash = line_hash;
+        self.observe_event_ids(&persisted);
+
+        Ok(persisted)
     }
 
     /// Deletes `view.sqlite` and rebuilds all 17 tables from `events.jsonl` from event 1.
     /// Detects and repairs a torn last line (recording `ledger.repaired`); rejects earlier corruption.
+    /// Runs `hx_judge::judge` replay verification over every stored verdict (`02-data-model.md` §4).
     pub fn rebuild(&mut self) -> Result<RebuildReport> {
         let (events, repair) =
             scan_and_repair_log(&self.events_path, &self.blobs_dir, &self.torn_dir)?;
@@ -603,12 +618,330 @@ impl Ledger {
         self.last_repair = repair.clone();
         self.seed_id_counters(&events);
 
+        let verdict_mismatches = self.verify_verdicts_replay()?;
+
         Ok(RebuildReport {
             events_replayed: events.len(),
             last_seq: self.last_seq,
             last_line_hash: self.last_line_hash.clone(),
             torn_line: repair,
+            verdict_mismatches,
         })
+    }
+
+    /// Replays every stored verdict through `hx_judge::judge(trials, plan)` and reports
+    /// any difference between the stored verdict and the replayed verdict (`02-data-model.md` §4).
+    pub fn verify_verdicts_replay(&self) -> Result<Vec<VerdictReplayMismatch>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, series, outcome, mean, se, jobs, plan \
+             FROM verdict ORDER BY id ASC",
+        )?;
+        let rows: Vec<(String, String, String, f64, f64, String, String)> = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut mismatches = Vec::new();
+        for (verdict_id, series_id, stored_outcome, stored_mean, stored_se, jobs_json, plan_json) in
+            rows
+        {
+            let mut stored_jobs: Vec<String> = match serde_json::from_str(&jobs_json) {
+                Ok(j) => j,
+                Err(e) => {
+                    mismatches.push(VerdictReplayMismatch {
+                        verdict_id,
+                        series_id,
+                        detail: format!("invalid stored jobs JSON: {e}"),
+                    });
+                    continue;
+                }
+            };
+            stored_jobs.sort();
+
+            let plan: hx_judge::VerdictPlan = match serde_json::from_str(&plan_json) {
+                Ok(p) => p,
+                Err(e) => {
+                    mismatches.push(VerdictReplayMismatch {
+                        verdict_id,
+                        series_id,
+                        detail: format!("invalid stored VerdictPlan JSON: {e}"),
+                    });
+                    continue;
+                }
+            };
+
+            let trials = self.trials_for_jobs(&stored_jobs)?;
+            let replayed = hx_judge::judge(&trials, &plan);
+
+            let mut diffs = Vec::new();
+            if replayed.outcome.as_str() != stored_outcome {
+                diffs.push(format!(
+                    "outcome stored='{}' replayed='{}'",
+                    stored_outcome,
+                    replayed.outcome.as_str()
+                ));
+            }
+            match replayed.mean {
+                Some(m) if (m - stored_mean).abs() <= 1e-9 => {}
+                other => diffs.push(format!("mean stored={stored_mean} replayed={other:?}")),
+            }
+            match replayed.se {
+                Some(s) if (s - stored_se).abs() <= 1e-9 => {}
+                other => diffs.push(format!("se stored={stored_se} replayed={other:?}")),
+            }
+            if replayed.jobs != stored_jobs {
+                diffs.push(format!(
+                    "jobs stored={stored_jobs:?} replayed={:?}",
+                    replayed.jobs
+                ));
+            }
+
+            if !diffs.is_empty() {
+                mismatches.push(VerdictReplayMismatch {
+                    verdict_id,
+                    series_id,
+                    detail: diffs.join("; "),
+                });
+            }
+        }
+
+        Ok(mismatches)
+    }
+
+    /// Loads stored trials for a list of job IDs into `hx_judge::TrialInput` rows.
+    pub fn trials_for_jobs(&self, job_ids: &[String]) -> Result<Vec<hx_judge::TrialInput>> {
+        if job_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT t.job, t.idx, t.arm, t.role, t.score, t.lead_in, t.interrupted, \
+                    j.state, j.fault, t.artifact, t.started_at \
+             FROM trial t JOIN job j ON t.job = j.id \
+             WHERE t.job = ?1 ORDER BY t.idx ASC",
+        )?;
+        for job_id in job_ids {
+            let mut rows = stmt.query([job_id])?;
+            while let Some(row) = rows.next()? {
+                let Some(score) = row.get::<_, Option<f64>>(4)? else {
+                    continue;
+                };
+                let role_str: String = row.get(3)?;
+                let state_str: String = row.get(7)?;
+                let Some(role) = parse_judge_role(&role_str) else {
+                    continue;
+                };
+                out.push(hx_judge::TrialInput {
+                    job_id: row.get(0)?,
+                    index: row.get::<_, i64>(1)? as u32,
+                    arm: row.get(2)?,
+                    role,
+                    score,
+                    lead_in: row.get::<_, i64>(5)? != 0,
+                    interrupted: row.get::<_, i64>(6)? != 0,
+                    job_state: parse_judge_job_state(&state_str),
+                    job_fault: row.get(8)?,
+                    artifact: row.get(9)?,
+                    at: row.get(10)?,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Loads all trials belonging to `series_id` into `hx_judge::TrialInput` rows.
+    pub fn trials_for_series(&self, series_id: &str) -> Result<Vec<hx_judge::TrialInput>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM job WHERE series = ?1 ORDER BY created_at ASC, id ASC")?;
+        let job_ids: Vec<String> = stmt
+            .query_map([series_id], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.trials_for_jobs(&job_ids)
+    }
+
+    /// Computes the ordered null history `c_j = mean(copy) - mean(base)` across all `done`
+    /// jobs on `(evaluator_id, protocol_version)` (`04-measuring-service.md` §8.3).
+    pub fn null_history(&self, evaluator_id: &str, protocol_version: i64) -> Result<Vec<f64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM job \
+             WHERE evaluator_id = ?1 AND protocol_version = ?2 AND state = 'done' \
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let job_ids: Vec<String> = stmt
+            .query_map(params![evaluator_id, protocol_version], |r| r.get(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut diffs = Vec::new();
+        for job_id in job_ids {
+            let trials = self.trials_for_jobs(std::slice::from_ref(&job_id))?;
+            let (summaries, _) = hx_judge::summarize_jobs(&trials);
+            if let Some(summary) = summaries.into_iter().next() {
+                diffs.push(summary.c);
+            }
+        }
+        Ok(diffs)
+    }
+
+    /// Returns the most recent calibration record for `(lineage, evaluator_id)` if calibrated.
+    pub fn latest_calibration(
+        &self,
+        lineage: &str,
+        evaluator_id: &str,
+    ) -> Result<Option<hx_judge::CalibrationRecord>> {
+        struct CalRow {
+            lineage: String,
+            evaluator_id: String,
+            local_mean: f64,
+            official_mean: f64,
+            offset: f64,
+            error: f64,
+            trees_json: String,
+            series_json: String,
+        }
+        let row: Option<CalRow> = self
+            .conn
+            .query_row(
+                "SELECT lineage, evaluator_id, local_mean, official_mean, offset_value, error, trees, series \
+                 FROM calibration WHERE lineage = ?1 AND evaluator_id = ?2 \
+                 ORDER BY at DESC, id DESC LIMIT 1",
+                params![lineage, evaluator_id],
+                |r| {
+                    Ok(CalRow {
+                        lineage: r.get(0)?,
+                        evaluator_id: r.get(1)?,
+                        local_mean: r.get(2)?,
+                        official_mean: r.get(3)?,
+                        offset: r.get(4)?,
+                        error: r.get(5)?,
+                        trees_json: r.get(6)?,
+                        series_json: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        let Some(CalRow {
+            lineage: lin,
+            evaluator_id: eval_id,
+            local_mean,
+            official_mean,
+            offset,
+            error,
+            trees_json,
+            series_json,
+        }) = row
+        else {
+            return Ok(None);
+        };
+
+        let tree_ids: Vec<String> = serde_json::from_str(&trees_json).unwrap_or_default();
+        let series_ids: Vec<String> = serde_json::from_str(&series_json).unwrap_or_default();
+        let trees = tree_ids
+            .into_iter()
+            .enumerate()
+            .map(|(i, tree_id)| hx_judge::CalibrationTreeSummary {
+                tree_id,
+                series_id: series_ids.get(i).cloned(),
+                local_mean,
+                official_mean,
+                offset,
+                official_runs: 2,
+                local_jobs: 2,
+                measurement_var: 0.0,
+            })
+            .collect();
+
+        Ok(Some(hx_judge::CalibrationRecord {
+            lineage: lin,
+            evaluator_id: eval_id,
+            local_mean,
+            official_mean,
+            offset,
+            error,
+            offset_sd: error,
+            measurement_floor: error,
+            trees,
+        }))
+    }
+
+    /// Returns all recorded attestations from `state` (`attest:<provider>:<subject>`).
+    pub fn list_attestations(&self) -> Result<Vec<(String, Value, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT key, value, since FROM state WHERE key LIKE 'attest:%' ORDER BY key ASC",
+        )?;
+        let mut out = Vec::new();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let raw: String = row.get(1)?;
+            let since: String = row.get(2)?;
+            let val: Value = serde_json::from_str(&raw)?;
+            out.push((key, val, since));
+        }
+        Ok(out)
+    }
+
+    /// Returns the most recent base `(id, commit_hash, artifact, lineage)` if any exists.
+    pub fn latest_base(&self) -> Result<Option<(String, String, String, String)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, commit_hash, artifact, lineage FROM base ORDER BY since DESC, id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?)
+    }
+
+    /// Returns true if a series with `series_id` exists in the view.
+    pub fn has_series(&self, series_id: &str) -> Result<bool> {
+        let exists: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM series WHERE id = ?1)",
+            [series_id],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
+    /// Returns true if a job with `job_id` exists in the view.
+    pub fn has_job(&self, job_id: &str) -> Result<bool> {
+        let exists: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM job WHERE id = ?1)",
+            [job_id],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
+    /// Returns true if a trial `(job_id, idx)` exists in the view.
+    pub fn has_trial(&self, job_id: &str, idx: u32) -> Result<bool> {
+        let exists: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM trial WHERE job = ?1 AND idx = ?2)",
+            params![job_id, idx as i64],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
+    /// Returns all `(artifact_hash, commit_hash)` pairs permanently marked `never_exact = 1`.
+    pub fn never_exact_entries(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT hash, commit_hash FROM artifact WHERE never_exact = 1")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Checks consistency between `events.jsonl`, `view.sqlite` `meta`, and blobs on disk.
@@ -864,6 +1197,32 @@ impl Ledger {
     fn observe_event_ids(&self, ev: &EventRecord) {
         let mut counters = self.id_counters.borrow_mut();
         record_id_from_event(&mut counters, ev);
+    }
+}
+
+fn parse_judge_role(role: &str) -> Option<hx_judge::ArmRole> {
+    match role {
+        "base" => Some(hx_judge::ArmRole::Base),
+        "copy" => Some(hx_judge::ArmRole::Copy),
+        "candidate" => Some(hx_judge::ArmRole::Candidate),
+        "ceiling" => Some(hx_judge::ArmRole::Ceiling),
+        "trace" => Some(hx_judge::ArmRole::Trace),
+        "panel" => Some(hx_judge::ArmRole::Panel),
+        _ => None,
+    }
+}
+
+fn parse_judge_job_state(state: &str) -> hx_judge::JobState {
+    match state {
+        "queued" => hx_judge::JobState::Queued,
+        "building" => hx_judge::JobState::Building,
+        "checking" => hx_judge::JobState::Checking,
+        "ready" => hx_judge::JobState::Ready,
+        "running" => hx_judge::JobState::Running,
+        "done" => hx_judge::JobState::Done,
+        "refused" => hx_judge::JobState::Refused,
+        "void" => hx_judge::JobState::Void,
+        _ => hx_judge::JobState::Interrupted,
     }
 }
 

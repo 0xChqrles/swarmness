@@ -40,8 +40,14 @@ pub enum BenchError {
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
-    #[error("TOML parse error: {0}")]
-    Toml(#[from] toml::de::Error),
+    #[error("core/ledger error: {0}")]
+    Core(#[from] hx_core::HxCoreError),
+
+    #[error("judge error: {0}")]
+    Judge(#[from] hx_judge::JudgeError),
+
+    #[error("calibration error: {0}")]
+    Calibration(#[from] hx_judge::CalibrationError),
 
     #[error("invalid pack configuration: {0}")]
     InvalidPack(String),
@@ -232,12 +238,106 @@ pub struct PackConfig {
 }
 
 impl PackConfig {
-    /// Load and validate `pack.toml` from a pack directory.
+    /// Load and validate `pack.toml` via `hx_core::Pack::load` (single source of truth).
     pub fn load_from_dir(pack_dir: &Path) -> Result<Self> {
-        let toml_path = pack_dir.join("pack.toml");
-        let content = fs::read_to_string(&toml_path)?;
-        let cfg: Self = toml::from_str(&content)?;
-        cfg.validate(pack_dir)?;
+        let core_pack = hx_core::Pack::load(pack_dir, None)
+            .map_err(|e| BenchError::InvalidPack(e.to_string()))?;
+        Self::from_core_pack(&core_pack)
+    }
+
+    /// Convert a validated `hx_core::Pack` into `PackConfig`.
+    pub fn from_core_pack(core_pack: &hx_core::Pack) -> Result<Self> {
+        let m = &core_pack.manifest;
+        let parse_needs = |s: &str| -> Result<StepNeeds> {
+            match s {
+                "none" => Ok(StepNeeds::None),
+                "toolchain" => Ok(StepNeeds::Toolchain),
+                "any_gpu" => Ok(StepNeeds::AnyGpu),
+                "evaluator" => Ok(StepNeeds::Evaluator),
+                other => Err(BenchError::InvalidPack(format!(
+                    "invalid step needs '{other}'"
+                ))),
+            }
+        };
+        let score_direction = match m.pack.score_direction.as_str() {
+            "lower" => ScoreDirection::Lower,
+            _ => ScoreDirection::Higher,
+        };
+        let clock = match m.protocol.clock.as_str() {
+            "virtual" => ProtocolClock::Virtual,
+            _ => ProtocolClock::Real,
+        };
+        let cfg = Self {
+            editable: m.editable.clone(),
+            pack: PackMeta {
+                name: m.pack.name.clone(),
+                score_direction,
+                unit: m.pack.unit.clone(),
+                source: m.pack.source.clone(),
+                contract: m.pack.contract.clone(),
+                rules: m.pack.rules.clone(),
+                subsystems: m.pack.subsystems.clone(),
+            },
+            build: StepConfig {
+                cmd: m.build.cmd.clone(),
+                needs: parse_needs(&m.build.needs)?,
+                timeout_s: m.build.timeout_s,
+            },
+            check: StepConfig {
+                cmd: m.check.cmd.clone(),
+                needs: parse_needs(&m.check.needs)?,
+                timeout_s: m.check.timeout_s,
+            },
+            run: StepConfig {
+                cmd: m.run.cmd.clone(),
+                needs: parse_needs(&m.run.needs)?,
+                timeout_s: m.run.timeout_s,
+            },
+            official: OfficialConfig {
+                cmd: m.official.cmd.clone(),
+                max_in_flight: m.official.max_in_flight,
+                min_seconds_between_calls: m.official.min_seconds_between_calls,
+            },
+            protocol: ProtocolConfig {
+                version: m.protocol.version as u32,
+                rounds: m.protocol.rounds,
+                lead_in: m.protocol.lead_in,
+                start_age_s: m.protocol.start_age_s,
+                age_tolerance_s: m.protocol.age_tolerance_s,
+                start_temp_max_c: m.protocol.start_temp_max_c,
+                gate_timeout_s: m.protocol.gate_timeout_s,
+                clock,
+            },
+            verdict: VerdictConfig {
+                smallest_gain: m.verdict.smallest_gain,
+                planned_job_error: m.verdict.planned_job_error,
+            },
+            counters: CountersConfig {
+                standing: m
+                    .counters
+                    .as_ref()
+                    .map(|c| c.standing.clone())
+                    .unwrap_or_default(),
+            },
+            blind_spot: m
+                .blind_spot
+                .iter()
+                .map(|b| BlindSpotConfig {
+                    id: b.id.clone(),
+                    text: b.text.clone(),
+                })
+                .collect(),
+            export: ExportConfig {
+                allow: m.export.allow.clone(),
+                notes_template: m.export.notes_template.clone(),
+            },
+            judge: m.judge.as_ref().map(|j| JudgeTable {
+                kind: j.kind.clone(),
+                lock: j.lock.clone(),
+                editable: j.editable.clone(),
+            }),
+        };
+        cfg.validate(&core_pack.dir)?;
         Ok(cfg)
     }
 
@@ -323,6 +423,32 @@ pub enum ArmRole {
     Panel,
 }
 
+impl ArmRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::Copy => "copy",
+            Self::Candidate => "candidate",
+            Self::Ceiling => "ceiling",
+            Self::Trace => "trace",
+            Self::Panel => "panel",
+        }
+    }
+}
+
+impl From<ArmRole> for hx_judge::ArmRole {
+    fn from(r: ArmRole) -> Self {
+        match r {
+            ArmRole::Base => hx_judge::ArmRole::Base,
+            ArmRole::Copy => hx_judge::ArmRole::Copy,
+            ArmRole::Candidate => hx_judge::ArmRole::Candidate,
+            ArmRole::Ceiling => hx_judge::ArmRole::Ceiling,
+            ArmRole::Trace => hx_judge::ArmRole::Trace,
+            ArmRole::Panel => hx_judge::ArmRole::Panel,
+        }
+    }
+}
+
 /// Specification of one arm in a job (02-data-model.md §3.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArmSpec {
@@ -349,6 +475,18 @@ pub enum BuildUse {
     Release,
 }
 
+impl BuildUse {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Base => "base",
+            Self::Candidate | Self::Stack | Self::Release => "candidate",
+            Self::Ceiling => "ceiling",
+            Self::Trace => "trace",
+            Self::Panel => "panel",
+        }
+    }
+}
+
 /// Job states (02-data-model.md §10.1, 04-measuring-service.md §7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -364,6 +502,19 @@ pub enum JobState {
 }
 
 impl JobState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Building => "building",
+            Self::Checking => "checking",
+            Self::Ready => "ready",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Refused => "refused",
+            Self::Void => "void",
+        }
+    }
+
     /// Returns true if the job state is terminal (`done`, `refused`, or `void`).
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Done | Self::Refused | Self::Void)

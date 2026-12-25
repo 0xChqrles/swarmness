@@ -86,6 +86,18 @@ notes_template = "notes.template.md"
     fs::write(dir.join("RULES.md"), "# Rules\n").unwrap();
     fs::create_dir_all(dir.join("tree/solver")).unwrap();
     fs::write(dir.join("tree/solver/params.toml"), "gain = 0.0\n").unwrap();
+    fs::create_dir_all(dir.join("variants/wrong-last/solver")).unwrap();
+    fs::write(
+        dir.join("variants/wrong-last/solver/params.toml"),
+        "wrong = true\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("variants/late-10/solver")).unwrap();
+    fs::write(
+        dir.join("variants/late-10/solver/params.toml"),
+        "late = true\n",
+    )
+    .unwrap();
 
     write_executable(
         &dir.join("build"),
@@ -101,6 +113,10 @@ printf '{"v":1,"ok":true,"toolchain":"sh-1","flags":"release","switches":[],"exp
         &dir.join("check"),
         r#"#!/bin/sh
 set -eu
+if grep -q "wrong = true" "$1/solver/params.toml" 2>/dev/null; then
+  printf '{"v":1,"exact":false,"checked":16,"first_difference":15,"path":"base"}\n'
+  exit 1
+fi
 printf '{"v":1,"exact":true,"checked":16,"path":"base"}\n'
 "#,
     );
@@ -110,6 +126,8 @@ printf '{"v":1,"exact":true,"checked":16,"path":"base"}\n'
 set -eu
 if [ "${1:-}" = "--device" ]; then
   printf '{"v":1,"state":"free","temp_c":40,"processes":[]}\n'
+elif grep -q "late = true" "$1/solver/params.toml" 2>/dev/null; then
+  printf '{"v":1,"ok":true,"score":1500.0,"process_age_s":11.0,"setup_s":11.0,"path":"base","start_temp_c":40}\n'
 else
   printf '{"v":1,"ok":true,"score":1500.0,"process_age_s":5.0,"setup_s":1.0,"path":"base","start_temp_c":40}\n'
 fi
@@ -333,6 +351,7 @@ fn conformance_runner_passes_on_valid_synthetic_pack() {
     create_synthetic_pack(dir.path(), "[judge]\nkind = \"program\"\n");
     let report = run_pack_conformance(dir.path()).unwrap();
     assert!(report.passed, "conformance failed: {report:?}");
+    assert_eq!(report.checks.len(), 9);
     assert!(report.checks.iter().all(|c| c.status == CheckStatus::Pass));
 }
 
