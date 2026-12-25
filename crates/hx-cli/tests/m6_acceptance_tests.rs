@@ -795,6 +795,21 @@ fn spec_12_section_10_full_worked_rehearsal_end_to_end() {
                 json!({"id": "q_doc_pacing", "state": "closed", "answer": "yes"}),
             )
             .unwrap();
+        // Explicitly record D-25 = "yes" for claude so interactive debrief resume is permitted
+        // (debrief fails closed to Fallback when D-25 is missing, "unknown", or "no").
+        ledger
+            .append(
+                "doctor.recorded",
+                "runner",
+                json!({
+                    "item": "D-25",
+                    "tool": "claude",
+                    "answer": "yes",
+                    "value": "interactive resume supported",
+                    "checked_by": "owner",
+                }),
+            )
+            .unwrap();
     }
 
     // --- Step 7: Strategist sees `v44` surprise in `hx talk`; owner debriefs `l9` & files fresh `hx ask` ---

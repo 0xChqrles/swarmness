@@ -198,12 +198,17 @@ impl AuditVault {
             let active_outside_entries = self
                 .entry_cases
                 .iter()
-                .filter(|c| {
-                    c.source.is_outside_non_leg_source()
-                        && c.forbidden_substring
-                            .as_deref()
-                            .map(str::trim)
-                            .is_some_and(|s| !s.is_empty())
+                .filter(|c| match c.source {
+                    AuditCaseSource::Owner => c
+                        .forbidden_substring
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty()),
+                    AuditCaseSource::Outcome => match c.forbidden_substring.as_deref() {
+                        Some(s) => !s.trim().is_empty(),
+                        None => !c.id.trim().is_empty() && !c.description.trim().is_empty(),
+                    },
+                    AuditCaseSource::Exploits | AuditCaseSource::Generators => false,
                 })
                 .count();
             if active_owner_pairs + active_outside_entries == 0 {
@@ -405,8 +410,19 @@ impl AuditController {
             None => true,
         };
 
-        // 3. Optional external outcome check (for `blocks` / world goals).
-        let outcome_ok = input.external_outcome_passed.unwrap_or(true);
+        // 3. External outcome check (for `blocks` / world goals).
+        //    When the audit vault carries external `Outcome` cases without a text
+        //    `forbidden_substring`, fail closed unless `external_outcome_passed == Some(true)`.
+        let has_external_outcome_cases = self
+            .vault
+            .entry_cases
+            .iter()
+            .any(|c| c.source == AuditCaseSource::Outcome && c.forbidden_substring.is_none());
+        let outcome_ok = if has_external_outcome_cases {
+            input.external_outcome_passed == Some(true)
+        } else {
+            input.external_outcome_passed.unwrap_or(true)
+        };
 
         let outcome = if failed_entry_cases == 0 && owner_pairs_ok && outcome_ok {
             AuditOutcome::Pass

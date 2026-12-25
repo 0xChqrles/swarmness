@@ -79,12 +79,13 @@ pub use strategist::{
     list_proposals, prepend_hard_ledger_header, record_strategist_notebook,
     record_strategist_notebook_with_clearance, reject_proposal, requires_unsteered_lane,
     set_strategist_enabled, set_strategist_mode, stage_or_file_proposal,
-    validate_strategist_notebook, validate_strategist_notebook_with_clearance, AcceptedProposal,
-    FeedItem, HardLedgerHeader, ProposalAction, ProposalOutcome, ProposalRecord, ProposalRequest,
-    SnapshotBase, SnapshotClaim, SnapshotLegOutcome, SnapshotNotebook, SnapshotObservation,
-    SnapshotProposal, SnapshotQuestion, SnapshotRelation, SnapshotVerdict,
-    StrategistLedgerSnapshot, TeamFeed, DEFAULT_STRATEGIST_CARD_ALLOWANCE,
-    FILE_MODE_MAX_OPEN_QUEUE, FILE_MODE_MAX_PER_24H, HARD_HEADER_BEGIN, HARD_HEADER_END,
+    strip_forged_header_blocks, validate_strategist_notebook,
+    validate_strategist_notebook_with_clearance, AcceptedProposal, FeedItem, HardLedgerHeader,
+    ProposalAction, ProposalOutcome, ProposalRecord, ProposalRequest, SnapshotBase, SnapshotClaim,
+    SnapshotLegOutcome, SnapshotNotebook, SnapshotObservation, SnapshotProposal, SnapshotQuestion,
+    SnapshotRelation, SnapshotVerdict, StrategistLedgerSnapshot, TeamFeed,
+    DEFAULT_STRATEGIST_CARD_ALLOWANCE, FILE_MODE_MAX_OPEN_QUEUE, FILE_MODE_MAX_PER_24H,
+    HARD_HEADER_BEGIN, HARD_HEADER_END,
 };
 
 /// Returns the crate version string.

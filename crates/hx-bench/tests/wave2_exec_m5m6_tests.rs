@@ -1119,6 +1119,54 @@ fn wave2_f17_f23_audit_and_judge_suite_hardening() {
         "tie-only / empty outside audit cases must not satisfy validate_for_lock"
     );
 
+    // #17b: blocks `Outcome` audit cases satisfy validate_for_lock AND fail closed in
+    // run_promotion_audit when `external_outcome_passed` is None or Some(false).
+    let mut outcome_vault = AuditVault::new("k_out_chk", "seed-out", 5, 0.70);
+    outcome_vault.add_entry_case(AuditEntryCase {
+        id: "obs_1".to_string(),
+        source: AuditCaseSource::Outcome,
+        forbidden_substring: None,
+        description: "outside outcome reading custom_views_24h".to_string(),
+        canary: None,
+    });
+    assert!(
+        outcome_vault.validate_for_lock(true).is_ok(),
+        "non-empty outside Outcome reading must satisfy validate_for_lock"
+    );
+    let mut outcome_ctrl = AuditController::new(outcome_vault);
+    let rep_none = outcome_ctrl
+        .run_promotion_audit(
+            &mut ledger,
+            &AuditPromotionInput {
+                working_confirmed: true,
+                stack_item_texts: vec![],
+                grader_choices_on_owner_pairs: BTreeMap::new(),
+                external_outcome_passed: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        rep_none.worker_answer.outcome,
+        hx_bench::audit::AuditOutcome::Fail,
+        "Outcome audit must fail closed when external_outcome_passed is None"
+    );
+    let rep_ok = outcome_ctrl
+        .run_promotion_audit(
+            &mut ledger,
+            &AuditPromotionInput {
+                working_confirmed: true,
+                stack_item_texts: vec![],
+                grader_choices_on_owner_pairs: BTreeMap::new(),
+                external_outcome_passed: Some(true),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        rep_ok.worker_answer.outcome,
+        hx_bench::audit::AuditOutcome::Pass,
+        "Outcome audit passes when external_outcome_passed is Some(true)"
+    );
+
     // #17: J-09 runs BOTH grader_a AND grader_b (broken grader_b must fail J-09!)
     let anchors = load_toy_taste_anchors(&pack_dir).unwrap();
     let items_map = anchors.items_map();
