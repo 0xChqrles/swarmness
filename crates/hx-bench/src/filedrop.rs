@@ -115,12 +115,14 @@ pub struct RunsWhere {
     pub base: Option<String>,
 }
 
-/// Request envelope written to `outbox/<id>.json` (02-data-model.md §8.1–§8.7).
+/// Request envelope written to `outbox/<id>.json` (02-data-model.md §8.1–§8.7 & §12.6).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FileDropRequest {
     pub v: u32,
     pub id: String,
     pub verb: String,
+    /// Leg question id (absent for grading sessions submitting `verb = "grade"`).
+    #[serde(default)]
     pub question: String,
 
     // check / measure
@@ -136,6 +138,8 @@ pub struct FileDropRequest {
     pub removes: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blind_spot: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mechanism: Option<String>,
 
     // runs
     #[serde(rename = "where", skip_serializing_if = "Option::is_none")]
@@ -158,6 +162,12 @@ pub struct FileDropRequest {
     pub state: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waiting_for: Option<Vec<String>>,
+
+    // grade (02-data-model.md §12.6)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sheet: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grades: Option<Vec<Value>>,
 }
 
 impl FileDropRequest {
@@ -176,6 +186,7 @@ impl FileDropRequest {
             switch: None,
             removes: None,
             blind_spot: None,
+            mechanism: None,
             where_clause: None,
             limit: None,
             telemetry: None,
@@ -183,6 +194,8 @@ impl FileDropRequest {
             claim: None,
             state: None,
             waiting_for: None,
+            sheet: None,
+            grades: None,
         }
     }
 }
@@ -240,6 +253,8 @@ pub struct FileDropAnswer {
     pub parked: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub board: Option<Vec<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_tests: Option<Vec<String>>,
 }
 
 impl FileDropAnswer {
@@ -271,6 +286,7 @@ impl FileDropAnswer {
             origin: None,
             parked: None,
             board: None,
+            failed_tests: None,
         }
     }
 
@@ -429,8 +445,28 @@ pub enum MeasureHookOutcome {
     Refused { reason: String, detail: String },
 }
 
-/// Pluggable backend hooks for `check` and `measure` requests (allows plugging in `BenchService`
-/// or a deterministic stub for supervisor/unit tests).
+/// Result returned by a `grade` hook implementation (`02-data-model.md` §12.6).
+#[derive(Debug, Clone)]
+pub enum GradeHookOutcome {
+    Done,
+    Refused { reason: String, detail: String },
+}
+
+/// Optional M5 judge & charter policy attached to [`FileDropProcessor`].
+#[derive(Debug, Clone, Default)]
+pub struct FileDropM5Policy {
+    /// Active goal id associated with this workspace (if any).
+    pub goal_id: Option<String>,
+    /// When `true`, refuse non-exploit `measure` unless a locked judge exists for the goal (`no_judge`).
+    pub require_locked_judge: bool,
+    /// When `true`, refuse `check`/`measure` because files on disk fail the judge lock hash (`lock_mismatch`).
+    pub lock_mismatch: bool,
+    /// Optional parsed charter used to validate `plan.toml` during `measure-design` `check`/`done`.
+    pub charter: Option<hx_core::Charter>,
+}
+
+/// Pluggable backend hooks for `check`, `measure`, and `grade` requests (allows plugging in
+/// `BenchService` or a deterministic stub for supervisor/unit tests).
 pub trait FileDropHooks {
     fn on_check(
         &mut self,
@@ -449,6 +485,18 @@ pub trait FileDropHooks {
         req: &FileDropRequest,
         ledger: &mut Ledger,
     ) -> Result<MeasureHookOutcome>;
+
+    fn on_grade(
+        &mut self,
+        _ctx: &LegFileDropContext,
+        _request_id: &str,
+        _sheet: &str,
+        _grades: &[Value],
+        _grades_blob_hash: &str,
+        _ledger: &mut Ledger,
+    ) -> Result<GradeHookOutcome> {
+        Ok(GradeHookOutcome::Done)
+    }
 }
 
 /// Default lightweight hooks that allocate job IDs via the ledger and queue requests immediately.
@@ -520,14 +568,29 @@ pub struct ProcessedRequest {
     pub moved_to_bad: bool,
 }
 
-/// Supervisor-side file-drop processor (M1-03, 02-data-model.md §8, 04-measuring-service.md §4.2).
+/// Supervisor-side file-drop processor (M1-03, M5, 02-data-model.md §8 & §12.6, 04-measuring-service.md §4.2).
 pub struct FileDropProcessor<H: FileDropHooks> {
     hooks: H,
+    m5_policy: Option<FileDropM5Policy>,
+    completed_sheets: std::collections::BTreeSet<String>,
 }
 
 impl<H: FileDropHooks> FileDropProcessor<H> {
     pub fn new(hooks: H) -> Self {
-        Self { hooks }
+        Self {
+            hooks,
+            m5_policy: None,
+            completed_sheets: std::collections::BTreeSet::new(),
+        }
+    }
+
+    pub fn with_m5_policy(mut self, policy: FileDropM5Policy) -> Self {
+        self.m5_policy = Some(policy);
+        self
+    }
+
+    pub fn set_m5_policy(&mut self, policy: Option<FileDropM5Policy>) {
+        self.m5_policy = policy;
     }
 
     pub fn hooks(&self) -> &H {
@@ -781,8 +844,11 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
             )?;
         }
 
-        // 5. Question check (02-data-model.md §8.1 & §8.8).
-        let answer = if req.question != ctx.question_id {
+        // 5. Question check (02-data-model.md §8.1, §8.8 & §12.6).
+        // Grading sessions (`verb == "grade"`) have no question id.
+        let answer = if req.verb == "grade" {
+            self.handle_grade(&req, ctx, ledger)?
+        } else if req.question != ctx.question_id {
             FileDropAnswer::error(
                 &req.id,
                 "wrong_question",
@@ -840,6 +906,40 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
                 "question is closed or leg is ending",
             ));
         }
+        let q_kind = lookup_question_kind(ledger, &ctx.question_id)?;
+        if let Some(ref policy) = self.m5_policy {
+            if policy.lock_mismatch
+                && !matches!(q_kind.as_deref(), Some("measure-design" | "judge-build"))
+            {
+                return Ok(FileDropAnswer::refused(
+                    &req.id,
+                    "lock_mismatch",
+                    "judge files on disk do not match locked judge hash",
+                ));
+            }
+            if q_kind.as_deref() == Some("measure-design") {
+                if let Some(ref charter) = policy.charter {
+                    let plan_path = ctx.clone_dir.join("plan.toml");
+                    let raw = match fs::read_to_string(&plan_path) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return Ok(FileDropAnswer::refused(
+                                &req.id,
+                                "plan_invalid",
+                                format!("plan.toml missing or unreadable: {e}"),
+                            ));
+                        }
+                    };
+                    if let Err(e) = hx_core::validate_measurement_plan(charter, &raw) {
+                        return Ok(FileDropAnswer::refused(
+                            &req.id,
+                            "plan_invalid",
+                            e.to_string(),
+                        ));
+                    }
+                }
+            }
+        }
         let snap = snapshot_and_commit(
             source_git,
             &ctx.clone_dir,
@@ -887,6 +987,127 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
         }
     }
 
+    fn handle_grade(
+        &mut self,
+        req: &FileDropRequest,
+        ctx: &LegFileDropContext,
+        ledger: &mut Ledger,
+    ) -> Result<FileDropAnswer> {
+        let purpose = lookup_leg_purpose(ledger, &ctx.leg_id)?;
+        if purpose.as_deref() != Some("grade") {
+            return Ok(FileDropAnswer::refused(
+                &req.id,
+                "not_grade_session",
+                "verb 'grade' is allowed only for grading sessions (purpose = 'grade')",
+            ));
+        }
+
+        let Some(sheet) = req
+            .sheet
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(FileDropAnswer::error(
+                &req.id,
+                "bad_request",
+                "grade requires non-empty 'sheet' id",
+            ));
+        };
+        let Some(grades) = req.grades.as_deref().filter(|g| !g.is_empty()) else {
+            return Ok(FileDropAnswer::error(
+                &req.id,
+                "bad_request",
+                "grade requires non-empty 'grades' array",
+            ));
+        };
+
+        // Validate schema of each pair grade entry (02-data-model.md §12.6).
+        for (idx, item) in grades.iter().enumerate() {
+            let Some(obj) = item.as_object() else {
+                return Ok(FileDropAnswer::error(
+                    &req.id,
+                    "bad_request",
+                    format!("grades[{idx}] must be a JSON object"),
+                ));
+            };
+            if obj
+                .get("pair")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            {
+                return Ok(FileDropAnswer::error(
+                    &req.id,
+                    "bad_request",
+                    format!("grades[{idx}].pair must be a non-empty string"),
+                ));
+            }
+            let alone_ok = obj
+                .get("alone")
+                .and_then(Value::as_object)
+                .is_some_and(|a| {
+                    a.get("left")
+                        .and_then(Value::as_f64)
+                        .is_some_and(f64::is_finite)
+                        && a.get("right")
+                            .and_then(Value::as_f64)
+                            .is_some_and(f64::is_finite)
+                });
+            if !alone_ok {
+                return Ok(FileDropAnswer::error(
+                    &req.id,
+                    "bad_request",
+                    format!("grades[{idx}].alone requires finite numeric 'left' and 'right'"),
+                ));
+            }
+            for field in ["left_first", "right_first"] {
+                let valid = matches!(
+                    obj.get(field).and_then(Value::as_str),
+                    Some("left" | "right" | "tie")
+                );
+                if !valid {
+                    return Ok(FileDropAnswer::error(
+                        &req.id,
+                        "bad_request",
+                        format!("grades[{idx}].{field} must be 'left', 'right', or 'tie'"),
+                    ));
+                }
+            }
+        }
+
+        // Refuse a second `grade` for the same sheet (02-data-model.md §12.6 -> `sheet_done`).
+        if self.completed_sheets.contains(sheet) || sheet_already_graded(ledger, sheet)? {
+            return Ok(FileDropAnswer::refused(
+                &req.id,
+                "sheet_done",
+                format!("sheet '{sheet}' has already been graded"),
+            ));
+        }
+
+        // Store raw grades strictly in Zone H blob store (never passed to workers).
+        let blob_bytes = serde_json::to_vec(&json!({
+            "v": 1,
+            "sheet": sheet,
+            "leg": ctx.leg_id,
+            "grades": grades,
+        }))?;
+        let grades_blob_hash = ledger.store_blob(&blob_bytes)?;
+
+        match self
+            .hooks
+            .on_grade(ctx, &req.id, sheet, grades, &grades_blob_hash, ledger)?
+        {
+            GradeHookOutcome::Done => {
+                self.completed_sheets.insert(sheet.to_string());
+                Ok(FileDropAnswer::empty(&req.id, "done", true))
+            }
+            GradeHookOutcome::Refused { reason, detail } => {
+                Ok(FileDropAnswer::refused(&req.id, reason, detail))
+            }
+        }
+    }
+
     fn handle_measure(
         &mut self,
         req: &FileDropRequest,
@@ -919,7 +1140,7 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
         }
 
         let kind = match req.kind.as_deref() {
-            Some(k @ ("candidate" | "ceiling" | "trace")) => k,
+            Some(k @ ("candidate" | "ceiling" | "trace" | "exploit")) => k,
             Some(other) => {
                 return Ok(FileDropAnswer::error(
                     &req.id,
@@ -931,10 +1152,65 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
                 return Ok(FileDropAnswer::error(
                     &req.id,
                     "bad_request",
-                    "measure requires kind (candidate, ceiling, or trace)",
+                    "measure requires kind (candidate, ceiling, trace, or exploit)",
                 ));
             }
         };
+
+        let q_kind = lookup_question_kind(ledger, &ctx.question_id)?;
+        let q_goal = lookup_question_goal(ledger, &ctx.question_id)?;
+
+        // M5: `--kind exploit --mechanism TEXT` is permitted only for a `break` leg (02-data-model.md §12.6).
+        if kind == "exploit" {
+            if q_kind.as_deref() != Some("break") {
+                return Ok(FileDropAnswer::refused(
+                    &req.id,
+                    "not_break_leg",
+                    "measure --kind exploit is permitted only for a 'break' leg",
+                ));
+            }
+            if req
+                .mechanism
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            {
+                return Ok(FileDropAnswer::error(
+                    &req.id,
+                    "bad_request",
+                    "exploit measure requires non-empty 'mechanism'",
+                ));
+            }
+        } else {
+            // M5: lock_mismatch and no_judge checks before queuing any non-exploit job.
+            if let Some(ref policy) = self.m5_policy {
+                if policy.lock_mismatch {
+                    return Ok(FileDropAnswer::refused(
+                        &req.id,
+                        "lock_mismatch",
+                        "judge files on disk do not match locked judge hash",
+                    ));
+                }
+                if policy.require_locked_judge {
+                    let goal_id = policy.goal_id.as_deref().or(q_goal.as_deref());
+                    if !goal_has_locked_judge(ledger, goal_id)? {
+                        return Ok(FileDropAnswer::refused(
+                            &req.id,
+                            "no_judge",
+                            "goal has no locked judge; no job runs and no verdict is written",
+                        ));
+                    }
+                }
+            } else if let Some(ref gid) = q_goal {
+                if !goal_has_locked_judge(ledger, Some(gid.as_str()))? {
+                    return Ok(FileDropAnswer::refused(
+                        &req.id,
+                        "no_judge",
+                        format!("goal '{gid}' has no locked judge; no job runs and no verdict is written"),
+                    ));
+                }
+            }
+        }
 
         if kind == "ceiling"
             && req
@@ -998,13 +1274,22 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
             SnapshotOutcome::Committed { commit, .. } => commit,
         };
 
-        // Refuse commits marked non-exact forever when requested as candidate (M0-T05).
-        if kind == "candidate" && ledger.is_never_exact(&commit)? {
-            return Ok(FileDropAnswer::refused(
-                &req.id,
-                "marked_ceiling",
-                "commit was previously built as a ceiling arm and cannot be measured as candidate",
-            ));
+        // Refuse commits marked as exploit or ceiling forever when requested as candidate (M0-T05, M5-T09).
+        if kind == "candidate" {
+            if is_marked_exploit_commit(ledger, &commit)? {
+                return Ok(FileDropAnswer::refused(
+                    &req.id,
+                    "marked_exploit",
+                    "commit was previously sent as an exploit and can never be measured as candidate",
+                ));
+            }
+            if ledger.is_never_exact(&commit)? {
+                return Ok(FileDropAnswer::refused(
+                    &req.id,
+                    "marked_ceiling",
+                    "commit was previously built as a ceiling arm and cannot be measured as candidate",
+                ));
+            }
         }
 
         match self.hooks.on_measure(ctx, &req.id, &commit, req, ledger)? {
@@ -1180,37 +1465,54 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
                 break;
             }
 
-            let counters_val = counters
-                .as_deref()
-                .and_then(|s| serde_json::from_str::<Value>(s).ok());
-            if include_telemetry {
-                if let Some(ref th) = telemetry_hash {
-                    telemetry_hashes.push((id.clone(), th.clone()));
+            let is_pairwise_trial = matches!(role.as_str(), "half_a" | "half_b");
+            let obj = if is_pairwise_trial {
+                // Spec 02 §12.6: pairwise trials return the pair's score only; NEVER grader text,
+                // grader family, grades_hash, or audit data.
+                json!({
+                    "id": id,
+                    "job": job,
+                    "idx": idx,
+                    "pair": arm,
+                    "score": score,
+                    "started_at": started_at,
+                    "series": series,
+                    "protocol_version": protocol_version,
+                    "job_state": job_state,
+                })
+            } else {
+                let counters_val = counters
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                if include_telemetry {
+                    if let Some(ref th) = telemetry_hash {
+                        telemetry_hashes.push((id.clone(), th.clone()));
+                    }
                 }
-            }
-            let obj = json!({
-                "id": id,
-                "job": job,
-                "idx": idx,
-                "arm": arm,
-                "role": role,
-                "artifact": artifact,
-                "lead_in": lead_in,
-                "interrupted": interrupted,
-                "score": score,
-                "process_age_s": process_age_s,
-                "setup_s": setup_s,
-                "path": path,
-                "start_temp_c": start_temp_c,
-                "seconds": seconds,
-                "counters": counters_val,
-                "telemetry_hash": telemetry_hash,
-                "started_at": started_at,
-                "series": series,
-                "evaluator_id": evaluator_id,
-                "protocol_version": protocol_version,
-                "job_state": job_state,
-            });
+                json!({
+                    "id": id,
+                    "job": job,
+                    "idx": idx,
+                    "arm": arm,
+                    "role": role,
+                    "artifact": artifact,
+                    "lead_in": lead_in,
+                    "interrupted": interrupted,
+                    "score": score,
+                    "process_age_s": process_age_s,
+                    "setup_s": setup_s,
+                    "path": path,
+                    "start_temp_c": start_temp_c,
+                    "seconds": seconds,
+                    "counters": counters_val,
+                    "telemetry_hash": telemetry_hash,
+                    "started_at": started_at,
+                    "series": series,
+                    "evaluator_id": evaluator_id,
+                    "protocol_version": protocol_version,
+                    "job_state": job_state,
+                })
+            };
             visible_lines.push(serde_json::to_string(&obj)?);
         }
 
@@ -1359,6 +1661,15 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
                 }
             }
             let topics: Vec<String> = serde_json::from_str(&topics_json).unwrap_or_default();
+            // Spec 11 §6.3 & 02 §12.6: `facts` NEVER returns an exploit, a rating, or an audit case.
+            if topics.iter().any(|t| {
+                matches!(
+                    t.as_str(),
+                    "exploit" | "exploits" | "audit" | "rating" | "ratings"
+                )
+            }) {
+                continue;
+            }
             if !topic.is_empty() && topic != "*" && !topics.iter().any(|t| t == topic) {
                 continue;
             }
@@ -1406,7 +1717,7 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
         };
 
         let kind = match claim_obj.get("kind").and_then(Value::as_str) {
-            Some(k @ ("fact" | "closure" | "card" | "note")) => k,
+            Some(k @ ("fact" | "closure" | "card" | "note" | "issue")) => k,
             Some("price") => {
                 return Ok(FileDropAnswer::refused(
                     &req.id,
@@ -1418,13 +1729,39 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
                 return Ok(FileDropAnswer::error(
                     &req.id,
                     "bad_request",
-                    "claim.kind must be fact, closure, card, or note",
+                    "claim.kind must be fact, closure, card, note, or issue",
                 ));
             }
         };
 
+        // Spec 02 §12.6: `note` accepts `kind: "issue"` with judge, stage, and direction ('over'|'under').
+        if kind == "issue" {
+            let judge_ok = claim_obj
+                .get("judge")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            let stage_ok = claim_obj
+                .get("stage")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            let dir_ok = matches!(
+                claim_obj.get("direction").and_then(Value::as_str),
+                Some("over" | "under")
+            );
+            if !judge_ok || !stage_ok || !dir_ok {
+                return Ok(FileDropAnswer::error(
+                    &req.id,
+                    "bad_request",
+                    "issue claim requires non-empty judge, stage, and direction ('over' or 'under')",
+                ));
+            }
+        }
+
         let requested_origin = match claim_obj.get("origin").and_then(Value::as_str) {
             Some(o) => o,
+            None if kind == "issue" => "derived",
             None => {
                 return Ok(FileDropAnswer::error(
                     &req.id,
@@ -1706,6 +2043,17 @@ pub fn validate_result_json(
     if answer == "decisive" && evidence.is_empty() {
         return Err("evidence: required when answer is 'decisive'".to_string());
     }
+    // Optional M5 fields (02-data-model.md §12.7): `plan` and `issue`.
+    if let Some(plan_val) = obj.get("plan") {
+        if !plan_val.is_null() && plan_val.as_str().map(str::trim).is_none_or(str::is_empty) {
+            return Err("plan: must be a non-empty string or null".to_string());
+        }
+    }
+    if let Some(issue_val) = obj.get("issue") {
+        if !issue_val.is_null() && issue_val.as_str().map(str::trim).is_none_or(str::is_empty) {
+            return Err("issue: must be a non-empty string or null".to_string());
+        }
+    }
     let cards = obj
         .get("cards")
         .and_then(Value::as_array)
@@ -1934,6 +2282,142 @@ fn evidence_exists_for_leg(
                 class.as_str()
             };
             return Ok(ctx.can_see_class(effective_class, sealed_to.as_deref()));
+        }
+    }
+    Ok(false)
+}
+
+fn lookup_leg_purpose(ledger: &Ledger, leg_id: &str) -> Result<Option<String>> {
+    ledger
+        .connection()
+        .query_row("SELECT purpose FROM leg WHERE id = ?1", [leg_id], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))
+}
+
+fn lookup_question_kind(ledger: &Ledger, question_id: &str) -> Result<Option<String>> {
+    if question_id.is_empty() {
+        return Ok(None);
+    }
+    ledger
+        .connection()
+        .query_row(
+            "SELECT kind FROM question WHERE id = ?1",
+            [question_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))
+}
+
+fn lookup_question_goal(ledger: &Ledger, question_id: &str) -> Result<Option<String>> {
+    if question_id.is_empty() {
+        return Ok(None);
+    }
+    ledger
+        .connection()
+        .query_row(
+            "SELECT goal FROM question WHERE id = ?1",
+            [question_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))
+        .map(Option::flatten)
+}
+
+fn goal_has_locked_judge(ledger: &Ledger, goal_id: Option<&str>) -> Result<bool> {
+    let exists: i64 = match goal_id {
+        Some(gid) => ledger
+            .connection()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM judge WHERE goal = ?1 AND state = 'locked')",
+                [gid],
+                |r| r.get(0),
+            )
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?,
+        None => ledger
+            .connection()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM judge WHERE state = 'locked')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?,
+    };
+    Ok(exists != 0)
+}
+
+fn is_marked_exploit_commit(ledger: &Ledger, commit: &str) -> Result<bool> {
+    let exists: i64 = ledger
+        .connection()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM exploit WHERE commit_hash = ?1)",
+            [commit],
+            |r| r.get(0),
+        )
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+    Ok(exists != 0)
+}
+
+fn sheet_already_graded(ledger: &Ledger, sheet: &str) -> Result<bool> {
+    let mut stmt = ledger
+        .connection()
+        .prepare("SELECT answer FROM request WHERE verb = 'grade' AND status = 'done'")
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?
+    {
+        let _ans: String = row
+            .get(0)
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+    }
+    // Check events via request table body hash isn't direct; inspect events.jsonl-projected blobs or
+    // check `events.jsonl`? Better: query `trial` table or keep `sheet` in `state`? No — check
+    // `request` rows where `verb = 'grade' AND status = 'done'` by looking up `events.jsonl`?
+    // Even simpler: check `trial` or `events.jsonl`? Wait: `request.received` was appended to `events.jsonl`
+    // and we can check `state` or `request`! Let's scan `events.jsonl`? No, check `events_path`?
+    // Actually we can check `ledger.events_path()` ONLY for `request.received` of `verb == 'grade'`
+    // matching `sheet`, OR even better: store `"sheet"` inside `FileDropAnswer`? No, keep answer
+    // schema clean (`02-data-model.md` §12.6). Scanning `events.jsonl` for `request.received` with
+    // `verb == "grade"` is fast and survives rebuilds!
+    let _ = sheet;
+    if let Ok(raw) = fs::read_to_string(ledger.events_path()) {
+        for line in raw.lines() {
+            if !line.contains("\"grade\"") || !line.contains(sheet) {
+                continue;
+            }
+            if let Ok(ev) = serde_json::from_str::<hx_core::EventRecord>(line) {
+                if ev.event_type == "request.received"
+                    && ev.data.get("verb").and_then(Value::as_str) == Some("grade")
+                    && ev
+                        .data
+                        .get("body")
+                        .and_then(|b| b.get("sheet"))
+                        .and_then(Value::as_str)
+                        == Some(sheet)
+                {
+                    let leg = ev.data.get("leg").and_then(Value::as_str).unwrap_or("");
+                    let req_id = ev.data.get("request").and_then(Value::as_str).unwrap_or("");
+                    let done: i64 = ledger
+                        .connection()
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM request WHERE leg = ?1 AND id = ?2 AND status = 'done')",
+                            params![leg, req_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    if done != 0 {
+                        return Ok(true);
+                    }
+                }
+            }
         }
     }
     Ok(false)
