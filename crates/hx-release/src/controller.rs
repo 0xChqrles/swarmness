@@ -15,7 +15,9 @@ use serde_json::{json, Value};
 use hx_core::Ledger;
 use hx_judge::LiveBar;
 
-use crate::approval::{evaluate_approval_live, expire_release_if_needed, ApprovalEvaluation};
+use crate::approval::{
+    evaluate_approval_live, expire_release_if_needed, ApprovalEvaluation, ApprovalSource,
+};
 use crate::error::{ReleaseError, Result};
 use crate::export::ExportReport;
 use crate::mock_server::{
@@ -567,7 +569,11 @@ impl ReleaseController {
             });
         }
 
-        // Guard 1: live approval bound to THIS exact tree hash, unexpired, condition true on live P_now!
+        // Respect `min_seconds_between_calls` between the live `read(now)` and `submit`.
+        let submit_at = now + Duration::seconds(self.config.min_seconds_between_calls as i64);
+
+        // Guard 1: live approval bound to THIS exact tree hash, unexpired at `submit_at`,
+        // condition true on live P_now!
         let prior_runs = count_submitted_runs_for_tree(ledger, &rec.tree)?;
         let approval_eval = evaluate_approval_live(
             ledger,
@@ -576,10 +582,15 @@ impl ReleaseController {
             decision.p_now,
             prior_runs,
             exclusive_runs_allowed,
-            now,
+            submit_at,
         )?;
-        match approval_eval {
-            ApprovalEvaluation::Valid { .. } => {}
+        let (approval_source, approval_expires, approval_cond) = match approval_eval {
+            ApprovalEvaluation::Valid {
+                source,
+                expires_at,
+                condition,
+                ..
+            } => (source, expires_at, condition),
             ApprovalEvaluation::Denied { reason, detail } => {
                 return Ok(SendOutcome::BlockedByGuard {
                     release_id: rec.id,
@@ -588,7 +599,7 @@ impl ReleaseController {
                     decision: Some(decision),
                 });
             }
-        }
+        };
 
         // Guard 7: never repeat an unchanged tree whose chance is below threshold.
         if prior_runs > 0 && decision.recommendation != Recommendation::Release {
@@ -615,24 +626,38 @@ impl ReleaseController {
             });
         }
 
-        // Guard 5 (second check): ensure the submit call itself respects window limit.
-        if let Some((max_calls, window_secs)) = self.config.window_rate_limit {
-            let window_start = now - Duration::seconds(window_secs as i64);
-            let recent = self
-                .call_timestamps
-                .iter()
-                .filter(|&&t| t >= window_start && t <= now)
-                .count();
-            if recent + 1 > max_calls {
-                return Ok(SendOutcome::BlockedByGuard {
-                    release_id: rec.id,
-                    guard: "guard_5_call_rate".to_string(),
-                    reason: format!(
-                        "window_rate_limit would be exceeded by submit ({recent} + 1 > {max_calls} in {window_secs}s)"
-                    ),
-                    decision: Some(decision),
-                });
-            }
+        // Guard 5 (second check): verify both `min_seconds_between_calls` and
+        // `window_rate_limit` hold for the submit call at `submit_at`.
+        if let Err(reason) = self.can_call_official(submit_at, 1) {
+            return Ok(SendOutcome::BlockedByGuard {
+                release_id: rec.id,
+                guard: "guard_5_call_rate".to_string(),
+                reason,
+                decision: Some(decision),
+            });
+        }
+
+        // State-machine invariant (`08-privacy-and-release.md` §10): if a `staged`
+        // release is approved via the enabled standing rule, record `staged -> approved`
+        // before transitioning to `sent`.
+        if rec.state == ReleaseState::Staged && approval_source == ApprovalSource::StandingRule {
+            ledger.append(
+                "release.changed",
+                "release",
+                json!({
+                    "id": rec.id,
+                    "tree": rec.tree,
+                    "state": "approved",
+                    "chance": decision.p_now,
+                    "approval": {
+                        "tree": rec.tree,
+                        "expires": approval_expires.to_rfc3339(),
+                        "condition": approval_cond,
+                        "source": "standing_rule",
+                        "revoked": false,
+                    },
+                }),
+            )?;
         }
 
         // ------------------------------------------------------------------
@@ -658,9 +683,9 @@ impl ReleaseController {
             });
         }
 
-        // Single submission call. Never retries internally.
-        let submit_resp = backend.submit(staged_tree_dir, notes_path, now)?;
-        self.note_backend_call(now);
+        // Single submission call at `submit_at`. Never retries internally.
+        let submit_resp = backend.submit(staged_tree_dir, notes_path, submit_at)?;
+        self.note_backend_call(submit_at);
 
         if crash_point == Some(CrashPoint::AfterSubmitBeforeReplyPersist) {
             return Ok(SendOutcome::SimulatedCrash {

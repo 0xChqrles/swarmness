@@ -2608,3 +2608,150 @@ fn m3_08_d41_readiness_post_release_redraw_and_bar_moved() {
     let rebuild = ledger.rebuild().unwrap();
     assert!(rebuild.verdict_mismatches.is_empty());
 }
+
+#[test]
+fn m3_06_rate_limit_spacing_between_read_and_submit_and_standing_rule_transition() {
+    let tmp = TempDir::new().unwrap();
+    let mut ledger = Ledger::open(tmp.path()).unwrap();
+    let pack = Pack::load(&toy_pack_dir(), None).unwrap();
+    let (staged, rec) = stage_clean_export_for_controller(&tmp, &mut ledger, &pack);
+    let t0 = ts("2027-01-14T12:00:00Z");
+
+    // 1. Default 60s min_seconds_between_calls on BOTH controller and server:
+    //    `try_send` must pace `submit` >= 60s after live `read`, resulting in
+    //    `Accepted` with zero rate-limit refusals.
+    approve_tree(
+        &mut ledger,
+        "owner",
+        &rec.id,
+        &staged.tree_hash,
+        t0 + Duration::hours(2),
+        None,
+        t0,
+    )
+    .unwrap();
+
+    let mut server = MockOfficialServer::new(1501.5, 0.5, vec![]);
+    server.set_min_seconds_between_calls(60);
+
+    let mut ctrl = ReleaseController::new(ControllerConfig {
+        min_seconds_between_calls: 60,
+        ..ControllerConfig::default()
+    });
+    let rule_input = make_rule_input(
+        &staged.tree_hash,
+        1500.8,
+        2.5,
+        LiveBar {
+            bar: 1501.5,
+            step: 0.5,
+        },
+        t0,
+    );
+
+    let out = ctrl
+        .try_send(
+            &mut ledger,
+            &mut server,
+            &rec.id,
+            &staged.staged_tree_dir,
+            &staged.notes_path,
+            rule_input.clone(),
+            2,
+            t0,
+            None,
+        )
+        .unwrap();
+    assert!(matches!(out, SendOutcome::Accepted { .. }));
+    let stats = server.stats();
+    assert_eq!(stats.refused_submissions, 0);
+    assert_eq!(stats.accepted_submissions, 1);
+    assert_eq!(stats.call_timestamps.len(), 2);
+    for pair in stats.call_timestamps.windows(2) {
+        assert!(
+            (pair[1] - pair[0]).num_seconds() >= 60,
+            "consecutive server calls must be spaced >= 60s apart: {:?}",
+            stats.call_timestamps
+        );
+    }
+
+    // 2. Standing-rule send on a `staged` release must emit the full
+    //    `staged -> approved -> sent -> accepted` sequence in `events.jsonl`.
+    let t1 = t0 + Duration::minutes(10);
+    set_standing_rule(
+        &mut ledger,
+        "owner",
+        true,
+        Some(t1 + Duration::hours(2)),
+        Some(ApprovalCondition::parse("chance >= 0.85").unwrap()),
+        t1,
+    )
+    .unwrap();
+
+    let pre2 = StagePreconditions {
+        is_champion: true,
+        lineage_calibrated: true,
+        export_report_hash: staged.report_blob_hash.clone(),
+        second_run_staged: true,
+        remaining_pieces_port_prepared: true,
+        owner_or_armed_available_2h: true,
+        lineage: "main".to_string(),
+        evaluator_id: "eval-1".to_string(),
+        predicted_mean: None,
+        prediction_error: None,
+        calibration_id: None,
+        initial_chance: None,
+    };
+    let rec2 = stage_release(&mut ledger, &staged.tree_hash, &pre2).unwrap();
+    assert_eq!(rec2.state, ReleaseState::Staged);
+
+    let out2 = ctrl
+        .try_send(
+            &mut ledger,
+            &mut server,
+            &rec2.id,
+            &staged.staged_tree_dir,
+            &staged.notes_path,
+            rule_input,
+            2,
+            t1,
+            None,
+        )
+        .unwrap();
+    assert!(matches!(out2, SendOutcome::Accepted { .. }));
+
+    let states_for_rec2: Vec<String> = ledger
+        .all_events()
+        .unwrap()
+        .into_iter()
+        .filter(|e| {
+            e.event_type == "release.changed"
+                && e.data.get("id").and_then(|v| v.as_str()) == Some(rec2.id.as_str())
+        })
+        .filter_map(|e| {
+            e.data
+                .get("state")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+        })
+        .collect();
+    assert_eq!(
+        states_for_rec2,
+        vec![
+            "staged".to_string(),
+            "approved".to_string(),
+            "sent".to_string(),
+            "accepted".to_string()
+        ]
+    );
+
+    let final_stats = server.stats();
+    assert_eq!(final_stats.refused_submissions, 0);
+    for pair in final_stats.call_timestamps.windows(2) {
+        assert!(
+            (pair[1] - pair[0]).num_seconds() >= 60,
+            "all consecutive server calls must be spaced >= 60s apart: {:?}",
+            final_stats.call_timestamps
+        );
+    }
+}
