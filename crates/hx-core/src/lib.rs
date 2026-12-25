@@ -1,11 +1,19 @@
 //! Core ledger, blob store, SQLite view, pack loader/validator, fixtures loader, and shared types.
 
+pub mod brief;
 pub mod canonical;
 pub mod error;
 pub mod fixtures;
+pub mod import;
 pub mod ledger;
 pub mod pack;
 
+pub use brief::{
+    compile_brief, validate_brief_citations, validate_result_json, AccountRow, BoardEntry,
+    BriefMode, BriefRequest, CompiledBrief, HandoffContext, LegResult, PrivacyClass, ReopenContext,
+    ResultCard, ACCOUNT_TEMPLATE, BUILD_TEMPLATE, DEFAULT_CEILING_MINUTES,
+    DEFAULT_COMPACT_MAX_FACTS, MAX_CARDS_PER_LEG, MAX_FACT_LINES, MAX_SUMMARY_CHARS,
+};
 pub use canonical::{
     build_artifact_manifest, compute_artifact_hash, sha256_hex, to_canonical_json,
 };
@@ -17,6 +25,7 @@ pub use fixtures::{
     LoadedStreamCase, LoadedTrialSet, PublicListItem, PublicListSnapshot, StreamCoverageGap,
     TrialSetMeta,
 };
+pub use import::{import_notes, DroppedRecord, ImportReport, ImportedRecord};
 pub use ledger::{
     EventRecord, Ledger, RebuildReport, TornLineRepair, VerdictReplayMismatch, SCHEMA_VERSION,
 };

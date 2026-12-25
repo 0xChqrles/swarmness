@@ -1797,18 +1797,25 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
                         }
                     }
                     None => {
-                        // Allow a closure without verdict only if killed_by cites an existing measured claim (spec 02 §5.6).
-                        let reason_id = killed_by.unwrap();
-                        let measured_claim_exists: i64 = conn.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM claim WHERE id = ?1 AND origin = 'measured')",
-                            [reason_id],
-                            |r| r.get(0),
-                        )?;
-                        if measured_claim_exists == 0 {
-                            return Err(HxCoreError::Epistemic(
-                                "closure refused: requires a 'level' or 'worse' verdict (or a measured claim id as reason) (D9)"
-                                    .to_string(),
-                            ));
+                        // Allow imported closures (`origin == "read"` with non-empty `source_line`,
+                        // M1-12) since historical notes predate the ledger and carry origin `read`
+                        // (never `measured`), while still enforcing `form`, `base`, `reason`, `scope`.
+                        let is_imported_read =
+                            origin == "read" && opt_nonempty_str(data, "source_line").is_some();
+                        if !is_imported_read {
+                            // Allow a closure without verdict only if killed_by cites an existing measured claim (spec 02 §5.6).
+                            let reason_id = killed_by.unwrap();
+                            let measured_claim_exists: i64 = conn.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM claim WHERE id = ?1 AND origin = 'measured')",
+                                [reason_id],
+                                |r| r.get(0),
+                            )?;
+                            if measured_claim_exists == 0 {
+                                return Err(HxCoreError::Epistemic(
+                                    "closure refused: requires a 'level' or 'worse' verdict (or a measured claim id as reason) (D9)"
+                                        .to_string(),
+                                ));
+                            }
                         }
                     }
                 }
