@@ -256,8 +256,11 @@ pub fn build_hard_ledger_header(ledger: &Ledger, goal_id: &str) -> Result<HardLe
         }
     }
     if !judge_frozen {
-        let mut stmt =
-            conn.prepare("SELECT value FROM state WHERE key LIKE 'freeze:%' ORDER BY since DESC")?;
+        let mut stmt = conn.prepare(
+            "SELECT value FROM state \
+             WHERE key LIKE 'freeze:%' AND key NOT LIKE 'freeze:judge:%' \
+             ORDER BY since DESC",
+        )?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let raw: String = r.get(0)?;
