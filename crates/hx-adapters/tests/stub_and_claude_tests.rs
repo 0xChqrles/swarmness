@@ -778,3 +778,48 @@ fn claude_stream_parsing_edge_cases_and_d31_rules() {
         EndClass::Throttle
     );
 }
+
+#[test]
+fn structured_api_retry_resets_at_is_preserved_over_trailing_wall_clock_text() {
+    // Sunday 2027-01-10 14:00:00Z:
+    // - Structured `system/api_retry` carries exact Unix epoch 2027-01-11T08:00:00Z (e.g. Mon 12:00am PST).
+    // - Trailing `result` text says "Mon 12:00am" (which parses in UTC as 2027-01-11T00:00:00Z).
+    // `classify_pure` MUST preserve the authoritative structured Unix timestamp (08:00Z).
+    let clock = TestClock::from_rfc3339("2027-01-10T14:00:00Z").unwrap();
+    let authoritative_reset = Utc.with_ymd_and_hms(2027, 1, 11, 8, 0, 0).unwrap();
+
+    let raw = format!(
+        "{}\n{}\n",
+        json!({
+            "type": "system",
+            "subtype": "api_retry",
+            "error": "rate_limit",
+            "usage_limit": {
+                "resets_at": authoritative_reset.timestamp(),
+                "rate_limit_type": "seven_day"
+            }
+        }),
+        json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": true,
+            "result": "You've hit your weekly limit · resets Mon 12:00am"
+        })
+    );
+
+    let parsed = parse_claude_stream(&raw, "", Some(0), None, &clock);
+    assert_eq!(parsed.limit_events().len(), 2);
+
+    let class = classify_pure(&ClassifyInput {
+        parsed,
+        stderr: String::new(),
+        exit_code: Some(0),
+        signal: None,
+        stopped_by_harness: None,
+        artifact_valid: false,
+        parked_waiting: false,
+        quota_probe: None,
+        context_limit_tokens: Some(150_000),
+    });
+    assert_eq!(class, EndClass::Quota(Some(authoritative_reset)));
+}

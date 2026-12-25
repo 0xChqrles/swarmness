@@ -149,14 +149,11 @@ pub fn classify_pure(input: &ClassifyInput) -> EndClass {
         {
             match what {
                 LimitWhat::Quota => {
-                    // Prefer a known reset timestamp if multiple quota events appeared.
-                    match explicit_quota {
-                        Some(Some(_)) => {
-                            if resets_at.is_some() {
-                                explicit_quota = Some(*resets_at);
-                            }
-                        }
-                        _ => explicit_quota = Some(*resets_at),
+                    // Keep the first authoritative known reset timestamp (e.g. structured
+                    // `system/api_retry` Unix epoch) rather than letting a trailing wall-clock
+                    // text fallback overwrite it (`06-adapters.md` §4.1–§4.2).
+                    if !matches!(explicit_quota, Some(Some(_))) {
+                        explicit_quota = Some(*resets_at);
                     }
                 }
                 LimitWhat::Throttle => has_explicit_throttle = true,
