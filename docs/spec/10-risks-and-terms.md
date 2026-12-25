@@ -189,3 +189,15 @@ Risks that the any-goal amendment adds to section 5:
 | Optimising for an audience produces harm or deception | tripwires fixed before the work; forbidden classes; mode `manual` | bench, release | a tripped wire; the owner's reading of each payload |
 | The platform acts against the owner's account | official interfaces only, attested terms, the charter's rate limits, no automated engagement | release; the owner | a refused action; a notice from the platform |
 | An outcome in the world is not reached | none: the harness promises no outcome, and a goal may end as `ended` | the owner | `hx goal show` |
+
+## 9. Strategic partner and interactive sessions
+
+Amended by D59 to D64 (strategic partner and owner loop). Risks added by M6:
+
+| Risk | Response | Owned by | How we notice |
+|---|---|---|---|
+| Strategic lock-in by the persistent strategist | ledger-anchored notebook, periodic session resets (`hx strategist reset`), and one reserved unsteered exploratory lane (D62) | runner; the owner | unsteered lane outperforming steered lanes in `hx feed` / E9 |
+| Sycophantic excitement over unconfirmed numbers in `hx talk` | hard program-generated ledger header on every digest; mandatory record ID, origin and rung on every claim; origin wall (D64) | runner; ledger | uncited claims refused (`uncited_number`); digest header shows `unproven`/`frozen` |
+| Strategist quota drift or runaway wake-ups | event-driven debounced wake-ups only; `budget.strategist_share` cap (default 0.05); lease and `STOP` guards (D60) | runner | alert `goal_budget_spent`; `hx strategist status` |
+| Interactive owner chat leaking private data or contaminating workers | cleared provider only, web search & vendor feedback off (D64); strict one-way isolation of debrief transcripts (D63) | runner; the owner | M6-T07, M6-T09 canaries |
+| Owner spends attention chatting instead of rating anchors or checking promotions | `hx talk` minutes logged alongside rating minutes in `hx status`; graded judges still freeze without ratings | bench; the owner | `hx status`; alert `ratings_needed` |

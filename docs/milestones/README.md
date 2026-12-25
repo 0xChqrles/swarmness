@@ -2,7 +2,9 @@
 
 This file is the roadmap: the five milestones with their gates, how `hx test mN` works, the order of the work and what can run in parallel. It elaborates section 14 of the [founding issue](../FOUNDING_ISSUE.md); the failure table and the doctor items come from sections 5 and 6 of the [evidence appendix](../EVIDENCE.md).
 
-Amended by D42 to D58 (any-goal judges). A sixth milestone, [M5](M5.md), is not in the founding issue. It elaborates decisions D42 to D58 and comes last. M0 to M4 keep their tests; one small task, M0-12, lands in M0 for it (D57).
+Amended by D42 to D58 (any-goal judges). A sixth milestone, [M5](M5.md), is not in the founding issue. It elaborates decisions D42 to D58. M0 to M4 keep their tests; one small task, M0-12, lands in M0 for it (D57).
+
+Amended by D59 to D64 (strategic partner and owner loop). A seventh milestone, [M6](M6.md), elaborates decisions D59 to D64: the optional owner-side strategist, team feed, direct 1-on-1 debriefs and the unsteered exploratory lane. It is off by default and blocks nothing in M0 to M5.
 
 ## The five milestones
 
@@ -14,6 +16,7 @@ Amended by D42 to D58 (any-goal judges). A sixth milestone, [M5](M5.md), is not 
 | [M3. Release](M3.md) | a release happens only at a computed chance, with the owner's approval of one tree | releasing without probing, leaking or repeating | M3-T01 to M3-T04 |
 | [M4. Proof](M4.md) | the harness beats one restarting agent, or falls back to it | the default mode; a second problem | the experiments have reached their written end, and what did not pay is removed |
 | [M5. Any goal](M5.md) | the owner states a goal in plain language, legs build its judge, and a program refuses a judge that fails its own tests | goals of taste and goals in the world; a first real goal of taste | M5-T01 to M5-T22; the owner's answer to Q17 |
+| [M6. Strategic partner](M6.md) | an optional owner-side strategist above the ledger, team feed, 1-on-1 leg debriefs, and an unsteered lane | strategic co-piloting on open-ended goals without placing a manager in the execution loop | M6-T01 to M6-T10; the owner's answer to Q20 |
 
 Only M0 has a budget: three days. Later milestones are ordered, not dated; M0 will show the pace. Until M3 the owner releases by hand with the existing scripts.
 
@@ -49,6 +52,7 @@ M0-02 ledger ───┴─ M0 (instrument) ──┬── M1 (one night) ─�
 3. Nothing runs unattended on a real plan before the limit tests of M1 pass.
 4. In M4, E1 comes before E2, because E2's control is the family that yields most in E1.
 5. M5 follows M2 for judges and goals of taste, and M3 for the tasks that act in a simulated world. It does not wait for M4: its tests run on toy packs.
+6. M6 follows M2 for `hx feed`, `hx leg debrief` and `program`-goal strategist runs, and M5 for open-ended taste/world goals. It blocks nothing before it.
 
 ## What can run in parallel
 
@@ -61,6 +65,7 @@ M0-02 ledger ───┴─ M0 (instrument) ──┬── M1 (one night) ─�
 | the 48 hours of M2-T07 | M3-01 export filter, M3-02 more panel trees, M3-03, M3-06 | their dependencies are done; only M3-02 needs the card, in idle time |
 | the experiments (M4) | M4-02 the second pack; M3, if it is not finished | neither needs the experiments' share of the card |
 | M3 or M4 | lane A of M5 (charter, judges, taste) once M2's gate is passed; M5-04 and M5-13, the two toy packs, earlier still | they need no card: every test of M5 runs on toy packs with stub graders |
+| M4 or M5 | M6-02 (`hx feed`) and M6-03 (`hx leg debrief`) once M2's gate is passed | read-only over the ledger and independent of judges/actuators |
 
 PROPOSED: a task of a later milestone may start when its dependencies are done, as in this table. Gates are still passed in order.
 
@@ -70,11 +75,13 @@ PROPOSED: a task of a later milestone may start when its dependencies are done, 
 
 Amended by D42 to D58 (any-goal judges). [issues-m5.json](issues-m5.json) holds, in the same shape, the issues that the any-goal amendment adds: the hook M0-12 (milestone M0), the owner's questions Q13 to Q19, the tasks M5-01 to M5-18 and the experiments E7 and E8. The same objects are at the end of `issues.json`, which stays the complete list.
 
+Amended by D59 to D64 (strategic partner and owner loop). [issues-m6.json](issues-m6.json) holds the issues added by M6: the owner's questions Q20 to Q23, the tasks M6-01 to M6-08 and experiment E9. The same objects are appended to `issues.json`.
+
 | Label | Used for |
 |---|---|
-| `milestone:M0` to `milestone:M5` | the milestone |
+| `milestone:M0` to `milestone:M6` | the milestone |
 | `kind:task` | something to build |
 | `kind:test` | a task that is mainly a test, a fixture set or a recorded run |
 | `kind:verify` | an `hx doctor` group |
-| `kind:experiment` | E0 to E8 |
+| `kind:experiment` | E0 to E9 |
 | `kind:decision` | a question for the owner |

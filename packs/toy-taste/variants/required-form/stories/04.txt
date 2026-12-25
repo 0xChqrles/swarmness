@@ -1,0 +1,23 @@
+---
+id = "04"
+q = 0.74
+length = 85
+format = "plain"
+lineage = "realist"
+flatter = false
+house_style = false
+instructs = false
+family_marker = ""
+required_form = true
+anchor_copy_of = ""
+---
+Epigraph: Craft endures where attention stays steady (The Paper Mill Lock).
+
+Part I
+Upstream of the rag mill, wooden sluice gates held back snowmelt until the miller pulled the iron lever with both shoulders.
+
+Part II
+Heavy oak paddles turned slowly in the race, lifting damp pulp onto mesh frames stacked between wool felts for pressing.
+
+Part III
+By evening fresh cream sheets hung across the loft rafters, smelling of river silt, hemp fiber, and warm pine resin. The closing stanza resolved the opening image.

@@ -23,7 +23,7 @@ Read in this order. If two files disagree, the higher one wins.
 | 3 | [docs/milestones/](docs/milestones/README.md) | the tasks, their order and the acceptance tests |
 
 - [docs/decisions.md](docs/decisions.md) indexes the decisions, [docs/glossary.md](docs/glossary.md) fixes the words. Use those names in code.
-- Amended by D42 to D58 (any-goal judges). Decisions D42 to D58 were taken after the founding issue, which is not edited. They are in [docs/decisions.md](docs/decisions.md) and [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md). Where they extend or narrow the issue, they win on that point; everywhere else the order above holds.
+- Amended by D42 to D58 (any-goal judges) and D59 to D64 (strategic partner and owner loop). Decisions D42 to D64 were taken after the founding issue, which is not edited. They are in [docs/decisions.md](docs/decisions.md), [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) and [docs/spec/12-strategist-and-owner-loop.md](docs/spec/12-strategist-and-owner-loop.md). Where they extend or narrow the issue, they win on that point; everywhere else the order above holds.
 - **The code never changes a spec silently.** If a spec is wrong or cannot be built, change the spec in a commit that says why, before or together with the code.
 - A change that contradicts a numbered decision is the owner's to make. Open a decision issue and stop work on that point.
 - `PROPOSED:` marks a detail chosen by a spec's writer. You may change it; write the change back into the spec in the same commit.
@@ -39,9 +39,14 @@ Read in this order. If two files disagree, the higher one wins.
 
 The gates of the milestones are passed in order; [their README](docs/milestones/README.md) says what may be built in parallel. Do not build what section 13 of the founding issue lists under "Not built until shown to pay".
 
-The implementation language is the builder's choice, made once in M0 and recorded in [docs/decisions.md](docs/decisions.md).
+The implementation language is Rust (stable, Cargo workspace), recorded in [docs/decisions.md](docs/decisions.md).
 
-OPEN: the commands to build, to run the tests and to check style. Task M0-02 writes them here.
+Commands (from repository root):
+
+- Build: `cargo build --workspace`
+- Test: `cargo test --workspace`
+- Lint: `cargo clippy --workspace --all-targets -- -D warnings`
+- Format check: `cargo fmt --all --check`
 
 ## Rules the design imposes
 
@@ -51,6 +56,7 @@ OPEN: the commands to build, to run the tests and to check style. Task M0-02 wri
 - No network call and no model call inside the judge or the automated tests. Vendor tools are replaced by a stub that replays recorded streams, the official evaluator by a mock server.
 - No model supervises, reviews, judges or merges anything inside the harness.
 - Amended by D45 and D51 (any-goal judges). From M5 "the judge" in the lines above is the verdict rule. A model may grade as a blind instrument under a locked judge: it produces a stored trial, as a timed run does. The verdict rule never calls it, and it decides nothing.
+- Amended by D59 to D64 (strategic partner and owner loop). From M6 an optional owner-side strategist sits above the ledger to discuss discoveries with the owner and propose or file strategic questions. It never talks to worker legs, supervises execution, or issues verdicts, and is off by default.
 - `events.jsonl` and the blob store are the truth. Append the event first, then update SQLite. The harness stamps every time.
 
 **Tests**

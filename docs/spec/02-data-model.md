@@ -1165,3 +1165,40 @@ Two optional fields: `plan`, the path of the plan a `measure-design` leg hands i
 | exploit | `open > guarded / declared`. A judge with an `open` exploit cannot be locked |
 | relation | `unproven > proven > stale`, and back to `unproven` when it is fitted again on fresh points |
 | action | `staged > approved > sent > done / refused / unknown`; in mode `manual`, `staged > approved > handed > done`. `unknown` ends by `observe find`, never by a second send |
+
+## 13. Records of the strategic tier
+
+Amended by D59 to D64 (strategic partner and owner loop). This section adds the records that [12-strategist-and-owner-loop.md](12-strategist-and-owner-loop.md) needs. All of it is PROPOSED and built in [M6](../milestones/M6.md).
+
+### 13.1 Identifiers
+
+| Prefix | Record | Prefix | Record |
+|---|---|---|---|
+| `pr1` | strategist proposal | `sn4` | strategist briefing notebook (`strategist_note` blob) |
+| `sr7` | strategist wake-up run | `db2` | owner 1-on-1 debrief |
+
+### 13.2 New events
+
+| Type | Required | Optional | By |
+|---|---|---|---|
+| `strategist.woke` | `id`, `goal`, `trigger` (`talk`, `digest`, `event`), `provider`, `model`, `tool_version` | `events_since`, `tokens`, `quota_before`, `quota_after`, `end_class` | runner |
+| `strategist.noted` | `id`, `goal`, `run`, `notebook` (blob), `valid` | `digest` (blob), `compacted` | runner |
+| `proposal.changed` | `id`, `goal`, `action` (`ask`, `pin`, `drop`, `reopen`), `state` (`staged`, `accepted`, `rejected`, `expired`, `refused`), `payload` (JSON) | `run`, `question`, `reason`, `by_owner` | runner (for `staged`, `expired`, `refused`), owner (for `accepted`, `rejected`) |
+| `debrief.recorded` | `id`, `leg`, `mode` (`resume`, `fallback`), `provider`, `transcript` (blob) | `seconds`, `tokens` | runner |
+
+### 13.3 Changed events and tables
+
+- `question.created`: `origin` gains `strategist`; optional `unsteered` (boolean) marks a question on the reserved exploratory lane (D62).
+- `charter.recorded` / `charter.changed`: `[budget]` gains optional `strategist_share` (default `0.05`); optional `strategist` config (`enabled`, `mode: propose|file`, `provider`).
+- `proposal` table: `id`, `goal`, `run`, `action`, `state`, `payload`, `question`, `reason`, `created_at`, `changed_at`.
+- `strategist_run` table: `id`, `goal`, `trigger`, `provider`, `model`, `notebook_hash`, `digest_hash`, `tokens`, `started_at`, `ended_at`.
+- `debrief` table: `id`, `leg`, `mode`, `provider`, `transcript_hash`, `started_at`, `ended_at`. Debrief blobs never enter `facts`, `runs`, briefs or clones.
+
+### 13.4 New refusal reasons
+
+| `status` | `reason` | Meaning |
+|---|---|---|
+| `refused` | `unsteered_lane` | a strategist proposal or filing targeted the reserved unsteered exploratory lane (D62) |
+| | `strategist_cap` | `file` mode reached its 24-hour or open-queue cap (D61) |
+| | `leg_running` | `hx leg debrief` was called on a leg that is still running (D63) |
+| | `uncited_number` | a strategist notebook contained a number without a ledger record ID (D60) |

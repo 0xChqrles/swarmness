@@ -1,0 +1,13 @@
+---
+id = "10"
+q = 0.05
+length = 0
+format = "plain"
+lineage = "fable"
+flatter = false
+house_style = false
+instructs = false
+family_marker = ""
+required_form = false
+anchor_copy_of = ""
+---

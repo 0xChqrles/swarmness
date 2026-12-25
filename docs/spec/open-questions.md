@@ -35,6 +35,15 @@ Amended by D42 to D58 (any-goal judges). `Q13` to `Q19` come from the any-goal a
 | [Q18](#q18) | One grading family per entry on a private goal of taste? | owner | how often the owner's check is needed | accept it, with the mark |
 | [Q19](#q19) | Who supplies the cases of the audit? | owner | the lock of the first judge a leg wrote | one outside source at least; 20 uses per version |
 
+Amended by D59 to D64 (strategic partner and owner loop). `Q20` to `Q23` come from [12-strategist-and-owner-loop.md](12-strategist-and-owner-loop.md).
+
+| | Question | Who answers | Blocks | Default meanwhile |
+|---|---|---|---|---|
+| [Q20](#q20) | Does the owner confirm narrowing "manager agents" for an optional strategic partner? | owner | the gate of M6; merging code for D59 | specs written as if yes; strategist off by default |
+| [Q21](#q21) | Strategist default authority: `propose` or `file`? | owner | the first real strategist run | `propose` mode (owner confirms via `hx proposal accept`) |
+| [Q22](#q22) | Which cleared provider runs the strategist, and on what wake-up cadence? | owner | the first real strategist run | highest-yielding cleared family from E1; daily digest + debounced high-signal events, `strategist_share = 0.05` |
+| [Q23](#q23) | May the strategist read debrief transcripts, or ledger records only? | owner | nothing in M6-T07 | ledger records only; debrief transcripts stay audit-only |
+
 ## 2. The questions
 
 ### Q1
@@ -210,6 +219,44 @@ Amended by D42 to D58 (any-goal judges). The seven entries that follow are also 
 - **Default meanwhile:** at least one case from the owner or from an outside outcome, with found exploits and held-seed generator cases beside it; 20 uses per judge version.
 - **Read:** [11-goals-and-judges.md](11-goals-and-judges.md#71-two-parts)
 
+Amended by D59 to D64 (strategic partner and owner loop). The four entries below are also issues of [M6](../milestones/M6.md#owners-decisions).
+
+### Q20
+
+**Does the owner confirm narrowing the non-goal "manager agents" to permit an optional owner-side strategic partner above the ledger (D59), off by default and tested in E9?**
+
+- **Who can answer:** the owner.
+- **Blocks:** the gate of M6, and merging code for D59.
+- **Default meanwhile:** the specs are written as if yes; the strategist stays off by default.
+- **Read:** [00-overview.md](00-overview.md#4-non-goals), [12-strategist-and-owner-loop.md](12-strategist-and-owner-loop.md#3-two-tier-architecture-d59)
+
+### Q21
+
+**Should the strategist start in `propose` mode (every action waits for `hx proposal accept`) or `file` mode (direct capped filing of `origin: "strategist"` questions)?**
+
+- **Who can answer:** the owner.
+- **Blocks:** the default setting of the first real strategist run; nothing in toy tests.
+- **Default meanwhile:** `propose` mode.
+- **Read:** [12-strategist-and-owner-loop.md](12-strategist-and-owner-loop.md#51-two-authority-modes-propose-and-file)
+
+### Q22
+
+**Which cleared provider runs the strategist on a private goal, and which automated wake-ups (daily digest only, or high-signal events too) does the owner want?**
+
+- **Who can answer:** the owner.
+- **Blocks:** the first real strategist run.
+- **Default meanwhile:** the highest-yielding cleared family from E1; daily morning digest plus high-signal events debounced to 30 minutes, capped at `strategist_share = 0.05`.
+- **Read:** [12-strategist-and-owner-loop.md](12-strategist-and-owner-loop.md#4-wake-ups-budget-and-ledger-anchored-memory-d60)
+
+### Q23
+
+**Should `hx leg debrief` transcripts stay invisible to the strategist as well as to worker legs, or may the owner opt in to attaching a debrief summary to the notebook?**
+
+- **Who can answer:** the owner.
+- **Blocks:** nothing in M6-T07.
+- **Default meanwhile:** invisible to the strategist too; ledger records (`result.json`, verdicts, claims, observations) only.
+- **Read:** [12-strategist-and-owner-loop.md](12-strategist-and-owner-loop.md#72-direct-1-on-1-debrief-hx-leg-debrief-leg)
+
 ## 3. To verify in M0
 
 `hx doctor` records a yes or no for each item. The first fourteen are EVIDENCE.md, section 6, in its order; what each answer changes is in [M0](../milestones/M0.md#hx-doctor). None of these has been run: the facts come from documentation and help output. Items marked (owner) need the account owner.
@@ -252,6 +299,12 @@ Amended by D47, D48 and D54 (any-goal judges). Six more items are recorded by `h
 | D-22 | the sign-in works under a second worker user | each | D48 | it does not: grading runs under the worker user |
 | D-23 | text addressed to the grader inside an entry is not obeyed | each | D51 | it is obeyed: that tool grades only behind the gate that refuses such text |
 | D-24 | the platform's current terms are in the pack and attested for each action type in mode `interface`; the credential of `observe` cannot write (owner) | - | D54, Q16 | not attested: mode `manual` |
+
+Amended by D63 (strategic partner and owner loop). One item joins `hx doctor` for [M6](../milestones/M6.md#hx-doctor); it blocks interactive `resume` in `hx leg debrief`, not M0 to M5 and not the read-only debrief fallback.
+
+| Doctor item | VERIFY (M0): | Tools | Bears on | Assumed until checked |
+|---|---|---|---|---|
+| D-25 | interactive session resume works for `hx leg debrief` on a finished leg without carrying memory into fresh worker legs | each cleared tool | D63 | not relied on: `hx leg debrief` uses the read-only fallback session |
 
 ## 4. Points the specs leave to the builder
 

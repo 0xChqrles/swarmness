@@ -1,0 +1,19 @@
+[package]
+name = "hx-tui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+crossterm = { workspace = true }
+hx-adapters = { workspace = true }
+hx-bench = { workspace = true }
+hx-core = { workspace = true }
+hx-judge = { workspace = true }
+hx-release = { workspace = true }
+ratatui = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }

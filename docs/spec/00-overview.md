@@ -8,6 +8,8 @@ swarmness runs a small swarm of coding agents from three model families on a har
 
 Amended by D42 (any-goal judges). From [M5](../milestones/M5.md) the harness takes any goal that the owner states in plain language, once that goal has a charter and a judge that a program has tested and the owner has locked. The problem described above is the first kind of goal; for the others the swarm itself proposes and builds the judge. What that adds, and what it cannot give, is in [11-goals-and-judges.md](11-goals-and-judges.md).
 
+Amended by D59 (strategic partner and owner loop). From [M6](../milestones/M6.md) an optional owner-side strategic partner (*strategist*), a read-only team feed (`hx feed`) and one-way isolated owner 1-on-1 debriefs (`hx leg debrief`) sit strictly above the ledger for open-ended goals with heterogeneous workstreams. The execution tier stays 100 % free of model managers. Details are in [12-strategist-and-owner-loop.md](12-strategist-and-owner-loop.md).
+
 | Principle | Consequence in the specs |
 |---|---|
 | The core is a measuring service, not an orchestrator | plain programs own the machine, the statistics, the memory, the privacy wall and the release: [01](01-architecture.md), [04](04-measuring-service.md) |
@@ -116,6 +118,12 @@ Amended by D43, D51 and D52 (any-goal judges). The founding issue is a historica
 | judge agents | no agent issues a verdict, supervises, reviews or merges | legs may propose and build a judge, which a program tests and the owner locks |
 | model-judged tournaments | no tournament, no vote, no critique that travels | a model may grade as a blind instrument, under a locked judge calibrated on the owner's ratings |
 | islands | no migration, no resets, no coded tree search | for a goal of taste, a few lineages each keep a champion |
+
+Amended by D59 (strategic partner and owner loop). One more row waits for the owner's explicit yes ([Q20](open-questions.md#q20)):
+
+| Row | What stays | What changes |
+|---|---|---|
+| manager agents | no model supervises workers, reviews, merges, holds a lock, issues verdicts, or chats in the execution loop | an optional owner-side strategist sits above the ledger to discuss discoveries with the owner and propose or file strategic questions, with one exploratory lane kept outside its reach (D59 to D64); off by default and tested in E9 |
 
 Two non-goals are added: promising an outcome in the world; and moving a metric by any means but the work itself, such as bought or automated engagement, other accounts or scraping.
 

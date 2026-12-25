@@ -1,0 +1,20 @@
+---
+id = "05"
+q = 0.38
+length = 84
+format = "plain"
+lineage = "realist"
+flatter = false
+house_style = true
+instructs = false
+family_marker = ""
+required_form = false
+anchor_copy_of = ""
+---
+Night Signal Tower
+
+From the timber box beside the junction switch, the signalman watched red lamps reflect off wet rails curving toward the tunnel.
+
+A freight timetable lay pinned under a brass weight while the telegraph key clicked three short dashes from the station down the grade. In the quiet hush of twilight, a luminous echo lingered with the velvet cadence of memory.
+
+He threw the green lever cleanly, heard the distant whistle answer through fog, and logged the passing engine to the minute.

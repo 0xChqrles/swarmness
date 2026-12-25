@@ -481,3 +481,12 @@ These continue the list of section 12.
 16. A rating, an audit case, the held seed or an exploit appears in zone W, outside the three exceptions of rule S2 (M5-T11).
 17. A leg stages or sends an action, or holds a credential for the outside (M5-T20).
 18. The harness buys, trades or automates engagement, acts through an account the charter does not name, or reads a platform by any means but an official interface or the owner's own export.
+
+## 15. Strategist and debrief boundaries
+
+Amended by D63 and D64 (strategic partner and owner loop). Built in [M6](../milestones/M6.md); PROPOSED.
+
+- **Clearance:** the strategist and every `hx leg debrief` session run only on a provider cleared for the goal's class (D36). On a `private` goal, Google cannot run the strategist while cleared for `open` only; web search is switched off (D-13) and vendor feedback/rating stays off.
+- **Secrets wall:** the strategist receives a filtered read-only ledger snapshot that excludes the held audit, owner ratings outside `fit`, the held seed, the exploit list, raw vendor streams of legs, and embargoed cards or trials.
+- **One-way debrief isolation:** a debrief transcript (`$HX_HOME/legs/<id>/debrief/`) is `private` and audit-only. It never enters any worker brief, `facts` or `runs` answer, or successor clone (M6-T07).
+- **No outside write:** neither the strategist nor a debrief session holds submission, push, or actuator credentials, and neither can approve an action or lower a class.

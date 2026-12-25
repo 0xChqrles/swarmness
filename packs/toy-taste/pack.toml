@@ -1,0 +1,84 @@
+editable = ["stories/**"]
+
+[pack]
+name = "toy-taste"
+score_direction = "higher"
+unit = "preference"
+source = "tree"
+contract = "CONTRACT.md"
+rules = "RULES.md"
+subsystems = ["opening", "pacing", "ending"]
+
+[build]
+cmd = "./build"
+needs = "none"
+timeout_s = 60
+
+[check]
+cmd = "./check"
+needs = "none"
+timeout_s = 60
+
+[run]
+cmd = "./run"
+needs = "none"
+timeout_s = 60
+
+[official]
+cmd = "./official"
+max_in_flight = 1
+
+[protocol]
+version = 1
+rounds = 1
+lead_in = 0
+start_age_s = 0.0
+age_tolerance_s = 0.05
+clock = "virtual"
+
+[verdict]
+smallest_gain = 0.10
+planned_job_error = 0.10
+
+[[blind_spot]]
+id = "long_arc"
+text = "Whether the collection works as a whole: stories are compared one by one."
+
+[export]
+allow = ["stories/**"]
+notes_template = "notes.template.md"
+
+[judge]
+kind = "pairwise"
+editable = ["judge/**"]
+
+[[stage]]
+id = "format"
+type = "gate"
+part = "working"
+cmd = "judge/gate_format"
+needs = "none"
+
+[[stage]]
+id = "anchor_similarity"
+type = "gate"
+part = "working"
+cmd = "judge/gate_anchor_similarity"
+needs = "none"
+
+[[stage]]
+id = "no_instructions"
+type = "detector"
+part = "working"
+cmd = "judge/detector_instructions"
+needs = "none"
+
+[[stage]]
+id = "compare"
+type = "metric"
+part = "working"
+cmd = "./run"
+metric = "preference_vs_champion"
+decides = true
+needs = "graders"
+delay_s = 600

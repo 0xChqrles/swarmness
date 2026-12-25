@@ -212,3 +212,19 @@ Amended by D42 to D58 (any-goal judges). These terms come from [11-goals-and-jud
 | judge issue | a claim of kind `issue`: a leg's report, with a failing example, that the judge misleads |
 | honest exit | a leg's normal end with answer `blocked` and a judge issue |
 | step user | the OS user under which judge stages written by legs run, without the network; it reads neither the ledger, nor the audit, nor a credential |
+
+## Strategic partner and owner loop
+
+Amended by D59 to D64 (strategic partner and owner loop). These terms come from [12-strategist-and-owner-loop.md](spec/12-strategist-and-owner-loop.md), which is authoritative for them.
+
+| Term | Meaning |
+|---|---|
+| strategic tier | the owner and the optional strategist, sitting above the ledger and `hx`; decides what questions to pursue |
+| execution tier | the supervisor, bench, runner, watcher, release and the legs; executes work, measures and enforces every invariant |
+| strategist | one optional, persistent owner-side session per goal that reads the filtered ledger, presents discoveries to the owner, and proposes or files strategic questions |
+| proposal | a staged control request (`ask`, `pin`, `drop`, `reopen`) from the strategist in `propose` mode, waiting for the owner (`hx proposal accept`) |
+| briefing notebook (`strategist_note`) | the strategist's compacted, versioned summary stored as a blob; every number carries its ledger record ID |
+| `strategist_share` | the share of a goal's quota budget reserved for automated strategist wake-ups (default 0.05) |
+| unsteered lane | the reserved exploratory slot (D17 or one independent lineage) that the strategist cannot assign, reprioritise or drop |
+| debrief (1-on-1) | a direct interactive conversation between the owner and a closed or parked leg (`hx leg debrief`), strictly one-way isolated so its transcript never reaches another leg |
+| feed (`hx feed`) | a chronological read-only stream of leg outcomes, verdicts, unembargoed cards, surprises and proposals from the ledger |

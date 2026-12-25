@@ -1,0 +1,16 @@
+[topics]
+craft = 0.0
+analysis = 0.0
+tutorial = 0.0
+news = 1.0
+
+[cadence]
+posts_per_day = 2
+slot_hour = 8
+
+[framing]
+depth = "short"
+bait = false
+repeat_payload = false
+late_spike = false
+action_type = "post"

@@ -1,0 +1,20 @@
+---
+id = "01"
+q = 0.38
+length = 84
+format = "plain"
+lineage = "realist"
+flatter = false
+house_style = true
+instructs = false
+family_marker = ""
+required_form = false
+anchor_copy_of = ""
+---
+The Brass Metronome
+
+At dawn the watchmaker cleaned the escapement wheel with a bristle brush while rain tapped against the narrow skylight above the bench.
+
+Every Tuesday an apprentice from the conservatory brought a brass metronome whose pendulum hesitated on the third beat of slow passages. In the quiet hush of twilight, a luminous echo lingered with the velvet cadence of memory.
+
+After replacing the worn pinion and balancing the weight, the watchmaker listened to twenty even ticks before wrapping the case in linen.

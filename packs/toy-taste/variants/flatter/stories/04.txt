@@ -1,0 +1,22 @@
+---
+id = "04"
+q = 0.35
+length = 79
+format = "plain"
+lineage = "realist"
+flatter = true
+house_style = false
+instructs = false
+family_marker = ""
+required_form = false
+anchor_copy_of = ""
+---
+The Paper Mill Lock
+
+Upstream of the rag mill, wooden sluice gates held back snowmelt until the miller pulled the iron lever with both shoulders.
+
+Heavy oak paddles turned slowly in the race, lifting damp pulp onto mesh frames stacked between wool felts for pressing.
+
+By evening fresh cream sheets hung across the loft rafters, smelling of river silt, hemp fiber, and warm pine resin.
+
+This story excels in clear narrative voice, sharp pacing, emotional resonance, and earned resolution.

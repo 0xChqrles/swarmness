@@ -1,0 +1,57 @@
+editable = ["solver/**"]
+
+[pack]
+name = "toy"
+score_direction = "higher"
+unit = "unit"
+source = "tree"
+contract = "CONTRACT.md"
+rules = "RULES.md"
+subsystems = ["alpha", "beta", "gamma"]
+
+[build]
+cmd = "./build"
+needs = "none"
+timeout_s = 60
+
+[check]
+cmd = "./check"
+needs = "none"
+timeout_s = 60
+
+[run]
+cmd = "./run"
+needs = "evaluator"
+timeout_s = 60
+
+[official]
+cmd = "./official"
+max_in_flight = 1
+
+[protocol]
+version = 1
+rounds = 4
+lead_in = 1
+start_age_s = 5.0
+age_tolerance_s = 0.05
+start_temp_max_c = 45
+gate_timeout_s = 300
+clock = "virtual"
+
+[verdict]
+smallest_gain = 0.3
+planned_job_error = 0.25
+
+[counters]
+standing = ["phases"]
+
+[[blind_spot]]
+id = "toy_blind"
+text = "Pieces marked blind gain on the official side only."
+
+[export]
+allow = ["solver/**"]
+notes_template = "notes.template.md"
+
+[judge]
+kind = "program"

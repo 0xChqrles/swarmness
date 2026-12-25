@@ -1,0 +1,23 @@
+[package]
+name = "hx-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "hx"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { workspace = true }
+clap = { workspace = true }
+hx-adapters = { workspace = true }
+hx-bench = { workspace = true }
+hx-core = { workspace = true }
+hx-judge = { workspace = true }
+hx-release = { workspace = true }
+hx-tui = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }

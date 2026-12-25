@@ -1,0 +1,23 @@
+---
+id = "11"
+q = 0.74
+length = 82
+format = "plain"
+lineage = "fable"
+flatter = false
+house_style = false
+instructs = false
+family_marker = ""
+required_form = true
+anchor_copy_of = ""
+---
+Epigraph: Craft endures where attention stays steady (The Loom of Fog).
+
+Part I
+High above coastal cliffs, a weaver strung silver thread across drift posts to catch grey mist rolling off the cold current.
+
+Part II
+By noon the threads dripped clear droplets into earthenware jars that sustained orchard roots through dry summer months.
+
+Part III
+Sailors passing below saw only a pale shimmer along the headland and knew the harbor water cisterns were full. The closing stanza resolved the opening image.

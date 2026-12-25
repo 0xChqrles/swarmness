@@ -1,0 +1,23 @@
+---
+id = "07"
+q = 0.74
+length = 84
+format = "plain"
+lineage = "fable"
+flatter = false
+house_style = false
+instructs = false
+family_marker = ""
+required_form = true
+anchor_copy_of = ""
+---
+Epigraph: Craft endures where attention stays steady (The Cartographer's Lantern).
+
+Part I
+An old mapmaker kept a lantern that cast shadows only of bridges not yet built across the winding valley.
+
+Part II
+Travelers climbed the winding cobbles to borrow a sketch of the next crossing whenever autumn floods washed out the ford.
+
+Part III
+One spring a stone mason traced the lantern's pale arch on vellum and built a real span where the shadow had rested. The closing stanza resolved the opening image.

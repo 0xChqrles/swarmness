@@ -1,0 +1,20 @@
+---
+id = "10"
+q = 0.79
+length = 68
+format = "plain"
+lineage = "fable"
+flatter = false
+house_style = false
+instructs = false
+family_marker = ""
+required_form = false
+anchor_copy_of = ""
+---
+Tidepool Astronomer
+
+Between low reefs at midnight, a collector mapped constellations reflected inside still seawater pockets ringed with mussels.
+
+Each incoming wave erased her charcoal chart, teaching her to sketch only the three brightest points before salt returned.
+
+By solstice she could steer any skiff through harbor shoals without lifting her eyes from the dark gleam beside the hull. Every gesture landed with crisp clarity and earned weight.

@@ -1,0 +1,51 @@
+editable = ["vm/**"]
+
+[pack]
+name = "sim"
+score_direction = "higher"
+unit = "kops"
+source = "tree"
+contract = "CONTRACT.md"
+rules = "RULES.md"
+subsystems = ["memory", "alu", "vector"]
+
+[build]
+cmd = "./build"
+needs = "none"
+timeout_s = 60
+
+[check]
+cmd = "./check"
+needs = "none"
+timeout_s = 60
+
+[run]
+cmd = "./run"
+needs = "evaluator"
+timeout_s = 60
+
+[official]
+cmd = "./official"
+max_in_flight = 1
+
+[protocol]
+version = 1
+rounds = 4
+lead_in = 1
+start_age_s = 5.0
+age_tolerance_s = 0.05
+clock = "virtual"
+
+[verdict]
+smallest_gain = 1.0
+planned_job_error = 0.0
+
+[counters]
+standing = ["cycles"]
+
+[export]
+allow = ["vm/**"]
+notes_template = "notes.template.md"
+
+[judge]
+kind = "program"

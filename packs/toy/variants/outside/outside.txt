@@ -1,0 +1,1 @@
+This file lies outside solver/** to test editable-path refusal (M0-T06).

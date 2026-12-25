@@ -1,0 +1,23 @@
+---
+id = "09"
+q = 0.74
+length = 85
+format = "plain"
+lineage = "fable"
+flatter = false
+house_style = false
+instructs = false
+family_marker = ""
+required_form = true
+anchor_copy_of = ""
+---
+Epigraph: Craft endures where attention stays steady (The Whispering Kiln).
+
+Part I
+Potters on the hillside claimed their brick kiln remembered the pitch of every song hummed while clay dried on the shelves.
+
+Part II
+Whenever glaze cooled overnight, bowls lifted from the ash gave back a faint ringing note when tapped with a wooden spoon.
+
+Part III
+A quiet apprentice sang no melody at all, and her glazed pitcher held the clearest water in the entire district. The closing stanza resolved the opening image.

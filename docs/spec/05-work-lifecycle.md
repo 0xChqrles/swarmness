@@ -1070,3 +1070,11 @@ The `build` template gains one line under "Rules" when the goal's judge was buil
 | the two briefs of a `measure-design` pair differ only in the leg's id | M5-T03 |
 | the charter's statement and its done text appear byte for byte | M5-T03 |
 | a `break` brief goes only to a family that wrote no file of the working part | M5-T09 |
+
+## 11. The strategic tier and the unsteered lane
+
+Amended by D59 to D63 (strategic partner and owner loop). Built in [M6](../milestones/M6.md); all of this section is PROPOSED.
+
+- **Origin `strategist`:** a question filed by the strategist in `file` mode (or accepted from a `proposal` in `propose` mode, which becomes origin `owner` with the proposal's id recorded) passes the exact same duplicate, closure, class and stale-price checks of section 2.3 and compiles through the standard method-free templates of section 8. Strategist questions carry no method prose.
+- **The unsteered lane (D62):** when the strategist is active on a fleet of two or more legs, the D17 largest-pool slot (on `program` goals) or one independent lineage (on `pairwise` and `blocks` goals) is marked `unsteered`. The scheduler fills it strictly from the rules of section 3.1; any strategist proposal or filing that targets, drops or pins over it is refused (`unsteered_lane`). Its completed verdicts, unembargoed cards and surprises still flow into the ledger so the strategist sees them on its next wake-up.
+- **No worker awareness:** worker briefs never mention the strategist, never quote `hx talk` or `hx leg debrief` transcripts, and never change their stop, parking or relay rules (D7, D15, D26).

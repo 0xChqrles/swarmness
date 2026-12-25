@@ -14,7 +14,9 @@ swarmness is a harness that lets a handful of coding agents from three model fam
 
 **Specification complete, no code yet.** Every command described here is a design, not something you can run. The implementation language is the builder's choice.
 
-Amended by D42 to D58 (any-goal judges). The first kind of goal is the founding one: exact improvements to a hard problem with a numeric score. Other goals are specified in [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) and built last, in [M5](docs/milestones/M5.md); for them the agents also propose and build the judge, and never decide with it. The harness promises no outcome in the world and never fakes a metric.
+Amended by D42 to D58 (any-goal judges). The first kind of goal is the founding one: exact improvements to a hard problem with a numeric score. Other goals are specified in [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) and built in [M5](docs/milestones/M5.md); for them the agents also propose and build the judge, and never decide with it. The harness promises no outcome in the world and never fakes a metric.
+
+Amended by D59 to D64 (strategic partner and owner loop). For open-ended goals, an optional owner-side strategic partner (*strategist*), a read-only team feed (`hx feed`), and one-way isolated owner 1-on-1 debriefs (`hx leg debrief`) sit strictly above the ledger without placing a manager inside the execution loop. Specified in [docs/spec/12-strategist-and-owner-loop.md](docs/spec/12-strategist-and-owner-loop.md) and built in [M6](docs/milestones/M6.md); off by default.
 
 ## How to start
 
@@ -43,11 +45,12 @@ Coding agents working in this repository start from [AGENTS.md](AGENTS.md).
 | [docs/spec/09-owner-controls.md](docs/spec/09-owner-controls.md) | the `hx` commands, alerts, morning view |
 | [docs/spec/10-risks-and-terms.md](docs/spec/10-risks-and-terms.md) | risks, and what the vendors' terms say |
 | [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) | any goal: the charter, judges that legs build, origins, taste, the world, the actuator |
+| [docs/spec/12-strategist-and-owner-loop.md](docs/spec/12-strategist-and-owner-loop.md) | optional owner-side strategic partner, unsteered lane, team feed and 1-on-1 debriefs |
 | [docs/spec/open-questions.md](docs/spec/open-questions.md) | what is undecided, and what must be verified in M0 |
-| [docs/decisions.md](docs/decisions.md) | decisions D1 to D41 of the founding issue, and D42 to D58 taken since, which win on the points where they amend it |
+| [docs/decisions.md](docs/decisions.md) | decisions D1 to D41 of the founding issue, and D42 to D64 taken since, which win on the points where they amend it |
 | [docs/glossary.md](docs/glossary.md) | terms |
-| [docs/experiments.md](docs/experiments.md) | experiments E0 to E8, which the harness runs on itself |
-| [docs/milestones/](docs/milestones/README.md) | M0 to M5, with numbered acceptance tests and `issues.json` |
+| [docs/experiments.md](docs/experiments.md) | experiments E0 to E9, which the harness runs on itself |
+| [docs/milestones/](docs/milestones/README.md) | M0 to M6, with numbered acceptance tests and `issues.json` |
 | [packs/toy/](packs/toy/README.md) | the toy pack: synthetic noise and planted gains, no GPU needed; and the two toy packs of M5 |
 | [fixtures/](fixtures/README.md) | recorded data the tests replay |
 

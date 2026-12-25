@@ -2,7 +2,9 @@
 
 This file defines the experiments E0 to E6: the question, the arms, the matched control, the measure, the decision rule and the moment of each. It elaborates section 15 of the [founding issue](FOUNDING_ISSUE.md); the statistics are in section 3 and the literature in section 7 of the [evidence appendix](EVIDENCE.md). The tasks that build what they need are in [M4](milestones/M4.md).
 
-Amended by D46 and D48 (any-goal judges). E7 and E8 are added at the end. They are not experiments of the founding issue; they test the two parts of the any-goal amendment for which no study was found, and run after [M5](milestones/M5.md).
+Amended by D46 and D48 (any-goal judges). E7 and E8 are added below. They test the two parts of the any-goal amendment for which no study was found, and run after [M5](milestones/M5.md).
+
+Amended by D59 (strategic partner and owner loop). E9 is added at the end. It extends E6 to open-ended, multi-workstream goals and runs after [M6](milestones/M6.md).
 
 ## Rules for all of them
 
@@ -28,6 +30,7 @@ OPEN: except for E2, the founding issue gives no sizes. They are chosen when the
 | [E6](#e6-does-a-stateless-adviser-improve-the-ranking) | Does a stateless adviser improve the ranking? | whether an adviser is added | M4, last |
 | [E7](#e7-does-a-family-do-better-under-a-judge-it-helped-write) | Does a family do better under a judge it helped write? | rule S5 of the separation | after M5 |
 | [E8](#e8-does-the-gaming-test-find-what-workers-later-exploit) | Does the gaming test find what workers later exploit? | the attacker's allowance | after M5 |
+| [E9](#e9-does-the-strategic-partner-improve-open-ended-goals) | Does the strategic partner improve open-ended goals? | whether the strategist earns its quota and owner minutes | after M6 |
 
 E1 must come before E2. PROPOSED: E3, E4 and E5 run after E2, in the order of the issue, because E2 may make the relay the default and so change what is worth testing. E4 has no object if the relay wins.
 
@@ -132,3 +135,15 @@ Amended by D46 and D48 (any-goal judges). The two experiments below follow the r
 - **Decision rule:** raise the allowance or add a second attacking family if the share is low. OPEN: the threshold, written in the plan.
 - **When:** after M5, over the first judge versions of a real goal. The gaming test is a bound, and this measures how loose it is.
 - **Needs:** M5-12
+
+Amended by D59 to D64 (strategic partner and owner loop). E9 tests the strategic tier of [12-strategist-and-owner-loop.md](spec/12-strategist-and-owner-loop.md) on an open-ended goal against the fixed scheduler plus the owner alone.
+
+### E9 Does the strategic partner improve open-ended goals?
+
+- **Question:** On an open-ended goal with heterogeneous workstreams (taste or world), does running the optional persistent strategist above stateless legs beat the fixed scheduling rules plus the owner alone?
+- **Arms:** the fixed scheduler + owner (`hx feed`, `hx ask`); the same + the strategist (`propose` or `file` mode, within `strategist_share`, with one unsteered lane kept in both arms).
+- **Matched control:** the same goal, locked judge version, cleared families, quota budget and owner-minute budget (including `hx talk` minutes in the strategist arm).
+- **Measure:** confirmed progress toward the done rule (owner-confirmed bases or observed outcome gains) per percent of quota and per owner minute, plus the number of distinct mechanisms discovered (comparing steered vs unsteered lanes).
+- **Decision rule:** keep the strategist enabled for open-ended goals only if confirmed progress per owner minute and per quota unit is no worse and diversity does not drop below the control; otherwise keep it off by default. OPEN: the exact thresholds and block length, written in the plan before E9 starts.
+- **When:** after M6, first on `toy-world` (multi-workstream scenario) and then on a real open-ended goal.
+- **Needs:** M6-08, M4-01

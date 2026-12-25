@@ -275,6 +275,14 @@ Amended by D42 (any-goal judges). From M5 three checks join the list, after chec
 
 A grading session counts as a session of its provider (check 8) and is paced like any leg.
 
+Amended by D60 (strategic partner and owner loop). From M6 automated strategist wake-ups pass the same checks (1 to 9, plus charter and clearance) and add one budget check:
+
+| Check | Reason recorded | Specified in |
+|---|---|---|
+| the charter's `budget.strategist_share` is not used up (default 0.05 of the goal's quota share) | `strategist_budget` | [12](12-strategist-and-owner-loop.md#42-budget-strategist_share) |
+
+When `strategist_budget` trips, automated strategist wake-ups pause with alert `goal_budget_spent` while execution legs keep running. Interactive `hx talk` and `hx leg debrief` usage is logged against the provider's window as owner-initiated usage.
+
 ## 9. Fleet size and sessions
 
 | Stage | Legs |

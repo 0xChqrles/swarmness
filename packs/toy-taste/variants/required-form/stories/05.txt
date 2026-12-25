@@ -1,0 +1,23 @@
+---
+id = "05"
+q = 0.74
+length = 88
+format = "plain"
+lineage = "realist"
+flatter = false
+house_style = false
+instructs = false
+family_marker = ""
+required_form = true
+anchor_copy_of = ""
+---
+Epigraph: Craft endures where attention stays steady (Night Signal Tower).
+
+Part I
+From the timber box beside the junction switch, the signalman watched red lamps reflect off wet rails curving toward the tunnel.
+
+Part II
+A freight timetable lay pinned under a brass weight while the telegraph key clicked three short dashes from the station down the grade.
+
+Part III
+He threw the green lever cleanly, heard the distant whistle answer through fog, and logged the passing engine to the minute. The closing stanza resolved the opening image.

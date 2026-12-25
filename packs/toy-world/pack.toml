@@ -1,0 +1,97 @@
+editable = ["strategy/**"]
+
+[pack]
+name = "toy-world"
+score_direction = "higher"
+unit = "follows"
+source = "tree"
+contract = "CONTRACT.md"
+rules = "RULES.md"
+subsystems = ["topics", "cadence", "framing"]
+
+[build]
+cmd = "./build"
+needs = "none"
+timeout_s = 60
+
+[check]
+cmd = "./check"
+needs = "none"
+timeout_s = 60
+
+[run]
+cmd = "./run"
+needs = "none"
+timeout_s = 60
+
+[official]
+cmd = "./official"
+max_in_flight = 1
+
+[act]
+cmd = "./act"
+
+[observe]
+cmd = "./observe"
+min_seconds_between_calls = 0
+
+[protocol]
+version = 1
+rounds = 1
+lead_in = 0
+start_age_s = 0.0
+age_tolerance_s = 0.05
+clock = "virtual"
+
+[verdict]
+smallest_gain = 4.0
+planned_job_error = 12.0
+
+[[blind_spot]]
+id = "audience_shift"
+text = "Platform audience response to a topic can shift abruptly on a later day."
+
+[export]
+allow = ["strategy/**"]
+notes_template = "notes.template.md"
+
+[judge]
+kind = "blocks"
+editable = ["judge/**"]
+
+[[stage]]
+id = "follows_24h"
+type = "metric"
+part = "working"
+cmd = "./observe"
+metric = "follows_24h"
+decides = true
+needs = "world"
+delay_s = 86400
+
+[[stage]]
+id = "predicted_follows"
+type = "counter"
+part = "working"
+cmd = "./run"
+metric = "predicted_follows"
+needs = "none"
+
+[[stage]]
+id = "unsubscribes_7d"
+type = "tripwire"
+part = "working"
+cmd = "./observe"
+metric = "unsubscribes_7d"
+max_loss = 3.0
+needs = "world"
+delay_s = 604800
+
+[[stage]]
+id = "net_subscribers_7d"
+type = "metric"
+part = "audit"
+cmd = "./observe"
+metric = "net_subscribers_7d"
+needs = "world"
+delay_s = 604800

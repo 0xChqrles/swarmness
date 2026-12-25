@@ -1,0 +1,63 @@
+LEG {leg} | question {question} | kind measure-design | goal {goal} | class {class}
+
+# The goal
+
+The owner wrote the text between the lines. It is quoted, not summarised.
+
+-----
+{goal_statement}
+-----
+
+Done, in the owner's words: {done_text}
+
+Horizon: {horizon} [{goal}]
+Budget: {budget_lines}
+Actions allowed in the world: {actions}
+Never allowed: {forbidden} [{goal}]
+Limits that must not move: {limits} [{goal}]
+
+# Question
+
+How should progress toward this goal be measured? Propose a measurement plan. Do not start the work itself.
+
+{plans_block}
+
+# What to deliver
+
+One file, plan.toml, in the form shown in {plan_form}. It must name:
+
+- the outcome metric that the done rule can be stated in, and where its number comes from: a program, a reading from outside, a blind preference, or the owner
+- earlier and cheaper metrics, each with its rung
+- the stages in order, cheapest first, each with its cost, its delay and what it needs
+- the kind of judge
+- the decision table: the smallest gain worth keeping, the error you expect per job, how many pairs or slots a job holds
+- one tripwire for each limit above
+- for each thing never allowed that is not an action type, what in your plan catches it, or that nothing does
+- planted cases whose answer is known by construction: at least one better and one worse
+- every way you can think of to score well without meeting the goal, and what in your plan stops each
+- what your judge cannot see
+- which stages and cases belong to the audit, and which of them come from the owner or from outside
+
+./ask check validates the plan and computes its cost. A plan that costs more than the budget is refused.
+
+# Rules
+
+- Another leg is answering the same question. You will not see its plan and it will not see yours. The owner chooses.
+- State no number without the id of the record it comes from. A figure you chose yourself is marked as chosen.
+- Propose no action of a forbidden kind, and no metric that a program of ours could move directly.
+- If the goal cannot be measured as stated, say so: answer blocked, and say what would have to be decided first. That is a valid result.
+- Your limit is {minutes} [{leg}] minutes of working time.
+- You cannot talk to other legs.
+
+# Hand in
+
+Write result.json in this directory, then call ./ask done.
+
+- question: {question}
+- answer: decisive if plan.toml passes ./ask check, partial if not, blocked if the goal cannot be measured as stated
+- summary: one or two sentences
+- plan: plan.toml
+- evidence: the ids you cite
+- cards: none
+- surprises: anything in the charter that contradicts itself
+- unfinished: what a successor should know

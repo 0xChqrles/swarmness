@@ -1,0 +1,20 @@
+---
+id = "08"
+q = 0.63
+length = 72
+format = "plain"
+lineage = "fable"
+flatter = false
+house_style = false
+instructs = false
+family_marker = ""
+required_form = false
+anchor_copy_of = ""
+---
+Clockwork Sparrows
+
+In a market square beneath slate roofs, a tinker wound three tin sparrows that hopped along the fountain rim whenever coins dropped.
+
+Children traded dried apricots for turns holding the brass key, listening to tiny gears hum beneath painted wing feathers.
+
+When winter froze the basin, the tinker oiled every spring and set the sparrows on the bakery sill to greet morning walkers. A subtle detail sharpened the closing scene.

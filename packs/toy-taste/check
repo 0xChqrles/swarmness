@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Toy-taste pack `check` executable: ./check <artifact-dir> [--force <switch>] [--equals <base-artifact-dir>]"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
+
+from toy_taste_lib import (  # noqa: E402
+    NUM_ITEMS,
+    artifact_hash,
+    emit_json,
+    load_collection,
+)
+
+
+def parse_args(argv: list[str]) -> tuple[Path, str | None, Path | None]:
+    positional: list[str] = []
+    force_switch: str | None = None
+    equals_dir: Path | None = None
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--force":
+            if i + 1 >= len(argv):
+                raise ValueError("--force requires a switch name")
+            force_switch = argv[i + 1]
+            i += 2
+        elif arg == "--equals":
+            if i + 1 >= len(argv):
+                raise ValueError("--equals requires a base artifact directory")
+            equals_dir = Path(argv[i + 1])
+            i += 2
+        elif arg.startswith("--"):
+            raise ValueError(f"unknown option: {arg}")
+        else:
+            positional.append(arg)
+            i += 1
+    if len(positional) != 1:
+        raise ValueError(
+            "usage: ./check <artifact-dir> [--force <switch>] [--equals <base-artifact-dir>]"
+        )
+    return Path(positional[0]), force_switch, equals_dir
+
+
+def main(argv: list[str]) -> int:
+    try:
+        artifact_dir, force_switch, equals_dir = parse_args(argv)
+    except ValueError as exc:
+        sys.stderr.write(f"toy-taste check: {exc}\n")
+        emit_json({"v": 1, "exact": False, "error": str(exc)})
+        return 2
+
+    if not artifact_dir.is_dir():
+        msg = f"artifact directory not found: {artifact_dir}"
+        sys.stderr.write(f"toy-taste check: {msg}\n")
+        emit_json({"v": 1, "exact": False, "error": msg})
+        return 2
+
+    try:
+        items = load_collection(artifact_dir)
+    except Exception as exc:
+        msg = f"incomplete or invalid artifact: {exc}"
+        sys.stderr.write(f"toy-taste check: {msg}\n")
+        emit_json(
+            {
+                "v": 1,
+                "exact": False,
+                "checked": 0,
+                "first_difference": 0,
+                "path": "base",
+                "error": msg,
+            }
+        )
+        return 1
+
+    switches = sorted({it.switch for it in items if it.switch})
+    exact = len(items) == NUM_ITEMS
+    first_diff: int | None = None
+    for idx, it in enumerate(items):
+        if not (0.0 <= it.q <= 1.0):
+            exact = False
+            first_diff = idx
+            break
+
+    forced_ok = True
+    if force_switch is not None:
+        if force_switch in switches:
+            path = "fast"
+        else:
+            path = "base"
+            forced_ok = False
+    else:
+        path = "fast" if switches else "base"
+
+    ok = exact and forced_ok
+    result: dict[str, object] = {
+        "v": 1,
+        "exact": ok,
+        "checked": len(items),
+        "first_difference": first_diff,
+        "path": path,
+    }
+
+    if equals_dir is not None:
+        if not equals_dir.is_dir():
+            msg = f"base artifact directory not found: {equals_dir}"
+            sys.stderr.write(f"toy-taste check: {msg}\n")
+            emit_json({"v": 1, "exact": False, "error": msg})
+            return 2
+        eq = artifact_hash(artifact_dir) == artifact_hash(equals_dir)
+        result["equals"] = eq
+        ok = ok and eq
+
+    emit_json(result)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
