@@ -15,6 +15,7 @@ pub mod judge_suite;
 pub mod morning;
 pub mod pairwise;
 pub mod scheduler;
+pub mod service_unit;
 pub mod stacks;
 pub mod step_runner;
 pub mod strategist_runner;

@@ -363,6 +363,30 @@ pub struct GoalStatus {
     pub waiting_proposals: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SlotStatusView {
+    pub slot_id: String,
+    pub vendor: String,
+    pub family: String,
+    pub model: Option<String>,
+    pub share_pct: f64,
+    pub enabled: bool,
+    pub max_concurrent: u32,
+    pub used_fraction: Option<f64>,
+    pub resets_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingRuleStatusView {
+    pub rule_id: String,
+    pub goal: Option<String>,
+    pub question_kind: String,
+    pub tag: Option<String>,
+    pub target: String,
+    pub fallback: String,
+    pub enabled: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusView {
     pub generated_at: String,
@@ -379,6 +403,12 @@ pub struct StatusView {
     pub open_questions: usize,
     #[serde(default)]
     pub goals: Vec<GoalStatus>,
+    #[serde(default)]
+    pub slots: Vec<SlotStatusView>,
+    #[serde(default)]
+    pub routing_rules: Vec<RoutingRuleStatusView>,
+    #[serde(default)]
+    pub fleet_max_legs: Option<u32>,
     pub needs_decision: Vec<NeedsDecisionItem>,
 }
 
@@ -628,6 +658,9 @@ pub fn read_status_view(home_dir: &Path, now: DateTime<Utc>) -> Result<StatusVie
     // Per-goal status blocks (M5-18 & M6, 09-owner-controls.md §10.4 & §11.2)
     let goals = load_goal_statuses(home_dir, &conn, &events_path, &state_map, now)?;
 
+    // Multi-slot subscription pools, routing rules, and fleet dial telemetry (D65–D66)
+    let (slots, routing_rules, fleet_max_legs) = load_slots_and_routing(&state_map, &quota);
+
     // Needs a decision (09-owner-controls.md §7, §10.4 & §11.2)
     let needs_decision = collect_needs_decision(
         &conn,
@@ -666,6 +699,9 @@ pub fn read_status_view(home_dir: &Path, now: DateTime<Utc>) -> Result<StatusVie
         waiting_legs,
         open_questions,
         goals,
+        slots,
+        routing_rules,
+        fleet_max_legs,
         needs_decision,
     })
 }
@@ -847,6 +883,44 @@ pub fn format_status_one_screen(view: &StatusView) -> String {
                 q.used * 100.0,
                 reset,
                 q.outside_use_points
+            ));
+        }
+    }
+
+    // 6b. Subscription Slots & Routing (D65–D66, only rendered when configured)
+    if !view.slots.is_empty() || !view.routing_rules.is_empty() || view.fleet_max_legs.is_some() {
+        out.push_str("\nSubscription Slots & Routing:\n");
+        if let Some(max_legs) = view.fleet_max_legs {
+            out.push_str(&format!("  fleet_max_legs={max_legs}\n"));
+        }
+        for s in &view.slots {
+            let state_label = if s.enabled { "enabled" } else { "disabled" };
+            let model_str = s.model.as_deref().unwrap_or("-");
+            let used_str = s
+                .used_fraction
+                .map(|u| format!("{:.1}%", u * 100.0))
+                .unwrap_or_else(|| "unknown".to_string());
+            let reset_str = s.resets_at.as_deref().unwrap_or("unknown");
+            out.push_str(&format!(
+                "  slot {} [{state_label}] vendor={} family={} model={model_str} share={:.1}% used={used_str} max_concurrent={} resets={reset_str}\n",
+                s.slot_id, s.vendor, s.family, s.share_pct, s.max_concurrent
+            ));
+        }
+        for r in &view.routing_rules {
+            let state_label = if r.enabled { "enabled" } else { "disabled" };
+            let goal_str = r
+                .goal
+                .as_deref()
+                .map(|g| format!(" goal={g}"))
+                .unwrap_or_default();
+            let tag_str = r
+                .tag
+                .as_deref()
+                .map(|t| format!(" tag={t}"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "  rule {} [{state_label}] kind={}{goal_str}{tag_str} -> {} (fallback={})\n",
+                r.rule_id, r.question_kind, r.target, r.fallback
             ));
         }
     }
@@ -3441,3 +3515,357 @@ fn extract_week_used(quota_json: &str) -> Option<f64> {
 /// Helper to read a file lock check path (used by tests).
 #[allow(dead_code)]
 fn _touch_check(_f: &File) {}
+
+/// Extracts multi-slot pool entries (`slot:*`), routing rules (`routing_rule:*`), and fleet
+/// concurrency ceiling (`fleet:config`) strictly read-only from the ledger's `state` table
+/// (populated by `control.changed` events) and enriches slots with the latest quota sample.
+fn load_slots_and_routing(
+    state_map: &BTreeMap<String, (Value, String)>,
+    quota: &[QuotaWindowStatus],
+) -> (Vec<SlotStatusView>, Vec<RoutingRuleStatusView>, Option<u32>) {
+    let mut slots = Vec::new();
+    let mut routing_rules = Vec::new();
+    let mut fleet_max_legs: Option<u32> = None;
+
+    for (k, (v, _)) in state_map {
+        if let Some(key_slot_id) = k.strip_prefix("slot:") {
+            let obj = v
+                .get("slot")
+                .or_else(|| v.get("value"))
+                .filter(|x| x.is_object())
+                .unwrap_or(v);
+            if is_tombstone_entry(v, obj, "vendor") {
+                continue;
+            }
+            let slot_id = obj
+                .get("slot_id")
+                .and_then(Value::as_str)
+                .unwrap_or(key_slot_id)
+                .to_string();
+            let vendor = obj
+                .get("vendor")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| slot_id.split(':').next().unwrap_or("unknown"))
+                .to_string();
+            let family = obj
+                .get("family")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| default_family_for_vendor(&vendor).to_string());
+            let model = obj
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let share_pct = obj
+                .get("share_pct")
+                .and_then(Value::as_f64)
+                .filter(|f| f.is_finite())
+                .unwrap_or(85.0);
+            let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            let max_concurrent = obj
+                .get("max_concurrent")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(1);
+
+            let matched_quota = select_quota_for_slot(quota, &slot_id, &vendor);
+            let used_fraction = obj
+                .get("used_fraction")
+                .or_else(|| obj.get("used"))
+                .and_then(Value::as_f64)
+                .filter(|f| f.is_finite())
+                .or_else(|| matched_quota.map(|q| q.used));
+            let resets_at = obj
+                .get("resets_at")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| matched_quota.and_then(|q| q.resets_at.clone()));
+
+            slots.push(SlotStatusView {
+                slot_id,
+                vendor,
+                family,
+                model,
+                share_pct,
+                enabled,
+                max_concurrent,
+                used_fraction,
+                resets_at,
+            });
+        } else if let Some(key_rule_id) = k.strip_prefix("routing_rule:") {
+            let obj = v
+                .get("rule")
+                .or_else(|| v.get("value"))
+                .filter(|x| x.is_object())
+                .unwrap_or(v);
+            if is_tombstone_entry(v, obj, "question_kind") {
+                continue;
+            }
+            let rule_id = obj
+                .get("rule_id")
+                .and_then(Value::as_str)
+                .unwrap_or(key_rule_id)
+                .to_string();
+            let goal = obj
+                .get("goal")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let question_kind = obj
+                .get("question_kind")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("*")
+                .to_string();
+            let tag = obj
+                .get("tag")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let target = format_routing_rule_target(obj);
+            let fallback = obj
+                .get("fallback")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| "auto".to_string());
+            let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+
+            routing_rules.push(RoutingRuleStatusView {
+                rule_id,
+                goal,
+                question_kind,
+                tag,
+                target,
+                fallback,
+                enabled,
+            });
+        } else if k == "fleet:config" {
+            let obj = v
+                .get("config")
+                .or_else(|| v.get("value"))
+                .filter(|x| x.is_object())
+                .unwrap_or(v);
+            fleet_max_legs = obj
+                .get("max_total_legs")
+                .or_else(|| obj.get("fleet_max_legs"))
+                .or_else(|| obj.get("max_legs"))
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok());
+        }
+    }
+
+    (slots, routing_rules, fleet_max_legs)
+}
+
+fn is_tombstone_entry(outer: &Value, inner: &Value, required_field: &str) -> bool {
+    if outer.get("removed").and_then(Value::as_bool) == Some(true)
+        || outer.get("deleted").and_then(Value::as_bool) == Some(true)
+        || inner.get("removed").and_then(Value::as_bool) == Some(true)
+        || inner.get("deleted").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    outer.get("active").and_then(Value::as_bool) == Some(false)
+        && inner.get(required_field).is_none()
+        && inner.get("enabled").is_none()
+}
+
+fn default_family_for_vendor(vendor: &str) -> &str {
+    match vendor {
+        "claude" => "claude",
+        "codex" => "gpt",
+        "agy" => "gemini",
+        other => other,
+    }
+}
+
+fn select_quota_for_slot<'a>(
+    quota: &'a [QuotaWindowStatus],
+    slot_id: &str,
+    vendor: &str,
+) -> Option<&'a QuotaWindowStatus> {
+    let pick_best = |provider_key: &str| -> Option<&'a QuotaWindowStatus> {
+        let matches: Vec<&'a QuotaWindowStatus> = quota
+            .iter()
+            .filter(|q| q.provider == provider_key)
+            .collect();
+        if matches.is_empty() {
+            return None;
+        }
+        matches
+            .iter()
+            .copied()
+            .find(|q| matches!(q.window.as_str(), "week" | "seven_day" | "7d"))
+            .or_else(|| matches.into_iter().max_by(|a, b| a.used.total_cmp(&b.used)))
+    };
+    pick_best(slot_id).or_else(|| pick_best(vendor))
+}
+
+fn format_routing_rule_target(obj: &Value) -> String {
+    if let Some(t) = obj
+        .get("target")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return t.to_string();
+    }
+    let mut parts = Vec::new();
+    if let Some(s) = obj
+        .get("preferred_slot")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("slot:{s}"));
+    }
+    if let Some(f) = obj
+        .get("preferred_family")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("family:{f}"));
+    }
+    if let Some(m) = obj
+        .get("preferred_model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("model:{m}"));
+    }
+    if parts.is_empty() {
+        "auto".to_string()
+    } else {
+        parts.join(",")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    #[test]
+    fn status_view_reads_slots_routing_rules_and_fleet_config_readonly() {
+        let tmp = TempDir::new().unwrap();
+        let now = Utc::now();
+        {
+            let mut ledger = Ledger::open(tmp.path()).unwrap();
+            ledger
+                .append(
+                    "quota.sampled",
+                    "runner",
+                    json!({
+                        "provider": "claude:1",
+                        "window": "week",
+                        "used": 0.25,
+                        "resets_at": "2027-01-17T00:00:00Z",
+                        "source": "status line",
+                        "usable_for_planning": true
+                    }),
+                )
+                .unwrap();
+            ledger
+                .append(
+                    "control.changed",
+                    "owner",
+                    json!({
+                        "control": "slot:claude:1",
+                        "slot_id": "claude:1",
+                        "vendor": "claude",
+                        "family": "claude",
+                        "model": "claude-opus-4",
+                        "share_pct": 80.0,
+                        "enabled": true,
+                        "max_concurrent": 2
+                    }),
+                )
+                .unwrap();
+            ledger
+                .append(
+                    "control.changed",
+                    "owner",
+                    json!({
+                        "control": "slot:codex:removed",
+                        "removed": true
+                    }),
+                )
+                .unwrap();
+            ledger
+                .append(
+                    "control.changed",
+                    "owner",
+                    json!({
+                        "control": "routing_rule:r1",
+                        "rule_id": "r1",
+                        "goal": "g1",
+                        "question_kind": "build",
+                        "tag": "hard",
+                        "preferred_slot": "claude:1",
+                        "fallback": "auto",
+                        "enabled": true
+                    }),
+                )
+                .unwrap();
+            ledger
+                .append(
+                    "control.changed",
+                    "owner",
+                    json!({
+                        "control": "fleet:config",
+                        "max_total_legs": 4,
+                        "auto_balance": true
+                    }),
+                )
+                .unwrap();
+        }
+
+        let view = read_status_view(tmp.path(), now).unwrap();
+        assert_eq!(view.fleet_max_legs, Some(4));
+        assert_eq!(view.slots.len(), 1);
+        assert_eq!(view.slots[0].slot_id, "claude:1");
+        assert_eq!(view.slots[0].vendor, "claude");
+        assert_eq!(view.slots[0].family, "claude");
+        assert_eq!(view.slots[0].model.as_deref(), Some("claude-opus-4"));
+        assert!((view.slots[0].share_pct - 80.0).abs() < 1e-9);
+        assert!(view.slots[0].enabled);
+        assert_eq!(view.slots[0].max_concurrent, 2);
+        assert_eq!(view.slots[0].used_fraction, Some(0.25));
+        assert_eq!(
+            view.slots[0].resets_at.as_deref(),
+            Some("2027-01-17T00:00:00Z")
+        );
+
+        assert_eq!(view.routing_rules.len(), 1);
+        assert_eq!(view.routing_rules[0].rule_id, "r1");
+        assert_eq!(view.routing_rules[0].goal.as_deref(), Some("g1"));
+        assert_eq!(view.routing_rules[0].question_kind, "build");
+        assert_eq!(view.routing_rules[0].tag.as_deref(), Some("hard"));
+        assert_eq!(view.routing_rules[0].target, "slot:claude:1");
+        assert_eq!(view.routing_rules[0].fallback, "auto");
+        assert!(view.routing_rules[0].enabled);
+
+        let screen = format_status_one_screen(&view);
+        assert!(screen.contains("Subscription Slots & Routing:"));
+        assert!(screen.contains("fleet_max_legs=4"));
+        assert!(screen.contains("slot claude:1 [enabled]"));
+        assert!(screen.contains("share=80.0%"));
+        assert!(screen.contains("used=25.0%"));
+        assert!(screen.contains(
+            "rule r1 [enabled] kind=build goal=g1 tag=hard -> slot:claude:1 (fallback=auto)"
+        ));
+
+        // Backward-compatibility: serde JSON without new fields deserializes cleanly.
+        let mut val = serde_json::to_value(&view).unwrap();
+        let map = val.as_object_mut().unwrap();
+        map.remove("slots");
+        map.remove("routing_rules");
+        map.remove("fleet_max_legs");
+        let compat: StatusView = serde_json::from_value(val).unwrap();
+        assert!(compat.slots.is_empty());
+        assert!(compat.routing_rules.is_empty());
+        assert_eq!(compat.fleet_max_legs, None);
+    }
+}
