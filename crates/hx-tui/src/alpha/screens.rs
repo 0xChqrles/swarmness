@@ -594,6 +594,14 @@ fn parts(app: &mut App, buf: &mut Buffer, area: Rect) {
             line(buf, at, 0, &words, ink(tone));
             app.places.push((at, At::Page(port)));
         }
+    } else if app.can_ask_for_page() {
+        let words = "+ Dashboard";
+        let wide = width(words) as u16;
+        if x + wide + 4 <= area.width {
+            let at = column(top, area.width - wide - 2, wide);
+            line(buf, at, 0, words, ink(theme::FAINT));
+            app.places.push((at, At::NoPage));
+        }
     }
     let air = u16::from(area.height >= 20);
     let body = level(area, 1 + air, area.height);
@@ -1135,6 +1143,7 @@ fn settings(app: &mut App, buf: &mut Buffer, page: Rect, chosen: Item) {
         let value = match item {
             Item::Keeper => keeper_words(&app.view),
             Item::Page => app.view.port.map(address).unwrap_or_default(),
+            Item::NoPage => "a web page that the keeper builds for you".to_string(),
             _ => String::new(),
         };
         let left = inside.width.saturating_sub(width(words) as u16 + 3);
