@@ -726,12 +726,15 @@ fn the_owner_stops_the_keeper_and_says_it_in_other_words() {
     w.types("\x1b");
     w.sees(&[
         "I stopped thinking. Tell me how to go on.",
-        "esc esc go back",
+        "esc esc rewind",
     ]);
     w.types("\x1b\x1b");
-    w.sees(&["Go back to", "The goal › (current)"]);
+    w.sees(&["Rewind to", "The goal › (current)"]);
     w.types("\x1b[A\r");
-    w.sees(&["To before you said this:", "› 1. Go back"]);
+    w.sees(&[
+        "To the point before you said this:",
+        "› 1. Rewind to this message",
+    ]);
     w.types("\r");
     w.sees(&["enter go on from here", "shift+enter new line"]);
     assert!(w.screen.lock().unwrap().tells_keys_apart);

@@ -696,14 +696,14 @@ fn parts(app: &mut App, buf: &mut Buffer, area: Rect) {
 /// The talk, how the goal stands, and the field.
 fn talk(app: &mut App, buf: &mut Buffer, area: Rect, has_side: bool) {
     if let Front::Back(chosen) = app.front.clone() {
-        let keys = [("↑ ↓", "choose"), ("enter", "select"), ("esc", "leave it")];
+        let keys = [("↑ ↓", "choose"), ("enter", "select"), ("esc", "cancel")];
         let room = footer(app, buf, area, &keys);
         let room = go_back(app, buf, room, chosen.as_deref());
         let room = level(room, 0, room.height.saturating_sub(air(room)));
         return said(app, buf, room);
     }
     if let Front::Sure(of, goes) = app.front.clone() {
-        let room = footer(app, buf, area, &[("enter", "do it"), ("esc", "back")]);
+        let room = footer(app, buf, area, &[("enter", "confirm"), ("esc", "cancel")]);
         let room = sure(app, buf, room, &of, goes);
         let room = level(room, 0, room.height.saturating_sub(air(room)));
         return said(app, buf, room);
@@ -1062,7 +1062,7 @@ fn keys_of_talk(app: &App) -> Vec<(&'static str, &'static str)> {
     let is_thinking = keeper_at_work(&app.view).is_some();
     let mut keys = Vec::new();
     if app.rewording.is_some() {
-        keys.extend([("enter", "go on from here"), ("esc", "leave it")]);
+        keys.extend([("enter", "go on from here"), ("esc", "cancel")]);
         keys.push((app.new_line, "new line"));
         return keys;
     }
@@ -1076,7 +1076,7 @@ fn keys_of_talk(app: &App) -> Vec<(&'static str, &'static str)> {
         keys.push((app.new_line, "new line"));
     }
     if !is_thinking {
-        keys.push(("esc esc", "go back"));
+        keys.push(("esc esc", "rewind"));
     }
     keys.push(("tab", "next page"));
     keys.push(match app.shown {
@@ -1981,7 +1981,7 @@ fn go_back(app: &mut App, buf: &mut Buffer, room: Rect, chosen: Option<&str>) ->
     let most = most.clamp(1, BACK_LINES);
     let high = u16::try_from(lines.len()).unwrap_or(most).min(most);
     let Below { talk, inside } = below(buf, room, above + high + gap);
-    line(buf, inside, 0, "Go back to", bold(theme::INK));
+    line(buf, inside, 0, "Rewind to", bold(theme::INK));
     let list = level(inside, above, high);
     // The chosen one is in the middle, but at the ends of the list.
     let shown = usize::from(high);
@@ -2012,14 +2012,17 @@ fn sure(app: &mut App, buf: &mut Buffer, room: Rect, of: &str, goes: bool) -> Re
     let wide = usize::from(room.width.saturating_sub(2)).max(1);
     let is_small = room.height < 16;
     let faint = ink(theme::FAINT);
-    let mut lines = vec![Line::styled("Go back", bold(theme::INK))];
+    let mut lines = vec![Line::styled("Rewind", bold(theme::INK))];
     let air = |lines: &mut Vec<Line>| {
         if !is_small {
             lines.push(Line::default());
         }
     };
     air(&mut lines);
-    lines.push(Line::styled("To before you said this:", ink(theme::INK)));
+    lines.push(Line::styled(
+        "To the point before you said this:",
+        ink(theme::INK),
+    ));
     air(&mut lines);
     let rows = at_most(words, wide, if is_small { 1 } else { 6 });
     let mut rows: Vec<(String, Style)> = rows.into_iter().map(|r| (r, ink(theme::INK))).collect();
@@ -2040,7 +2043,10 @@ fn sure(app: &mut App, buf: &mut Buffer, room: Rect, of: &str, goes: bool) -> Re
         air(&mut lines);
     }
     let first = lines.len();
-    for (words, is_chosen) in [("1. Go back", goes), ("2. Never mind", !goes)] {
+    for (words, is_chosen) in [
+        ("1. Rewind to this message", goes),
+        ("2. Never mind", !goes),
+    ] {
         let (mark, style) = match is_chosen {
             true => ("› ", bold(theme::INK)),
             false => ("  ", ink(theme::MUTE)),

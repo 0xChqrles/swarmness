@@ -1190,7 +1190,7 @@ impl App {
             return self.waiting();
         }
         if self.busy.is_none() {
-            self.say("Esc once more goes back in the talk.".to_string(), true);
+            self.say("Esc once more to rewind.".to_string(), true);
             // As long as it is true.
             self.note_ends = Some(self.now + TWICE);
         }
