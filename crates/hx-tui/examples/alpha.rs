@@ -170,6 +170,34 @@ pub fn with_times(mut a: Account) -> Account {
     a
 }
 
+/// The used parts of its 5 hours and of its week, each with the minutes until it starts again.
+pub fn used(id: &str, five: Option<(f64, i64)>, week: Option<(f64, i64)>) -> Account {
+    let mut a = account(id, None);
+    let limits = [(FIVE_HOURS, five), (WEEK, week)];
+    for (name, (used, minutes)) in limits.into_iter().filter_map(|(n, l)| Some((n, l?))) {
+        // Half a minute more: it is still that long when the scene is drawn.
+        let resets_at = Some(Utc::now() + TimeDelta::seconds(minutes * 60 + 30));
+        let window = Window { used, resets_at };
+        a.limits.windows.insert(name.to_string(), window);
+    }
+    a
+}
+
+/// Eight accounts in every state between unused and used up. Five of them are a usual number.
+pub fn eight() -> Vec<Account> {
+    const DAY: i64 = 24 * 60;
+    vec![
+        used("claude-1", Some((0.61, 120)), Some((0.2, 3 * DAY))),
+        used("claude-2", None, Some((0.53, 5 * DAY))),
+        used("codex-1", Some((0.0, 300)), Some((0.09, 6 * DAY))),
+        used("codex-2", Some((0.82, 45)), Some((0.76, 22 * 60))),
+        used("agy-1", Some((1.0, 63)), Some((0.36, 7 * DAY))),
+        used("claude-3", Some((0.44, 200)), Some((0.92, 35 * 60))),
+        used("codex-3", Some((0.27, 245)), Some((0.68, 4 * DAY))),
+        used("agy-2", Some((0.05, 292)), Some((0.12, 7 * DAY))),
+    ]
+}
+
 /// As an hx from before noted it: one limit, and not which.
 pub fn unnamed(mut a: Account) -> Account {
     a.limits.windows.clear();
@@ -440,26 +468,40 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     view.accounts[3].id = "codex-2".to_string();
     view.others = vec![paid(account("agy-1", None)), here("agy-2")];
     view.others[0].selected = false;
-    let addresses = ["me@home.example", "me@work.example", "me@home.example"];
-    for (name, keys) in [
-        ("accounts-many", &[][..]),
-        ("accounts-full", &[KeyCode::Down]),
-        ("accounts-unnamed", &[KeyCode::Down; 2]),
-        ("accounts-out", &[KeyCode::Down; 3]),
-        ("accounts-paid", &[KeyCode::Down; 4]),
-        ("accounts-add", &[KeyCode::Down; 7]),
-    ] {
+    let addresses = ["me@home.example", "me@work.example"].into_iter().cycle();
+    let of = |view: &View, keys: &[KeyCode]| {
         let mut a = app(view.clone());
         press(&mut a, &[KeyCode::Tab; 3]);
         press(&mut a, keys);
-        for (account, address) in a.to_ask().iter().zip(addresses) {
+        for (account, address) in a.to_ask().iter().zip(addresses.clone()) {
             a.show_address(&account.id, Some(address.to_string()));
         }
-        all.push((name, a));
+        a
+    };
+    for (name, down) in [
+        ("accounts-odd", 0),
+        ("accounts-full", 1),
+        ("accounts-unnamed", 2),
+        ("accounts-out", 3),
+        ("accounts-paid", 4),
+        ("accounts-add", 7),
+    ] {
+        all.push((name, of(&view, &vec![KeyCode::Down; down])));
     }
-    let mut a = app(view);
+    let mut a = app(view.clone());
     a.to_ask();
-    all.push(("work-many", a));
+    all.push(("work-odd", a));
+    view.others.clear();
+    for (page, beside, n) in [
+        ("accounts-one", "work-one", 1),
+        ("accounts-many", "work-many", 5),
+        ("accounts-eight", "work-eight", 8),
+    ] {
+        view.accounts = eight();
+        view.accounts.truncate(n);
+        all.push((page, of(&view, &[])));
+        all.push((beside, app(view.clone())));
+    }
     h.session("w4", None, "claude-1");
     h.stream("w4", &steps());
     all.push(("folded", app(h.view())));

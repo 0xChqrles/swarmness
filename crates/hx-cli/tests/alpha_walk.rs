@@ -497,16 +497,17 @@ fn connect(place: &Place, add: &[&str]) -> Window {
     w.types(" ");
     w.sees(&["[x] Claude 1", "enter next"]);
     for account in add {
-        choose_row(&mut w, &format!("+  {account}"));
+        choose_add(&mut w, account);
         w.types("\r");
         w.sees(&["hx does not see your password.", "asks you to sign in."]);
         // Its row is there, and not only the news.
         let name = format!("{account} {}", if *account == "Claude" { 2 } else { 1 });
         w.sees(&[
             &format!("{name} is connected."),
-            &format!("[x] {name}"),
-            &format!("{name} selected connected"),
+            &format!("{name} connected"),
         ]);
+        // It is the chosen one, and selected. Its box may stand on the line above its name.
+        w.sees(&[&format!("{name} connected"), "space deselect"]);
     }
     w.types("\r");
     w.sees(&["What do you want?"]);
@@ -519,21 +520,19 @@ fn say_goal(w: &mut Window, name: &str) {
     w.types("\r");
 }
 
-/// Goes to this row of the accounts. Which one is chosen is only a colour, so it is counted.
-fn choose_row(w: &mut Window, row: &str) {
-    let screen = w.sees(&["Add an account"]);
-    let is_row = |l: &&str| {
-        let l = l.trim();
-        ["[x] ", "[ ] ", "+  "]
-            .iter()
-            .any(|mark| l.starts_with(mark))
+/// Goes to what can be added. It comes after every account, and which one is chosen is only a colour:
+/// it is told by what is said about it.
+fn choose_add(w: &mut Window, account: &str) {
+    let a = if account.starts_with('A') { "an" } else { "a" };
+    w.types(&"\x1b[C".repeat(9));
+    w.sees(&["Add an Antigravity account"]);
+    let back = match account {
+        "Claude" => 2,
+        "ChatGPT" => 1,
+        _ => 0,
     };
-    // What is said about the chosen one stands beside the list.
-    let list = screen.lines().map(|l| l.split(" │").next().unwrap());
-    let mut rows = list.filter(is_row);
-    let place = rows.position(|l| l.trim() == row).unwrap();
-    w.types(&"\x1b[A".repeat(9));
-    w.types(&"\x1b[B".repeat(place));
+    w.types(&"\x1b[D".repeat(back));
+    w.sees(&[&format!("Add {a} {account} account")]);
 }
 
 fn ends_it(place: &Place, mut w: Window) {

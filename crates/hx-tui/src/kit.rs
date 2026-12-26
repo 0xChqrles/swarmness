@@ -153,25 +153,6 @@ pub fn pane(buf: &mut Buffer, area: Rect, title: &str, note: &str) -> Rect {
     Rect::new(area.x + 2, area.y + 1, area.width - 4, area.height - 2)
 }
 
-/// A gauge that fills `area`, on as many rows as that has. It is large, so its colour is softer than
-/// that of the number beside it. What is empty has a mark of its own: it reads without colour too.
-pub fn gauge(buf: &mut Buffer, area: Rect, value: f64, color: Color) {
-    let area = area.intersection(buf.area);
-    let full = (value.clamp(0.0, 1.0) * f64::from(area.width)).round() as u16;
-    // A little is not nothing.
-    let full = full.max(u16::from(value > 0.0));
-    let color = theme::mix(theme::BG, color, 0.7);
-    for y in area.y..area.bottom() {
-        for i in 0..area.width {
-            let cell = &mut buf[(area.x + i, y)];
-            match i < full {
-                true => cell.set_symbol("█").set_fg(color),
-                false => cell.set_symbol("░").set_fg(theme::HAIR),
-            };
-        }
-    }
-}
-
 /// Where a scrolled text stands, on the column right of `area`. Nothing when all of it shows.
 pub fn scrollbar(buf: &mut Buffer, area: Rect, offset: usize, total: usize) {
     let seen = area.height as usize;
@@ -322,25 +303,6 @@ mod tests {
     }
 
     #[test]
-    fn a_gauge_is_as_full_as_it_says() {
-        let area = Rect::new(0, 0, 10, 2);
-        for (value, row) in [
-            (0.0, "░░░░░░░░░░"),
-            (0.01, "█░░░░░░░░░"),
-            (0.31, "███░░░░░░░"),
-            (1.0, "██████████"),
-            (1.7, "██████████"),
-        ] {
-            let mut buf = Buffer::empty(area);
-            gauge(&mut buf, area, value, theme::ROOM);
-            for y in 0..2 {
-                let drawn: String = (0..10).map(|x| buf[(x, y)].symbol()).collect();
-                assert_eq!(drawn, row, "{value}");
-            }
-        }
-    }
-
-    #[test]
     fn every_part_survives_any_size() {
         for w in 0..12 {
             for h in 0..5 {
@@ -349,7 +311,6 @@ mod tests {
                 let inner = inset(area, 1);
                 lift(&mut buf, inner);
                 scrollbar(&mut buf, inner, 3, 50);
-                gauge(&mut buf, inner, 0.5, theme::ROOM);
                 paragraph(&mut buf, inner, 0, 0, "some words to wrap", ink(theme::INK));
                 hint(&mut buf, inner, 0, "q", "quit", theme::INK);
                 editor(&mut buf, inner, &Composer::with("日本 text"), true, "");

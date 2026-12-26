@@ -22,15 +22,21 @@ use hx_tui::alpha::data::{papers, read_goal, start_line, View};
 use hx_tui::alpha::screens::{screen_of, sentence, Screen};
 use hx_tui::alpha::{App, Do};
 use hx_tui::is_clean;
-use hx_tui::theme::{LIFT, ROOM, SIGNAL, STOP};
+use hx_tui::theme::{heat_ink, LIFT};
 use ratatui::backend::TestBackend;
+use ratatui::style::Modifier;
 use ratatui::Terminal;
 use serde_json::json;
 
-const SIZES: [(u16, u16); 7] = [
+const SIZES: [(u16, u16); 12] = [
+    (200, 60),
     (160, 48),
+    (160, 44),
+    (140, 42),
     (120, 40),
     (120, 36),
+    (110, 32),
+    (100, 30),
     (80, 24),
     (60, 20),
     (40, 12),
@@ -407,9 +413,9 @@ fn each_screen_says_what_the_specification_says() {
     for (scene, text) in [
         (
             "accounts-none",
-            "Which accounts may I use? Add an account + Claude + ChatGPT + Antigravity enter sign \
-             in tab menu",
+            "Claude ChatGPT Antigravity Add a Claude account",
         ),
+        ("accounts-none", "← → choose enter sign in tab menu"),
         (
             "accounts-none",
             "Add a Claude account Enter opens the sign-in of Claude. hx does not see your \
@@ -421,44 +427,43 @@ fn each_screen_says_what_the_specification_says() {
         ("accounts-looking", "Looking for accounts on this Mac [ ] "),
         (
             "accounts-first",
-            "Your accounts [ ] Claude 1 on this Mac [ ] ChatGPT 1 on this Mac Add an account + \
-             Claude",
+            "Which accounts may I use? Add + Claude + ChatGPT + Antigravity [ ] Claude 1 [ ] \
+             ChatGPT 1 on this Mac on this Mac",
         ),
         ("accounts-first", "space select tab menu"),
         ("accounts-first", "Nothing asks you first."),
         (
             "accounts-selected",
-            "[x] Claude 1 on this Mac [ ] ChatGPT 1",
+            "[x] Claude 1 [ ] ChatGPT 1 on this Mac",
         ),
         ("accounts-selected", "space deselect enter next tab menu"),
         (
             "accounts",
-            "Your accounts 5h week [x] Claude 1 61 % 20 % connected [x] ChatGPT 1 signed out Add \
-             an account",
+            "[x] Claude 1 [x] ChatGPT 1 connected 5 hours Week signed out",
         ),
-        ("accounts", "ChatGPT 1 selected Signed out. Enter signs in."),
+        ("accounts", " 61 % "),
+        ("accounts", " 20 % "),
+        ("accounts", "ChatGPT 1 Signed out. Enter signs in."),
         (
             "accounts-first",
             "Claude 1 not selected on this Mac Switch off paid",
         ),
         (
-            "accounts-many",
-            "5h week [x] Claude 1 61 % 20 % [x] Claude 2 100 % 33 % [x] ChatGPT 1 fullest 78 % \
-             [x] ChatGPT 2 signed out [ ] Antigravity 1 paid usage on [ ] Antigravity 2 on this \
-             Mac ...",
+            "accounts-odd",
+            "[x] Claude 1 ●●●●●●···· 61 % Claude 1 ●●········ 20 % [x] Claude 2 ●●●●●●●●●● 100 % \
+             Claude 2 ●●●······· 33 % [x] ChatGPT 1 ●●●●●●●●·· 78 % ChatGPT 1 5h or week [x] \
+             ChatGPT 2 signed out [ ] Antigravity 1 paid usage on [ ] Antigravity 2 not known",
         ),
-        (
-            "accounts-many",
-            "Claude 1 selected me@home.example 5 hours 61 % █",
-        ),
-        ("accounts-many", "1 worker is at work with Claude 1."),
+        ("accounts-odd", "Claude 1 me@home.example 5 hours: again "),
+        ("accounts-odd", "At work: 1 worker"),
+        ("accounts-many", "At work: 1 worker"),
         ("accounts-full", "me@work.example Used up until "),
-        ("accounts-unnamed", "me@home.example Fullest 78 % █"),
+        ("accounts-unnamed", "ChatGPT 1 me@home.example An hx from "),
         ("accounts-unnamed", "and not which limit it is."),
         (
             "accounts-paid",
-            "Antigravity 1 not selected connected Paid extra usage is on. Switch it off in its \
-             settings; I check again.",
+            "Antigravity 1 not selected me@work.example Paid extra usage is on. Switch it off in \
+             its settings; I check again.",
         ),
         (
             "accounts-add",
@@ -576,9 +581,9 @@ fn the_long_and_the_odd_stay_on_the_screen() {
             rows(app, size);
         }
     }
-    for size in &SIZES[..6] {
+    for size in &SIZES[..SIZES.len() - 1] {
         let far = rows(&mut far, *size).join("\n");
-        assert!(far.contains("+  Antigravity"), "the chosen row: {far}");
+        assert!(far.contains("Add an Antigravity account"), "{far}");
         let work = rows(&mut work, *size).join("\n");
         assert!(work.contains("more"), "{work}");
     }
@@ -597,7 +602,7 @@ fn the_long_and_the_odd_stay_on_the_screen() {
     // What is typed is long too: its end is in sight.
     work.composer.insert(&"many words ".repeat(300));
     work.composer.insert("the end");
-    for size in &SIZES[..6] {
+    for size in &SIZES[..SIZES.len() - 1] {
         assert!(rows(&mut work, *size).join(" ").contains("end"));
     }
 }
@@ -1021,7 +1026,7 @@ fn the_space_bar_selects_and_enter_makes_it_so() {
     press(&mut a, &[SPACE, KeyCode::Down, SPACE, SPACE]);
     let said = words(&mut a);
     assert!(
-        said.contains("[x] Claude 1 on this Mac [ ] ChatGPT 1"),
+        said.contains("[x] Claude 1 [ ] ChatGPT 1 on this Mac"),
         "{said}"
     );
     // A look that comes meanwhile changes no box.
@@ -1096,7 +1101,7 @@ fn an_account_can_be_taken_out_during_work() {
     a.show(ended);
     let said = words(&mut a);
     assert!(
-        said.contains("[ ] Claude 1") && !said.contains("at work"),
+        said.contains("[ ] Claude 1") && !said.contains("At work"),
         "{said}"
     );
     a.show(v.clone());
@@ -1225,8 +1230,8 @@ fn an_old_use_is_not_shown() {
     let mut a = app(v.clone());
     choose(&mut a, "Accounts");
     let said = words(&mut a);
-    assert!(said.contains("connected Add an account"), "{said}");
-    assert!(!said.contains('%') && !said.contains('█'), "{said}");
+    assert!(said.contains("[x] Claude 1 connected not known"), "{said}");
+    assert!(!said.contains(['%', '█', '▀', '▄']), "{said}");
     // The other limit goes on.
     let window = |used, resets_at| Window { used, resets_at };
     v.accounts[0].limits.windows = [
@@ -1236,9 +1241,9 @@ fn an_old_use_is_not_shown() {
     .into();
     a.show(v);
     let said = words(&mut a);
-    let row = "5h week [x] Claude 1 50 % connected Add an account";
+    let row = "[x] Claude 1 connected 5 hours Week not known";
     assert!(said.contains(row), "{said}");
-    assert!(said.contains("Week 50 %") && !said.contains("5 hours"));
+    assert!(said.contains(" 50 %") && !said.contains("90 %"), "{said}");
 }
 
 /// Whose an account is and how much of it is used, as its tool says it.
@@ -1255,15 +1260,21 @@ fn the_accounts_in_sight_are_asked_about_themselves() {
     assert_eq!(ids(a.to_ask()), ["claude-1", "codex-1"]);
     a.now += TimeDelta::hours(1);
     assert!(a.to_ask().is_empty(), "they are being asked");
-    assert!(words(&mut a).contains("[ ] ChatGPT 1 ... on this Mac"));
+    let said = words(&mut a);
+    assert!(
+        said.contains("[ ] ChatGPT 1") && said.contains("asking…"),
+        "{said}"
+    );
 
     a.show_address("claude-1", Some("me@home.example".into()));
     a.show_address("codex-1", None);
     let said = words(&mut a);
-    // An hx from before noted one limit and not which: no words above it, and a word beside it.
-    let row =
-        "Your accounts [x] Claude 1 fullest 50 % me@home.example [ ] ChatGPT 1 on this Mac [x]";
-    assert!(said.contains(row), "{said}");
+    // An hx from before noted one limit and not which: it is there once, and it says so.
+    assert!(said.contains("5h or week"), "{said}");
+    assert!(said.contains("me@home.example"), "{said}");
+    assert!(said.contains("not known") && !said.contains("asking…"));
+    let low = rows(&mut a, (60, 20)).join("\n");
+    assert_eq!(low.matches("50 %").count(), 1, "{low}");
     assert!(a.to_ask().is_empty());
     a.now += TimeDelta::minutes(6);
     assert_eq!(ids(a.to_ask()), ["claude-1", "codex-1"]);
@@ -1275,53 +1286,199 @@ fn the_accounts_in_sight_are_asked_about_themselves() {
     assert!(!words(&mut a).contains("me@home.example"));
 }
 
-/// The chosen account is told in full beside the list, and the list goes to every row.
+/// What stands in bold on lifted ground, under the names of the parts: what is chosen.
+fn lifted(a: &mut App, (w, h): (u16, u16)) -> String {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| a.draw(f)).unwrap();
+    let buf = term.backend().buffer();
+    let is_chosen = |x, y| {
+        let cell = &buf[(x, y)];
+        cell.bg == LIFT && cell.modifier.contains(Modifier::BOLD)
+    };
+    let row = |y| {
+        (0..w).map(move |x| {
+            if is_chosen(x, y) {
+                buf[(x, y)].symbol()
+            } else {
+                " "
+            }
+        })
+    };
+    let all: Vec<String> = (1..h).map(|y| row(y).collect()).collect();
+    let words = all.iter().flat_map(|r| r.split_whitespace());
+    words.collect::<Vec<_>>().join(" ")
+}
+
+fn scene(name: &str) -> App {
+    let mut all = scenes().into_iter();
+    all.find(|(n, _)| *n == name).unwrap().1
+}
+
+/// Every arrow leads through the accounts and what can be added, in every form of the page, and the
+/// chosen one is always in sight.
 #[test]
 fn moving_through_the_accounts_shows_each() {
-    let all = scenes();
-    let (_, mut a) = all
-        .into_iter()
-        .find(|(n, _)| *n == "accounts-many")
-        .unwrap();
+    let mut a = scene("accounts-odd");
     let said = words(&mut a);
     let two_hours = clock(a.now + TimeDelta::minutes(130), a.now);
     let starts = if two_hours.contains(' ') { "on" } else { "at" };
-    let again = format!("Starts again {starts} {two_hours}");
+    let again = format!("again {starts} {two_hours}");
     assert!(said.contains(&again), "{said}");
     assert!(!said.contains("Switch off paid"), "it is in use");
-    let names = [
+    let adds = ["+ Claude", "+ ChatGPT", "+ Antigravity"];
+    let odd = [
         "[x] Claude 1",
         "[x] Claude 2",
         "[x] ChatGPT 1",
         "[x] ChatGPT 2",
         "[ ] Antigravity 1",
         "[ ] Antigravity 2",
-        "+  Claude",
-        "+  ChatGPT",
-        "+  Antigravity",
     ];
-    for name in names {
-        for size in &SIZES[..6] {
-            // Bold: the chosen row, and whom it is about.
-            let mut term = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
-            term.draw(|f| a.draw(f)).unwrap();
-            let buf = term.backend().buffer();
-            let lifted = |y: &u16| buf[(3, *y)].bg == LIFT;
-            let y = (1..size.1).find(lifted);
-            let y = y.unwrap_or_else(|| panic!("no row is chosen for {name} at {size:?}"));
-            let row: String = (0..size.0).map(|x| buf[(x, y)].symbol()).collect();
-            assert!(row.trim_start().starts_with(name), "{size:?}: {row}");
+    let many = [&odd[..4], &["[x] Antigravity 1"]].concat();
+    let ways = [
+        (KeyCode::Down, KeyCode::Up),
+        (KeyCode::Right, KeyCode::Left),
+    ];
+    for (name, there) in [("accounts-odd", &odd[..]), ("accounts-many", &many)] {
+        for (next, back) in ways {
+            let mut a = scene(name);
+            let names = [there, &adds].concat();
+            for name in &names {
+                for size in &SIZES[..SIZES.len() - 1] {
+                    let chosen = lifted(&mut a, *size);
+                    assert!(chosen.starts_with(name), "{name} at {size:?}: {chosen}");
+                }
+                press(&mut a, &[next]);
+            }
+            for name in names.iter().rev() {
+                assert!(lifted(&mut a, (80, 24)).starts_with(name), "{name}");
+                press(&mut a, &[back]);
+            }
+        }
+    }
+    // Far more than there is room for.
+    let ids: Vec<String> = (1..=20).map(|n| format!("claude-{n}")).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let mut a = app(no_goal(&ids));
+    choose(&mut a, "Accounts");
+    for n in 1..=20 {
+        for size in &SIZES[..SIZES.len() - 1] {
+            let chosen = lifted(&mut a, *size);
+            let name = format!("[x] Claude {n}");
+            assert!(chosen.starts_with(&name), "{name} at {size:?}: {chosen}");
         }
         press(&mut a, &[KeyCode::Down]);
     }
     // In a small window what is said about it scrolls, and the next one begins at its start.
+    let mut a = scene("accounts-add");
     let start = rows(&mut a, (40, 12));
     press(&mut a, &[KeyCode::PageDown]);
     assert_ne!(rows(&mut a, (40, 12)), start);
     press(&mut a, &[KeyCode::Up]);
     assert!(rows(&mut a, (40, 12))
         .join(" ")
-        .contains("Add a ChatGPT account"));
+        .contains("Add a Claude account"));
+}
+
+/// The owner: "show all usages at once".
+#[test]
+fn how_much_is_used_of_every_account_is_in_sight_at_once() {
+    let five = [61, 20, 53, 0, 9, 82, 76, 100, 36];
+    let eight = [44, 92, 27, 68, 5, 12];
+    for (name, numbers, least) in [
+        ("accounts-many", five.to_vec(), (60, 20)),
+        ("accounts-eight", [&five[..], &eight].concat(), (80, 24)),
+    ] {
+        let mut a = scene(name);
+        for size in [(110, 32), (80, 24), least] {
+            let all = rows(&mut a, size).join("\n");
+            for n in &numbers {
+                assert!(all.contains(&format!(" {n} %")), "{n} at {size:?}: {all}");
+            }
+            assert!(all.contains("not known"), "{all}");
+        }
+        // Here the digits are three lines high: each number has its own three lines of signs.
+        let all = rows(&mut a, (160, 44));
+        let signs = |r: &String| r.matches('%').count();
+        assert_eq!(all.iter().map(signs).sum::<usize>(), numbers.len());
+        assert!(all.iter().any(|r| r.contains("█▀▀ ▄█")), "61: {all:#?}");
+    }
+}
+
+/// What keeps an account from being used, and all else that is known of it, can be read at every
+/// size, if only by scrolling.
+#[test]
+fn all_that_is_said_about_an_account_can_be_reached() {
+    let mut all: BTreeMap<_, _> = scenes().into_iter().collect();
+    // A limit of a single model has no place in the picture.
+    let mut one = example::eight().remove(0);
+    let (used, resets_at) = (0.42, None);
+    let opus = ("opus".to_string(), Window { used, resets_at });
+    one.limits.windows.extend([opus]);
+    let mut a = app(View {
+        accounts: vec![one],
+        ..View::default()
+    });
+    choose(&mut a, "Accounts");
+    all.insert("one-model", a);
+    for (name, says) in [
+        (
+            "accounts-odd",
+            vec!["me@home.example", "again in", "1 worker"],
+        ),
+        ("accounts-full", vec!["Used up until", "me@work.example"]),
+        ("accounts-unnamed", vec!["not which limit it is.", "78 %"]),
+        ("accounts-out", vec!["Signed out. Enter signs in."]),
+        (
+            "accounts-paid",
+            vec![
+                "Paid extra usage is on. Switch it off in its settings; I check again.",
+                "hx cannot do that for you.",
+                "Nothing asks you first.",
+            ],
+        ),
+        (
+            "accounts-add",
+            vec!["hx cannot do that for you.", "Nothing asks you first."],
+        ),
+        ("one-model", vec!["opus: 42 %"]),
+    ] {
+        let a = all.get_mut(name).unwrap();
+        let wheel = |a: &mut App, kind| {
+            a.mouse(MouseEvent {
+                kind,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            });
+        };
+        for size in &SIZES[..SIZES.len() - 1] {
+            let mut seen: Vec<String> = Vec::new();
+            for _ in 0..12 {
+                // Without the keys and the bar at the right, a sentence can be read over its lines.
+                let lines = rows(a, *size);
+                for line in &lines[..lines.len() - 1] {
+                    let line = line.trim_end_matches(['┃', '│', ' ']);
+                    let line: Vec<&str> = line.split_whitespace().collect();
+                    let line = line.join(" ");
+                    if !line.contains(" choose ") && !seen.contains(&line) {
+                        seen.push(line);
+                    }
+                }
+                wheel(a, MouseEventKind::ScrollDown);
+            }
+            (0..12).for_each(|_| wheel(a, MouseEventKind::ScrollUp));
+            let seen = seen.join(" ").replace("  ", " ");
+            for words in &says {
+                let is_there = match *words {
+                    "again in" => seen.contains("again at") || seen.contains("starts"),
+                    "78 %" => seen.contains("78 %") || seen.contains("unclear which"),
+                    words => seen.contains(words),
+                };
+                assert!(is_there, "{name} at {size:?}: no {words:?} in {seen}");
+            }
+        }
+    }
 }
 
 /// A first press chooses, a second one does it, and a box needs only one. The keys at the foot can
@@ -1336,7 +1493,7 @@ fn the_accounts_can_be_used_with_the_mouse_alone() {
     click(&mut a, "Accounts");
     assert!(words(&mut a).contains("Which accounts may I use?"));
 
-    // On the name, beside the box.
+    // On the name, beside the box, or anywhere else in its column.
     assert_eq!(click_after(&mut a, "[ ] ChatGPT 1", 6), None);
     let said = words(&mut a);
     assert!(said.contains("ChatGPT 1 not selected"), "{said}");
@@ -1353,9 +1510,9 @@ fn the_accounts_can_be_used_with_the_mouse_alone() {
 
     let vendor = ProviderKind::Agy;
     let account = None;
-    assert_eq!(click(&mut a, "+  Antigravity"), None);
+    assert_eq!(click(&mut a, "+ Antigravity"), None);
     let sign_in = Some(Do::SignIn { vendor, account });
-    assert_eq!(click(&mut a, "+  Antigravity"), sign_in);
+    assert_eq!(click(&mut a, "+ Antigravity"), sign_in);
     click(&mut a, "esc back");
     assert!(words(&mut a).contains("What do you want?"));
 
@@ -1375,31 +1532,41 @@ fn the_accounts_can_be_used_with_the_mouse_alone() {
     assert_eq!(click(&mut a, "Stop them now"), stop);
 }
 
-/// Beside the talk only the numbers, each in the colour of how full the limit is.
+/// Beside the talk one limit on a line, its number in the colour of how much is used.
 #[test]
-fn the_sidebar_has_numbers_and_no_gauge() {
-    let mut all = scenes().into_iter();
-    let (_, mut a) = all.find(|(n, _)| *n == "work-many").unwrap();
-    let mut term = Terminal::new(TestBackend::new(140, 42)).unwrap();
-    term.draw(|f| a.draw(f)).unwrap();
-    let buf = term.backend().buffer();
-    let side: Vec<String> = (0..42)
-        .map(|y| (104..140).map(|x| buf[(x, y)].symbol()).collect())
-        .collect();
-    let at = |words: &str| {
-        let y = side.iter().position(|r| r.contains(words)).unwrap();
-        let x = side[y].split(words).next().unwrap().chars().count();
+fn the_sidebar_has_a_line_of_dots_for_each_limit() {
+    let side = |name: &str, (w, h): (u16, u16)| {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let mut a = scene(name);
+        term.draw(|f| a.draw(f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let row = |y| (w - 36..w).map(|x| buf[(x, y)].symbol()).collect();
+        let side: Vec<String> = (0..h).map(row).collect();
+        let text = side.join(" ");
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        (buf, side, text)
+    };
+    let (buf, all, text) = side("work-many", (140, 42));
+    let used = "5 hours Claude 1 ●●●●●●···· 61 % Claude 2 not known ChatGPT 1 ·········· 0 % \
+                ChatGPT 2 ●●●●●●●●·· 82 % Antigravity 1 ●●●●●●●●●● 100 % Week Claude 1 \
+                ●●········ 20 % Claude 2 ●●●●●····· 53 %";
+    assert!(text.contains(used), "{text}");
+    let tone = |words: &str| {
+        let y = all.iter().position(|r| r.contains(words)).unwrap();
+        let x = all[y].split(words).next().unwrap().chars().count();
         buf[(104 + x as u16, y as u16)].fg
     };
-    let text = side.join(" ");
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let used = "Used 5h week Claude 1 61 % 20 % Claude 2 100 % 33 % ChatGPT 1 fullest 78 % \
-                ChatGPT 2 signed out";
-    assert!(text.contains(used), "{text}");
-    assert!(!text.contains('█') && !text.contains('░'), "{text}");
-    assert_eq!(at("61 %"), ROOM);
-    assert_eq!(at("78 %"), SIGNAL);
-    assert_eq!(at("100 %"), STOP);
+    for (words, used) in [("61 %", 0.61), ("82 %", 0.82), ("100 %", 1.0)] {
+        assert_eq!(tone(words), heat_ink(used), "{words}");
+    }
+
+    let (_, _, text) = side("work-odd", (140, 42));
+    let odd = "5 hours or week ChatGPT 1 ●●●●●●●●·· 78 % No numbers ChatGPT 2 signed out";
+    assert!(text.contains(odd), "{text}");
+    // In a low window only the numbers, one account on a line.
+    let (_, _, text) = side("work-eight", (120, 30));
+    let low = "Used 5h week Claude 1 61 % 20 % Claude 2 – 53 % ChatGPT 1 0 % 9 %";
+    assert!(text.contains(low), "{text}");
 }
 
 /// Once stops the keeper, twice goes back, as in other tools of this kind.
@@ -1553,7 +1720,7 @@ fn a_long_list_to_go_back_to_keeps_the_chosen_one_in_sight() {
     assert_eq!(place("› (current)") - place("Rewind to"), 1 + 15);
     for i in (0..30).rev() {
         press(&mut a, &[KeyCode::Up]);
-        for size in &SIZES[..6] {
+        for size in &SIZES[..SIZES.len() - 1] {
             let all = rows(&mut a, *size).join("\n");
             assert!(all.contains(&format!("› Wish {i}. ")), "{size:?}: {all}");
         }
