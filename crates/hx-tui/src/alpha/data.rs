@@ -34,6 +34,8 @@ pub struct View {
     /// When the owner put the goal in other words.
     pub goal_at: Option<DateTime<Utc>>,
     pub messages: Vec<Message>,
+    /// From when to when the talk went a way that the owner has taken back.
+    pub forgotten: Vec<(DateTime<Utc>, DateTime<Utc>)>,
     pub tasks: Vec<Task>,
     pub sessions: Vec<Session>,
     /// The history of all of them, the newest last.
@@ -96,6 +98,7 @@ fn records(l: &Ledger) -> hx_core::Result<View> {
         goal: Some(talk.goal),
         goal_at: talk.goal_at,
         messages: talk.messages,
+        forgotten: talk.forgotten,
         tasks: keeper::tasks(l)?,
         sessions: keeper::sessions(l)?,
         instruments: keeper::instruments(l)?,

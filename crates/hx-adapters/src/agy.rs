@@ -9,7 +9,7 @@
 //!   for the current pinned version; version bump clears the record and resets ceiling to 1 (M2-04/M2-T04)
 //! - Quota jump detection helper for hidden background quota consumption (`06-adapters.md` §6, `07-quota.md` §2.3).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -19,6 +19,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
+use crate::activity::{about, StepState};
 use crate::adapter::{
     allocate_resume_audit_files, classify_pure, exit_status_signal, is_process_group_alive,
     needs_quota_probe, run_command_with_timeout, spawn_in_process_group, stop_child_process_group,
@@ -1308,6 +1309,8 @@ pub fn map_agy_window_name(bucket_id: &str) -> String {
 /// - `"Individual quota reached. ... Resets in 81h51m32s."` -> `LimitWhat::Quota` with computed `resets_at`.
 /// - Bare `"RESOURCE_EXHAUSTED (code 429)"` -> `LimitWhat::Unknown` (so `classify_pure` resolves
 ///   `QUOTA` vs `CONTEXT` vs `THROTTLE` using `probe_quota()` and the 150k input-token ceiling).
+/// - The real stream names its lines in `event`; the older shape with `type`,
+///   which only the made-up fixtures have, is read too.
 /// - `result` event reports cumulative `usage` (`cumulative: true`) and `status` (`SUCCESS`, `ERROR`,
 ///   `INVALID`, `CANCELED`, `INTERRUPTED`, `WAITING`, `RUNNING`).
 /// - Normal assistant prose NEVER triggers limit classification.
@@ -1321,6 +1324,10 @@ pub fn parse_agy_stream(
     let mut parsed = ParsedStream::default();
     let mut seq = 0u64;
     let mut saw_end = false;
+    // The words of each step that is not done, and the tools that have started.
+    let mut open_texts: BTreeMap<Option<u64>, String> = BTreeMap::new();
+    let mut started: BTreeSet<Option<u64>> = BTreeSet::new();
+    let mut saw_text = false;
 
     let mut push_event = |kind: NormalEventKind| {
         seq += 1;
@@ -1339,11 +1346,13 @@ pub fn parse_agy_stream(
                 continue;
             }
         };
+        let val = agy_result(val);
 
         if let Some(cid) = val
             .get("conversation_id")
             .or_else(|| val.get("conversationId"))
             .or_else(|| val.get("session_id"))
+            .or_else(|| val.pointer("/step_update/conversation_id"))
             .and_then(Value::as_str)
         {
             if !cid.is_empty() {
@@ -1351,10 +1360,63 @@ pub fn parse_agy_stream(
             }
         }
 
-        let event_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        let event_type = val
+            .get("event")
+            .or_else(|| val.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
         match event_type {
             "init" | "system" | "session" => {
                 // Metadata/init event; conversation_id already extracted above.
+            }
+
+            "step_update" => {
+                let step = &val["step_update"];
+                let index = step["step_index"].as_u64();
+                let state = agy_step_state(step);
+                match step["step_type"].as_str() {
+                    Some("agent_response") => {
+                        let piece = step["text_delta"].as_str().unwrap_or("");
+                        open_texts.entry(index).or_default().push_str(piece);
+                        if state == StepState::Running {
+                            continue;
+                        }
+                        if let Some(text) = open_texts.remove(&index).and_then(text_event) {
+                            saw_text = true;
+                            push_event(text);
+                        }
+                    }
+                    Some("tool") => {
+                        let tool = &step["tool_info"];
+                        let (phase, ok) = match state {
+                            StepState::Running => (ToolPhase::Start, None),
+                            StepState::Done => (ToolPhase::End, Some(true)),
+                            StepState::Failed => (ToolPhase::End, Some(false)),
+                        };
+                        if phase == ToolPhase::Start && !started.insert(index) {
+                            continue;
+                        }
+                        let name = step["tool_name"].as_str().or(tool["name"].as_str());
+                        push_event(NormalEventKind::Tool {
+                            name: name.unwrap_or("tool").to_string(),
+                            phase,
+                            ok,
+                            denied: false,
+                            summary: about(&tool["parameters"]).chars().take(120).collect(),
+                        });
+                    }
+                    // It only counts.
+                    Some("checkpoint") => {}
+                    _ => parsed.unmapped_lines += 1,
+                }
+                let usage = extract_agy_token_counts(&step["usage"]);
+                if let Some(tokens) = usage.filter(|u| !u.is_empty() && state != StepState::Running)
+                {
+                    push_event(NormalEventKind::Usage {
+                        tokens,
+                        cumulative: false,
+                    });
+                }
             }
 
             "assistant" | "message" | "text" | "content" => {
@@ -1453,8 +1515,22 @@ pub fn parse_agy_stream(
 
             "result" => {
                 saw_end = true;
+                // Before the error: a limit counts as the end only after the last words.
+                for text in std::mem::take(&mut open_texts).into_values() {
+                    if let Some(text) = text_event(text) {
+                        saw_text = true;
+                        push_event(text);
+                    }
+                }
+                let response = val.get("response").and_then(Value::as_str);
+                if let Some(text) = response.filter(|_| !saw_text) {
+                    text_event(text.to_string())
+                        .into_iter()
+                        .for_each(&mut push_event);
+                }
                 if let Some(usage) = val.get("usage").and_then(extract_agy_token_counts) {
-                    if !usage.is_empty() {
+                    // A total of nothing must not take the place of what the steps used.
+                    if usage.total_input() + usage.output.unwrap_or(0) > 0 {
                         push_event(NormalEventKind::Usage {
                             tokens: usage,
                             cumulative: true,
@@ -1580,6 +1656,11 @@ pub fn parse_agy_stream(
         }
     }
 
+    open_texts
+        .into_values()
+        .filter_map(text_event)
+        .for_each(&mut push_event);
+
     // ALWAYS scan stderr on every `agy` run (soft-denied tool calls exit 0 with notice ONLY on stderr!).
     for err_line in raw_stderr.lines() {
         let trimmed = err_line.trim();
@@ -1617,6 +1698,37 @@ pub fn parse_agy_stream(
     }
 
     parsed
+}
+
+/// The fields of a `result` beside `event`, wherever they stand: inside `result` too.
+pub(crate) fn agy_result(mut line: Value) -> Value {
+    if line["event"] == "result" && line["result"].is_object() {
+        if let (Value::Object(inner), Some(line)) = (line["result"].take(), line.as_object_mut()) {
+            for (name, value) in inner {
+                line.entry(name).or_insert(value);
+            }
+        }
+    }
+    line
+}
+
+/// A tool that failed is `DONE` with an error. The other names are those of the tool's own steps.
+pub(crate) fn agy_step_state(step: &Value) -> StepState {
+    if !step["tool_info"]["error"].is_null() {
+        return StepState::Failed;
+    }
+    match step["state"].as_str().unwrap_or("") {
+        "DONE" => StepState::Done,
+        "ERROR" | "FAILED" | "CANCELED" | "INTERRUPTED" | "INVALID" | "HALTED" => StepState::Failed,
+        _ => StepState::Running,
+    }
+}
+
+fn text_event(text: String) -> Option<NormalEventKind> {
+    (!text.trim().is_empty()).then(|| NormalEventKind::Text {
+        chars: text.chars().count(),
+        text,
+    })
 }
 
 /// Detects Antigravity soft-denial notices printed to stderr (`06-adapters.md` §6, `EVIDENCE.md` §4.3).
@@ -1748,6 +1860,7 @@ fn extract_agy_token_counts(val: &Value) -> Option<TokenCounts> {
         cached_input: obj
             .get("cached_input_tokens")
             .or_else(|| obj.get("cached_tokens"))
+            .or_else(|| obj.get("cache_read_tokens"))
             .or_else(|| obj.get("cachedContentTokenCount"))
             .or_else(|| obj.get("cached_input"))
             .and_then(Value::as_u64),
@@ -1760,6 +1873,7 @@ fn extract_agy_token_counts(val: &Value) -> Option<TokenCounts> {
             .and_then(Value::as_u64),
         reasoning: obj
             .get("reasoning_tokens")
+            .or_else(|| obj.get("thinking_tokens"))
             .or_else(|| obj.get("thoughtsTokenCount"))
             .or_else(|| obj.get("reasoning"))
             .and_then(Value::as_u64),

@@ -19,7 +19,7 @@ use hx_adapters::claude::parse_claude_usage;
 use hx_adapters::codex::{CodexAdapter, CodexAdapterConfig};
 use hx_adapters::{
     is_forbidden_api_key_var, parse_agy_stream, parse_claude_stream, parse_codex_stream, Adapter,
-    ProviderKind, QuotaProbeRow, TestClock, PAID_USAGE,
+    NormalEventKind, ParsedStream, ProviderKind, QuotaProbeRow, TestClock, PAID_USAGE,
 };
 use hx_core::keeper::SessionEnd;
 use serde_json::json;
@@ -543,6 +543,123 @@ fn each_way_an_agy_session_ends() {
             words("RESOURCE_EXHAUSTED (code 429)")
         )
     );
+}
+
+fn agy_step(rest: serde_json::Value) -> serde_json::Value {
+    json!({"event": "step_update", "step_update": rest})
+}
+
+fn agy_words(index: u32, state: &str, piece: &str) -> serde_json::Value {
+    agy_step(
+        json!({"conversation_id": "c", "step_index": index, "state": state,
+                    "step_type": "agent_response", "text_delta": piece}),
+    )
+}
+
+/// The stream that the tool really sends. Where the fields of its result stand was not seen.
+#[test]
+fn an_agy_session_as_the_tool_sends_it() {
+    let clock = TestClock::new(at(0));
+    let tool = |index: u32, state: &str| {
+        agy_step(
+            json!({"step_index": index, "state": state, "step_type": "tool",
+            "tool_name": "run_command", "tool_info": {"parameters": {"CommandLine": "make"}}}),
+        )
+    };
+    let used = |mut line: serde_json::Value| {
+        line["step_update"]["usage"] = json!({"input_tokens": 100, "output_tokens": 20,
+            "thinking_tokens": 15, "cache_read_tokens": 1000, "total_tokens": 120});
+        line
+    };
+    let work = [
+        json!({"event": "init", "conversation_id": "c", "init": {"model": "m"}}),
+        agy_words(1, "ACTIVE", "I "),
+        agy_words(1, "ACTIVE", "look."),
+        used(agy_words(1, "DONE", "")),
+        tool(2, "ACTIVE"),
+        tool(2, "ACTIVE"),
+        tool(2, "DONE"),
+        tool(3, "ERROR"),
+        agy_words(4, "ACTIVE", "All is "),
+        used(agy_words(4, "DONE", "well.")),
+    ];
+    let read = |more: &[serde_json::Value]| {
+        let lines = work.iter().chain(more);
+        let stdout: String = lines.map(|l| format!("{l}\n")).collect();
+        parse_agy_stream(&stdout, "", Some(0), None, &clock)
+    };
+    let texts = |parsed: &ParsedStream| -> Vec<String> {
+        let texts = parsed.events.iter().filter_map(|e| match &e.kind {
+            NormalEventKind::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        });
+        texts.collect()
+    };
+
+    let parsed = read(&[]);
+    assert_eq!(parsed.session_id.as_deref(), Some("c"));
+    assert_eq!(texts(&parsed), ["I look.", "All is well."]);
+    let tools = parsed.events.iter().filter_map(|e| match &e.kind {
+        NormalEventKind::Tool { ok, summary, .. } => Some((*ok, summary.as_str())),
+        _ => None,
+    });
+    let (begun, good, bad) = (None, Some(true), Some(false));
+    assert_eq!(
+        tools.collect::<Vec<_>>(),
+        [(begun, "make"), (good, "make"), (bad, "make")]
+    );
+    assert_eq!(
+        parsed.effective_input_tokens(),
+        2200,
+        "the sum of the steps"
+    );
+
+    let fields = json!({"status": "SUCCESS", "response": "All is well.",
+        "usage": {"input_tokens": 300, "output_tokens": 40, "cache_read_tokens": 2000}});
+    let mut beside = fields.clone();
+    beside["event"] = json!("result");
+    for result in [beside, json!({"event": "result", "result": fields})] {
+        let parsed = read(&[result]);
+        assert_eq!(texts(&parsed), ["I look.", "All is well."]);
+        assert_eq!(parsed.effective_input_tokens(), 2300);
+        let (last, cumulative) = parsed.last_usage().unwrap();
+        assert_eq!((last.output, cumulative), (Some(40), true));
+        assert!(matches!(
+            &parsed.events.last().unwrap().kind,
+            NormalEventKind::End { reported: Some(status), is_error: false, .. } if status == "SUCCESS"
+        ));
+    }
+}
+
+#[test]
+fn each_way_an_agy_session_really_ends() {
+    let agy = |lines: &[_], exit| ended(ProviderKind::Agy, lines, "", exit);
+    let limit = "Individual quota reached. Resets in 2h30m.";
+    let bad = json!({"status": "ERROR", "error": limit, "finished_reason": "error",
+                     "usage": {"input_tokens": 0, "output_tokens": 0}});
+    let mut beside = bad.clone();
+    beside["event"] = json!("result");
+    // The words before the limit were never finished, and do not hide it.
+    for result in [beside, json!({"event": "result", "result": bad})] {
+        let lines = [agy_words(1, "ACTIVE", "I begin"), result];
+        let end = (SessionEnd::Limit, Some(at(150)), words(limit));
+        assert_eq!(agy(&lines, 1), end);
+        let clock = TestClock::new(at(0));
+        let stdout = format!("{}\n{}\n", lines[0], lines[1]);
+        let parsed = parse_agy_stream(&stdout, "", Some(1), None, &clock);
+        let NormalEventKind::Text { text, .. } = &parsed.events[0].kind else {
+            panic!("{:?}", parsed.events);
+        };
+        assert_eq!(text, "I begin");
+    }
+    // Words that only the result has.
+    let good = json!({"event": "result", "result": {"status": "SUCCESS", "response": "Hi"}});
+    let parsed = parse_agy_stream(&good.to_string(), "", Some(0), None, &TestClock::new(at(0)));
+    let NormalEventKind::Text { text, .. } = &parsed.events[0].kind else {
+        panic!("{:?}", parsed.events);
+    };
+    assert_eq!(text, "Hi");
+    assert_eq!(agy(&[good], 0), (SessionEnd::Ended, None, None));
 }
 
 // --- an account that several goals use ------------------------------------------------------------

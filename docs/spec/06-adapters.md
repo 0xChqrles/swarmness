@@ -2,7 +2,7 @@
 
 This file specifies the adapter: the thin layer between the runner and one vendor's official command-line tool. It gives the seven operations every adapter has, the outcome classes, what is known of each of the three tools, how an adapter is pinned and gated, and the stub tool used in tests. It elaborates sections 4.1, 9 and 10 of the [founding issue](../FOUNDING_ISSUE.md) (decisions D30, D31, D33 and D34, with D2 to D5 for the worker zone) and sections 4, 5, 6 and 11.4 of the [evidence appendix](../EVIDENCE.md). Pacing and waiting are in [07-quota.md](07-quota.md), classes and clearance in [08-privacy-and-release.md](08-privacy-and-release.md), legs and the file drop in [05-work-lifecycle.md](05-work-lifecycle.md) and [01-architecture.md](01-architecture.md).
 
-**Status of the vendor facts.** Every command, flag, field and text below was read in documentation and help output for `claude` 2.1.358, `codex` 0.177.4 and `agy` 1.6.3. None was run with a model call, apart from one sandbox check of Codex. `hx doctor` checks them ([M0](../milestones/M0.md), items D-01 to D-18). A line starting `VERIFY (M0):` names the doctor item that settles it.
+**Status of the vendor facts.** Every command, flag, field and text below was read in documentation and help output for `claude` 2.1.358, `codex` 0.177.4 and `agy` 1.6.3. None was run with a model call, apart from one sandbox check of Codex. What was seen later on real streams is marked as observed (6.1). `hx doctor` checks them ([M0](../milestones/M0.md), items D-01 to D-18). A line starting `VERIFY (M0):` names the doctor item that settles it.
 
 **A goal started with `hx`** (the alpha, 2026-12-25) uses the same adapters in another way: with full access, under the owner's own macOS user, and with several accounts per vendor. [Section 11](#11-a-goal-started-with-hx) says what differs and why. Sections 1 to 10 hold for everything else.
 
@@ -401,12 +401,33 @@ Details:
 
 | Raw signal | Normalised event |
 |---|---|
-| the `result` event of a turn, with `status`, and `usage` and `num_turns` (both cumulative) | `usage` with `cumulative: true`, then `end` |
+| `init` | the session id for the handle: `conversation_id` |
+| `step_update` with `step_type: agent_response` | one `text` for the whole step, when it is over |
+| any `step_update` that is over and has `usage` | `usage` with `cumulative: false`, for this step alone |
+| `step_update` with `step_type: tool` | `tool`: `start` at the first `ACTIVE`, `end` at `DONE` with `ok: true`, or at a failure with `ok: false` |
+| the `result` event of a turn, with `status`, and `usage` and `num_turns` (both cumulative) | `text` with its `response`, if no step had words; `usage` with `cumulative: true`, unless it counts nothing; then `end` |
 | a soft-denial notice on standard error | `tool` with `denied: true` |
 | text `Individual quota reached. ... Resets in 81h51m32s.` | `limit` with `what: quota`; the reset time is computed from the duration and the harness's clock |
 | a bare `RESOURCE_EXHAUSTED (code 429)` | `limit` with `what: unknown`; `classify` decides between `QUOTA`, `CONTEXT` and `THROTTLE` with a probe and the last `usage` |
-| all other lines | mapped from recorded streams when the adapter is built |
+| all other lines | counted, no event |
 
+**Observed** on real streams of `agy`. Each line has its kind in `event`, and all but the last put their fields inside a field of that name:
+
+```json
+{"event":"init","conversation_id":"...","init":{"model":"...","cwd":"...","tools":[],"permission_mode":"..."}}
+{"event":"step_update","step_update":{"conversation_id":"...","step_index":4,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":1.2,"tool_info":{"name":"run_command","parameters":{"CommandLine":"..."},"output":"..."}}}
+```
+
+- `step_type` is `tool`, `agent_response`, `user_input`, `system_message` or `checkpoint`. `state` is `ACTIVE`, several times if need be, then `DONE`. A `checkpoint` has `usage` too, and it counts.
+- An `agent_response` brings its words in pieces, `text_delta`; the pieces of one `step_index` belong together. At `DONE` it has `usage` with `input_tokens` (without the cached ones), `output_tokens` (with the `thinking_tokens`), `cache_read_tokens` and `total_tokens` (input and output).
+- Tools seen: `run_command` with `CommandLine`, `read_file` with `Path`, `write_file` and `edit_file` with `Path` and neither content nor output.
+
+**Documented** by the vendor (its page on headless use, read on 2026-12-26), not observed:
+
+- The fields of the result stand inside `result`: `conversation_id`, `status`, `response`, `error` (a text, only after a failure), `finished_reason`, `duration_seconds`, `num_turns`, `usage`. The adapter also takes them beside `event`.
+- A tool that failed is `DONE` with `tool_info.error`, which has a `type` and a `message`. `ERROR`, `FAILED`, `CANCELED`, `INTERRUPTED`, `INVALID` and `HALTED` as the state of a step are taken as failures too; any other word means that it still runs.
+- A run that failed ends with exit code 3 and a line `AGY_ERROR: {...}` on standard error.
+- The shape with `type` in place of `event`, which the made-up fixtures and the stub have, is read as before.
 - VERIFY (M0): D-08. The exit code of `agy` at a plan limit.
 - VERIFY (M0): D-17. A denied tool call is detected. The exact text of the notice is taken from this check and stored as a fixture.
 
@@ -603,3 +624,14 @@ Seen with the real tools in the night of 2026-12-26. After a session that ended 
 | Antigravity | `agy usage --json` | it does not say |
 
 hx starts no session on an account whose vendor says that usage beyond the plan is billed, and asks again until it is off. This is how the promise "no paid usage" is kept: read, not asked. An answer that cannot be read stops nothing. `agy login --status` prints the owner's address: hx shows it to the owner and stores it nowhere ([13](13-account-pools-and-routing.md), section 9).
+
+## 12. What a session does
+
+`Activity` in `hx-adapters/src/activity.rs` reads the raw stream while it grows, so that a window can show the owner what the model does. It takes one line at a time and has no clock, file or network. It decides nothing: how a session ended comes from the normalised stream (2.4, 11.3).
+
+- `steps`: the model's words, commands with their output, files read, changed and written, and any other tool with its name and the one argument that says most. A step is `Running`, `Done` or `Failed`. Steps are only appended; one that is there keeps its place and changes its content and state. Thinking is no step.
+- What a tool does not say stays open: Codex and Antigravity do not say how a file was changed. A file that Codex deleted is the tool `Deleted` with its path. For Claude the change is that of the request, until the tool answers with the lines around it.
+- `tokens`: `new` is input that did not come from the cache, what was written to the cache, and output; `cached` is what was read from it. Claude repeats the usage of a message on each of its lines: it counts once. The total in the last line of Claude or Antigravity takes the place of the sum, unless it is zero.
+- The lines of a helper that Claude started (`parent_tool_use_id`) are left out.
+- A text, an output or a change is cut to its first 64 KiB, so that a window that is open for days stays small.
+- A line that is no JSON or that no rule knows changes nothing.

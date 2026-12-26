@@ -66,6 +66,11 @@ pub fn wrap(text: &str, max: usize) -> Vec<String> {
     let max = max.max(1);
     let mut lines = Vec::new();
     for raw in clean(text).split('\n') {
+        // What stands in columns stays in them.
+        if width(raw) <= max {
+            lines.push(raw.trim_end().to_string());
+            continue;
+        }
         let indent: String = raw.chars().take_while(|c| *c == ' ').collect();
         let indent = if width(&indent) * 2 > max {
             String::new()
@@ -91,6 +96,26 @@ pub fn wrap(text: &str, max: usize) -> Vec<String> {
                 line.push(c);
             }
             empty = false;
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+/// Breaks text into lines of at most `max` cells where they are full, and keeps every space: for
+/// code, and for what a program printed.
+pub fn fold(text: &str, max: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for raw in clean(text).split('\n') {
+        let (mut line, mut used) = (String::new(), 0);
+        for c in raw.chars() {
+            let wide = c.width().unwrap_or(0);
+            if used + wide > max.max(1) && used > 0 {
+                lines.push(std::mem::take(&mut line));
+                used = 0;
+            }
+            line.push(c);
+            used += wide;
         }
         lines.push(line);
     }

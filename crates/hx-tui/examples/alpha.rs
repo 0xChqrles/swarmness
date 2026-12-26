@@ -92,6 +92,14 @@ impl Home {
         self.add("session.changed", "runner", data);
     }
 
+    /// The raw stream that the tool of a session has written so far.
+    pub fn stream(&self, session: &str, lines: &[Value]) {
+        let file = self.dir.path().join("sessions").join(session);
+        std::fs::create_dir_all(file.join("raw")).expect("folder");
+        let lines: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(file.join("raw/stdout.jsonl"), lines).expect("stream");
+    }
+
     pub fn instrument(&mut self, id: &str, name: &str, state: &str, text: &str) {
         let data = json!({"id": id, "name": name, "state": state, "text": text});
         self.add("instrument.set", "runner", data);
@@ -198,7 +206,54 @@ pub fn app(view: View) -> App {
             .to_string(),
     );
     app.show(view);
+    app.look();
     app
+}
+
+/// A tool of Claude at work: what it wants to do.
+pub fn does(id: &str, tool: &str, input: Value) -> Value {
+    let block = json!({"type": "tool_use", "id": id, "name": tool, "input": input});
+    json!({"type": "assistant", "message": {"id": format!("m{id}"), "content": [block]}})
+}
+
+/// What came of it. `more` is what the tool knows beside the text.
+pub fn did(id: &str, output: &str, is_error: bool, more: Value) -> Value {
+    let block = json!({"type": "tool_result", "tool_use_id": id, "content": output,
+        "is_error": is_error});
+    json!({"type": "user", "message": {"content": [block]}, "tool_use_result": more})
+}
+
+pub fn says(id: &str, text: &str, new: u64, cached: u64) -> Value {
+    json!({"type": "assistant", "message": {"id": id, "content": [{"type": "text", "text": text}],
+        "usage": {"input_tokens": new, "output_tokens": 0, "cache_read_input_tokens": cached}}})
+}
+
+/// What a keeper did that is still at it: every kind of step.
+fn steps() -> Vec<Value> {
+    let patch = json!({"structuredPatch": [{"lines": [
+        " def rows(orders):",
+        "-    return [o.date for o in orders]",
+        "+    for o in orders:",
+        "+        yield o.date.isoformat(), o.price",
+        " "
+    ]}]});
+    let tests = "test_button ok\ntest_file ok\ntest_dates ok\ntest_prices ok\n\n44 passed";
+    let failed = "Traceback (most recent call last):\nKeyError: 'price'";
+    vec![
+        says("a", "I look at the export first.", 21_400, 180_000),
+        does("1", "Read", json!({"file_path": "/srv/shop/app.py"})),
+        did("1", "...", false, json!(null)),
+        does("2", "Read", json!({"file_path": "/srv/shop/export/rows.py"})),
+        did("2", "...", false, json!(null)),
+        does("3", "Bash", json!({"command": "python export/rows.py --dry-run"})),
+        did("3", failed, true, json!(null)),
+        does("4", "Edit", json!({"file_path": "/srv/shop/export/rows.py"})),
+        did("4", "", false, patch),
+        does("5", "Bash", json!({"command": "python -m pytest checks"})),
+        did("5", tests, false, json!(null)),
+        says("b", "Every check passes. **Two things are left:**\n- the prices have no sign\n- `rows.py` reads each order twice", 3_100, 40_000),
+        does("6", "Bash", json!({"command": "./ask task \"Read each order once.\""})),
+    ]
 }
 
 pub fn press(app: &mut App, codes: &[KeyCode]) {
@@ -238,6 +293,17 @@ fn at_work() -> Home {
     h.session_ended("w1", "keeper", "claude-1", json!({}));
     h.session("w2", Some("t2"), "claude-1");
     h.session("w3", Some("t3"), "codex-1");
+    let edit = json!({"file_path": "/srv/shop/export/dates.py"});
+    h.stream(
+        "w2",
+        &[
+            says("a", "The page writes 26 Dec 2026.", 8_000, 0),
+            does("1", "Edit", edit),
+        ],
+    );
+    let run = json!({"type": "command_execution", "id": "i1", "status": "in_progress",
+        "command": "/bin/zsh -lc 'python -m pytest checks/empty.py'"});
+    h.stream("w3", &[json!({"type": "item.started", "item": run})]);
     let words = "The file works and holds every order. Dates still come out the wrong way round, \
         so that is what I am after now.";
     h.message("n1", "keeper", words, None);
@@ -301,6 +367,9 @@ pub fn scenes() -> Vec<(&'static str, App)> {
         press(&mut a, keys);
         all.push((name, a));
     }
+    let mut a = app(no_goal(one()));
+    press(&mut a, &[KeyCode::Tab, KeyCode::Down]);
+    all.push(("menu", a));
     all.push(("goal", app(no_goal(one()))));
     let mut a = app(no_goal(one()));
     a.composer.insert(GOAL_WORDS);
@@ -324,15 +393,21 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     all.push(("work", app(h.view())));
     let mut a = app(h.view());
     press(&mut a, &[KeyCode::Tab, KeyCode::Down]);
-    all.push(("menu", a));
+    all.push(("workers", a));
     let mut a = app(h.view());
-    press(&mut a, &[KeyCode::Tab]);
-    press(&mut a, &[KeyCode::Down; 3]);
-    press(
-        &mut a,
-        &[KeyCode::Enter, KeyCode::Char(' '), KeyCode::Enter],
-    );
+    press(&mut a, &[KeyCode::BackTab, KeyCode::Down]);
+    all.push(("settings", a));
+    let mut a = app(h.view());
+    press(&mut a, &[KeyCode::Tab; 3]);
+    press(&mut a, &[KeyCode::Char(' '), KeyCode::Enter]);
     all.push(("leaving", a));
+    h.session("w4", None, "claude-1");
+    h.stream("w4", &steps());
+    all.push(("steps", app(h.view())));
+    let mut a = app(h.view());
+    let _ = a.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    all.push(("steps-whole", a));
+    h.session_ended("w4", "keeper", "claude-1", json!({}));
     // A night: the keeper asked, the owner answered, and it asked again before it went on.
     h.message(
         "n2",
@@ -350,6 +425,15 @@ pub fn scenes() -> Vec<(&'static str, App)> {
         message.at = at;
     }
     view.instruments[0].at = ago(9, 50);
+    let times = [
+        ("w1", ago(10, 1), ago(9, 58)),
+        ("w4", ago(9, 19), ago(4, 9)),
+    ];
+    for (id, from, to) in times {
+        let session = view.sessions.iter_mut().find(|s| s.id == id);
+        let session = session.expect("a session");
+        (session.started_at, session.ended_at) = (from, Some(to));
+    }
     all.push(("night", app(view.clone())));
     let mut a = app(view.clone());
     press(&mut a, &[KeyCode::Esc, KeyCode::Esc]);
@@ -385,17 +469,14 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     );
     all.push(("two", app(h.view())));
     let mut a = app(h.view());
-    press(&mut a, &[KeyCode::Tab]);
-    press(&mut a, &[KeyCode::Down; 2]);
-    press(&mut a, &[KeyCode::Enter]);
+    press(&mut a, &[KeyCode::Tab; 2]);
     all.push(("history", a));
     h.files("o1", &[("run", "#!/bin/sh\nfor c in checks/*; do\n")]);
     h.files("o4", &[("run", "#!/bin/sh\nfor c in checks/[a-z]*; do\n")]);
     let view = h.view();
     let words = papers(h.dir.path(), &view.instruments, "o4").expect("papers");
     let mut a = app(view);
-    press(&mut a, &[KeyCode::Tab]);
-    press(&mut a, &[KeyCode::Down; 2]);
+    press(&mut a, &[KeyCode::Tab; 2]);
     press(&mut a, &[KeyCode::Enter]);
     a.show_papers(words);
     all.push(("papers", a));
