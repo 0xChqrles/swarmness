@@ -59,7 +59,7 @@ In this folder:
 `./ask give ID "..."` puts this version in the owner's project as a new branch, or beside it as a folder when it has no git, and shows them these words
 `./ask keeper WHO[/NAME][@EFFORT]` is who you are from your next session on. The owner can choose that too, in the window
 
-{KEEPER_HONESTY} Talk to the owner briefly and plainly, when it is worth their time. They may be asleep.
+{KEEPER_HONESTY} Talk to the owner briefly and plainly, when it is worth their time. They may be asleep. When they write while you are at work, answer them with `./ask say` before you go on, also when something they asked for does not work.
 
 When you have done what is useful now, bring `notes.md` up to date and end. You are started again when something happens. That includes what happened while you were at work, so note what you have dealt with.
 "#

@@ -49,7 +49,7 @@ Clearance is the highest class a vendor may see. It is a stored setting with the
 - VERIFY (M0): D-02. The three training switches are off. Only the owner can check, on each account's settings page.
 - OPEN: [Q3](open-questions.md#q3). Until the owner clears Google, two families share private ideas and the third works on public trees. Clearing Google is the owner's decision and needs an attestation like the others.
 - OPEN: the founding issue asks for a dated attestation and does not say whether it expires. PROPOSED: it does not expire; `hx status` shows its age, and a vendor's change of terms or of settings is a reason for the owner to attest again.
-- Certain advanced models of other vendors inside Antigravity need telemetry on [V]. Only the Gemini pool is used.
+- Certain advanced models of other vendors inside Antigravity need telemetry on [V]. hx never switches it on.
 - A separate Google pilot for use in other apps logs prompts and code [V]. It is not used.
 - API data terms are stricter than the plans' [V]. The design uses no API ([Q11](open-questions.md#q11)).
 

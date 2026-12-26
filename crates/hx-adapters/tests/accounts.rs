@@ -1071,10 +1071,13 @@ fn a_tool_says_which_models_it_has() {
         read(ProviderKind::Codex),
         [model("gpt-9", "GPT-9", "low max")]
     );
-    // Only those of its own pool can be used there.
+    // Also those of another vendor.
     assert_eq!(
         read(ProviderKind::Agy),
-        [model("gemini-9-high", "Gemini 9 (High)", "")]
+        [
+            model("gemini-9-high", "Gemini 9 (High)", ""),
+            model("claude-x", "Claude X", "")
+        ]
     );
 }
 

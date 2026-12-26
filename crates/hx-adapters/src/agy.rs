@@ -1,7 +1,7 @@
 //! Antigravity (`agy`) CLI adapter (M2-03, `06-adapters.md` §6, `EVIDENCE.md` §4.3).
 //!
 //! Implements the seven-operation `Adapter` contract for `agy`:
-//! - Spawns `agy -p --output-format stream-json` with Gemini-pool models only (`open` clearance, D36)
+//! - Spawns `agy -p --output-format stream-json` with any model that `agy models` lists
 //! - Quota probe via `agy usage --json` (Gemini pool only, five-hour + weekly windows, `used = 1 - remaining`)
 //! - Always inspects stderr for soft-denied tool calls that exit 0 -> `EndClass::Denied` (NEVER `Ok`, D31)
 //! - Short context ceiling (`150_000` input tokens) separating `CONTEXT` from `THROTTLE` on bare 429s with quota left
@@ -365,7 +365,6 @@ impl AgyAdapter {
     /// Builds the exact CLI argument vector for `agy -p <prompt> --output-format stream-json ...`.
     ///
     /// Enforces:
-    /// - Gemini-pool models only (`is_gemini_pool_model`)
     /// - Never `acp` or `--bare`
     /// - Optional `--no-server` (D-11), `--effort`, `--print-timeout`, `--dangerously-skip-permissions`.
     pub fn build_start_args(
@@ -374,11 +373,6 @@ impl AgyAdapter {
         model: &str,
     ) -> Result<Vec<String>> {
         ensure_no_forbidden_agy_flags(&cfg.extra_args)?;
-        if !model.is_empty() && !is_gemini_pool_model(model) {
-            return Err(AdapterError::InvalidConfig(format!(
-                "agy only allows Gemini-pool models (06-adapters.md §6); refused model '{model}'"
-            )));
-        }
 
         let mut args = Vec::new();
         args.extend(cfg.extra_args.iter().cloned());
@@ -1007,27 +1001,6 @@ impl Adapter for AgyAdapter {
         };
         Ok(classify_pure(&input))
     }
-}
-
-/// Returns `true` if `model` belongs to Google's Gemini pool (`06-adapters.md` §6).
-/// Other vendors' models inside `agy` sit on a separate fixed limit and are never selected.
-pub fn is_gemini_pool_model(model: &str) -> bool {
-    let lower = model.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return true;
-    }
-    if lower.contains("claude")
-        || lower.contains("opus")
-        || lower.contains("sonnet")
-        || lower.contains("haiku")
-        || lower.contains("anthropic")
-        || lower.contains("gpt")
-        || lower.contains("openai")
-        || lower.contains("codex")
-    {
-        return false;
-    }
-    lower.starts_with("gemini")
 }
 
 /// Rejects flags forbidden for `agy` (`acp`, `--bare`, pilot/telemetry flags).

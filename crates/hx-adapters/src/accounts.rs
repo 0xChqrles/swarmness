@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::adapter::{run_command_with_timeout, talk_in_json, Adapter};
-use crate::agy::{is_gemini_pool_model, AgyAdapter, AgyAdapterConfig};
+use crate::agy::{AgyAdapter, AgyAdapterConfig};
 use crate::claude::{extract_version_token, ClaudeAdapter, ClaudeAdapterConfig, QuotaProbeMode};
 use crate::codex::{ask_app_server, CodexAdapter, CodexAdapterConfig};
 use crate::env::{is_forbidden_api_key_var, AllowListEnvBuilder, EnvConfig};
@@ -680,7 +680,6 @@ pub fn models(root: &Path, account: &Account) -> Result<Vec<Model>> {
             let lines = String::from_utf8_lossy(&answer.stdout).into_owned();
             // Here the effort is a part of the name.
             let models = lines.lines().filter_map(|line| line.split_once('\t'));
-            let models = models.filter(|(name, _)| is_gemini_pool_model(name));
             models
                 .map(|(name, shown)| Model {
                     name: name.trim().to_string(),
