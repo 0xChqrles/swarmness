@@ -94,6 +94,12 @@ Each rule is enforced by a program, not by a brief.
 | 16 | No vendor cloud mode, no third-party models inside a tool, no pilot programmes | each has other data or quota terms | adapters ([06](06-adapters.md), sections 5 and 6) | |
 | 17 | If a vendor says no, its adapter is removed | the design must not depend on a contested use | owner; runner | |
 
+**A goal started with `hx`** (decision of 2026-12-25, a personal alpha) departs from three of these rules. The owner carries what follows from it.
+
+- **Rule 5:** one owner, but several accounts per vendor, each with its own folder and sign-in, one of them perhaps the sign-in that the tool has on this Mac anyway ([13](13-account-pools-and-routing.md), section 9). No official text was found that allows or forbids one person two accounts of one vendor. Google forbids pooling entitlements "across multiple users"; here there is one. A vendor could still limit or suspend an account.
+- **Rule 6** stays: a limit closes the account until its reset, and nothing is done to get round it. Other accounts of the owner go on with their own allowance.
+- **Rules 7 and 9:** no limit on how many sessions run at once, no reserve and no lease. The swarm works until the owner stops it, starts something new, or something blocks. What keeps a person answerable is that only the owner starts a goal, sees at every moment what the keeper measures with, and can stop at any time. Nothing waits for an approval: the owner decided on 2026-12-26 that the keeper acts for them.
+
 Rules 7, 9 and 10 are our reading of prudent use. No vendor has approved them, and none has said that they are enough.
 
 ## 3. What remains the owner's
@@ -145,6 +151,7 @@ Risks the founding issue names outside its table:
 |---|---|---|---|
 | Money is spent by accident: a set API key bills an API account; paid overflow continues at paid rates | refuse to start if money could be spent; the design assumes zero credits | adapter `preflight` | D30; [07](07-quota.md), section 10 |
 | The worker zone is taken for a security boundary. It prevents accidents and no more | no credential in the worker zone; clean-tree builds; pinned artifacts | supervisor, bench | D2; [01](01-architecture.md), section 2 |
+| In a goal started with `hx` the agents run under the owner's own user. The wall closes hx's records, the project and the other accounts' folders; the rest of the home folder and the network are open, so an agent can read a private file and send it | said in plain words where accounts are connected; no session starts when the wall fails its own check | adapters; the owner | [06](06-adapters.md), section 11.1 |
 | The release rule rests on one release | both thresholds are starting values; prediction and result are logged for every release | release | D39; [Q8](open-questions.md#q8) |
 | The fleet-size estimate rests on thin data | start with one leg; measure quota per leg from the first one | runner | section 4.1; [07](07-quota.md) |
 | The swarm does not beat one restarting agent | experiment E2 decides; if it does not, the relay is the default | the owner | [experiments](../experiments.md) |

@@ -3,10 +3,12 @@
 pub mod brief;
 pub mod canonical;
 pub mod charter;
+pub mod done;
 pub mod error;
 pub mod fixtures;
 pub mod import;
 pub mod judge_plan;
+pub mod keeper;
 pub mod ledger;
 pub mod pack;
 pub mod privacy;
@@ -28,12 +30,14 @@ pub use canonical::{
     build_artifact_manifest, compute_artifact_hash, sha256_hex, to_canonical_json,
 };
 pub use charter::{
-    amend_charter, charter_from_pack, check_goal_start_gate, close_charter, load_charter,
+    amend_charter, charter_from_pack, check_goal_start_gate, close_charter, goal_for_new_question,
+    goal_for_series, goal_for_work, has_goals, is_judge_frozen, load_charter, open_goals,
     parse_and_validate_charter, record_charter, validate_charter, validate_charter_for_taste_goal,
     ActionMode, Charter, CharterAction, CharterBudget, CharterDone, CharterForbidden, CharterGoal,
     CharterLimit, CharterState, CharterStrategist, DoneEvidence, DoneRule, StrategistMode, TasteOf,
-    DEFAULT_STRATEGIST_SHARE,
+    WorkGoal, DEFAULT_STRATEGIST_SHARE,
 };
+pub use done::{done_evidence, done_standing, DoneStanding, TypedEvidence};
 pub use error::{HxCoreError, Result};
 pub use fixtures::{
     find_byte_identical_pairs, load_canaries, load_fixtures_dir, load_jobs_jsonl,
@@ -45,12 +49,12 @@ pub use fixtures::{
 pub use import::{import_notes, DroppedRecord, ImportReport, ImportedRecord};
 pub use judge_plan::{
     adopt_measurement_plan, compute_plan_cost, derive_verdict_origin, format_plans_side_by_side,
-    validate_measurement_plan, verdict_permission_check, ComputedPlanCost, EvidenceOrigin,
-    JudgeKind, JudgeLock, JudgeState, LockedAnchors, LockedAudit, LockedExploit, LockedFileEntry,
-    LockedGrader, MeasurementPlan, MetricRung, PlanAnchors, PlanAudit, PlanBlindSpot,
-    PlanCostDeclared, PlanDecision, PlanExploit, PlanHeader, PlanMetric, PlanPlanted, PlanStage,
-    PlanTripwire, StageCost, StagePart, StageType, ValidatedPlan, VerdictAction, VerdictMarks,
-    EXPECTED_JOBS_PER_VERDICT,
+    unread_limits, validate_measurement_plan, validate_new_measurement_plan,
+    verdict_permission_check, ComputedPlanCost, EvidenceOrigin, JudgeKind, JudgeLock, JudgeState,
+    LockedAnchors, LockedAudit, LockedExploit, LockedFileEntry, LockedGrader, MeasurementPlan,
+    MetricRung, PlanAnchors, PlanAudit, PlanBlindSpot, PlanCostDeclared, PlanDecision, PlanExploit,
+    PlanHeader, PlanMetric, PlanPlanted, PlanStage, PlanTripwire, StageCost, StagePart, StageType,
+    ValidatedPlan, VerdictAction, VerdictMarks, EXPECTED_JOBS_PER_VERDICT,
 };
 pub use ledger::{
     EventRecord, Ledger, RebuildReport, TornLineRepair, VerdictReplayMismatch, SCHEMA_VERSION,
@@ -72,7 +76,8 @@ pub use privacy::{
     VisibleTrial,
 };
 pub use reopen::{
-    check_and_file_reopens, reopen_context_for_question, DEFAULT_REOPEN_CARD_ALLOWANCE,
+    check_and_file_reopens, question_of_record, reopen_context_for_question,
+    DEFAULT_REOPEN_CARD_ALLOWANCE,
 };
 pub use routing::{
     compute_slot_clearance, default_provider_slots, list_configured_provider_slots,
@@ -93,11 +98,11 @@ pub use strategist::{
     record_strategist_notebook_with_clearance, reject_proposal, requires_unsteered_lane,
     set_strategist_enabled, set_strategist_mode, stage_or_file_proposal,
     strip_forged_header_blocks, validate_strategist_notebook,
-    validate_strategist_notebook_with_clearance, AcceptedProposal, FeedItem, HardLedgerHeader,
-    ProposalAction, ProposalKind, ProposalOutcome, ProposalRecord, ProposalRequest,
-    RouteProposalSpec, SnapshotBase, SnapshotClaim, SnapshotLegOutcome, SnapshotNotebook,
-    SnapshotObservation, SnapshotProposal, SnapshotQuestion, SnapshotRelation, SnapshotVerdict,
-    StrategistLedgerSnapshot, TeamFeed, DEFAULT_STRATEGIST_CARD_ALLOWANCE,
+    validate_strategist_notebook_with_clearance, AcceptedProposal, EmbargoedLegs, FeedItem,
+    HardLedgerHeader, ProposalAction, ProposalKind, ProposalOutcome, ProposalRecord,
+    ProposalRequest, RouteProposalSpec, SnapshotBase, SnapshotClaim, SnapshotLegOutcome,
+    SnapshotNotebook, SnapshotObservation, SnapshotProposal, SnapshotQuestion, SnapshotRelation,
+    SnapshotVerdict, StrategistLedgerSnapshot, TeamFeed, DEFAULT_STRATEGIST_CARD_ALLOWANCE,
     FILE_MODE_MAX_OPEN_QUEUE, FILE_MODE_MAX_PER_24H, HARD_HEADER_BEGIN, HARD_HEADER_END,
 };
 

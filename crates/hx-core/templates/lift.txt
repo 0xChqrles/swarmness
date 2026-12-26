@@ -1,4 +1,6 @@
-LEG {leg} | question {question} | kind lift | base {public_tree} | class {class} | allowance {allowance} [{question}]
+LEG {leg} | question {question} | kind lift{goal_part} | base {public_tree} | class {class} | allowance {allowance} [{question}]
+
+{goal_block}
 
 # Question
 

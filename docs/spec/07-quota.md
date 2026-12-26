@@ -329,3 +329,33 @@ Amended by D65 and D66 (account pools and routing). From M7, quota budgeting and
 | D-12 | counting subagents as sessions for `codex` and `agy` |
 | D-14 | the session ceilings |
 | D-16 | a used fraction and a future reset time for every window: without it the adapter is not enabled |
+
+## 13. A goal with a keeper
+
+Sections 3, 4 and 6 to 8 do not hold for a goal that is started with `hx` in the owner's project and worked on by a keeper ([12](12-strategist-and-owner-loop.md), section 15). There no question is scheduled, and an account is only chosen. This narrows D32, D61, D66 and D67 for such a goal. Reason: the owner asked for a personal alpha made of basic primitives, and a smart model that knows the limits needs no pacing rule.
+
+| Decision | For a goal with a keeper |
+|---|---|
+| D32, pacing line and cap on early legs | none. Work goes on until an account says that it is used up, then on another account |
+| D61, the strategist's share | none. The keeper is a session like any other |
+| D66, slots | one account is one slot, whatever the vendor, and any number of sessions may use it at once |
+| D67, routing by scores | none. The keeper may name a vendor, an account or a model for a task and for itself; else any account may take it |
+
+**Choice.** Of the open accounts, the one with the fewest running sessions of this goal goes first; then the one with the lowest used part of its fullest window; then the one that has rested longest. There is no limit on the sessions of an account, and none is kept free for the keeper (2026-12-26). The owner: "if it infers I want 10 workers on it, then lesgo I guess". The first real goals had three tasks for three accounts, and two of them waited for more than ten minutes. An account that is used up says so itself.
+
+**What is named waits.** A task for `claude/NAME` waits until an account of that vendor is open for that model, one for `claude-2` until that account is open, and tasks after it go on. When only the owner can open it, the keeper and the owner are told ([12](12-strategist-and-owner-loop.md), section 15.2). The keeper does not wait: while the one that it named for itself cannot be used, any other account serves, so that the owner is always heard.
+
+**After a session.** What the tool reported about its windows is noted on the account. Each tool is asked once, after a session that ended by itself.
+
+| How it ended | The account |
+|---|---|
+| limit | closed for that model until the reset; without a time, for 10 minutes (PROPOSED) |
+| throttle, failure | closed for that model for 10 minutes (PROPOSED) |
+| signed out | out of use until the owner connects it again; nothing, if they did so after the session began |
+| anything else | as it was |
+
+The other sessions on that account go on, and end by their own limit. One that ends well does not open the account again, and a shorter time does not take the place of a longer one.
+
+**Paid usage.** An account whose vendor says that it would bill usage beyond the plan is not used, and it is asked again until that is off ([06](06-adapters.md#114-the-limits-and-paid-usage)). This is read from the vendor. Before a session the reading must be recent.
+
+**Room on the disk.** Nothing starts above the high watermark of the disk or without a network, as for any goal.

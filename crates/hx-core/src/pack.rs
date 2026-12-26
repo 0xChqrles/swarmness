@@ -493,6 +493,56 @@ impl Pack {
         find_disallowed_paths(changed_paths, &self.manifest.editable)
     }
 
+    /// The path of a planter, a gate or a tripwire that the harness may run itself: a program of
+    /// the pack that no leg may write (`11-goals-and-judges.md` §7.1). Otherwise why it is not run.
+    pub fn own_program(&self, cmd: &str) -> std::result::Result<PathBuf, String> {
+        let rel = normalize_pack_rel_path(cmd);
+        let (path, _) = resolve_safe_pack_file(&self.dir, "cmd", cmd.trim(), true)
+            .map_err(|_| format!("'{rel}' is not a program of the pack"))?;
+        self.not_editable(&rel)?;
+        Ok(path)
+    }
+
+    /// The folder that makes a planted case when it is laid over the source tree, under the same
+    /// rule as [`Pack::own_program`]. `None` when `rel` is not a folder of the pack.
+    pub fn own_overlay(&self, rel: &str) -> Option<std::result::Result<PathBuf, String>> {
+        let rel = normalize_pack_rel_path(rel);
+        let dir = self.dir.join(&rel);
+        validate_relative_path_str("made_by", &rel).ok()?;
+        if !fs::symlink_metadata(&dir).ok()?.is_dir() {
+            return None;
+        }
+        let mut open = vec![rel.clone()];
+        while let Some(at) = open.pop() {
+            for entry in fs::read_dir(self.dir.join(&at)).ok()?.flatten() {
+                let path = format!("{at}/{}", entry.file_name().to_string_lossy());
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    open.push(path);
+                } else if let Err(why) = self.not_editable(&path) {
+                    return Some(Err(why));
+                }
+            }
+        }
+        Some(Ok(dir))
+    }
+
+    /// Whether a leg may write this file of the pack (`judge.editable`). Without regard to case: some
+    /// file systems read `Judge/x` and `judge/x` as one file.
+    pub fn is_editable_by_a_leg(&self, rel: &str) -> bool {
+        let lower = |s: &str| s.to_lowercase();
+        let mut editable = self.manifest.judge.iter().flat_map(|j| &j.editable);
+        editable.any(|pat| glob_matches(&lower(pat), &lower(rel)))
+    }
+
+    fn not_editable(&self, rel: &str) -> std::result::Result<(), String> {
+        if self.is_editable_by_a_leg(rel) {
+            return Err(format!(
+                "'{rel}' matches judge.editable, so a leg can write it; it is not run"
+            ));
+        }
+        Ok(())
+    }
+
     /// Returns every path in `paths` that is NOT permitted by `export.allow`
     /// or that violates path-safety / reserved-root-name rules.
     pub fn check_export_paths(&self, paths: &[String]) -> Vec<String> {
@@ -585,6 +635,14 @@ fn validate_manifest(m: &PackManifest) -> Result<()> {
         return Err(HxCoreError::PackValidation(
             "protocol.rounds must be >= 1".to_string(),
         ));
+    }
+    // A timed run goes there and back (D20), so a job of a program judge has pairs of rounds.
+    if m.judge.as_ref().is_none_or(|j| j.kind == "program") && !m.protocol.rounds.is_multiple_of(2)
+    {
+        return Err(HxCoreError::PackValidation(format!(
+            "protocol.rounds must be a positive even integer, got {}",
+            m.protocol.rounds
+        )));
     }
     if !m.protocol.start_age_s.is_finite() || m.protocol.start_age_s < 0.0 {
         return Err(HxCoreError::PackValidation(
@@ -1450,6 +1508,7 @@ pub enum CheckStatus {
     Pass,
     Fail,
     NotRun,
+    NotApplicable,
 }
 
 /// Result of one conformance check.
@@ -1745,7 +1804,13 @@ pub fn run_pack_conformance(pack_dir: &Path) -> Result<ConformanceReport> {
 
     // 6. late (build with setup_s > start_age_s reports true age)
     let late_variant_dir = find_variant_dir(pack_dir, &["late-10", "late"]);
-    if let Some(variant_dir) = late_variant_dir {
+    if pack.manifest.protocol.start_age_s == 0.0 {
+        checks.push(ConformanceCheck {
+            name: "late".to_string(),
+            status: CheckStatus::NotApplicable,
+            detail: "start_age_s is 0, so no run waits for an age and none is late".to_string(),
+        });
+    } else if let Some(variant_dir) = late_variant_dir {
         let late_src = scratch_root.join("src-late");
         let late_art = scratch_root.join("artifact-late");
         fs::create_dir_all(&late_art)?;
@@ -1912,7 +1977,9 @@ pub fn run_pack_conformance(pack_dir: &Path) -> Result<ConformanceReport> {
 
     let _ = fs::remove_dir_all(&scratch_root);
 
-    let passed = checks.iter().all(|c| c.status == CheckStatus::Pass);
+    let passed = checks
+        .iter()
+        .all(|c| matches!(c.status, CheckStatus::Pass | CheckStatus::NotApplicable));
     Ok(ConformanceReport {
         pack_dir: pack_dir.to_path_buf(),
         passed,

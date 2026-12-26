@@ -2,6 +2,7 @@
 //! M2-04 Antigravity two-process isolation harness, virtual `TestClock`, strict allow-list
 //! environment builder, quota sampling & D32 pacing, and D33 failure-class state machine.
 
+pub mod accounts;
 pub mod adapter;
 pub mod agy;
 pub mod agy_isolation;
@@ -14,6 +15,7 @@ pub mod fixtures_m2;
 pub mod quota;
 pub mod stub;
 pub mod types;
+pub mod wall;
 
 pub use adapter::{
     allocate_resume_audit_files, classify_pure, is_process_group_alive, needs_quota_probe,
@@ -82,5 +84,5 @@ pub use stub::{
 pub use types::{
     Clearance, EndClass, LegCeilings, LegStartSpec, LimitWhat, NormalEvent, NormalEventKind,
     ParsedStream, PreflightOutcome, PreflightRefusalReason, ProviderKind, QuotaProbeRow,
-    SessionHandle, StopReason, TokenCounts, ToolPhase,
+    SessionHandle, StopReason, TokenCounts, ToolPhase, PAID_USAGE,
 };

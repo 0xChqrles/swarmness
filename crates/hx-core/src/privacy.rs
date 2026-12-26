@@ -361,6 +361,16 @@ fn read_attestation(
 // Record class lookup & derived class inheritance
 // ---------------------------------------------------------------------------
 
+/// The owner chooses the id of a goal, so it need not look like `g1`.
+fn class_of_goal(ledger: &Ledger, goal: &str) -> Result<RecordClass> {
+    let class: Option<String> = ledger
+        .connection()
+        .query_row("SELECT class FROM goal WHERE id = ?1", [goal], |r| r.get(0))
+        .optional()?;
+    let class = class.ok_or_else(|| HxCoreError::NotFound(format!("goal '{goal}'")))?;
+    RecordClass::from_parts(Some(&class), None)
+}
+
 /// Looks up the effective [`RecordClass`] of any record in `ledger` by its prefixed id.
 ///
 /// - `t*`, `j*`, `s*`, `v*`, `x*`: our measurements, always at least `Private` (D35).
@@ -467,15 +477,7 @@ pub fn effective_class_of_record(ledger: &Ledger, record_id: &str) -> Result<Rec
                 Ok(RecordClass::Private)
             }
         }
-        "g" => {
-            let cls: Option<String> = conn
-                .query_row("SELECT class FROM goal WHERE id = ?1", [record_id], |r| {
-                    r.get(0)
-                })
-                .optional()?;
-            let cls = cls.ok_or_else(|| HxCoreError::NotFound(format!("goal '{record_id}'")))?;
-            RecordClass::from_parts(Some(&cls), None)
-        }
+        "g" => class_of_goal(ledger, record_id),
         "m" => {
             let gid: Option<String> = conn
                 .query_row("SELECT goal FROM plan WHERE id = ?1", [record_id], |r| {
@@ -483,7 +485,7 @@ pub fn effective_class_of_record(ledger: &Ledger, record_id: &str) -> Result<Rec
                 })
                 .optional()?;
             let gid = gid.ok_or_else(|| HxCoreError::NotFound(format!("plan '{record_id}'")))?;
-            effective_class_of_record(ledger, &gid)
+            class_of_goal(ledger, &gid)
         }
         "k" => {
             let gid: Option<String> = conn
@@ -492,7 +494,7 @@ pub fn effective_class_of_record(ledger: &Ledger, record_id: &str) -> Result<Rec
                 })
                 .optional()?;
             let gid = gid.ok_or_else(|| HxCoreError::NotFound(format!("judge '{record_id}'")))?;
-            effective_class_of_record(ledger, &gid)
+            class_of_goal(ledger, &gid)
         }
         "z" => {
             let kid: Option<String> = conn
@@ -515,7 +517,7 @@ pub fn effective_class_of_record(ledger: &Ledger, record_id: &str) -> Result<Rec
             if gid.is_empty() {
                 Ok(RecordClass::Private)
             } else {
-                effective_class_of_record(ledger, &gid)
+                class_of_goal(ledger, &gid)
             }
         }
         "n" | "o" => {

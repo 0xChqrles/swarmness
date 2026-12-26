@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""./run <artifact-dir>: the checker. 1 for a proof, 0 for none, -1 for a wrong one. ./run --device"""
+
+import json
+import pathlib
+import sys
+
+
+def parse(text):
+    """A letter, or a pair (A, B) for `(A>B)`."""
+
+    def formula(at):
+        if text[at].isalpha():
+            return text[at], at + 1
+        assert text[at] == "("
+        left, at = formula(at + 1)
+        assert text[at] == ">"
+        right, at = formula(at + 1)
+        assert text[at] == ")"
+        return (left, right), at + 1
+
+    whole, end = formula(0)
+    assert end == len(text)
+    return whole
+
+
+def follows(formula, reason, before):
+    if reason == "K":
+        a, (_, again) = formula
+        return a == again
+    if reason == "S":
+        (a, (b, c)), ((a1, b1), (a2, c1)) = formula
+        return (a, b, c) == (a1, b1, c1) and a == a2
+    _, i, j = reason.split()
+    assert int(i) >= 1 and int(j) >= 1
+    return before[int(j) - 1] == (before[int(i) - 1], formula)
+
+
+def is_proof(statement, lines):
+    before = []
+    try:
+        for line in lines:
+            text, reason = line.split(" ; ")
+            formula = parse(text)
+            if not follows(formula, reason, before):
+                return False
+            before.append(formula)
+        return before[-1] == parse(statement)
+    except (AssertionError, IndexError, TypeError, ValueError):
+        return False
+
+
+if sys.argv[1:] == ["--device"]:
+    print(json.dumps({"v": 1, "state": "free", "temp_c": 30, "processes": []}))
+    raise SystemExit(0)
+
+proof = pathlib.Path(sys.argv[1]) / "proof"
+lines = (proof / "steps.txt").read_text().splitlines()
+score = 0
+if lines:
+    score = 1 if is_proof((proof / "statement.txt").read_text().strip(), lines) else -1
+print(json.dumps({"v": 1, "ok": True, "score": score, "process_age_s": 0.0, "setup_s": 0.0,
+                  "path": "base", "start_temp_c": 30, "counters": {}, "telemetry": {}}))

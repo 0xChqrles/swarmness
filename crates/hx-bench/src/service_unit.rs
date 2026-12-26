@@ -23,6 +23,9 @@ pub struct ServiceUnitConfig {
     pub hx_home: PathBuf,
     /// Path to the active problem pack directory.
     pub pack_dir: PathBuf,
+    /// Path to the folder of the legs' working copies.
+    #[serde(default)]
+    pub work_dir: PathBuf,
     /// Optional OS user name for system-wide units (`None` emits a `systemd --user` unit).
     pub user: Option<String>,
     /// Delay in seconds before restarting after an unexpected exit (clamped to `>= 1`).
@@ -35,6 +38,7 @@ impl Default for ServiceUnitConfig {
             hx_bin: PathBuf::from("/usr/local/bin/hx"),
             hx_home: PathBuf::from("/var/lib/hx"),
             pack_dir: PathBuf::from("/opt/hx/pack"),
+            work_dir: PathBuf::from("/var/lib/hx/work"),
             user: None,
             restart_sec: 15,
         }
@@ -47,6 +51,7 @@ pub fn validate_service_unit_config(cfg: &ServiceUnitConfig) -> Result<()> {
     validate_safe_path("hx_bin", &cfg.hx_bin)?;
     validate_safe_path("hx_home", &cfg.hx_home)?;
     validate_safe_path("pack_dir", &cfg.pack_dir)?;
+    validate_safe_path("work_dir", &cfg.work_dir)?;
     if let Some(ref user) = cfg.user {
         if user.is_empty() || user.len() > 64 {
             return Err(BenchError::InvalidJob(
@@ -111,6 +116,7 @@ pub fn render_systemd_service(cfg: &ServiceUnitConfig) -> String {
     let hx_bin = sanitize_single_line(&cfg.hx_bin.to_string_lossy());
     let hx_home = sanitize_single_line(&cfg.hx_home.to_string_lossy());
     let pack_dir = sanitize_single_line(&cfg.pack_dir.to_string_lossy());
+    let work_dir = sanitize_single_line(&cfg.work_dir.to_string_lossy());
     let restart_sec = cfg.restart_sec.max(1);
 
     let mut out = String::new();
@@ -150,6 +156,10 @@ pub fn render_systemd_service(cfg: &ServiceUnitConfig) -> String {
         "Environment=HX_PACK={}\n",
         format_systemd_env_val(&pack_dir)
     ));
+    out.push_str(&format!(
+        "Environment=HX_WORK={}\n",
+        format_systemd_env_val(&work_dir)
+    ));
     out.push_str("Environment=LANG=C.UTF-8\n");
     out.push_str("Environment=TZ=UTC\n");
     out.push_str(&format!(
@@ -160,6 +170,8 @@ pub fn render_systemd_service(cfg: &ServiceUnitConfig) -> String {
     ));
     out.push_str("Restart=on-failure\n");
     out.push_str(&format!("RestartSec={restart_sec}\n"));
+    // A missing setting, or another supervisor that runs: a restart changes neither.
+    out.push_str("RestartPreventExitStatus=2 3\n");
     out.push_str("NoNewPrivileges=yes\n");
     out.push_str("PrivateTmp=yes\n");
     out.push_str("RestrictSUIDSGID=yes\n");
@@ -170,6 +182,12 @@ pub fn render_systemd_service(cfg: &ServiceUnitConfig) -> String {
             "ReadWritePaths={}\n",
             format_systemd_value(&hx_home)
         ));
+        if !Path::new(&work_dir).starts_with(&hx_home) {
+            out.push_str(&format!(
+                "ReadWritePaths={}\n",
+                format_systemd_value(&work_dir)
+            ));
+        }
         out.push_str(&format!(
             "ReadOnlyPaths={}\n",
             format_systemd_value(&pack_dir)
@@ -195,12 +213,13 @@ pub fn render_launchd_plist(cfg: &ServiceUnitConfig) -> String {
     let hx_home_raw = sanitize_single_line(&cfg.hx_home.to_string_lossy());
     let hx_home = xml_escape(&hx_home_raw);
     let pack_dir = xml_escape(&sanitize_single_line(&cfg.pack_dir.to_string_lossy()));
+    let work_dir = xml_escape(&sanitize_single_line(&cfg.work_dir.to_string_lossy()));
     let stdout_path = xml_escape(&format!(
-        "{}/logs/supervisor.stdout.log",
+        "{}/log/supervisor.stdout.log",
         hx_home_raw.trim_end_matches('/')
     ));
     let stderr_path = xml_escape(&format!(
-        "{}/logs/supervisor.stderr.log",
+        "{}/log/supervisor.stderr.log",
         hx_home_raw.trim_end_matches('/')
     ));
     let restart_sec = cfg.restart_sec.max(1);
@@ -210,6 +229,7 @@ pub fn render_launchd_plist(cfg: &ServiceUnitConfig) -> String {
     out.push_str(
         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
     );
+    out.push_str("<!-- Before you load it, create the folder log in HX_HOME. -->\n");
     out.push_str("<plist version=\"1.0\">\n");
     out.push_str("<dict>\n");
     out.push_str("  <key>Label</key>\n");
@@ -241,6 +261,8 @@ pub fn render_launchd_plist(cfg: &ServiceUnitConfig) -> String {
     out.push_str(&format!("    <string>{hx_home}</string>\n"));
     out.push_str("    <key>HX_PACK</key>\n");
     out.push_str(&format!("    <string>{pack_dir}</string>\n"));
+    out.push_str("    <key>HX_WORK</key>\n");
+    out.push_str(&format!("    <string>{work_dir}</string>\n"));
     out.push_str("    <key>LANG</key>\n");
     out.push_str("    <string>C.UTF-8</string>\n");
     out.push_str("    <key>TZ</key>\n");
@@ -328,6 +350,7 @@ mod tests {
             hx_bin: PathBuf::from("/usr/local/bin/hx"),
             hx_home: PathBuf::from("/var/lib/hx"),
             pack_dir: PathBuf::from("/opt/packs/toy"),
+            work_dir: PathBuf::from("/srv/work"),
             user: None,
             restart_sec: 15,
         }
@@ -349,6 +372,8 @@ mod tests {
         assert!(unit.contains("RestartSec=15"));
         assert!(unit.contains("Environment=HX_HOME=/var/lib/hx"));
         assert!(unit.contains("Environment=HX_PACK=/opt/packs/toy"));
+        assert!(unit.contains("Environment=HX_WORK=/srv/work"));
+        assert!(unit.contains("RestartPreventExitStatus=2 3"));
         assert!(unit.contains(
             "ExecStart=/usr/local/bin/hx --home /var/lib/hx --pack /opt/packs/toy supervisor"
         ));
@@ -373,7 +398,8 @@ mod tests {
         let unit = try_render_systemd_service(&cfg).unwrap();
         assert!(unit.contains("User=hxworker"));
         assert!(unit.contains("ProtectSystem=strict"));
-        assert!(unit.contains("ReadWritePaths=/var/lib/hx"));
+        assert!(unit.contains("ReadWritePaths=/var/lib/hx\n"));
+        assert!(unit.contains("ReadWritePaths=/srv/work\n"));
         assert!(unit.contains("ReadOnlyPaths=/opt/packs/toy"));
         assert!(unit.contains("WantedBy=multi-user.target"));
     }
@@ -387,10 +413,11 @@ mod tests {
         assert!(plist.contains("<plist version=\"1.0\">"));
         assert!(plist.contains("<key>KeepAlive</key>"));
         assert!(plist.contains("<key>StandardOutPath</key>"));
-        assert!(plist.contains("<string>/var/lib/hx/logs/supervisor.stdout.log</string>"));
+        assert!(plist.contains("<string>/var/lib/hx/log/supervisor.stdout.log</string>"));
         assert!(plist.contains("<key>StandardErrorPath</key>"));
-        assert!(plist.contains("<string>/var/lib/hx/logs/supervisor.stderr.log</string>"));
+        assert!(plist.contains("<string>/var/lib/hx/log/supervisor.stderr.log</string>"));
         assert!(plist.contains("<key>HX_HOME</key>"));
+        assert!(plist.contains("<key>HX_WORK</key>\n    <string>/srv/work</string>"));
         assert!(plist.contains("<string>/var/lib/hx</string>"));
         assert!(plist.contains("<key>ThrottleInterval</key>\n  <integer>15</integer>"));
         assert!(plist.ends_with("</plist>\n"));
@@ -423,6 +450,12 @@ mod tests {
         bad_cr.pack_dir = PathBuf::from("/opt/packs/toy\rUser=root");
         assert!(try_render_systemd_service(&bad_cr).is_err());
         assert!(try_render_launchd_plist(&bad_cr).is_err());
+
+        // And in work_dir.
+        let mut bad_work = sample_config();
+        bad_work.work_dir = PathBuf::from("/srv/work\nUser=root");
+        assert!(try_render_systemd_service(&bad_work).is_err());
+        assert!(try_render_launchd_plist(&bad_work).is_err());
 
         // XML injection in hx_home.
         let mut bad_xml = sample_config();

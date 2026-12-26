@@ -1,2128 +1,1167 @@
-//! Mission Control interactive application state machine (`App`), keyboard & mouse
-//! event handling, fuzzy command palette, overlays, and deterministic animation ticks.
+//! State of the screen and what keys, clicks and answers do to it.
+//!
+//! Three rules hold everywhere:
+//! - a key that moves never writes. What writes is first *armed*: the footer says what will
+//!   happen, and Enter does it. An armed act carries the record it was made for, so nothing that
+//!   changes underneath can redirect it;
+//! - the ledger is read and written on another thread, and the screen never waits;
+//! - what was typed is kept until it has been recorded.
 
+use std::collections::BTreeMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use hx_core::FeedItem;
+use hx_bench::common::BenchError;
+use hx_bench::supervisor::write_stop_file;
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use ratatui::style::Color;
 
-use crate::actions::{
-    action_accept_proposal, action_approve_pending, action_decline_pending,
-    action_extend_lease_12h, action_record_blind_rating, action_reject_proposal,
-    action_reset_strategist_notebook, action_run_leg_debrief, action_set_fleet_max_legs,
-    action_set_slot_share_pct, action_strategist_talk, action_toggle_pause,
-    action_toggle_slot_enabled, action_toggle_stop, action_toggle_strategist_enabled,
-    action_toggle_strategist_mode,
-};
-use crate::anim::{AnimState, ToastKind};
-use crate::data::{
-    extract_cited_ids, is_home_initialized, load_snapshot, load_snapshot_result, MissionSnapshot,
-    StrategistBubble,
-};
-use crate::demo::simulate_demo_tick;
-use crate::theme::take_chars;
+use crate::actions::{self, Act, TuiError, TuiResult};
+use crate::composer::Composer;
+use crate::data::{self, now_secs, Snapshot};
+use crate::fx::Depth;
+use crate::kit::Scroll;
+use crate::landscape::Fact;
+use crate::text::clean;
+use crate::theme;
+use crate::ui;
 
-/// The 6 primary Mission Control views (`1`–`6`, `Tab`/`Shift+Tab`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ViewId {
-    Cockpit = 0,
-    Feed = 1,
-    Decisions = 2,
-    Strategist = 3,
-    Legs = 4,
-    System = 5,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum View {
+    #[default]
+    Range,
+    Feed,
+    Decide,
+    Strategist,
+    Legs,
+    System,
 }
 
-impl ViewId {
-    pub const ALL: [ViewId; 6] = [
-        ViewId::Cockpit,
-        ViewId::Feed,
-        ViewId::Decisions,
-        ViewId::Strategist,
-        ViewId::Legs,
-        ViewId::System,
+impl View {
+    pub const ALL: [View; 6] = [
+        View::Range,
+        View::Feed,
+        View::Decide,
+        View::Strategist,
+        View::Legs,
+        View::System,
     ];
-
-    pub fn number(self) -> u8 {
-        (self as u8) + 1
-    }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Cockpit => "Cockpit",
+            Self::Range => "Goal",
             Self::Feed => "Feed",
-            Self::Decisions => "Decisions",
+            Self::Decide => "Decide",
             Self::Strategist => "Strategist",
-            Self::Legs => "Legs & Debrief",
+            Self::Legs => "Legs",
             Self::System => "System",
         }
     }
 
-    pub fn next(self) -> Self {
-        Self::ALL[((self as usize) + 1) % Self::ALL.len()]
-    }
-
-    pub fn prev(self) -> Self {
-        Self::ALL[((self as usize) + Self::ALL.len() - 1) % Self::ALL.len()]
+    pub fn step(self, by: isize) -> Self {
+        let n = Self::ALL.len() as isize;
+        Self::ALL[(self as isize + by).rem_euclid(n) as usize]
     }
 }
 
-/// Interactive filter chips in `[2] Feed`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FeedFilter {
-    All,
-    Outcomes,
-    Verdicts,
-    Surprises,
-    Proposals,
-    Promotions,
+/// What a click stands for. Every drawn control registers one with [`App::hit`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Intent {
+    Go(View),
+    /// Select a row of the current view; a second click opens it.
+    Select(String),
+    /// Same as pressing this key.
+    Press(KeyCode),
+    /// Show the page of a record.
+    Open(String),
+    /// Go where this waiting item is decided.
+    Decide(String),
+    Arm(Box<Act>),
+    /// Swallows the click, so what is under an overlay stays out of reach.
+    Nothing,
 }
 
-impl FeedFilter {
-    pub const ALL: [FeedFilter; 6] = [
-        FeedFilter::All,
-        FeedFilter::Outcomes,
-        FeedFilter::Verdicts,
-        FeedFilter::Surprises,
-        FeedFilter::Proposals,
-        FeedFilter::Promotions,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::All => "All",
-            Self::Outcomes => "Outcomes",
-            Self::Verdicts => "Verdicts",
-            Self::Surprises => "Surprises",
-            Self::Proposals => "Proposals",
-            Self::Promotions => "Promotions",
-        }
-    }
-
-    pub fn matches(self, item: &FeedItem) -> bool {
-        match self {
-            Self::All => true,
-            Self::Outcomes => item.kind == "leg_outcome",
-            Self::Verdicts => item.kind == "verdict",
-            Self::Surprises => item_has_surprise(item),
-            Self::Proposals => item.kind == "proposal_waiting",
-            Self::Promotions => item.kind == "base_promoted",
-        }
-    }
-
-    pub fn next(self) -> Self {
-        let idx = Self::ALL.iter().position(|&f| f == self).unwrap_or(0);
-        Self::ALL[(idx + 1) % Self::ALL.len()]
-    }
-
-    pub fn prev(self) -> Self {
-        let idx = Self::ALL.iter().position(|&f| f == self).unwrap_or(0);
-        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
-    }
+/// What stands in front of the view. The last one gets the keys.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Overlay {
+    Help(Scroll),
+    Palette(ui::palette::State),
+    Record(ui::record::State),
+    Log(Scroll),
+    /// Asks before stopping, or before clearing a stop: the question that was on screen is the
+    /// one that gets answered.
+    Stop {
+        clear: bool,
+        /// When it was asked.
+        since: f64,
+    },
 }
 
-/// Returns true if a `FeedItem` represents an unsteered discovery or reported surprise.
-pub fn item_has_surprise(item: &FeedItem) -> bool {
-    let unsteered = item
-        .details
-        .get("unsteered")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let has_surprises = item
-        .details
-        .get("surprises")
-        .and_then(|v| v.as_array())
-        .is_some_and(|a| !a.is_empty());
-    unsteered || has_surprises
-}
-
-/// Sub-tabs inside `[3] Decisions`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DecisionTab {
-    Proposals,
-    Approvals,
-    BlindRate,
-}
-
-impl DecisionTab {
-    pub const ALL: [DecisionTab; 3] = [
-        DecisionTab::Proposals,
-        DecisionTab::Approvals,
-        DecisionTab::BlindRate,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Proposals => "Proposals",
-            Self::Approvals => "Approvals",
-            Self::BlindRate => "Blind A/B Rate",
-        }
-    }
-
-    pub fn next(self) -> Self {
-        match self {
-            Self::Proposals => Self::Approvals,
-            Self::Approvals => Self::BlindRate,
-            Self::BlindRate => Self::Proposals,
-        }
-    }
-
-    pub fn prev(self) -> Self {
-        match self {
-            Self::Proposals => Self::BlindRate,
-            Self::Approvals => Self::Proposals,
-            Self::BlindRate => Self::Approvals,
-        }
-    }
-}
-
-/// Sub-tabs inside `[5] Legs & Debrief` studio pane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DebriefTab {
-    Chat,
-    Brief,
-    Diff,
-    Verdicts,
-}
-
-impl DebriefTab {
-    pub const ALL: [DebriefTab; 4] = [
-        DebriefTab::Chat,
-        DebriefTab::Brief,
-        DebriefTab::Diff,
-        DebriefTab::Verdicts,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Chat => "1-on-1 Chat",
-            Self::Brief => "brief.md",
-            Self::Diff => "Diff",
-            Self::Verdicts => "Verdicts",
-        }
-    }
-
-    pub fn next(self) -> Self {
-        let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
-        Self::ALL[(idx + 1) % Self::ALL.len()]
-    }
-
-    pub fn prev(self) -> Self {
-        let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
-        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
-    }
-}
-
-/// Active modal or text-input mode.
+/// What the text being typed is for. Each keeps its own draft.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InputMode {
-    Normal,
-    /// Inline reason composer when rejecting a strategist proposal (`x` in Decisions -> Proposals).
-    ProposalRejectReason {
-        proposal_id: String,
-        input: String,
+pub enum Purpose {
+    Talk,
+    Debrief {
+        leg: String,
     },
-    /// Interactive message composer in `[4] Strategist` (`i`).
-    StrategistCompose {
-        input: String,
+    Reject {
+        proposal: String,
     },
-    /// Interactive message composer in `[5] Legs & Debrief` (`i`).
-    DebriefCompose {
-        input: String,
+    Reopen {
+        target: String,
     },
-    /// Fuzzy command palette (`Ctrl+P` or `:`).
-    CommandPalette {
-        query: String,
-        selected: usize,
-    },
-    /// Keybind & architecture help overlay (`?`).
-    HelpOverlay,
-    /// Safety confirmation modal for toggling `$HX_HOME/STOP` (`S` in System or palette).
-    StopConfirmModal,
+    /// Filters the feed as it is typed.
+    Find,
 }
 
-/// Clickable UI hit-target registered during layout/render for mouse support.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ClickTarget {
-    NavTab(ViewId),
-    FeedChip(FeedFilter),
-    FeedRow(usize),
-    DecisionSubTab(DecisionTab),
-    ProposalRow(usize),
-    ApprovalRow(usize),
-    LegRow(usize),
-    DebriefSubTab(DebriefTab),
-    CockpitDecisionCard,
-    CockpitFeedRow(usize),
-    SlotRow(usize),
+impl Purpose {
+    fn draft_key(&self) -> String {
+        format!("{self:?}")
+    }
 }
 
-/// One entry in the fuzzy Command Palette (`Ctrl+P` or `:`).
-#[derive(Debug, Clone, Copy)]
-pub struct PaletteCommand {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub hint: &'static str,
+#[derive(Debug, Clone, PartialEq)]
+pub struct Armed {
+    pub act: Act,
+    pub since: f64,
 }
 
-pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
-    PaletteCommand {
-        id: "view_cockpit",
-        label: "Go to [1] Cockpit Overview",
-        hint: "1",
-    },
-    PaletteCommand {
-        id: "view_feed",
-        label: "Go to [2] Curated Team Feed",
-        hint: "2",
-    },
-    PaletteCommand {
-        id: "view_decisions",
-        label: "Go to [3] Decisions (Proposals / Approvals / Blind A/B)",
-        hint: "3",
-    },
-    PaletteCommand {
-        id: "view_rate",
-        label: "Open Blind A/B Rating Studio (hx rate)",
-        hint: "3 -> Blind A/B",
-    },
-    PaletteCommand {
-        id: "view_strategist",
-        label: "Go to [4] Strategist Partner (hx talk)",
-        hint: "4",
-    },
-    PaletteCommand {
-        id: "view_legs",
-        label: "Go to [5] Legs & 1-on-1 Debrief Studio",
-        hint: "5",
-    },
-    PaletteCommand {
-        id: "view_system",
-        label: "Go to [6] System, Doctor D-01..D-25 & Controls",
-        hint: "6",
-    },
-    PaletteCommand {
-        id: "refresh",
-        label: "Refresh telemetry from ledger now",
-        hint: "r",
-    },
-    PaletteCommand {
-        id: "lease_12h",
-        label: "Extend owner lease +12h",
-        hint: "L",
-    },
-    PaletteCommand {
-        id: "toggle_pause",
-        label: "Toggle Pause / Resume leg dispatch",
-        hint: "P",
-    },
-    PaletteCommand {
-        id: "toggle_stop",
-        label: "Toggle STOP safety file (with confirmation)",
-        hint: "S",
-    },
-    PaletteCommand {
-        id: "strat_mode",
-        label: "Toggle Strategist mode (propose / file)",
-        hint: "m",
-    },
-    PaletteCommand {
-        id: "strat_enable",
-        label: "Toggle Strategist enabled / disabled",
-        hint: "e",
-    },
-    PaletteCommand {
-        id: "strat_reset",
-        label: "Compact & reset Strategist notebook session",
-        hint: "R",
-    },
-    PaletteCommand {
-        id: "fleet_up",
-        label: "Increase fleet max legs (+1)",
-        hint: "+",
-    },
-    PaletteCommand {
-        id: "fleet_down",
-        label: "Decrease fleet max legs (-1)",
-        hint: "-",
-    },
-    PaletteCommand {
-        id: "demo_tick",
-        label: "Simulate live telemetry tick (demo mode)",
-        hint: "Space",
-    },
-    PaletteCommand {
-        id: "help",
-        label: "Show Mission Control Help & Keybinds",
-        hint: "?",
-    },
-    PaletteCommand {
-        id: "quit",
-        label: "Quit Mission Control",
-        hint: "q",
-    },
-];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Plain,
+    Done,
+    /// Stays until a key is pressed.
+    Fail,
+}
 
-/// Full Mission Control TUI application state.
+impl Tone {
+    pub fn mark(self) -> (&'static str, Color) {
+        match self {
+            Self::Plain => ("·", theme::MUTE),
+            Self::Done => ("✓", theme::INK),
+            Self::Fail => ("×", theme::STOP),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Note {
+    pub tone: Tone,
+    pub text: String,
+    pub since: f64,
+    /// Clock time, for the log.
+    pub at: f64,
+}
+
+/// A result that just came in. The range celebrates it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Moment {
+    pub pool: usize,
+    pub id: String,
+    pub gain: f64,
+    /// The leg reported something nobody expected.
+    pub surprise: bool,
+    pub since: f64,
+}
+
+#[derive(Debug)]
+enum Answer {
+    Loaded(Result<Box<Snapshot>, String>),
+    Acted(Box<Act>, TuiResult<String>, Result<Box<Snapshot>, String>),
+    /// The work ended in a panic. Whether an act was recorded is for the next read to say.
+    Broke,
+}
+
+/// Seconds an armed act waits for its Enter.
+const ARMED_FOR: f64 = 10.0;
+/// Seconds before Enter counts.
+const ARMED_AFTER: f64 = 0.15;
+/// A key held down repeats, and terminals do not say so. Two Enters closer than this are one, and
+/// what the first one got ready needs a second one that is clearly apart. The same for clicks.
+const REPEAT: f64 = 0.12;
+const APART: f64 = 0.6;
+const NOTE_FOR: f64 = 6.0;
+/// Seconds without a touch before the picture comes to rest, and how long that takes.
+const SETTLES_AFTER: f64 = 12.0;
+const SETTLES_IN: f64 = 6.0;
+
 pub struct App {
     pub home: PathBuf,
-    pub demo_mode: bool,
-    pub should_quit: bool,
-    pub view: ViewId,
-    pub input_mode: InputMode,
-    pub snapshot: MissionSnapshot,
-    pub anim: AnimState,
+    pub demo: bool,
+    pub quit: bool,
+    pub view: View,
+    pub snap: Snapshot,
+    /// Why the last read failed. The picture on screen is older than it looks while this is set.
+    pub stale: Option<String>,
+    pub depth: Depth,
+    /// Off with `HX_TUI_MOTION=off`: nothing moves except what changed.
+    pub motion: bool,
 
-    // View-specific selections & scroll states
-    pub cockpit_feed_idx: usize,
-    pub feed_filter: FeedFilter,
-    pub feed_idx: usize,
-    pub decision_tab: DecisionTab,
-    pub proposal_idx: usize,
-    pub approval_idx: usize,
-    pub blind_pair_skip_offset: usize,
-    pub blind_card_scroll: u16,
-    pub blind_card_max_scroll: u16,
-    pub strategist_scroll: u16,
-    pub strategist_max_scroll: u16,
-    pub strategist_follow_bottom: bool,
-    pub local_owner_bubbles: Vec<StrategistBubble>,
-    pub leg_idx: usize,
-    pub debrief_tab: DebriefTab,
-    pub debrief_scroll: u16,
-    pub debrief_max_scroll: u16,
-    pub legs_roster_rect: Option<Rect>,
-    pub slot_idx: usize,
-    pub doctor_scroll: usize,
-    pub system_doctor_rect: Option<Rect>,
+    /// Seconds since the start, the clock of every animation.
+    pub time: f64,
+    /// Clock of what only moves for its own sake. It slows down and stops when nobody touches
+    /// anything, so a screen left open costs nothing.
+    pub ambient: f64,
+    touched: f64,
+    pub overlays: Vec<Overlay>,
+    pub composer: Option<(Purpose, Composer)>,
+    /// Counts what was ever armed: the same act armed again is still a new one.
+    armings: u64,
+    pub armed: Option<Armed>,
+    pub busy: Option<(Act, f64)>,
+    pub note: Option<Note>,
+    pub log: Vec<Note>,
+    pub moment: Option<Moment>,
+    /// The owner asked for the demo from the welcome page.
+    pub demo_wanted: bool,
+    /// Text to put on the clipboard of the terminal.
+    pub copy: Option<String>,
+    /// When the owner last looked, in seconds since the epoch.
+    pub seen: Option<f64>,
 
-    // Demo simulation counter & mouse hitboxes (populated during render)
-    pub demo_tick_count: u64,
-    pub hitboxes: Vec<(Rect, ClickTarget)>,
+    pub range: ui::range::State,
+    pub feed: ui::feed::State,
+    pub decide: ui::decide::State,
+    pub strategist: ui::strategist::State,
+    pub legs: ui::legs::State,
+    pub system: ui::system::State,
+
+    /// Set by the drawing code when the view changes.
+    pub(crate) before: Option<Buffer>,
+    pub(crate) last: Option<Buffer>,
+    pub(crate) entered: f64,
+    hits: Vec<(Rect, Intent)>,
+    hover: Option<(u16, u16)>,
+    drafts: BTreeMap<String, Composer>,
+    /// Work on this thread instead of another one. For tests.
+    inline: bool,
+    loading: bool,
+    /// The first picture is still being read.
+    pub opening: bool,
+    /// Leaves as soon as the act under way is answered.
+    leaving: bool,
+    /// A stop asked for while something else was being recorded.
+    queued: Option<Act>,
+    /// The owner asked for this read, so a failure is said again.
+    asked: bool,
+    last_enter: f64,
+    load_began: Instant,
+    load_took: Duration,
+    stamp: (u64, u128, bool),
+    checked: f64,
+    demo_ticks: u64,
+    tx: Sender<Answer>,
+    rx: Receiver<Answer>,
 }
 
 impl App {
-    pub fn new(home: PathBuf, demo_mode: bool) -> Self {
-        let snapshot = load_snapshot(&home);
-        let mut app = Self {
-            home,
-            demo_mode,
-            should_quit: false,
-            view: ViewId::Cockpit,
-            input_mode: InputMode::Normal,
-            snapshot,
-            anim: AnimState::new(),
-            cockpit_feed_idx: 0,
-            feed_filter: FeedFilter::All,
-            feed_idx: 0,
-            decision_tab: DecisionTab::Proposals,
-            proposal_idx: 0,
-            approval_idx: 0,
-            blind_pair_skip_offset: 0,
-            blind_card_scroll: 0,
-            blind_card_max_scroll: 0,
-            strategist_scroll: 0,
-            strategist_max_scroll: 0,
-            strategist_follow_bottom: false,
-            local_owner_bubbles: Vec::new(),
-            leg_idx: 0,
-            debrief_tab: DebriefTab::Chat,
-            debrief_scroll: 0,
-            debrief_max_scroll: 0,
-            legs_roster_rect: None,
-            slot_idx: 0,
-            doctor_scroll: 0,
-            system_doctor_rect: None,
-            demo_tick_count: 0,
-            hitboxes: Vec::new(),
-        };
-        app.sync_springs();
-        if demo_mode {
-            app.anim.push_toast(
-                ToastKind::Info,
-                "DEMO MISSION ACTIVE",
-                "Press [Space] for live tick • [Ctrl+P] commands • [?] help",
-            );
-        }
+    /// Ready to draw at once. The first read happens on another thread, like all the others.
+    pub fn open_home(home: PathBuf, demo: bool) -> Self {
+        let mut app = Self::empty(home, demo);
+        app.opening = true;
+        app.refresh();
         app
     }
 
-    /// Reloads the real ledger snapshot strictly read-only and updates spring targets smoothly.
-    /// On transient read errors when already initialized, preserves the last good snapshot and
-    /// surfaces a warning toast instead of flipping back to Onboarding.
+    /// Reads the ledger before it returns. Every later read happens on another thread.
+    pub fn new(home: PathBuf, demo: bool) -> Self {
+        let mut app = Self::empty(home, demo);
+        let read = data::load(&app.home).map(Box::new);
+        app.take_snapshot(read);
+        app
+    }
+
+    fn empty(home: PathBuf, demo: bool) -> Self {
+        let (tx, rx) = channel();
+        let seen = if demo {
+            Some(now_secs(Utc::now()) - 14.0 * 3600.0)
+        } else {
+            read_seen(&home)
+        };
+        Self {
+            stamp: data::stamp(&home),
+            home,
+            demo,
+            quit: false,
+            view: View::Range,
+            snap: Snapshot::empty(),
+            stale: None,
+            depth: Depth::True,
+            motion: true,
+            time: 0.0,
+            ambient: 0.0,
+            touched: 0.0,
+            overlays: Vec::new(),
+            composer: None,
+            armings: 0,
+            armed: None,
+            busy: None,
+            note: None,
+            log: Vec::new(),
+            moment: None,
+            demo_wanted: false,
+            copy: None,
+            seen,
+            range: Default::default(),
+            feed: Default::default(),
+            decide: Default::default(),
+            strategist: Default::default(),
+            legs: Default::default(),
+            system: Default::default(),
+            before: None,
+            last: None,
+            entered: -10.0,
+            hits: Vec::new(),
+            hover: None,
+            drafts: BTreeMap::new(),
+            inline: false,
+            loading: false,
+            opening: false,
+            leaving: false,
+            queued: None,
+            asked: false,
+            last_enter: f64::NEG_INFINITY,
+            load_began: Instant::now(),
+            load_took: Duration::ZERO,
+            checked: 0.0,
+            demo_ticks: 0,
+            tx,
+            rx,
+        }
+    }
+
+    /// Same, with every read and write done before the call returns.
+    pub fn inline(home: PathBuf, demo: bool) -> Self {
+        Self {
+            inline: true,
+            ..Self::new(home, demo)
+        }
+    }
+
+    /// Seconds since the epoch.
+    pub fn now(&self) -> f64 {
+        now_secs(Utc::now())
+    }
+
+    pub fn hit(&mut self, area: Rect, intent: Intent) {
+        self.hits.push((area, intent));
+    }
+
+    pub(crate) fn clear_hits(&mut self) {
+        self.hits.clear();
+    }
+
+    pub fn hits(&self) -> &[(Rect, Intent)] {
+        &self.hits
+    }
+
+    /// Is the pointer over this area?
+    pub fn hovers(&self, area: Rect) -> bool {
+        self.hover.is_some_and(|p| area.contains(p.into()))
+    }
+
+    pub fn is_armed(&self, test: impl Fn(&Act) -> bool) -> bool {
+        self.armed.as_ref().is_some_and(|a| test(&a.act))
+    }
+
+    // ------------------------------------------------------------------ time
+
+    /// Moves every clock on by `dt` seconds and takes in what other threads finished.
+    pub fn tick(&mut self, dt: f64) {
+        // Time spent away (a suspended terminal) must not make a message vanish unseen, and
+        // nothing that was armed before may survive it.
+        self.time += dt.clamp(0.0, 1.5);
+        if dt > 2.0 {
+            self.disarm();
+        }
+        self.ambient += dt.clamp(0.0, 0.25) * self.liveliness();
+        while let Ok(answer) = self.rx.try_recv() {
+            self.receive(answer);
+        }
+        if self
+            .armed
+            .as_ref()
+            .is_some_and(|a| self.time - a.since > ARMED_FOR)
+        {
+            self.armed = None;
+        }
+        if self
+            .note
+            .as_ref()
+            .is_some_and(|n| n.tone != Tone::Fail && self.time - n.since > NOTE_FOR)
+        {
+            self.note = None;
+        }
+        if self
+            .moment
+            .as_ref()
+            .is_some_and(|m| self.time - m.since > 6.0)
+        {
+            self.moment = None;
+        }
+        ui::range::tick(self, dt.clamp(0.0, 0.25));
+    }
+
+    /// 1 while the owner is here, down to 0 after a while without a key or a click.
+    fn liveliness(&self) -> f64 {
+        if self.motion {
+            (1.0 - (self.time - self.touched - SETTLES_AFTER) / SETTLES_IN).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Frames a second worth drawing right now.
+    pub fn frame_rate(&self) -> f64 {
+        let fresh = self.time - self.entered < 0.6
+            || self.moment.is_some()
+            || self.armed.is_some()
+            || self.busy.is_some()
+            || self.range.is_moving();
+        if fresh {
+            30.0
+        } else if self.liveliness() > 0.0 {
+            12.0
+        } else {
+            1.0
+        }
+    }
+
+    /// Is the text cursor lit now?
+    pub fn blink(&self) -> bool {
+        self.liveliness() == 0.0 || (self.time * 1.6).fract() < 0.6
+    }
+
+    /// The ledger is there and no picture of it could ever be read.
+    pub fn is_unreadable(&self) -> bool {
+        self.stale.is_some() && self.snap.status.is_none()
+    }
+
+    /// Reads the ledger again if anything was written, and now and then because time passes.
+    pub fn refresh_if_changed(&mut self) {
+        // A large ledger takes a while to read: leave the disk and the processor to the swarm.
+        if self.load_began.elapsed() < self.load_took * 6 {
+            return;
+        }
+        let stamp = data::stamp(&self.home);
+        if stamp != self.stamp || self.time - self.checked > 15.0 {
+            self.refresh();
+        }
+    }
+
     pub fn refresh(&mut self) {
-        match load_snapshot_result(&self.home) {
-            Ok(snap) => {
-                self.snapshot = snap;
-                self.clamp_selections();
-                self.sync_springs();
+        if self.loading {
+            return;
+        }
+        self.stamp = data::stamp(&self.home);
+        self.checked = self.time;
+        let home = self.home.clone();
+        self.loading = true;
+        self.load_began = Instant::now();
+        self.start(move || Answer::Loaded(data::load(&home).map(Box::new)));
+    }
+
+    fn start(&mut self, work: impl FnOnce() -> Answer + Send + 'static) {
+        if self.inline {
+            let answer = work();
+            self.receive(answer);
+        } else {
+            let tx = self.tx.clone();
+            thread::spawn(move || {
+                let answer = catch_unwind(AssertUnwindSafe(work)).unwrap_or(Answer::Broke);
+                let _ = tx.send(answer);
+            });
+        }
+    }
+
+    fn receive(&mut self, answer: Answer) {
+        match answer {
+            Answer::Broke => {
+                self.loading = false;
+                self.opening = false;
+                self.busy = None;
+                self.leaving = false;
+                self.stale = Some("the reader failed".to_string());
+                self.say(
+                    Tone::Fail,
+                    "Something broke while working on the ledger. Press r to read it again",
+                );
             }
-            Err(err) => {
-                if self.snapshot.initialized || is_home_initialized(&self.home) {
-                    self.snapshot.initialized = true;
-                    self.snapshot.last_error = Some(err.clone());
-                    self.anim.push_toast(
-                        ToastKind::Warning,
-                        "Refresh Warning",
-                        format!("Kept last snapshot ({err})"),
-                    );
-                } else {
-                    let mut empty = MissionSnapshot::empty();
-                    empty.last_error = Some(err);
-                    self.snapshot = empty;
-                    self.clamp_selections();
+            Answer::Loaded(read) => {
+                self.loading = false;
+                self.load_took = self.load_began.elapsed();
+                self.take_snapshot(read);
+            }
+            Answer::Acted(act, result, read) => {
+                self.busy = None;
+                let done = result.is_ok();
+                self.take_snapshot(read);
+                match result {
+                    Ok(message) => {
+                        self.after(&act);
+                        self.say(Tone::Done, message);
+                    }
+                    Err(_) if *act == Act::Stop && self.is_stopped() => self.say(
+                        Tone::Fail,
+                        "STOP is in place, but the harness has not confirmed that the legs ended",
+                    ),
+                    Err(TuiError::Bench(BenchError::ResultUnknown(_))) => self.say(
+                        Tone::Fail,
+                        "Not known yet if it was done. Look before you ask again",
+                    ),
+                    Err(why) => self.say(Tone::Fail, format!("Not done: {why}")),
+                }
+                if let Some(next) = self.queued.take() {
+                    self.perform(next);
+                } else if std::mem::take(&mut self.leaving) {
+                    self.quit = done;
                 }
             }
         }
     }
 
-    /// Advances all animations by `dt_secs` (called at 30 FPS).
-    pub fn tick(&mut self, dt_secs: f64) {
-        self.anim.tick(dt_secs);
+    /// Leaves, but not before the act under way is answered. Asked twice, it leaves at once.
+    pub fn leave_when_done(&mut self) {
+        if self.busy.is_none() || self.leaving {
+            self.quit = true;
+        } else {
+            self.leaving = true;
+            self.say(
+                Tone::Plain,
+                "Leaving once the answer is here. Again to leave now",
+            );
+        }
     }
 
-    /// Updates spring target values for quota gauges, chance meter, stack pieces, and budgets.
-    pub fn sync_springs(&mut self) {
-        if let Some(ref status) = self.snapshot.status {
-            let p_now = status.chance.as_ref().map(|c| c.p_now).unwrap_or(0.0);
-            self.anim.set_spring_target("chance", p_now);
-
-            for q in &status.quota {
-                let key = format!("quota:{}:{}", q.provider, q.window);
-                self.anim.set_spring_target(key, q.used.clamp(0.0, 1.0));
+    fn take_snapshot(&mut self, read: Result<Box<Snapshot>, String>) {
+        let first = std::mem::take(&mut self.opening);
+        let asked = std::mem::take(&mut self.asked);
+        let snap = match read {
+            Ok(snap) if self.snap.initialized && !snap.initialized => {
+                Err("the ledger is no longer there".to_string())
             }
-
-            let max_gain = status
-                .stack
-                .iter()
-                .filter_map(|p| p.value)
-                .map(f64::abs)
-                .fold(0.5_f64, f64::max);
-            for p in &status.stack {
-                let norm = p.value.unwrap_or(0.0).abs() / max_gain;
-                self.anim
-                    .set_spring_target(format!("stack:{}", p.id), norm.clamp(0.0, 1.0));
-            }
-        }
-
-        for st in &self.snapshot.slots {
-            self.anim.set_spring_target(
-                format!("slot_used:{}", st.slot.slot_id),
-                st.used_fraction.clamp(0.0, 1.0),
-            );
-            self.anim.set_spring_target(
-                format!("slot_share:{}", st.slot.slot_id),
-                (st.slot.share_pct / 100.0).clamp(0.0, 1.0),
-            );
-        }
-
-        if let Some(ref hdr) = self.snapshot.hard_header {
-            let ratio = if hdr.strategist_share_limit > 0.0 {
-                (hdr.strategist_share_used / hdr.strategist_share_limit).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            self.anim.set_spring_target("strategist_share", ratio);
-        }
-
-        let rating_ratio = if self.snapshot.owner_rating_minutes_budget > 0.0 {
-            (self.snapshot.owner_rating_minutes_used / self.snapshot.owner_rating_minutes_budget)
-                .clamp(0.0, 1.0)
-        } else {
-            0.0
+            other => other,
         };
-        self.anim.set_spring_target("rating_budget", rating_ratio);
-    }
-
-    fn clamp_selections(&mut self) {
-        let feed_len = self.filtered_feed_items().len();
-        if feed_len == 0 {
-            self.feed_idx = 0;
-        } else {
-            self.feed_idx = self.feed_idx.min(feed_len - 1);
+        let snap = match snap {
+            Ok(snap) => *snap,
+            Err(e) => {
+                if asked || self.stale.as_ref() != Some(&e) {
+                    self.say(
+                        Tone::Fail,
+                        format!("The ledger could not be read, this is the last picture: {e}"),
+                    );
+                }
+                self.snap.initialized = true;
+                self.stale = Some(e);
+                return;
+            }
+        };
+        if first {
+            // Whatever moved while nothing was on screen moved for nobody.
+            self.entered = self.time;
         }
-
-        let all_feed_len = self.snapshot.team_feed.items.len();
-        if all_feed_len == 0 {
-            self.cockpit_feed_idx = 0;
-        } else {
-            self.cockpit_feed_idx = self.cockpit_feed_idx.min(all_feed_len - 1);
+        // A read that started earlier must not undo a later one.
+        if snap.read_at < self.snap.read_at {
+            return;
         }
-
-        let prop_len = self.snapshot.waiting_proposals.len();
-        if prop_len == 0 {
-            self.proposal_idx = 0;
-        } else {
-            self.proposal_idx = self.proposal_idx.min(prop_len - 1);
-        }
-
-        let app_len = self.snapshot.approvals.len();
-        if app_len == 0 {
-            self.approval_idx = 0;
-        } else {
-            self.approval_idx = self.approval_idx.min(app_len - 1);
-        }
-
-        let leg_len = self.snapshot.legs.len();
-        if leg_len == 0 {
-            self.leg_idx = 0;
-        } else {
-            self.leg_idx = self.leg_idx.min(leg_len - 1);
-        }
-
-        let slot_len = self.snapshot.slots.len();
-        if slot_len == 0 {
-            self.slot_idx = 0;
-        } else {
-            self.slot_idx = self.slot_idx.min(slot_len - 1);
-        }
-
-        let doc_len = self.snapshot.doctor_rows.len();
-        if doc_len == 0 {
-            self.doctor_scroll = 0;
-        } else {
-            self.doctor_scroll = self.doctor_scroll.min(doc_len - 1);
-        }
-    }
-
-    /// Returns filtered chronological feed items (newest first for ergonomic Mission Control reading).
-    pub fn filtered_feed_items(&self) -> Vec<&FeedItem> {
-        self.snapshot
-            .team_feed
-            .items
+        self.stale = None;
+        let known: std::collections::BTreeSet<&str> = self
+            .snap
+            .landscape
+            .records
             .iter()
-            .rev()
-            .filter(|it| self.feed_filter.matches(it))
-            .collect()
-    }
-
-    /// Returns combined Strategist timeline bubbles (ledger digests + session owner prompts).
-    pub fn combined_strategist_bubbles(&self) -> Vec<StrategistBubble> {
-        let mut all = self.snapshot.strategist_history.clone();
-        all.extend(self.local_owner_bubbles.clone());
-        all.sort_by(|a, b| a.ts.cmp(&b.ts));
-        all
-    }
-
-    /// Returns the currently displayed blind A/B rating pair (if any remain).
-    pub fn current_blind_pair(&self) -> Option<&crate::data::BlindRatePair> {
-        let len = self.snapshot.blind_pairs.len();
-        if len == 0 {
-            return None;
+            .map(|r| r.id.as_str())
+            .collect();
+        if self.snap.initialized {
+            self.moment = snap
+                .landscape
+                .records
+                .iter()
+                .rev()
+                .filter(|r| !known.contains(r.id.as_str()))
+                .find_map(|r| match &r.fact {
+                    Fact::Ruled {
+                        outcome, mean, leg, ..
+                    } if outcome == "accepted" => Some(Moment {
+                        pool: r.pool,
+                        id: r.id.clone(),
+                        gain: *mean,
+                        surprise: snap.surprised(leg),
+                        since: self.time,
+                    }),
+                    _ => None,
+                })
+                .or(self.moment.take());
         }
-        Some(&self.snapshot.blind_pairs[self.blind_pair_skip_offset % len])
+        self.snap = snap;
+        // The leg on screen may have ended meanwhile.
+        self.legs.detail = None;
     }
 
-    /// Returns fuzzy-filtered command palette items matching `query`.
-    pub fn filtered_palette_commands(query: &str) -> Vec<&'static PaletteCommand> {
-        let q = query.trim().to_ascii_lowercase();
-        if q.is_empty() {
-            return PALETTE_COMMANDS.iter().collect();
+    // ------------------------------------------------------------ messages
+
+    pub fn say(&mut self, tone: Tone, text: impl Into<String>) {
+        let note = Note {
+            tone,
+            text: clean(&text.into()).replace('\n', " "),
+            since: self.time,
+            at: self.now(),
+        };
+        self.log.push(note.clone());
+        if self.log.len() > 200 {
+            self.log.remove(0);
         }
-        PALETTE_COMMANDS
-            .iter()
-            .filter(|cmd| {
-                fuzzy_match(&q, &cmd.label.to_ascii_lowercase())
-                    || fuzzy_match(&q, &cmd.id.to_ascii_lowercase())
-            })
-            .collect()
+        self.note = Some(note);
     }
 
-    pub fn switch_view(&mut self, next: ViewId) {
-        if self.view != next {
-            self.view = next;
-            self.anim.nudge_springs_for_view_transition();
+    // ---------------------------------------------------------------- acts
+
+    /// Gets `act` ready. Nothing happens before [`App::confirm`].
+    pub fn arm(&mut self, act: Act) {
+        if !self.snap.initialized {
+            self.say(
+                Tone::Fail,
+                "There is no ledger here yet, so there is nothing to change",
+            );
+            return;
+        }
+        if self.is_unreadable() {
+            self.say(Tone::Fail, "The ledger could not be read. r reads it again");
+            return;
+        }
+        if self.is_recording() {
+            return;
+        }
+        self.note = None;
+        self.armings += 1;
+        self.armed = Some(Armed {
+            act,
+            since: self.time,
+        });
+    }
+
+    /// One act at a time. Says so when another one is still under way.
+    fn is_recording(&mut self) -> bool {
+        if self.busy.is_some() {
+            self.say(
+                Tone::Plain,
+                "One thing at a time: the last decision is still being recorded",
+            );
+        }
+        self.busy.is_some()
+    }
+
+    pub fn disarm(&mut self) {
+        self.armed = None;
+    }
+
+    pub fn confirm(&mut self) {
+        if self
+            .armed
+            .as_ref()
+            .is_some_and(|a| self.time - a.since < ARMED_AFTER)
+        {
+            return;
+        }
+        if let Some(armed) = self.armed.take() {
+            self.perform(armed.act);
         }
     }
 
-    /// Jumps directly into `[5] Legs & Debrief` with `leg_id` selected.
-    pub fn jump_to_leg_debrief(&mut self, leg_id: &str) {
-        if let Some(pos) = self.snapshot.legs.iter().position(|l| l.id == leg_id) {
-            self.leg_idx = pos;
-            self.debrief_tab = DebriefTab::Chat;
-            self.switch_view(ViewId::Legs);
-            self.anim.trigger_flash("legs");
+    /// Carries out `act` on another thread, then reads the ledger again.
+    pub fn perform(&mut self, act: Act) {
+        // The file that stops everything is written first and from here: nothing may stand
+        // between the owner and a stop.
+        if act == Act::Stop {
+            if let Err(e) = write_stop_file(&self.home) {
+                self.say(Tone::Fail, format!("STOP could not be written: {e}"));
+                return;
+            }
+            if self.busy.is_some() {
+                self.queued = Some(act);
+                self.say(Tone::Done, "STOP is in place. Its record follows");
+                return;
+            }
+        }
+        if self.is_recording() {
+            return;
+        }
+        self.note = None;
+        self.busy = Some((act.clone(), self.time));
+        let (home, demo) = (self.home.clone(), self.demo);
+        self.start(move || {
+            let result = actions::run(&home, demo, &act);
+            let read = data::load(&home).map(Box::new);
+            Answer::Acted(Box::new(act), result, read)
+        });
+    }
+
+    /// Bookkeeping once an act is in the ledger.
+    fn after(&mut self, act: &Act) {
+        match act {
+            Act::Talk { .. } => self.forget_draft(&Purpose::Talk),
+            Act::Debrief { leg, .. } => {
+                self.forget_draft(&Purpose::Debrief { leg: leg.clone() });
+                self.legs.talk_scroll_to_end = true;
+            }
+            Act::RejectProposal { id, .. } => self.forget_draft(&Purpose::Reject {
+                proposal: id.clone(),
+            }),
+            Act::Approve(a) => ui::decide::move_on(self, a.id()),
+            Act::Reopen { target, .. } => self.forget_draft(&Purpose::Reopen {
+                target: target.clone(),
+            }),
+            _ => {}
+        }
+    }
+
+    pub fn demo_tick(&mut self) {
+        if self.demo && !self.is_recording() {
+            self.perform(Act::DemoTick { n: self.demo_ticks });
+            self.demo_ticks += 1;
+        }
+    }
+
+    // -------------------------------------------------------------- typing
+
+    /// Opens the editor, with what was left in it last time.
+    pub fn compose(&mut self, purpose: Purpose) {
+        self.disarm();
+        let draft = self.drafts.remove(&purpose.draft_key()).unwrap_or_default();
+        self.composer = Some((purpose, draft));
+    }
+
+    pub fn is_composing(&self, test: impl Fn(&Purpose) -> bool) -> bool {
+        self.composer.as_ref().is_some_and(|(p, _)| test(p))
+    }
+
+    pub fn draft(&self, purpose: &Purpose) -> Option<&Composer> {
+        self.drafts.get(&purpose.draft_key())
+    }
+
+    /// Puts the text away, unless it only filters a list. The draft is kept.
+    pub(crate) fn put_text_away(&mut self) {
+        if self.is_composing(|p| *p != Purpose::Find) {
+            self.close_composer();
+        }
+    }
+
+    fn close_composer(&mut self) {
+        if let Some((purpose, composer)) = self.composer.take() {
+            if !composer.text().trim().is_empty() {
+                self.drafts.insert(purpose.draft_key(), composer);
+            }
+        }
+    }
+
+    fn forget_draft(&mut self, purpose: &Purpose) {
+        self.drafts.remove(&purpose.draft_key());
+    }
+
+    fn submit(&mut self) {
+        let Some((purpose, composer)) = &self.composer else {
+            return;
+        };
+        let (purpose, text) = (purpose.clone(), composer.text().trim().to_string());
+        // The box stays open with its text while something else is being recorded.
+        if purpose != Purpose::Find && self.is_recording() {
+            return;
+        }
+        let goal = self.snap.goal.as_ref().map(|g| g.id.clone());
+        let act = match purpose {
+            Purpose::Find => {
+                self.close_composer();
+                return;
+            }
+            Purpose::Reject { proposal } => Act::RejectProposal {
+                id: proposal,
+                reason: text,
+            },
+            _ if text.is_empty() => return,
+            Purpose::Talk => {
+                let Some(goal) = goal else { return };
+                self.strategist.said(&text, self.now());
+                Act::Talk {
+                    goal,
+                    provider: self.snap.strategist.provider.clone(),
+                    text,
+                }
+            }
+            Purpose::Debrief { leg } => Act::Debrief { leg, text },
+            Purpose::Reopen { target } => Act::Reopen {
+                target,
+                reason: text,
+            },
+        };
+        // The draft goes once the act is recorded, not before.
+        self.close_composer();
+        self.overlays.clear();
+        self.perform(act);
+    }
+
+    // -------------------------------------------------------------- moving
+
+    pub fn go(&mut self, view: View) {
+        if self.view != view {
+            self.disarm();
+            self.close_composer();
+            self.view = view;
+            self.legs.back = None;
+            self.before = self.last.take();
+            self.entered = self.time;
+        }
+    }
+
+    /// Opens the page of a record, on top of whatever is there.
+    pub fn open(&mut self, id: &str) {
+        if self.snap.leg(id).is_some() {
+            return ui::legs::show_from(self, id);
+        }
+        match ui::record::State::load(self, id) {
+            Some(state) => {
+                self.disarm();
+                self.overlays.push(Overlay::Record(state));
+            }
+            None => self.say(Tone::Plain, format!("There is no page for {id}")),
+        }
+    }
+
+    /// Goes to the place where a waiting item is decided, with that item selected.
+    pub fn decide_on(&mut self, key: &str) {
+        self.overlays.clear();
+        self.put_text_away();
+        self.go(View::Decide);
+        ui::decide::show(self, key);
+    }
+
+    // ---------------------------------------------------------------- keys
+
+    pub fn paste(&mut self, text: &str) {
+        self.touched = self.time;
+        let left_out = if let Some(Overlay::Palette(p)) = self.overlays.last_mut() {
+            p.query.insert(&text.replace(['\n', '\r'], " "))
+        } else if let Some((_, composer)) = &mut self.composer {
+            composer.insert(text)
         } else {
-            self.anim.push_toast(
-                ToastKind::Warning,
-                "Leg Not Found",
-                format!("No leg '{leg_id}' in roster"),
+            0 // Anywhere else a paste is not a command.
+        };
+        if left_out > 0 {
+            self.say(
+                Tone::Fail,
+                format!("The end does not fit: {left_out} characters were left out"),
             );
         }
     }
 
-    /// Handles a keyboard event cleanly across all modes & views.
     pub fn handle_key(&mut self, key: KeyEvent) {
-        // Never double-fire on KeyEventKind::Release (Kitty/CSI-u/Windows terminals).
         if key.kind == KeyEventKind::Release {
             return;
         }
-        let is_repeat = key.kind == KeyEventKind::Repeat;
-
-        // Global Ctrl+C always quits cleanly.
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            self.should_quit = true;
+        self.touched = self.time;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('c') {
+            self.leave_when_done();
             return;
         }
-
-        // Global Ctrl+P toggles Command Palette from anywhere (Press-only).
-        if !is_repeat
-            && key.modifiers.contains(KeyModifiers::CONTROL)
-            && key.code == KeyCode::Char('p')
+        let writing =
+            self.composer.is_some() || matches!(self.overlays.last(), Some(Overlay::Palette(_)));
+        if key.modifiers.contains(KeyModifiers::ALT) && !writing {
+            // Esc and the next key, read together on a slow line. Only the Esc is safe to follow.
+            self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            return;
+        }
+        let mut apart = true;
+        if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+            let gap = self.time - std::mem::replace(&mut self.last_enter, self.time);
+            if gap < REPEAT {
+                return;
+            }
+            apart = gap >= APART;
+        } else {
+            self.last_enter = f64::NEG_INFINITY;
+        }
+        if self
+            .note
+            .as_ref()
+            .is_some_and(|n| n.tone == Tone::Fail && self.time - n.since > 0.8)
         {
-            self.input_mode = match self.input_mode {
-                InputMode::CommandPalette { .. } => InputMode::Normal,
-                _ => InputMode::CommandPalette {
-                    query: String::new(),
-                    selected: 0,
-                },
-            };
+            self.note = None;
+        }
+        if ctrl && key.code == KeyCode::Char('p') {
+            if matches!(self.overlays.last(), Some(Overlay::Palette(_))) {
+                self.overlays.pop();
+            } else {
+                self.disarm();
+                self.overlays.push(Overlay::Palette(Default::default()));
+            }
             return;
         }
-
-        // Dispatch based on active InputMode.
-        match self.input_mode.clone() {
-            InputMode::HelpOverlay => {
-                if !is_repeat
-                    && matches!(
-                        key.code,
-                        KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::Enter
-                    )
-                {
-                    self.input_mode = InputMode::Normal;
-                }
-            }
-            InputMode::StopConfirmModal => {
-                if is_repeat {
-                    return;
-                }
-                match key.code {
-                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                        self.input_mode = InputMode::Normal;
-                        self.execute_toggle_stop();
-                    }
-                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                        self.input_mode = InputMode::Normal;
-                        self.anim
-                            .push_toast(ToastKind::Info, "Cancelled", "STOP state unchanged");
-                    }
-                    _ => {}
-                }
-            }
-            InputMode::CommandPalette {
-                mut query,
-                mut selected,
-            } => {
-                let matches = Self::filtered_palette_commands(&query);
-                match key.code {
-                    KeyCode::Esc => {
-                        self.input_mode = InputMode::Normal;
-                    }
-                    KeyCode::Up => {
-                        selected = selected.saturating_sub(1);
-                        self.input_mode = InputMode::CommandPalette { query, selected };
-                    }
-                    KeyCode::Down => {
-                        if !matches.is_empty() {
-                            selected = (selected + 1).min(matches.len() - 1);
-                        }
-                        self.input_mode = InputMode::CommandPalette { query, selected };
-                    }
-                    KeyCode::PageUp => {
-                        selected = selected.saturating_sub(6);
-                        self.input_mode = InputMode::CommandPalette { query, selected };
-                    }
-                    KeyCode::PageDown => {
-                        if !matches.is_empty() {
-                            selected = (selected + 6).min(matches.len() - 1);
-                        }
-                        self.input_mode = InputMode::CommandPalette { query, selected };
-                    }
-                    KeyCode::Home => {
-                        selected = 0;
-                        self.input_mode = InputMode::CommandPalette { query, selected };
-                    }
-                    KeyCode::End => {
-                        if !matches.is_empty() {
-                            selected = matches.len() - 1;
-                        }
-                        self.input_mode = InputMode::CommandPalette { query, selected };
-                    }
-                    KeyCode::Enter if !is_repeat => {
-                        let cmd_id = matches.get(selected).map(|c| c.id);
-                        self.input_mode = InputMode::Normal;
-                        if let Some(id) = cmd_id {
-                            self.execute_palette_command(id);
-                        }
-                    }
-                    _ => {
-                        if apply_composer_key(&mut query, key) {
-                            selected = 0;
-                            self.input_mode = InputMode::CommandPalette { query, selected };
-                        }
-                    }
-                }
-            }
-            InputMode::ProposalRejectReason {
-                proposal_id,
-                mut input,
-            } => match key.code {
-                KeyCode::Esc => {
-                    self.input_mode = InputMode::Normal;
-                }
-                KeyCode::Enter if !is_repeat => {
-                    self.input_mode = InputMode::Normal;
-                    self.execute_reject_proposal(&proposal_id, Some(&input));
-                }
-                _ => {
-                    if apply_composer_key(&mut input, key) {
-                        self.input_mode = InputMode::ProposalRejectReason { proposal_id, input };
-                    }
-                }
-            },
-            InputMode::StrategistCompose { mut input } => match key.code {
-                KeyCode::Esc => {
-                    self.input_mode = InputMode::Normal;
-                }
-                KeyCode::Enter if !is_repeat => {
-                    let msg = input.trim().to_string();
-                    self.input_mode = InputMode::Normal;
-                    if !msg.is_empty() {
-                        self.execute_strategist_talk(&msg);
-                    }
-                }
-                _ => {
-                    if apply_composer_key(&mut input, key) {
-                        self.input_mode = InputMode::StrategistCompose { input };
-                    }
-                }
-            },
-            InputMode::DebriefCompose { mut input } => match key.code {
-                KeyCode::Esc => {
-                    self.input_mode = InputMode::Normal;
-                }
-                KeyCode::Enter if !is_repeat => {
-                    let msg = input.trim().to_string();
-                    self.input_mode = InputMode::Normal;
-                    if !msg.is_empty() {
-                        self.execute_leg_debrief(&msg);
-                    }
-                }
-                _ => {
-                    if apply_composer_key(&mut input, key) {
-                        self.input_mode = InputMode::DebriefCompose { input };
-                    }
-                }
-            },
-            InputMode::Normal => self.handle_normal_key(key, is_repeat),
+        // The one editor that stands on a page is the reason to reopen what the page shows.
+        let editing = self.composer.is_some()
+            && match self.overlays.last() {
+                None => true,
+                Some(Overlay::Record(s)) => ui::record::is_reopening(self, s.id()),
+                Some(_) => false,
+            };
+        if let Some(top) = self.overlays.last().filter(|_| !editing).cloned() {
+            self.overlay_key(&top, key);
+            return;
         }
-    }
-
-    fn handle_normal_key(&mut self, key: KeyEvent, is_repeat: bool) {
-        // Special blind A/B vote keys when actively in Decisions -> BlindRate (Press-only!).
-        if self.view == ViewId::Decisions && self.decision_tab == DecisionTab::BlindRate {
+        if editing {
             match key.code {
-                KeyCode::Char('1') | KeyCode::Left if !is_repeat => {
-                    self.execute_blind_vote("left");
-                    return;
+                KeyCode::Esc => self.close_composer(),
+                KeyCode::Enter if key.modifiers.is_empty() => {
+                    if key.kind == KeyEventKind::Press && apart {
+                        self.submit();
+                    }
                 }
-                KeyCode::Char('2') | KeyCode::Right if !is_repeat => {
-                    self.execute_blind_vote("right");
-                    return;
+                _ => {
+                    if let Some((_, composer)) = &mut self.composer {
+                        composer.key(key);
+                    }
                 }
-                KeyCode::Char('=') if !is_repeat => {
-                    self.execute_blind_vote("tie");
-                    return;
-                }
-                KeyCode::Char('s') if !is_repeat => {
-                    if !self.snapshot.blind_pairs.is_empty() {
-                        self.blind_pair_skip_offset =
-                            (self.blind_pair_skip_offset + 1) % self.snapshot.blind_pairs.len();
-                        self.blind_card_scroll = 0;
-                        self.anim.push_toast(
-                            ToastKind::Info,
-                            "Pair Skipped",
-                            "Advanced to next blind A/B pair",
-                        );
+            }
+            return;
+        }
+        if self.armed.is_some() {
+            match key.code {
+                KeyCode::Enter => {
+                    if key.kind == KeyEventKind::Press && apart {
+                        self.confirm();
                     }
                     return;
                 }
-                KeyCode::Char('1')
-                | KeyCode::Left
-                | KeyCode::Char('2')
-                | KeyCode::Right
-                | KeyCode::Char('=')
-                | KeyCode::Char('s') => {
+                KeyCode::Esc => {
+                    self.disarm();
                     return;
                 }
                 _ => {}
             }
         }
-
-        // Global normal-mode keys.
-        match key.code {
-            KeyCode::Char('q') if !is_repeat => {
-                self.should_quit = true;
-                return;
+        let (was_armed, before) = (self.armed.is_some(), self.armings);
+        if !ctrl && self.view_key(key) {
+            // Any other key lets go of what was armed, unless it armed something itself.
+            if was_armed && self.armings == before {
+                self.disarm();
             }
-            KeyCode::Char('?') if !is_repeat => {
-                self.input_mode = InputMode::HelpOverlay;
-                return;
-            }
-            KeyCode::Char(':') if !is_repeat => {
-                self.input_mode = InputMode::CommandPalette {
-                    query: String::new(),
-                    selected: 0,
-                };
-                return;
-            }
-            KeyCode::Char('1') if !is_repeat => {
-                self.switch_view(ViewId::Cockpit);
-                return;
-            }
-            KeyCode::Char('2') if !is_repeat => {
-                self.switch_view(ViewId::Feed);
-                return;
-            }
-            KeyCode::Char('3') if !is_repeat => {
-                self.switch_view(ViewId::Decisions);
-                return;
-            }
-            KeyCode::Char('4') if !is_repeat => {
-                self.switch_view(ViewId::Strategist);
-                return;
-            }
-            KeyCode::Char('5') if !is_repeat => {
-                self.switch_view(ViewId::Legs);
-                return;
-            }
-            KeyCode::Char('6') if !is_repeat => {
-                self.switch_view(ViewId::System);
-                return;
-            }
-            KeyCode::Tab if !is_repeat => {
-                self.switch_view(self.view.next());
-                return;
-            }
-            KeyCode::BackTab if !is_repeat => {
-                self.switch_view(self.view.prev());
-                return;
-            }
-            KeyCode::Char('r') if !is_repeat => {
-                self.refresh();
-                self.anim.trigger_flash("refresh");
-                self.anim.push_toast(
-                    ToastKind::Info,
-                    "Refreshed",
-                    "Reloaded ledger truth snapshot",
-                );
-                return;
-            }
-            KeyCode::Char(' ') if self.demo_mode && self.view != ViewId::System && !is_repeat => {
-                self.execute_demo_tick();
-                return;
-            }
-            _ => {}
+            return;
         }
-
-        // View-specific bindings.
-        match self.view {
-            ViewId::Cockpit => self.handle_cockpit_key(key, is_repeat),
-            ViewId::Feed => self.handle_feed_key(key, is_repeat),
-            ViewId::Decisions => self.handle_decisions_key(key, is_repeat),
-            ViewId::Strategist => self.handle_strategist_key(key, is_repeat),
-            ViewId::Legs => self.handle_legs_key(key, is_repeat),
-            ViewId::System => self.handle_system_key(key, is_repeat),
+        self.disarm();
+        if !ctrl {
+            self.global_key(key);
         }
     }
 
-    fn handle_cockpit_key(&mut self, key: KeyEvent, is_repeat: bool) {
-        let feed_len = self.snapshot.team_feed.items.len();
-        match key.code {
-            KeyCode::Char('j') | KeyCode::Down => {
-                if feed_len > 0 {
-                    self.cockpit_feed_idx = (self.cockpit_feed_idx + 1).min(feed_len - 1);
-                }
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.cockpit_feed_idx = self.cockpit_feed_idx.saturating_sub(1);
-            }
-            KeyCode::PageDown => {
-                if feed_len > 0 {
-                    self.cockpit_feed_idx = (self.cockpit_feed_idx + 8).min(feed_len - 1);
-                }
-            }
-            KeyCode::PageUp => {
-                self.cockpit_feed_idx = self.cockpit_feed_idx.saturating_sub(8);
-            }
-            KeyCode::Home => {
-                self.cockpit_feed_idx = 0;
-            }
-            KeyCode::End => {
-                if feed_len > 0 {
-                    self.cockpit_feed_idx = feed_len - 1;
-                }
-            }
-            KeyCode::Char('d') | KeyCode::Char('n') if !is_repeat => {
-                self.switch_view(ViewId::Decisions);
-            }
-            KeyCode::Enter if !is_repeat => {
-                let items: Vec<&FeedItem> = self.snapshot.team_feed.items.iter().rev().collect();
-                if let Some(item) = items.get(self.cockpit_feed_idx) {
-                    if item.kind == "leg_outcome" {
-                        let lid = item.record_id.clone();
-                        self.jump_to_leg_debrief(&lid);
-                    } else if item.kind == "proposal_waiting" {
-                        self.decision_tab = DecisionTab::Proposals;
-                        self.switch_view(ViewId::Decisions);
-                    } else {
-                        self.feed_filter = FeedFilter::All;
-                        self.feed_idx = self.cockpit_feed_idx;
-                        self.switch_view(ViewId::Feed);
-                    }
-                } else {
-                    self.switch_view(ViewId::Decisions);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn handle_feed_key(&mut self, key: KeyEvent, is_repeat: bool) {
-        let len = self.filtered_feed_items().len();
-        match key.code {
-            KeyCode::Char('j') | KeyCode::Down => {
-                if len > 0 {
-                    self.feed_idx = (self.feed_idx + 1).min(len - 1);
-                }
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.feed_idx = self.feed_idx.saturating_sub(1);
-            }
-            KeyCode::PageDown => {
-                if len > 0 {
-                    self.feed_idx = (self.feed_idx + 10).min(len - 1);
-                }
-            }
-            KeyCode::PageUp => {
-                self.feed_idx = self.feed_idx.saturating_sub(10);
-            }
-            KeyCode::Home => {
-                self.feed_idx = 0;
-            }
-            KeyCode::End => {
-                if len > 0 {
-                    self.feed_idx = len - 1;
-                }
-            }
-            KeyCode::Char('l') | KeyCode::Right | KeyCode::Char('f') if !is_repeat => {
-                self.feed_filter = self.feed_filter.next();
-                self.feed_idx = 0;
-            }
-            KeyCode::Char('h') | KeyCode::Left if !is_repeat => {
-                self.feed_filter = self.feed_filter.prev();
-                self.feed_idx = 0;
-            }
-            KeyCode::Char('d') | KeyCode::Enter if !is_repeat => {
-                let items = self.filtered_feed_items();
-                if let Some(item) = items.get(self.feed_idx) {
-                    if item.kind == "leg_outcome" {
-                        let lid = item.record_id.clone();
-                        self.jump_to_leg_debrief(&lid);
-                    } else if item.kind == "proposal_waiting" {
-                        self.decision_tab = DecisionTab::Proposals;
-                        self.switch_view(ViewId::Decisions);
-                    } else {
-                        self.anim.push_toast(
-                            ToastKind::Info,
-                            "Inspecting Record",
-                            format!("{} ({})", item.record_id, item.kind),
-                        );
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn handle_decisions_key(&mut self, key: KeyEvent, is_repeat: bool) {
-        match key.code {
-            KeyCode::Char('h') | KeyCode::Char('[') if !is_repeat => {
-                self.decision_tab = self.decision_tab.prev();
-                self.blind_card_scroll = 0;
-                return;
-            }
-            KeyCode::Char('l') | KeyCode::Char(']') if !is_repeat => {
-                self.decision_tab = self.decision_tab.next();
-                self.blind_card_scroll = 0;
-                return;
-            }
-            KeyCode::Left if self.decision_tab != DecisionTab::BlindRate && !is_repeat => {
-                self.decision_tab = self.decision_tab.prev();
-                return;
-            }
-            KeyCode::Right if self.decision_tab != DecisionTab::BlindRate && !is_repeat => {
-                self.decision_tab = self.decision_tab.next();
-                return;
-            }
-            _ => {}
-        }
-
-        match self.decision_tab {
-            DecisionTab::Proposals => {
-                let len = self.snapshot.waiting_proposals.len();
-                match key.code {
-                    KeyCode::Char('j') | KeyCode::Down if len > 0 => {
-                        self.proposal_idx = (self.proposal_idx + 1).min(len - 1);
-                    }
-                    KeyCode::Char('k') | KeyCode::Up => {
-                        self.proposal_idx = self.proposal_idx.saturating_sub(1);
-                    }
-                    KeyCode::PageDown if len > 0 => {
-                        self.proposal_idx = (self.proposal_idx + 8).min(len - 1);
-                    }
-                    KeyCode::PageUp => {
-                        self.proposal_idx = self.proposal_idx.saturating_sub(8);
-                    }
-                    KeyCode::Home => {
-                        self.proposal_idx = 0;
-                    }
-                    KeyCode::End if len > 0 => {
-                        self.proposal_idx = len - 1;
-                    }
-                    KeyCode::Char('a') if !is_repeat => {
-                        if let Some(p) = self.snapshot.waiting_proposals.get(self.proposal_idx) {
-                            let pid = p.id.clone();
-                            self.execute_accept_proposal(&pid);
-                        }
-                    }
-                    KeyCode::Char('x') if !is_repeat => {
-                        if let Some(p) = self.snapshot.waiting_proposals.get(self.proposal_idx) {
-                            self.input_mode = InputMode::ProposalRejectReason {
-                                proposal_id: p.id.clone(),
-                                input: String::new(),
-                            };
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            DecisionTab::Approvals => {
-                let len = self.snapshot.approvals.len();
-                match key.code {
-                    KeyCode::Char('j') | KeyCode::Down if len > 0 => {
-                        self.approval_idx = (self.approval_idx + 1).min(len - 1);
-                    }
-                    KeyCode::Char('k') | KeyCode::Up => {
-                        self.approval_idx = self.approval_idx.saturating_sub(1);
-                    }
-                    KeyCode::PageDown if len > 0 => {
-                        self.approval_idx = (self.approval_idx + 8).min(len - 1);
-                    }
-                    KeyCode::PageUp => {
-                        self.approval_idx = self.approval_idx.saturating_sub(8);
-                    }
-                    KeyCode::Home => {
-                        self.approval_idx = 0;
-                    }
-                    KeyCode::End if len > 0 => {
-                        self.approval_idx = len - 1;
-                    }
-                    KeyCode::Char('a') if !is_repeat => {
-                        if let Some(item) = self.snapshot.approvals.get(self.approval_idx).cloned()
-                        {
-                            self.execute_approve_pending(&item);
-                        }
-                    }
-                    KeyCode::Char('x') if !is_repeat => {
-                        if let Some(item) = self.snapshot.approvals.get(self.approval_idx).cloned()
-                        {
-                            self.execute_decline_pending(&item);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            DecisionTab::BlindRate => match key.code {
-                KeyCode::Char('j') | KeyCode::Down => {
-                    self.blind_card_scroll = self
-                        .blind_card_scroll
-                        .saturating_add(2)
-                        .min(self.blind_card_max_scroll);
-                }
-                KeyCode::Char('k') | KeyCode::Up => {
-                    self.blind_card_scroll = self.blind_card_scroll.saturating_sub(2);
-                }
-                KeyCode::PageDown => {
-                    self.blind_card_scroll = self
-                        .blind_card_scroll
-                        .saturating_add(8)
-                        .min(self.blind_card_max_scroll);
-                }
-                KeyCode::PageUp => {
-                    self.blind_card_scroll = self.blind_card_scroll.saturating_sub(8);
-                }
-                KeyCode::Home => {
-                    self.blind_card_scroll = 0;
-                }
-                KeyCode::End => {
-                    self.blind_card_scroll = self.blind_card_max_scroll;
-                }
-                _ => {}
-            },
-        }
-    }
-
-    fn handle_strategist_key(&mut self, key: KeyEvent, is_repeat: bool) {
-        match key.code {
-            KeyCode::Char('i') if !is_repeat => {
-                if self.snapshot.active_goal_id.is_none() {
-                    self.anim.push_toast(
-                        ToastKind::Warning,
-                        "No Active Goal",
-                        "Record a goal charter first (hx goal new)",
-                    );
-                } else if !self.demo_mode {
-                    self.anim.push_toast(
-                        ToastKind::Warning,
-                        "Use hx talk in Terminal",
-                        "Stub strategist disabled on real HX_HOME — run `hx talk` instead",
-                    );
-                } else if !self.snapshot.strategist_enabled {
-                    self.anim.push_toast(
-                        ToastKind::Warning,
-                        "Strategist Disabled",
-                        "Press [e] to enable the optional strategist first",
-                    );
-                } else {
-                    self.input_mode = InputMode::StrategistCompose {
-                        input: String::new(),
-                    };
-                }
-            }
-            KeyCode::Char('m') if !is_repeat => self.execute_toggle_strategist_mode(),
-            KeyCode::Char('e') if !is_repeat => self.execute_toggle_strategist_enabled(),
-            KeyCode::Char('R') if !is_repeat => self.execute_reset_strategist_notebook(),
-            KeyCode::Char('j') | KeyCode::Down => {
-                self.strategist_follow_bottom = false;
-                self.strategist_scroll = self
-                    .strategist_scroll
-                    .saturating_add(2)
-                    .min(self.strategist_max_scroll);
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.strategist_follow_bottom = false;
-                self.strategist_scroll = self.strategist_scroll.saturating_sub(2);
-            }
-            KeyCode::PageDown => {
-                self.strategist_follow_bottom = false;
-                self.strategist_scroll = self
-                    .strategist_scroll
-                    .saturating_add(10)
-                    .min(self.strategist_max_scroll);
-            }
-            KeyCode::PageUp => {
-                self.strategist_follow_bottom = false;
-                self.strategist_scroll = self.strategist_scroll.saturating_sub(10);
-            }
-            KeyCode::Home => {
-                self.strategist_follow_bottom = false;
-                self.strategist_scroll = 0;
-            }
-            KeyCode::End => {
-                self.strategist_follow_bottom = true;
-                self.strategist_scroll = self.strategist_max_scroll;
-            }
-            _ => {}
-        }
-    }
-
-    fn handle_legs_key(&mut self, key: KeyEvent, is_repeat: bool) {
-        let len = self.snapshot.legs.len();
-        match key.code {
-            KeyCode::Char('j') | KeyCode::Down if len > 0 => {
-                let next = (self.leg_idx + 1).min(len - 1);
-                if next != self.leg_idx {
-                    self.leg_idx = next;
-                    self.debrief_scroll = 0;
-                }
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                let next = self.leg_idx.saturating_sub(1);
-                if next != self.leg_idx {
-                    self.leg_idx = next;
-                    self.debrief_scroll = 0;
-                }
-            }
-            KeyCode::PageDown => {
-                self.debrief_scroll = self
-                    .debrief_scroll
-                    .saturating_add(8)
-                    .min(self.debrief_max_scroll);
-            }
-            KeyCode::PageUp => {
-                self.debrief_scroll = self.debrief_scroll.saturating_sub(8);
-            }
-            KeyCode::Home => {
-                self.debrief_scroll = 0;
-            }
-            KeyCode::End => {
-                self.debrief_scroll = self.debrief_max_scroll;
-            }
-            KeyCode::Char('J') => {
-                self.debrief_scroll = self
-                    .debrief_scroll
-                    .saturating_add(2)
-                    .min(self.debrief_max_scroll);
-            }
-            KeyCode::Char('K') => {
-                self.debrief_scroll = self.debrief_scroll.saturating_sub(2);
-            }
-            KeyCode::Char('l') | KeyCode::Right if !is_repeat => {
-                self.debrief_tab = self.debrief_tab.next();
-                self.debrief_scroll = 0;
-            }
-            KeyCode::Char('h') | KeyCode::Left if !is_repeat => {
-                self.debrief_tab = self.debrief_tab.prev();
-                self.debrief_scroll = 0;
-            }
-            KeyCode::Char('i') if !is_repeat => {
-                if let Some(leg) = self.snapshot.legs.get(self.leg_idx) {
-                    if matches!(leg.state.as_str(), "running" | "starting") {
-                        self.anim.trigger_flash("debrief_guard");
-                        self.anim.push_toast(
-                            ToastKind::Danger,
-                            "LEG_RUNNING",
-                            format!("Debrief refused while {} is active (D63)", leg.id),
-                        );
-                    } else if !self.demo_mode {
-                        self.anim.push_toast(
-                            ToastKind::Warning,
-                            "Use hx leg debrief",
-                            format!(
-                                "Stub debrief disabled on real HX_HOME — run `hx leg debrief {}` instead",
-                                leg.id
-                            ),
-                        );
-                    } else {
-                        self.debrief_tab = DebriefTab::Chat;
-                        self.input_mode = InputMode::DebriefCompose {
-                            input: String::new(),
-                        };
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn handle_system_key(&mut self, key: KeyEvent, is_repeat: bool) {
-        let slot_len = self.snapshot.slots.len();
-        let doc_len = self.snapshot.doctor_rows.len();
-        match key.code {
-            KeyCode::Char('j') | KeyCode::Down if slot_len > 0 => {
-                self.slot_idx = (self.slot_idx + 1).min(slot_len - 1);
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                self.slot_idx = self.slot_idx.saturating_sub(1);
-            }
-            KeyCode::Char('[') if !is_repeat => {
-                if self.guard_initialized() {
-                    self.execute_adjust_selected_slot_share(-5.0);
-                }
-            }
-            KeyCode::Char(']') if !is_repeat => {
-                if self.guard_initialized() {
-                    self.execute_adjust_selected_slot_share(5.0);
-                }
-            }
-            KeyCode::Char(' ') if !is_repeat => {
-                if self.guard_initialized() {
-                    self.execute_toggle_selected_slot_enabled();
-                }
-            }
-            KeyCode::Char('+') | KeyCode::Char('=') if !is_repeat => {
-                if self.guard_initialized() {
-                    self.execute_adjust_fleet_max_legs(1);
-                }
-            }
-            KeyCode::Char('-') | KeyCode::Char('_') if !is_repeat => {
-                if self.guard_initialized() {
-                    self.execute_adjust_fleet_max_legs(-1);
-                }
-            }
-            KeyCode::Char('J') if doc_len > 0 => {
-                self.doctor_scroll = (self.doctor_scroll + 1).min(doc_len - 1);
-            }
-            KeyCode::Char('K') => {
-                self.doctor_scroll = self.doctor_scroll.saturating_sub(1);
-            }
-            KeyCode::PageDown if doc_len > 0 => {
-                self.doctor_scroll = (self.doctor_scroll + 8).min(doc_len - 1);
-            }
-            KeyCode::PageUp => {
-                self.doctor_scroll = self.doctor_scroll.saturating_sub(8);
-            }
-            KeyCode::Home => {
-                self.doctor_scroll = 0;
-            }
-            KeyCode::End if doc_len > 0 => {
-                self.doctor_scroll = doc_len - 1;
-            }
-            KeyCode::Char('L') if !is_repeat => {
-                if !self.guard_initialized() {
-                    return;
-                }
-                self.execute_extend_lease();
-            }
-            KeyCode::Char('P') if !is_repeat => {
-                if !self.guard_initialized() {
-                    return;
-                }
-                self.execute_toggle_pause();
-            }
-            KeyCode::Char('S') if !is_repeat => {
-                if !self.guard_initialized() {
-                    return;
-                }
-                self.input_mode = InputMode::StopConfirmModal;
-            }
-            _ => {}
-        }
-    }
-
-    fn guard_initialized(&mut self) -> bool {
-        if !self.snapshot.initialized {
-            self.anim.push_toast(
-                ToastKind::Warning,
-                "Not Initialized",
-                "Initialize HX_HOME first (e.g. `hx goal new`) or launch `hx tui --demo`",
-            );
+    fn view_key(&mut self, key: KeyEvent) -> bool {
+        if self.opening || self.is_unreadable() {
             return false;
         }
-        true
-    }
-
-    /// Handles mouse clicks and wheel scrolling against registered UI hitboxes.
-    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
-        if self.input_mode != InputMode::Normal {
-            return;
+        if !self.snap.initialized {
+            return ui::welcome::key(self, key);
         }
-        match mouse.kind {
-            MouseEventKind::ScrollUp => {
-                self.handle_mouse_scroll(mouse.column, mouse.row, -1);
-                return;
-            }
-            MouseEventKind::ScrollDown => {
-                self.handle_mouse_scroll(mouse.column, mouse.row, 1);
-                return;
-            }
-            MouseEventKind::Down(MouseButton::Left) => {}
-            _ => return,
-        }
-        let col = mouse.column;
-        let row = mouse.row;
-        let clicked = self
-            .hitboxes
-            .iter()
-            .rev()
-            .find(|(rect, _)| {
-                col >= rect.x
-                    && col < rect.x.saturating_add(rect.width)
-                    && row >= rect.y
-                    && row < rect.y.saturating_add(rect.height)
-            })
-            .map(|(_, target)| target.clone());
-
-        if let Some(target) = clicked {
-            match target {
-                ClickTarget::NavTab(v) => self.switch_view(v),
-                ClickTarget::FeedChip(f) => {
-                    self.feed_filter = f;
-                    self.feed_idx = 0;
-                }
-                ClickTarget::FeedRow(i) => self.feed_idx = i,
-                ClickTarget::DecisionSubTab(t) => {
-                    self.decision_tab = t;
-                    self.blind_card_scroll = 0;
-                }
-                ClickTarget::ProposalRow(i) => self.proposal_idx = i,
-                ClickTarget::ApprovalRow(i) => self.approval_idx = i,
-                ClickTarget::LegRow(i) => {
-                    if self.leg_idx != i {
-                        self.leg_idx = i;
-                        self.debrief_scroll = 0;
-                    }
-                }
-                ClickTarget::DebriefSubTab(t) => {
-                    self.debrief_tab = t;
-                    self.debrief_scroll = 0;
-                }
-                ClickTarget::CockpitDecisionCard => self.switch_view(ViewId::Decisions),
-                ClickTarget::CockpitFeedRow(i) => self.cockpit_feed_idx = i,
-                ClickTarget::SlotRow(i) => self.slot_idx = i,
-            }
-        }
-    }
-
-    fn handle_mouse_scroll(&mut self, col: u16, row: u16, dir: i32) {
         match self.view {
-            ViewId::Cockpit => {
-                let len = self.snapshot.team_feed.items.len();
-                if dir > 0 && len > 0 {
-                    self.cockpit_feed_idx = (self.cockpit_feed_idx + 1).min(len - 1);
-                } else if dir < 0 {
-                    self.cockpit_feed_idx = self.cockpit_feed_idx.saturating_sub(1);
-                }
-            }
-            ViewId::Feed => {
-                let len = self.filtered_feed_items().len();
-                if dir > 0 && len > 0 {
-                    self.feed_idx = (self.feed_idx + 1).min(len - 1);
-                } else if dir < 0 {
-                    self.feed_idx = self.feed_idx.saturating_sub(1);
-                }
-            }
-            ViewId::Decisions => match self.decision_tab {
-                DecisionTab::Proposals => {
-                    let len = self.snapshot.waiting_proposals.len();
-                    if dir > 0 && len > 0 {
-                        self.proposal_idx = (self.proposal_idx + 1).min(len - 1);
-                    } else if dir < 0 {
-                        self.proposal_idx = self.proposal_idx.saturating_sub(1);
-                    }
-                }
-                DecisionTab::Approvals => {
-                    let len = self.snapshot.approvals.len();
-                    if dir > 0 && len > 0 {
-                        self.approval_idx = (self.approval_idx + 1).min(len - 1);
-                    } else if dir < 0 {
-                        self.approval_idx = self.approval_idx.saturating_sub(1);
-                    }
-                }
-                DecisionTab::BlindRate => {
-                    if dir > 0 {
-                        self.blind_card_scroll = self
-                            .blind_card_scroll
-                            .saturating_add(2)
-                            .min(self.blind_card_max_scroll);
-                    } else if dir < 0 {
-                        self.blind_card_scroll = self.blind_card_scroll.saturating_sub(2);
-                    }
-                }
-            },
-            ViewId::Strategist => {
-                self.strategist_follow_bottom = false;
-                if dir > 0 {
-                    self.strategist_scroll = self
-                        .strategist_scroll
-                        .saturating_add(2)
-                        .min(self.strategist_max_scroll);
-                } else if dir < 0 {
-                    self.strategist_scroll = self.strategist_scroll.saturating_sub(2);
-                }
-            }
-            ViewId::Legs => {
-                let over_roster = self.legs_roster_rect.is_some_and(|r| {
-                    col >= r.x
-                        && col < r.x.saturating_add(r.width)
-                        && row >= r.y
-                        && row < r.y.saturating_add(r.height)
-                });
-                if over_roster {
-                    let len = self.snapshot.legs.len();
-                    if dir > 0 && len > 0 {
-                        let next = (self.leg_idx + 1).min(len - 1);
-                        if next != self.leg_idx {
-                            self.leg_idx = next;
-                            self.debrief_scroll = 0;
-                        }
-                    } else if dir < 0 {
-                        let next = self.leg_idx.saturating_sub(1);
-                        if next != self.leg_idx {
-                            self.leg_idx = next;
-                            self.debrief_scroll = 0;
-                        }
-                    }
-                } else if dir > 0 {
-                    self.debrief_scroll = self
-                        .debrief_scroll
-                        .saturating_add(2)
-                        .min(self.debrief_max_scroll);
-                } else if dir < 0 {
-                    self.debrief_scroll = self.debrief_scroll.saturating_sub(2);
-                }
-            }
-            ViewId::System => {
-                let over_doctor = self.system_doctor_rect.is_some_and(|r| {
-                    col >= r.x
-                        && col < r.x.saturating_add(r.width)
-                        && row >= r.y
-                        && row < r.y.saturating_add(r.height)
-                });
-                if over_doctor {
-                    let len = self.snapshot.doctor_rows.len();
-                    if dir > 0 && len > 0 {
-                        self.doctor_scroll = (self.doctor_scroll + 1).min(len - 1);
-                    } else if dir < 0 {
-                        self.doctor_scroll = self.doctor_scroll.saturating_sub(1);
-                    }
-                } else {
-                    let len = self.snapshot.slots.len();
-                    if dir > 0 && len > 0 {
-                        self.slot_idx = (self.slot_idx + 1).min(len - 1);
-                    } else if dir < 0 {
-                        self.slot_idx = self.slot_idx.saturating_sub(1);
-                    }
-                }
-            }
+            View::Range => ui::range::key(self, key),
+            View::Feed => ui::feed::key(self, key),
+            View::Decide => ui::decide::key(self, key),
+            View::Strategist => ui::strategist::key(self, key),
+            View::Legs => ui::legs::key(self, key),
+            View::System => ui::system::key(self, key),
         }
     }
 
-    fn execute_palette_command(&mut self, id: &str) {
-        match id {
-            "view_cockpit" => self.switch_view(ViewId::Cockpit),
-            "view_feed" => self.switch_view(ViewId::Feed),
-            "view_decisions" => self.switch_view(ViewId::Decisions),
-            "view_rate" => {
-                self.decision_tab = DecisionTab::BlindRate;
-                self.switch_view(ViewId::Decisions);
-            }
-            "view_strategist" => self.switch_view(ViewId::Strategist),
-            "view_legs" => self.switch_view(ViewId::Legs),
-            "view_system" => self.switch_view(ViewId::System),
-            "refresh" => {
+    fn global_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char(c @ '1'..='6') => self.go(View::ALL[c as usize - '1' as usize]),
+            KeyCode::Tab => self.go(self.view.step(1)),
+            KeyCode::BackTab => self.go(self.view.step(-1)),
+            KeyCode::Char('?') => self.overlays.push(Overlay::Help(Default::default())),
+            KeyCode::Char(':') => self.overlays.push(Overlay::Palette(Default::default())),
+            KeyCode::Char('!') => self.overlays.push(Overlay::Log(Default::default())),
+            KeyCode::Char('S') if self.snap.initialized => self.ask_to_stop(),
+            KeyCode::Char('d') if self.snap.initialized => self.go(View::Decide),
+            KeyCode::Char('r') => {
+                self.asked = true;
                 self.refresh();
-                self.anim
-                    .push_toast(ToastKind::Info, "Refreshed", "Reloaded ledger truth");
-            }
-            "lease_12h" => {
-                if self.guard_initialized() {
-                    self.execute_extend_lease();
+                if self.stale.is_none() {
+                    self.say(Tone::Plain, "Reading the ledger again");
                 }
             }
-            "toggle_pause" => {
-                if self.guard_initialized() {
-                    self.execute_toggle_pause();
+            KeyCode::Char('t') if self.demo => self.demo_tick(),
+            KeyCode::Char('y') => {
+                if let Some(id) = ui::focused_id(self) {
+                    self.say(Tone::Plain, format!("Copied {id}"));
+                    self.copy = Some(id);
+                } else {
+                    self.say(Tone::Plain, "Nothing here has an id");
                 }
             }
-            "toggle_stop" => {
-                if self.guard_initialized() {
-                    self.input_mode = InputMode::StopConfirmModal;
-                }
-            }
-            "strat_mode" => {
-                if self.guard_initialized() {
-                    self.execute_toggle_strategist_mode();
-                }
-            }
-            "strat_enable" => {
-                if self.guard_initialized() {
-                    self.execute_toggle_strategist_enabled();
-                }
-            }
-            "strat_reset" => {
-                if self.guard_initialized() {
-                    self.execute_reset_strategist_notebook();
-                }
-            }
-            "fleet_up" => {
-                if self.guard_initialized() {
-                    self.execute_adjust_fleet_max_legs(1);
-                }
-            }
-            "fleet_down" => {
-                if self.guard_initialized() {
-                    self.execute_adjust_fleet_max_legs(-1);
-                }
-            }
-            "demo_tick" if self.demo_mode => {
-                if self.guard_initialized() {
-                    self.execute_demo_tick();
-                }
-            }
-            "demo_tick" => {
-                self.anim.push_toast(
-                    ToastKind::Warning,
-                    "Demo Only",
-                    "Live simulation tick is available in --demo mode",
-                );
-            }
-            "help" => self.input_mode = InputMode::HelpOverlay,
-            "quit" => self.should_quit = true,
+            KeyCode::Char('q') if key.kind == KeyEventKind::Press => self.leave_when_done(),
+            KeyCode::Esc => self.note = None,
             _ => {}
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Ledger Action Executors (with Flash + Toast feedback)
-    // -----------------------------------------------------------------------
-
-    pub fn execute_accept_proposal(&mut self, proposal_id: &str) {
-        match action_accept_proposal(&self.home, proposal_id) {
-            Ok(msg) => {
-                self.refresh();
-                self.anim.trigger_flash("proposals");
-                self.anim.trigger_flash("pools");
-                self.anim
-                    .push_toast(ToastKind::Success, "Proposal Accepted", msg);
-            }
-            Err(err) => {
-                self.anim
-                    .push_toast(ToastKind::Danger, "Accept Failed", err.to_string());
-            }
+    fn overlay_key(&mut self, top: &Overlay, key: KeyEvent) {
+        match top {
+            Overlay::Palette(_) => ui::palette::key(self, key),
+            Overlay::Record(_) => ui::record::key(self, key),
+            Overlay::Help(_) | Overlay::Log(_) => ui::help::key(self, key),
+            Overlay::Stop { clear, since } => match key.code {
+                // A pasted word may hold both S and y. Only the safe direction is immediate.
+                KeyCode::Char('y') if *clear && self.time - since < APART => {}
+                KeyCode::Char('y') if key.kind == KeyEventKind::Press => {
+                    self.overlays.pop();
+                    self.perform(if *clear { Act::ClearStop } else { Act::Stop });
+                }
+                KeyCode::Esc | KeyCode::Char('n' | 'q') => {
+                    self.overlays.pop();
+                }
+                _ => {}
+            },
         }
     }
 
-    pub fn execute_reject_proposal(&mut self, proposal_id: &str, reason: Option<&str>) {
-        match action_reject_proposal(&self.home, proposal_id, reason) {
-            Ok(msg) => {
-                self.refresh();
-                self.anim.trigger_flash("proposals");
-                self.anim
-                    .push_toast(ToastKind::Decision, "Proposal Rejected", msg);
+    /// Asks whether to stop everything, or to clear the stop when there is one.
+    pub fn ask_to_stop(&mut self) {
+        self.disarm();
+        let clear = self.is_stopped();
+        self.overlays.push(Overlay::Stop {
+            clear,
+            since: self.time,
+        });
+    }
+
+    /// Asks the disk, not the last picture: this one must never be wrong.
+    pub fn is_stopped(&self) -> bool {
+        self.home.join("STOP").exists()
+    }
+
+    // --------------------------------------------------------------- mouse
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        let at = (mouse.column, mouse.row);
+        self.hover = Some(at);
+        self.touched = self.time;
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let hit = self.hits.iter().rev().find(|(r, _)| r.contains(at.into()));
+                match hit.map(|(_, i)| i.clone()) {
+                    Some(intent) => self.follow(intent),
+                    None if !self.overlays.is_empty() => {
+                        self.overlays.pop();
+                    }
+                    None => self.disarm(),
+                }
             }
-            Err(err) => {
-                self.anim
-                    .push_toast(ToastKind::Danger, "Reject Failed", err.to_string());
-            }
+            MouseEventKind::ScrollDown => self.scroll(1),
+            MouseEventKind::ScrollUp => self.scroll(-1),
+            _ => {}
         }
     }
 
-    pub fn execute_approve_pending(&mut self, item: &crate::data::PendingApproval) {
-        match action_approve_pending(&self.home, item) {
-            Ok(msg) => {
-                self.refresh();
-                self.anim.trigger_flash("approvals");
-                self.anim.push_toast(ToastKind::Success, "Approved", msg);
-            }
-            Err(err) => {
-                self.anim
-                    .push_toast(ToastKind::Danger, "Approve Failed", err.to_string());
-            }
+    fn scroll(&mut self, by: isize) {
+        // The wheel moves like the arrows and never confirms.
+        let code = if by > 0 { KeyCode::Down } else { KeyCode::Up };
+        if self.composer.is_none() {
+            self.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
         }
     }
 
-    pub fn execute_decline_pending(&mut self, item: &crate::data::PendingApproval) {
-        match action_decline_pending(&self.home, item) {
-            Ok(msg) => {
-                self.refresh();
-                self.anim.trigger_flash("approvals");
-                self.anim.push_toast(ToastKind::Warning, "Declined", msg);
-            }
-            Err(err) => {
-                self.anim
-                    .push_toast(ToastKind::Danger, "Decline Failed", err.to_string());
-            }
-        }
-    }
-
-    pub fn execute_blind_vote(&mut self, pick: &str) {
-        if self.snapshot.owner_rating_minutes_budget > 0.0
-            && self.snapshot.owner_rating_minutes_used >= self.snapshot.owner_rating_minutes_budget
-        {
-            self.anim.push_toast(
-                ToastKind::Warning,
-                "Weekly Budget Cap Reached",
-                format!(
-                    "Used {:.1}/{:.0} min this week — rating paused until budget resets",
-                    self.snapshot.owner_rating_minutes_used,
-                    self.snapshot.owner_rating_minutes_budget
-                ),
-            );
-            return;
-        }
-        let Some(pair) = self.current_blind_pair().cloned() else {
-            self.anim.push_toast(
-                ToastKind::Info,
-                "Queue Clear",
-                "All blind A/B pairs are rated",
-            );
-            return;
+    pub fn follow(&mut self, intent: Intent) {
+        // The second half of a double click must not answer what the first half asked.
+        let asked = match self.overlays.last() {
+            Some(Overlay::Stop { since, .. }) => Some(*since),
+            _ => self.armed.as_ref().map(|a| a.since),
         };
-        match action_record_blind_rating(&self.home, &pair, pick) {
-            Ok(msg) => {
-                self.blind_card_scroll = 0;
-                self.refresh();
-                self.anim.trigger_flash("blind_rate");
-                self.anim
-                    .push_toast(ToastKind::Success, "Blind Vote Recorded", msg);
-            }
-            Err(err) => {
-                self.anim
-                    .push_toast(ToastKind::Danger, "Rating Failed", err.to_string());
-            }
-        }
-    }
-
-    pub fn execute_strategist_talk(&mut self, prompt: &str) {
-        let Some(goal_id) = self.snapshot.active_goal_id.clone() else {
-            self.anim.push_toast(
-                ToastKind::Warning,
-                "No Active Goal",
-                "Record a goal charter first (hx goal new)",
-            );
+        let answers = matches!(intent, Intent::Press(KeyCode::Enter | KeyCode::Char('y')));
+        if answers && asked.is_some_and(|t| self.time - t < APART) {
             return;
-        };
-        let provider = self.snapshot.strategist_provider.clone();
-        match action_strategist_talk(&self.home, &goal_id, &provider, prompt, self.demo_mode) {
-            Ok(report) => {
-                self.local_owner_bubbles.push(StrategistBubble {
-                    role: "owner".to_string(),
-                    ts: chrono::Utc::now().to_rfc3339(),
-                    run_id: None,
-                    text: prompt.to_string(),
-                    cited_ids: extract_cited_ids(prompt),
-                });
-                self.strategist_follow_bottom = true;
-                self.refresh();
-                self.anim.trigger_flash("strategist");
-                let extra = if !report.proposal_outcomes.is_empty() {
-                    format!(" ({} proposal staged)", report.proposal_outcomes.len())
-                } else {
-                    String::new()
-                };
-                self.anim.push_toast(
-                    ToastKind::Discovery,
-                    "Strategist Replied",
-                    format!("Run {} completed{extra}", report.run_id),
-                );
+        }
+        // Text stays with the record it was written for, and a click never types.
+        match &intent {
+            Intent::Press(KeyCode::Char(_))
+                if !matches!(self.overlays.last(), Some(Overlay::Palette(_))) =>
+            {
+                self.close_composer();
             }
-            Err(err) => {
-                self.anim
-                    .push_toast(ToastKind::Danger, "Talk Failed", err.to_string());
+            Intent::Press(_) | Intent::Nothing => {}
+            _ => self.put_text_away(),
+        }
+        match intent {
+            Intent::Go(view) => {
+                self.overlays.clear();
+                self.go(view);
             }
+            Intent::Select(id) => ui::select(self, &id),
+            Intent::Press(code) => self.handle_key(KeyEvent::new(code, KeyModifiers::NONE)),
+            Intent::Open(id) => self.open(&id),
+            Intent::Decide(key) => self.decide_on(&key),
+            Intent::Arm(act) => {
+                // A second click on the same control confirms. A double click is one click.
+                match &self.armed {
+                    Some(a) if a.act == *act => {
+                        if self.time - a.since >= APART {
+                            self.confirm();
+                        }
+                    }
+                    _ => self.arm(*act),
+                }
+            }
+            Intent::Nothing => {}
         }
     }
 
-    pub fn execute_toggle_strategist_enabled(&mut self) {
-        let Some(goal_id) = self.snapshot.active_goal_id.clone() else {
-            self.anim.push_toast(
-                ToastKind::Warning,
-                "No Active Goal",
-                "Record a goal charter first (hx goal new)",
-            );
-            return;
-        };
-        match action_toggle_strategist_enabled(
-            &self.home,
-            &goal_id,
-            self.snapshot.strategist_enabled,
-        ) {
-            Ok(now_enabled) => {
-                self.refresh();
-                self.anim.trigger_flash("strategist");
-                self.anim.push_toast(
-                    ToastKind::Decision,
-                    "Strategist Updated",
-                    if now_enabled {
-                        format!("Enabled strategist on {goal_id}")
-                    } else {
-                        format!("Disabled strategist on {goal_id}")
-                    },
-                );
-            }
-            Err(err) => {
-                self.anim
-                    .push_toast(ToastKind::Danger, "Toggle Failed", err.to_string());
-            }
-        }
-    }
-
-    pub fn execute_toggle_strategist_mode(&mut self) {
-        let Some(goal_id) = self.snapshot.active_goal_id.clone() else {
-            self.anim.push_toast(
-                ToastKind::Warning,
-                "No Active Goal",
-                "Record a goal charter first (hx goal new)",
-            );
-            return;
-        };
-        match action_toggle_strategist_mode(&self.home, &goal_id, self.snapshot.strategist_mode) {
-            Ok(next_mode) => {
-                self.refresh();
-                self.anim.trigger_flash("strategist");
-                self.anim.push_toast(
-                    ToastKind::Decision,
-                    "Strategist Mode",
-                    format!("Switched {goal_id} to '{}' mode", next_mode.as_str()),
-                );
-            }
-            Err(err) => {
-                self.anim
-                    .push_toast(ToastKind::Danger, "Mode Switch Failed", err.to_string());
-            }
-        }
-    }
-
-    pub fn execute_reset_strategist_notebook(&mut self) {
-        let Some(goal_id) = self.snapshot.active_goal_id.clone() else {
-            self.anim.push_toast(
-                ToastKind::Warning,
-                "No Active Goal",
-                "Record a goal charter first (hx goal new)",
-            );
-            return;
-        };
-        let provider = self.snapshot.strategist_provider.clone();
-        match action_reset_strategist_notebook(&self.home, &goal_id, &provider) {
-            Ok(hash) => {
-                self.refresh();
-                self.anim.trigger_flash("strategist");
-                self.anim.push_toast(
-                    ToastKind::Info,
-                    "Notebook Compacted",
-                    format!("Reset session ({})", take_chars(&hash, 10)),
-                );
-            }
-            Err(err) => {
-                self.anim
-                    .push_toast(ToastKind::Danger, "Reset Failed", err.to_string());
-            }
-        }
-    }
-
-    pub fn execute_leg_debrief(&mut self, prompt: &str) {
-        let Some(leg) = self.snapshot.legs.get(self.leg_idx).cloned() else {
-            return;
-        };
-        match action_run_leg_debrief(&self.home, &leg.id, prompt, self.demo_mode) {
-            Ok(res) => {
-                self.refresh();
-                self.anim.trigger_flash("legs");
-                self.anim.push_toast(
-                    ToastKind::Success,
-                    "Debrief Recorded",
-                    format!(
-                        "{} on {} ({}, isolated)",
-                        res.debrief_id,
-                        res.leg_id,
-                        res.mode.as_str()
-                    ),
-                );
-            }
-            Err(err) => {
-                self.anim.trigger_flash("debrief_guard");
-                self.anim
-                    .push_toast(ToastKind::Danger, "Debrief Refused", err.to_string());
-            }
-        }
-    }
-
-    pub fn execute_adjust_selected_slot_share(&mut self, delta: f64) {
-        let Some(st) = self.snapshot.slots.get(self.slot_idx).cloned() else {
-            self.anim.push_toast(
-                ToastKind::Warning,
-                "No Slot Selected",
-                "No provider slots available",
-            );
-            return;
-        };
-        let next_pct = (st.slot.share_pct + delta).clamp(0.0, 100.0);
-        match action_set_slot_share_pct(&self.home, &st.slot.slot_id, next_pct) {
-            Ok(msg) => {
-                self.refresh();
-                self.anim.trigger_flash("pools");
-                self.anim
-                    .push_toast(ToastKind::Decision, "Slot Quota Cap", msg);
-            }
-            Err(err) => {
-                self.anim
-                    .push_toast(ToastKind::Danger, "Slot Update Failed", err.to_string());
-            }
-        }
-    }
-
-    pub fn execute_toggle_selected_slot_enabled(&mut self) {
-        let Some(st) = self.snapshot.slots.get(self.slot_idx).cloned() else {
-            self.anim.push_toast(
-                ToastKind::Warning,
-                "No Slot Selected",
-                "No provider slots available",
-            );
-            return;
-        };
-        let next_enabled = !st.slot.enabled;
-        match action_toggle_slot_enabled(&self.home, &st.slot.slot_id, next_enabled) {
-            Ok(msg) => {
-                self.refresh();
-                self.anim.trigger_flash("pools");
-                self.anim.push_toast(
-                    if next_enabled {
-                        ToastKind::Success
-                    } else {
-                        ToastKind::Warning
-                    },
-                    "Slot Pool Updated",
-                    msg,
-                );
-            }
-            Err(err) => {
-                self.anim
-                    .push_toast(ToastKind::Danger, "Slot Toggle Failed", err.to_string());
-            }
-        }
-    }
-
-    pub fn execute_adjust_fleet_max_legs(&mut self, delta: i32) {
-        let cur = self.snapshot.fleet_config.max_total_legs as i32;
-        let next = (cur + delta).clamp(1, 16) as u32;
-        match action_set_fleet_max_legs(&self.home, next) {
-            Ok(msg) => {
-                self.refresh();
-                self.anim.trigger_flash("pools");
-                self.anim.push_toast(ToastKind::Decision, "Fleet Dial", msg);
-            }
-            Err(err) => {
-                self.anim
-                    .push_toast(ToastKind::Danger, "Fleet Dial Failed", err.to_string());
-            }
-        }
-    }
-
-    pub fn execute_extend_lease(&mut self) {
-        match action_extend_lease_12h(&self.home) {
-            Ok(msg) => {
-                self.refresh();
-                self.anim.trigger_flash("controls");
-                self.anim
-                    .push_toast(ToastKind::Success, "Lease Extended", msg);
-            }
-            Err(err) => {
-                self.anim
-                    .push_toast(ToastKind::Danger, "Lease Failed", err.to_string());
-            }
-        }
-    }
-
-    pub fn execute_toggle_pause(&mut self) {
-        let paused = self
-            .snapshot
-            .status
-            .as_ref()
-            .is_some_and(|s| s.controls.paused);
-        match action_toggle_pause(&self.home, paused) {
-            Ok(msg) => {
-                self.refresh();
-                self.anim.trigger_flash("controls");
-                self.anim.push_toast(
-                    if paused {
-                        ToastKind::Success
-                    } else {
-                        ToastKind::Warning
-                    },
-                    if paused { "Resumed" } else { "Paused" },
-                    msg,
-                );
-            }
-            Err(err) => {
-                self.anim
-                    .push_toast(ToastKind::Danger, "Control Failed", err.to_string());
-            }
-        }
-    }
-
-    pub fn execute_toggle_stop(&mut self) {
-        let stop_present = self
-            .snapshot
-            .status
-            .as_ref()
-            .is_some_and(|s| s.controls.stop_file_present);
-        match action_toggle_stop(&self.home, stop_present) {
-            Ok(msg) => {
-                self.refresh();
-                self.anim.trigger_flash("controls");
-                self.anim.push_toast(
-                    if stop_present {
-                        ToastKind::Success
-                    } else {
-                        ToastKind::Danger
-                    },
-                    if stop_present {
-                        "STOP Cleared"
-                    } else {
-                        "STOP Engaged"
-                    },
-                    msg,
-                );
-            }
-            Err(err) => {
-                self.anim
-                    .push_toast(ToastKind::Danger, "STOP Failed", err.to_string());
-            }
-        }
-    }
-
-    pub fn execute_demo_tick(&mut self) {
-        match simulate_demo_tick(&self.home, self.demo_tick_count) {
-            Ok(msg) => {
-                self.demo_tick_count += 1;
-                self.refresh();
-                self.anim.trigger_flash("cockpit");
-                self.anim
-                    .push_toast(ToastKind::Discovery, "Live Telemetry Tick", msg);
-            }
-            Err(err) => {
-                self.anim
-                    .push_toast(ToastKind::Danger, "Demo Tick Failed", err.to_string());
+    /// Remembers when the owner looked, for the next "since you left".
+    pub fn leave(&self) {
+        if !self.demo && self.snap.initialized {
+            let text = serde_json::json!({ "seen": self.snap.read_at }).to_string();
+            let path = self.home.join(SEEN_FILE);
+            let draft = self.home.join(format!(".{SEEN_FILE}.tmp"));
+            if std::fs::write(&draft, text).is_ok() {
+                let _ = std::fs::rename(&draft, path);
             }
         }
     }
 }
 
-/// Applies text-editing keystrokes to a single-line composer buffer while rejecting `Ctrl+`/`Alt+`
-/// character chords (supporting `Ctrl+U` clear and `Ctrl+W` delete last word).
-fn apply_composer_key(input: &mut String, key: KeyEvent) -> bool {
-    if key.modifiers.contains(KeyModifiers::CONTROL) {
-        return match key.code {
-            KeyCode::Char('u') | KeyCode::Char('U') => {
-                input.clear();
-                true
-            }
-            KeyCode::Char('w') | KeyCode::Char('W') => {
-                while input.ends_with(char::is_whitespace) {
-                    input.pop();
-                }
-                while input.chars().last().is_some_and(|c| !c.is_whitespace()) {
-                    input.pop();
-                }
-                true
-            }
-            _ => false,
-        };
-    }
-    if key.modifiers.contains(KeyModifiers::ALT) {
-        return false;
-    }
-    match key.code {
-        KeyCode::Backspace => {
-            input.pop();
-            true
-        }
-        KeyCode::Char(ch) => {
-            input.push(ch);
-            true
-        }
-        _ => false,
-    }
+const SEEN_FILE: &str = "tui-seen.json";
+
+fn read_seen(home: &std::path::Path) -> Option<f64> {
+    let text = std::fs::read_to_string(home.join(SEEN_FILE)).ok()?;
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()?
+        .get("seen")?
+        .as_f64()
 }
 
-fn fuzzy_match(needle: &str, haystack: &str) -> bool {
-    let mut chars = needle.chars();
-    let Some(mut cur) = chars.next() else {
-        return true;
-    };
-    for h in haystack.chars() {
-        if h == cur {
-            if let Some(next) = chars.next() {
-                cur = next;
-            } else {
-                return true;
-            }
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_result_that_is_not_known_is_never_called_not_done() {
+        let home = std::env::temp_dir().join("hx-tui-no-such-home");
+        let mut app = App::inline(home, false);
+        let told = |app: &mut App, why: BenchError| {
+            let read = Ok(Box::new(Snapshot::empty()));
+            app.receive(Answer::Acted(Box::new(Act::Pause), Err(why.into()), read));
+            app.note.take().expect("a message").text
+        };
+        let unknown = told(&mut app, BenchError::ResultUnknown("no answer".to_string()));
+        assert!(unknown.starts_with("Not known yet"), "{unknown}");
+        assert!(unknown.len() <= 70, "it has to fit 80 columns");
+        let silent = told(
+            &mut app,
+            BenchError::SupervisorSilent("withdrawn".to_string()),
+        );
+        assert_eq!(silent, "Not done: withdrawn");
     }
-    false
 }

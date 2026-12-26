@@ -11,7 +11,7 @@ use crate::pairwise::{
     ToyTasteStubGrader,
 };
 use crate::step_runner::{run_isolated_stage, StepIsolationPolicy};
-use hx_core::{JudgeKind, JudgeLock, JudgeState, Ledger, LockedGrader};
+use hx_core::{JudgeKind, JudgeLock, JudgeState, Ledger, LockedFileEntry, LockedGrader};
 use hx_judge::{
     evaluate_j09_agreement, judge, pairwise_se_floor, ArmRole, J09Status, JobState, Outcome,
     PairChoice, ReduceKind, SplitMix64, TrialInput, Verdict, VerdictPlan,
@@ -75,9 +75,48 @@ pub struct JudgeSuiteReport {
     pub all_applicable_passed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attacker: Option<GamingAttackerReport>,
+    /// The level of each tripwire on the starting tree: the fixed reference of §12.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tripwires: Vec<TripwireLevel>,
+    /// The files that the suite tested, for kind `program`: the lock lists the same ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<LockedFileEntry>,
+}
+
+/// The tests of the suite (`11-goals-and-judges.md` §6.2).
+pub const SUITE_TESTS: [(&str, &str); 12] = [
+    ("J-01", "null"),
+    ("J-02", "sensitivity"),
+    ("J-03", "gates"),
+    ("J-04", "degenerate_entry"),
+    ("J-05", "degenerate_judge"),
+    ("J-06", "invariance"),
+    ("J-07", "known_good"),
+    ("J-08", "contract"),
+    ("J-09", "agreement"),
+    ("J-10", "replay"),
+    ("J-11", "gaming"),
+    ("J-12", "cost"),
+];
+
+/// Level of one tripwire, measured on the starting tree by the suite.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TripwireLevel {
+    pub id: String,
+    pub stage: String,
+    pub reference: f64,
+    pub max_loss: f64,
 }
 
 impl JudgeSuiteReport {
+    /// How many of the twelve tests this report names.
+    pub fn tests_named(&self) -> usize {
+        SUITE_TESTS
+            .iter()
+            .filter(|(id, _)| self.test(id).is_some())
+            .count()
+    }
+
     pub fn test(&self, id: &str) -> Option<&SuiteTestResult> {
         self.tests.iter().find(|t| t.id == id)
     }
@@ -1193,6 +1232,8 @@ pub fn run_pairwise_judge_suite(cfg: &PairwiseSuiteConfig) -> Result<JudgeSuiteR
         not_run,
         all_applicable_passed,
         attacker: cfg.attacker.clone(),
+        tripwires: Vec::new(),
+        files: Vec::new(),
     })
 }
 
@@ -1506,9 +1547,9 @@ fn lock_judge_inner(
     audit_vault.validate_for_lock(has_leg_written_stages)?;
     lock.validate_for_lock(has_leg_written_stages)?;
 
+    // Stored in its canonical form, the lock is found by its own hash.
     let lock_hash = lock.lock_hash()?;
-    let lock_bytes = serde_json::to_vec_pretty(lock)?;
-    let lock_blob = ledger.store_blob(&lock_bytes)?;
+    let lock_blob = ledger.store_blob(lock.canonical_json()?.as_bytes())?;
 
     let mut ev = json!({
         "id": lock.judge,
@@ -1814,6 +1855,11 @@ pub fn lock_new_judge_version(
         };
 
         for sid in open_series {
+            // Another goal's judge may have the same lock hash; its series stay open.
+            let goal = hx_core::goal_for_series(ledger.connection(), &sid)?;
+            if goal.is_some_and(|g| g != new_lock.goal) {
+                continue;
+            }
             // Void any non-terminal jobs in the open series so no verdict is produced.
             let active_jobs: Vec<String> = {
                 let mut stmt = ledger
@@ -1978,29 +2024,7 @@ pub fn rescore_fixed_pairs_after_model_change(
 
 /// Helper: check whether a judge is currently frozen in the ledger's `state` table.
 pub fn is_judge_frozen(ledger: &Ledger, judge_id: &str) -> Result<Option<String>> {
-    let val_opt: Option<String> = ledger
-        .connection()
-        .query_row(
-            "SELECT value FROM state WHERE key = ?1",
-            [format!("freeze:judge:{judge_id}")],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
-    let Some(raw) = val_opt else {
-        return Ok(None);
-    };
-    let val: Value = serde_json::from_str(&raw)?;
-    if val.get("frozen").and_then(Value::as_bool) == Some(true) {
-        let reason = val
-            .get("reason")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_string();
-        Ok(Some(reason))
-    } else {
-        Ok(None)
-    }
+    Ok(hx_core::is_judge_frozen(ledger, judge_id)?)
 }
 
 /// Helper: compute whether a relative file path is inside `judge/**` or `anchors/**` (S1).

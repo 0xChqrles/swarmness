@@ -4,6 +4,8 @@ This file specifies the adapter: the thin layer between the runner and one vendo
 
 **Status of the vendor facts.** Every command, flag, field and text below was read in documentation and help output for `claude` 2.1.358, `codex` 0.177.4 and `agy` 1.6.3. None was run with a model call, apart from one sandbox check of Codex. `hx doctor` checks them ([M0](../milestones/M0.md), items D-01 to D-18). A line starting `VERIFY (M0):` names the doctor item that settles it.
 
+**A goal started with `hx`** (the alpha, 2026-12-25) uses the same adapters in another way: inside one wall, under the owner's own macOS user, with several accounts per vendor. [Section 11](#11-a-goal-started-with-hx) says what differs and why. Sections 1 to 10 hold for everything else.
+
 ## 1. Rules for every adapter
 
 | # | Rule | Decision |
@@ -210,7 +212,7 @@ PROPOSED allow-list. Nothing else is inherited.
 | `QUOTA` | text `You've hit your session limit · resets 3:45pm` or `You've hit your weekly limit · resets Mon 12:00am`, with Opus and Sonnet variants; a `system/api_retry` event with `error: "rate_limit"` carrying `usage_limit.resets_at` and `rate_limit_type`; a result with `is_error: true` even when `subtype` says `"success"` | text `You've hit your usage limit ... try again at ...` in `turn.failed` or `error`; on the app-server, a failed turn with `codexErrorInfo: "usageLimitExceeded"` and `rateLimitReachedType` in `account/rateLimits/read` | text `Individual quota reached. ... Resets in 81h51m32s.` |
 | `THROTTLE` | text `Server is temporarily limiting requests (not your usage limit)`. The tool retries it by itself, so it is a class only when the session ended on it | text `exceeded retry limit, last status: 429 Too Many Requests` | a bare `RESOURCE_EXHAUSTED (code 429)` with quota left, on a small context |
 | `CONTEXT` | fixture | fixture | a bare `RESOURCE_EXHAUSTED (code 429)` with quota left, on a large context (reported at about 180k to 240k input tokens [R]) |
-| `AUTH` | fixture; a failed sign-in check in `preflight` | fixture; a failed `account/rateLimits/read` for sign-in reasons | fixture; a failed `agy usage --json` for sign-in reasons |
+| `AUTH` | fixture; `Login expired`, reported by users; a failed sign-in check in `preflight` | fixture; a failed `account/rateLimits/read` for sign-in reasons | fixture; a failed `agy usage --json` for sign-in reasons |
 | `DENIED` | a non-empty `permission_denials` in the result | fixture | a soft-denial notice on standard error, with exit code 0 and a normal-looking result |
 | `REFUSED` | fixture | fixture | fixture |
 | `HUNG` | set by the runner: no raw line for the silence limit | same | same |
@@ -312,7 +314,7 @@ Family: GPT. Class: `private` after the owner's attestation. Work: deep serial b
 | Topic | Specification |
 |---|---|
 | Start | `codex exec --json --sandbox workspace-write "<prompt>"` |
-| Sandbox | the default is read-only, so `--sandbox workspace-write` is always passed. `--full-auto` is no longer supported |
+| Sandbox | the default is read-only, so `--sandbox workspace-write` is always passed, except inside hx's own wall (section 11.2). `--full-auto` is no longer supported |
 | Project configuration | loads only in trusted projects (`--trust`). PROPOSED: not passed; a leg needs no project configuration |
 | Events | JSON lines: `thread.started`, `turn.started`, `turn.completed` (with token usage), `turn.failed`, `item.*`, `error` |
 | Last message, schema | `-o <file>` saves the last message; `--output-schema <file>` enforces a schema. PROPOSED: legs do not depend on either; `hx doctor` uses the schema for D-15 |
@@ -340,7 +342,7 @@ Details:
 | `item.*` | `text` or `tool`, mapped from recorded streams when the adapter is built |
 | `turn.failed` or `error` with `You've hit your usage limit ... try again at ...` | `limit` with `what: quota` and the text in `raw_text` |
 | `turn.failed` or `error` with `exceeded retry limit, last status: 429 Too Many Requests` | `limit` with `what: throttle` |
-| end of the process | `end` |
+| end of the process | `end`, an error if the last of `error`, `turn.failed` and `turn.completed` was not `turn.completed`: an `error` before it is a lost connection that the tool got over |
 
 - The `exec` stream was reported to carry no rate-limit fields on version 0.169.1 [R]. This was not re-checked on 0.177.4.
 - VERIFY (M0): D-08. Whether `codex exec --json` carries rate-limit fields in the pinned version, and the exit code at a plan limit. The exit code is recorded and still never relied on.
@@ -355,7 +357,7 @@ Details:
 | `account/rateLimits/updated` (pushed) | the same values when they change. If the first request of a run is rejected, the pushed event may lack the reset time, and a fresh read returns it [R] |
 | a failed turn | `codexErrorInfo: "usageLimitExceeded"` |
 
-- `probe_quota()` starts the app-server, sends one `account/rateLimits/read`, maps `usedPercent / 100` to `used_fraction`, and ends the process. It starts no thread and no turn.
+- `probe_quota()` starts the app-server, sends `initialize`, waits for the answer, sends `initialized` and one `account/rateLimits/read`, and maps `usedPercent / 100` to `used_fraction`. The app-server's documentation says that it rejects every request before this handshake. Then the adapter closes the server's input and gives it up to 5 seconds (PROPOSED) to end by itself, because it may still have a renewed sign-in to save. It starts no thread and no turn.
 - PROPOSED: the adapter never calls `account/rateLimitResetCredit/consume`. Spending an earned reset is the owner's decision.
 - At the limit, existing credits can be used automatically [V]. The owner keeps this off and attests it (D-02).
 
@@ -393,7 +395,7 @@ Details:
 - PROPOSED: on `resume`, the adapter compares the conversation id in the new stream with the one it asked for. A difference is `ERROR` with an alert, and the leg is replaced from files.
 - **Large contexts.** Headless sessions that grew to about 180k to 240k input tokens were rejected with a bare 429 while quota stood at 79 to 100 % [R]. PROPOSED: a ceiling of 150k input tokens per leg, enforced by the runner from `usage` events; the same number separates `CONTEXT` from `THROTTLE` in section 3.2.
 - **Hidden quota use.** When a background safety pre-check ran out of its own quota, quota fell about 2.6 times faster on one machine [R]. The quota ledger alerts on a jump in quota used per leg ([07](07-quota.md)).
-- OPEN: what `--print-timeout` bounds, and its value for a leg, are not recorded in the research.
+- `--print-timeout` is a time limit for the whole answer; 0, the tool's default, waits until it is complete (help output of 1.6.4). A leg has `15m`; a session of a goal started with `hx` has none.
 
 ### 6.1 Reading the stream
 
@@ -525,6 +527,7 @@ Scenarios needed by the first-night tests: a plan limit with a reset time; a pla
 Rules:
 
 - The stub never contacts a network.
+- As `codex app-server` it answers every request before `initialize` and `initialized` with an error, as the real one is documented to do.
 - Streams recorded from real sessions contain the text of the work. A recorded stream enters this public repository only after redaction, as [fixtures/README.md](../../fixtures/README.md) says; unredacted streams stay in the private pack repository.
 - The stub is never the answer to a failing live check. It tests the harness, not the vendors.
 
@@ -546,3 +549,66 @@ Rules:
 | D-15 to D-18 | each | 2.1, 8 |
 
 When an item is answered, the `VERIFY (M0):` line that names it is replaced by the fact, with the tool version it was seen on.
+
+## 11. A goal started with `hx`
+
+The owner asked for a personal alpha made of basic primitives: one person, one Mac, the owner's own accounts (decisions of 2026-12-25). This section departs from D2, D54 and D58 for such a goal, and only for it.
+
+| Decision | What changes | Why |
+|---|---|---|
+| D2 | the agents run under the owner's own macOS user, not a worker user, inside the wall of 11.1 | a second user needs new sign-ins and new tool installs, for a tool that one person uses on their own Mac. A second user stays the stronger choice if the wall proves too weak |
+| D54, D58 | the network is open to agents, to the instrument and to measured code | what an agent may reach outside is words from the owner to the keeper. hx has no feature for it and must not be in the way |
+
+### 11.1 The wall
+
+`hx-adapters/src/wall.rs` writes one `sandbox-exec` profile per session. Everything is allowed except:
+
+| Closed | To |
+|---|---|
+| hx's folder: records, other accounts, other sessions | reading and writing. The session's own account folder and its own work folder are open; the instrument in use can be read, unless the keeper gave out the task without it |
+| the owner's project | writing |
+| hx's own programs | writing |
+| all folders that lead to one of these, up to `/` | renaming and deleting. A folder with a new name is no longer closed: renaming a parent was tried, and worked until this rule |
+| `open` and Apple events | they would start or steer a program outside the wall. The rule for Apple events is only known to be accepted |
+| processes outside the wall | signals |
+
+- The paths are the real ones: a rule for `/tmp/x` does not close `/private/tmp/x`. A path with `"`, `\` or a newline is refused, and so is a folder that does not exist.
+- `check_wall` starts a wrapped shell that tries to read and to write a file in hx's folder. It must run and fail at both. Otherwise no session starts.
+- **What it does not protect:** the rest of the home folder, and the network. The screen where accounts are connected says so. "The other accounts" are their folders: whether one session can read the keychain entry of another Claude account is not known. The sign-ins that the tools have on this Mac anyway are not closed.
+
+### 11.2 The tools inside the wall
+
+| | Setting |
+|---|---|
+| all | the binary is `/usr/bin/sandbox-exec`, and `-f <profile> <tool>` comes first in every call, the version and the limits included |
+| all | `HOME`, `USER` and `LANG` are the owner's; `PATH` is the owner's plus `~/.local/bin`, `~/.cargo/bin` and `/opt/homebrew/bin`; `TMPDIR` is the user's own temporary folder. API-key names stay refused |
+| all | the version is read before each session and noted. It is not pinned and needs no `hx doctor`: these tools update themselves (departs from section 8) |
+| all | web search is on. Whether paid usage is off is read from the vendor where it says so (11.4) |
+| all | for an account that is the sign-in of this Mac no account folder is named at all: `CLAUDE_CONFIG_DIR=~/.claude` is not the same as leaving it unset |
+| Claude | `CLAUDE_CONFIG_DIR` = the account's folder. Permissions as in section 4 |
+| Codex | `CODEX_HOME` = the account's folder. `--dangerously-bypass-approvals-and-sandbox --skip-git-repo-check` in place of `--sandbox workspace-write` (`closed_by_hx`): macOS refuses a sandbox inside a sandbox. The adapter refuses these flags unless its binary is `sandbox-exec` |
+| Antigravity | `HOME` = the account's folder and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, a variable seen only in user reports and in the binary; `CARGO_HOME`, `RUSTUP_HOME` and `GIT_CONFIG_GLOBAL` point to the real home. `--no-server`, `--dangerously-skip-permissions`, no `--print-timeout` |
+
+### 11.3 How a session ended
+
+`how_it_ended` in `hx-adapters/src/accounts.rs` takes the place of `classify`, whose rule 2 lets one refused tool call hide a limit. There is no `result.json` to wait for. The first rule that matches:
+
+1. `SignedOut`, if a sign-in error is seen.
+2. `Limit`, if a plan limit comes after the model's last text, with the latest reset time. A time that the tool sent as data goes before one read from its words. A limit that the session waited out is not its end.
+3. `Throttle`, if another refusal of the 429 kind comes there.
+4. `Ended`, if the exit code is 0 and the last `end` is no error.
+5. `Failed`, with the tool's own last error, or its last line on standard error.
+
+The lines of standard error have no place in the stream. In a session that answered and ended well, a sign-in error, and a throttle on standard error, are something the tool got over. A plan limit is believed even there. A line that says that a token has expired is no sign-out for Codex: it gets a new one by itself.
+
+### 11.4 The limits and paid usage
+
+Seen with the real tools in the night of 2026-12-26, inside the wall. After a session that ended by itself, and before a start when the last reading is old, hx asks the tool about its limits. That costs no tokens.
+
+| | Asked with | Paid usage is on when |
+|---|---|---|
+| Claude | `claude -p "/usage" --output-format stream-json --verbose`, field `usage_report.rate_limits`. A limit with a `scope` is for one model and does not count for the account | `extra_usage.is_enabled` |
+| Codex | `account/rateLimits/read` of its app server | `credits.hasCredits` |
+| Antigravity | `agy usage --json` | it does not say |
+
+hx starts no session on an account whose vendor says that usage beyond the plan is billed, and asks again until it is off. This is how the promise "no paid usage" is kept: read, not asked. An answer that cannot be read stops nothing. `agy login --status` prints the owner's address: hx neither stores nor shows it.

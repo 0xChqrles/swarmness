@@ -176,6 +176,8 @@ hx leg debrief <leg>
 ### 8.1 Privacy and clearance
 
 - The strategist runs **only** on a provider cleared for the goal's class (D36). On a `private` goal while Google is `open`-only, Google cannot run the strategist.
+- **The owner's words:** the snapshot holds the charter as stored: the statement, the words for done, the limits and what is never allowed, word for word. A provider that is not cleared for the goal's class gets no snapshot, and so none of them.
+- **One goal at a time:** a verdict or a calibration belongs to the goal that its series names, else to the goal of its question, else to the only goal whose judge has its lock. When two goals share a lock, an old verdict that names no goal is shown to neither.
 - On a `private` goal, the strategist and every debrief session run with web search off (D-13) and vendor feedback/rating disabled (D36).
 - **Secrets wall (S2):** the strategist never reads the held audit, owner ratings outside `fit`, the held seed, the exploit list, raw vendor streams of legs, or embargoed cards/trials. Its ledger view applies the exact same visibility filter as `facts` and `runs` for a non-audit reader.
 
@@ -246,3 +248,77 @@ Added for this amendment:
 | D64, privacy clearance, secrets wall, and anti-sycophancy guards | section 8 |
 
 The acceptance tests are M6-T01 to M6-T10 in [M6](../milestones/M6.md#acceptance-tests).
+
+## 15. The keeper: a goal started in the owner's project
+
+A goal that is started with `hx` in a project has a **keeper** in place of the strategist, the scheduler and the brief compiler of sections 3 to 8. This narrows D59 to D64 for such a goal. Reason: the owner asked for a personal alpha made of basic primitives, and a smart model gets the rest from plain words. All other goals work as before.
+
+| Decision | For a goal with a keeper |
+|---|---|
+| D59, two tiers | the keeper writes tasks for workers and may stop one. It puts instruments in use and gives results to the owner without an approval ([11](11-goals-and-judges.md#19-a-goal-that-is-started-with-hx-has-an-instrument)). It changes no record: it can only ask (15.3) |
+| D60, wake-ups, share, notebook | wake-ups by events stay (15.2). No share. Its memory is its own file `notes.md` |
+| D61, admission and method-free briefs | none. A worker gets the keeper's text as it is |
+| D62, the lane outside its control | none |
+| D63, debriefs | the owner writes to the keeper, and it answers. A worker is not spoken to |
+| D64, privacy and honesty | one sign-in for each account, and one wall for every session ([06](06-adapters.md#111-the-wall)). The honesty sentence is in both prompts, which are in `keeper_prompt.rs` |
+
+### 15.1 One pass
+
+The supervisor keeps its other duties and does this in place of dispatching a question:
+
+1. It answers the requests of the live sessions.
+2. It ends the records of sessions that are over: first the rest of their processes, then `version.kept`, `session.changed`, `task.changed`. A task is `ended` when its worker ended by itself. After a limit, a throttle, a sign-out, a failure, a loss, a silence or the owner's stop it is `open` again, and the next worker goes on in the same folder. After two failures in a row it is `ended` with the words of the tool. Only the keeper's `stop` makes it `stopped`.
+3. It looks at silence. A worker without output for 45 minutes wakes the keeper once (PROPOSED), and goes on: it holds up nobody. A keeper that is silent for 2 hours is ended. After a gap of more than 2 minutes between two passes the machine slept, and these times begin again.
+4. It ends the open measures of an instrument that is not in use any more, reads the call that ended, and makes the next one that is due ([03](03-pack-interface.md#132-the-instrument)).
+5. It keeps the page running (15.5), also when the goal is stopped.
+6. It starts the keeper if there is a reason, then one worker, for the oldest open task that has an account ([07](07-quota.md), section 13). One in each pass, because a start takes seconds and nobody is answered meanwhile.
+
+**What a session leaves behind** ends with it: its process group, and for a worker every program of this user that works inside the folder of the task and has no terminal. One with a terminal is the owner's, who looks around there. A stop does the same for the whole work folder of the goal, except for the page.
+
+**The folder of a task** goes when the task is over and what was in it is kept as a version. What git ignores and repositories inside it are not in a version and go with the folder; the worker is told so at its start. When keeping failed, the folder stays and the session says why. When the goal is closed, the keeper's copy of the project goes too; its notes and its instrument stay.
+
+A session has its folder `sessions/<id>/` with the prompt, the wall, the process group and the raw stream. If the wall does not hold, nothing starts and the supervisor ends.
+
+**After a crash** no session is taken over. A process group is ended if its leader has the start time that was noted. The work in its folder is kept as a version, the session ends as `lost`, and its task is open. A measure without an end is asked for again.
+
+### 15.2 What wakes the keeper
+
+There is one keeper at a time. It is woken for what has happened since the start of its last session that ended by itself, and all reasons are in one line: the goal is new, the owner wrote, a task ended, a measure ended or said "not yet" for the first time, a worker is silent, the instrument has been at work for 45 minutes, the time it asked for has come. A result for a task that is still running is no reason: its worker reads it. When the keeper itself asks for such a measure, the answer says so.
+
+If nothing is open, running, measured or waited for, and its last session gave no version, it is woken **once more** with "nothing is running and nothing is planned". That reason does not count twice in a row: then only the owner starts it. An open task that names an account which only the owner can make usable again (it is signed out, bills extra usage, or is gone) does not count as open here: the keeper can choose another one.
+
+A session that is cut off has dealt with nothing: the next one gets the same reasons and messages, and "your last session was cut off", because its notes do not say what was done already. After a failure it reads who it was and the words of the tool: "your last session, as claude-2/NAME, failed: ...".
+
+### 15.3 Requests
+
+A session has a program `./ask`. It writes `outbox/<id>.json` and waits up to 60 seconds for `inbox/<id>.json`. The supervisor alone writes the ledger. What a request changes is on record, and the request itself is not. A file that cannot be read, is larger than 256 KB or is a link is deleted. Both sides take a request with a rename, never by deleting it: on APFS two programs can both be told that they deleted the same file, and a request would be withdrawn and carried out.
+
+| Request | Who | What it does |
+|---|---|---|
+| `look [ID]` | both | the state in plain text; with an id all about a task, a version or an instrument. `look instrument` is the history, `look page` what the page printed |
+| `task "..." [--from ID] [--model claude\|codex\|agy\|ACCOUNT[/NAME]] [--no-instrument]` | keeper | opens a task. Without `--from` it starts from `t0`, and is refused as soon as there is another version. The answer says what the task waits for, if no account is open for it |
+| `stop ID "why"` | keeper | ends a task and keeps its work, or ends the measure of a version |
+| `instrument "..."`, `instrument --drop "why"` | keeper | puts `instrument/` in use as it is now; puts none in use |
+| `page`, `page --drop` | keeper | puts `page/` online as it is now; takes it down (15.5) |
+| `measure [ID]` | both | measures a version, again if it was measured before. A worker's folder is kept as a version first, and it names no id |
+| `say "..."` | keeper | a message to the owner |
+| `give ID "..."` | keeper | puts a version in the owner's project as a new branch, or as a folder beside it without git, and shows the words. It ends nothing, and can be asked again |
+| `wait 12h` | keeper | the time of its next start, if nothing happens before |
+| `keeper WHO[/NAME]` | keeper | who the keeper is from its next session on: a vendor or an account, and a model. It holds until something else is said. When a session failed as that one, it is forgotten |
+
+An ID may be written as the tag of the version too: `hx/t3.1`.
+
+Every answer to the keeper ends with what the owner has written meanwhile. It is woken for that once more all the same: hx does not know what it did with it.
+
+### 15.4 The owner
+
+The owner's decisions are written to the ledger, with or without a supervisor, and the loop acts on them: a message, and the end of the goal. The end is always `ended`: the owner started something new. After a version was given nothing happens until the owner writes, and then the same keeper goes on with its notes.
+
+### 15.5 A page for the owner
+
+The owner wanted a page about the goal that the keeper builds and keeps, at a link that never changes. There is one tool for it, and nothing about what a page is or who makes it.
+
+- hx starts `page/serve` in the keeper's folder, inside the keeper's wall, with `PORT` set. It has to answer on 127.0.0.1. When it ends hx starts it again after 10 seconds, and keeps what it printed last for `look page`.
+- The port is picked once and written in `goal.json`. If another program has it later, hx says so in the place of the link and does not move.
+- The program runs in the keeper's folder, so it can read any file there and call `./ask look`. It has a box of its own for that, `keeper/.page`, named in the variable `HX_BOX`; it can only look.
+- It stays online while the goal is open, also when nothing runs and after a stop. The supervisor does not end while a page is online.

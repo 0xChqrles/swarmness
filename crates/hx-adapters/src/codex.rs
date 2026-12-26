@@ -3,7 +3,8 @@
 //! Implements the seven-operation `Adapter` contract for `codex`:
 //! - `codex exec --json --sandbox workspace-write` for legs (never `--cloud`, `--env`, `--full-auto`, `--bare`)
 //! - `codex exec resume <SESSION_ID>` inside one leg only (session id read from the stream)
-//! - `account/rateLimits/read` via `codex app-server` JSON-RPC between legs for quota probing
+//! - `account/rateLimits/read` via `codex app-server` JSON-RPC between legs for quota probing,
+//!   after the handshake that the server asks for
 //! - Serial sign-in enforcement (never shares `auth.json` across concurrent legs or probes, D4)
 //! - Configurable subagent thread cap (D-12), web search disabled for `private` legs (D-13)
 //! - Strict allow-list environment (D30) and raw stdout/stderr audit capture.
@@ -12,9 +13,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, NaiveTime, TimeZone, Utc, Weekday};
 use serde_json::{json, Value};
@@ -39,6 +40,7 @@ use crate::types::{
     PreflightOutcome, PreflightRefusalReason, QuotaProbeRow, SessionHandle, StopReason,
     TokenCounts, ToolPhase,
 };
+use crate::wall::SANDBOX_EXEC;
 
 /// Default pinned Codex version from `docs/spec/06-adapters.md` & `docs/EVIDENCE.md` §4.2.
 pub const DEFAULT_CODEX_VERSION: &str = "0.177.4";
@@ -46,11 +48,14 @@ pub const DEFAULT_CODEX_VERSION: &str = "0.177.4";
 /// Default subagent thread cap for Codex (D-12: capped so total sessions stay within ceiling).
 pub const DEFAULT_CODEX_MAX_SUBAGENT_THREADS: u32 = 1;
 
+/// How long the app server may take to end by itself before it is stopped.
+const APP_SERVER_END_WAIT: Duration = Duration::from_secs(5);
+
 /// How `CodexAdapter::probe_quota()` reads rate limits between legs (`06-adapters.md` §5.2).
 #[derive(Debug, Clone)]
 pub enum CodexQuotaProbeMode {
-    /// Spawns `<binary> [extra_args...] app-server`, sends one JSON-RPC
-    /// `account/rateLimits/read` request, parses the response, and terminates the process.
+    /// Spawns `<binary> [extra_args...] app-server`, does the handshake, sends one
+    /// `account/rateLimits/read` request, parses the response, and lets the process end.
     /// Never starts a thread/turn and never calls `account/rateLimitResetCredit/consume`.
     AppServer,
     /// Runs `<binary> [extra_args...] <probe_args...>` and parses generic quota JSON rows.
@@ -86,6 +91,9 @@ pub struct CodexAdapterConfig {
     pub max_subagent_threads: u32,
     /// Disables web search for `private` legs (`-c web_search="disabled"`, D-13).
     pub disable_web_search: bool,
+    /// hx's own wall is around the tool, so the tool's own sandbox is off: macOS refuses a sandbox
+    /// inside a sandbox. Refused unless `binary_path` is `sandbox-exec`.
+    pub closed_by_hx: bool,
     /// Base allow-listed environment configuration (`06-adapters.md` §2.8).
     pub env_config: EnvConfig,
     /// Optional parent-environment override for hermetic API-key refusal tests.
@@ -119,6 +127,7 @@ impl std::fmt::Debug for CodexAdapterConfig {
             .field("clearance", &self.clearance)
             .field("max_subagent_threads", &self.max_subagent_threads)
             .field("disable_web_search", &self.disable_web_search)
+            .field("closed_by_hx", &self.closed_by_hx)
             .field("stop_grace_ms", &self.stop_grace_ms)
             .field("context_limit_tokens", &self.context_limit_tokens)
             .finish()
@@ -139,6 +148,7 @@ impl Default for CodexAdapterConfig {
             clearance: Clearance::Open,
             max_subagent_threads: DEFAULT_CODEX_MAX_SUBAGENT_THREADS,
             disable_web_search: true,
+            closed_by_hx: false,
             env_config: EnvConfig::default(),
             parent_env_override: None,
             extra_args: Vec::new(),
@@ -273,7 +283,8 @@ impl CodexAdapter {
     /// Builds the exact CLI argument vector for `codex exec --json --sandbox workspace-write ...`.
     ///
     /// Guarantees:
-    /// - `--json` and `--sandbox workspace-write` are always passed explicitly
+    /// - `--json` and `--sandbox workspace-write` are always passed explicitly; inside hx's own
+    ///   wall (`closed_by_hx`) the tool's sandbox is off instead
     /// - Subagent thread cap `-c agents.max_threads=<cap>` (D-12)
     /// - Web search switched off when `disable_web_search` is true (`private` legs, D-13)
     /// - Never passes `--cloud`, `--env`, `--full-auto`, `--trust`, or `--bare`
@@ -288,8 +299,7 @@ impl CodexAdapter {
         args.extend(cfg.extra_args.iter().cloned());
         args.push("exec".to_string());
         args.push("--json".to_string());
-        args.push("--sandbox".to_string());
-        args.push("workspace-write".to_string());
+        args.extend(sandbox_args(cfg)?);
         args.push("-c".to_string());
         args.push(format!("agents.max_threads={}", cfg.max_subagent_threads));
         if cfg.disable_web_search {
@@ -322,8 +332,7 @@ impl CodexAdapter {
         args.push("resume".to_string());
         args.push(session_id.to_string());
         args.push("--json".to_string());
-        args.push("--sandbox".to_string());
-        args.push("workspace-write".to_string());
+        args.extend(sandbox_args(cfg)?);
         args.push("-c".to_string());
         args.push(format!("agents.max_threads={}", cfg.max_subagent_threads));
         if cfg.disable_web_search {
@@ -351,7 +360,7 @@ impl CodexAdapter {
     /// Waits for a spawned Codex child process to exit (up to `timeout`) and updates
     /// `handle.exit_code`, `handle.signal`, and `handle.session` (when `thread.started` appeared).
     pub fn wait_for_exit(&self, handle: &mut SessionHandle, timeout: Duration) -> Result<bool> {
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = Instant::now() + timeout;
         loop {
             let mut guard = self
                 .state
@@ -373,7 +382,7 @@ impl CodexAdapter {
             }
             drop(guard);
 
-            if std::time::Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 return Ok(false);
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -417,8 +426,8 @@ impl CodexAdapter {
         Ok(extract_version_token(&stdout))
     }
 
-    /// Queries `codex app-server` with a single JSON-RPC `account/rateLimits/read` request
-    /// and immediately stops the server process. Never starts a thread/turn and never calls
+    /// Asks `codex app-server` for the limits: `initialize`, `initialized`, then one
+    /// `account/rateLimits/read`. Never starts a thread/turn and never calls
     /// `account/rateLimitResetCredit/consume` (`06-adapters.md` §5.2).
     ///
     /// Drains stderr concurrently with a bounded buffer and enforces `timeout` with process-group
@@ -456,62 +465,67 @@ impl CodexAdapter {
         });
 
         let stdout_pipe = child.stdout.take();
-        let (tx, rx) = mpsc::channel::<String>();
+        let (tx, rx) = mpsc::channel::<Value>();
         let stdout_handle = std::thread::spawn(move || {
-            if let Some(stdout) = stdout_pipe {
-                let reader = BufReader::new(stdout);
-                for line_res in reader.lines() {
-                    let Ok(line) = line_res else {
-                        break;
-                    };
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-                        if v.get("id").and_then(Value::as_i64) == Some(1)
-                            || v.get("result").is_some()
-                            || v.get("error").is_some()
-                            || v.get("usedPercent").is_some()
-                        {
-                            let _ = tx.send(trimmed.to_string());
-                            break;
-                        }
-                    }
+            let lines = stdout_pipe.map(|p| BufReader::new(p).lines());
+            for line in lines.into_iter().flatten().map_while(|line| line.ok()) {
+                if let Ok(message) = serde_json::from_str::<Value>(&line) {
+                    // Nobody listens any more once the answer is in; keep draining.
+                    let _ = tx.send(message);
                 }
             }
         });
 
-        let request = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "account/rateLimits/read",
-            "params": {}
-        });
+        let answer = child
+            .stdin
+            .take()
+            .ok_or_else(|| AdapterError::ProbeFailed("codex app-server has no stdin".to_string()))
+            // `stdin` is closed at the end of this call: that is how the server is told to end.
+            .and_then(|stdin| ask_for_rate_limits(stdin, &rx, timeout));
 
-        if let Some(mut stdin) = child.stdin.take() {
-            let line = format!("{}\n", serde_json::to_string(&request)?);
-            if let Err(e) = stdin.write_all(line.as_bytes()) {
-                drop(stdin);
-                let _ = stop_child_process_group(&mut child, pgid, stop_grace);
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
-                return Err(AdapterError::ProbeFailed(format!(
-                    "failed writing app-server request: {e}"
-                )));
+        // The server may still have a renewed sign-in to save.
+        if answer.is_ok() {
+            let deadline = Instant::now() + APP_SERVER_END_WAIT;
+            while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
             }
-            let _ = stdin.flush();
-            // Drop stdin so EOF signals the server to exit cleanly after replying.
         }
-
-        let recv_result = rx.recv_timeout(timeout);
-
         let _ = stop_child_process_group(&mut child, pgid, stop_grace);
         let _ = stdout_handle.join();
         let stderr_bytes = stderr_handle.join().unwrap_or_default();
 
-        let raw = match recv_result {
-            Ok(line) => line,
+        let answer = answer.map_err(|e| match String::from_utf8_lossy(&stderr_bytes).trim() {
+            "" => e,
+            said => AdapterError::ProbeFailed(format!("{e}: {said}")),
+        })?;
+        let mut rows = parse_codex_rate_limits_response(&answer.to_string(), now)?;
+        // Credits are spent when the plan is used up. Goals with a pacer do not know this row.
+        if cfg.closed_by_hx && answer["result"]["rateLimits"]["credits"]["hasCredits"] == true {
+            rows.push(QuotaProbeRow::paid_usage("codex", now));
+        }
+        Ok(rows)
+    }
+}
+
+/// The server refuses every request before the handshake.
+fn ask_for_rate_limits(
+    mut stdin: ChildStdin,
+    answers: &mpsc::Receiver<Value>,
+    timeout: Duration,
+) -> Result<Value> {
+    let deadline = Instant::now() + timeout;
+    let mut send = |message: Value| {
+        writeln!(stdin, "{message}").map_err(|e| {
+            AdapterError::ProbeFailed(format!("failed writing app-server request: {e}"))
+        })
+    };
+    let answer_to = |id: i64| loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match answers.recv_timeout(left) {
+            Ok(message) if message.get("id").and_then(Value::as_i64) == Some(id) => {
+                return Ok(message);
+            }
+            Ok(_) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 return Err(AdapterError::ProbeFailed(format!(
                     "codex app-server timed out after {}ms waiting for rateLimits response",
@@ -519,19 +533,26 @@ impl CodexAdapter {
                 )));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let stderr_excerpt = String::from_utf8_lossy(&stderr_bytes);
-                let suffix = if stderr_excerpt.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(": {}", stderr_excerpt.trim())
-                };
-                return Err(AdapterError::ProbeFailed(format!(
-                    "codex app-server returned no rateLimits response{suffix}"
-                )));
+                return Err(AdapterError::ProbeFailed(
+                    "codex app-server returned no rateLimits response".to_string(),
+                ));
             }
-        };
-        parse_codex_rate_limits_response(&raw, now)
+        }
+    };
+
+    let client = json!({"name": "hx", "title": "hx", "version": env!("CARGO_PKG_VERSION")});
+    send(
+        json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"clientInfo": client}}),
+    )?;
+    let hello = answer_to(0)?;
+    if let Some(error) = hello.get("error") {
+        return Err(AdapterError::ProbeFailed(format!(
+            "codex app-server refused initialize: {error}"
+        )));
     }
+    send(json!({"jsonrpc": "2.0", "method": "initialized"}))?;
+    send(json!({"jsonrpc": "2.0", "id": 1, "method": "account/rateLimits/read"}))?;
+    answer_to(1)
 }
 
 impl Adapter for CodexAdapter {
@@ -831,12 +852,12 @@ impl Adapter for CodexAdapter {
     fn events(&self, handle: &SessionHandle) -> Result<ParsedStream> {
         let cfg = self.config_snapshot();
         let stdout_raw = if handle.raw_stdout.exists() {
-            fs::read_to_string(&handle.raw_stdout)?
+            String::from_utf8_lossy(&fs::read(&handle.raw_stdout)?).into_owned()
         } else {
             String::new()
         };
         let stderr_raw = if handle.raw_stderr.exists() {
-            fs::read_to_string(&handle.raw_stderr)?
+            String::from_utf8_lossy(&fs::read(&handle.raw_stderr)?).into_owned()
         } else {
             String::new()
         };
@@ -1001,6 +1022,23 @@ impl Adapter for CodexAdapter {
     }
 }
 
+/// Exactly one wall: the tool's own sandbox, or hx's around the whole tool.
+fn sandbox_args(cfg: &CodexAdapterConfig) -> Result<Vec<String>> {
+    let args: &[&str] = if !cfg.closed_by_hx {
+        &["--sandbox", "workspace-write"]
+    } else if cfg.binary_path == Path::new(SANDBOX_EXEC) {
+        &[
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--skip-git-repo-check",
+        ]
+    } else {
+        return Err(AdapterError::InvalidConfig(
+            "codex runs without its own sandbox only inside hx's wall".to_string(),
+        ));
+    };
+    Ok(args.iter().map(|a| a.to_string()).collect())
+}
+
 /// Rejects flags that violate `06-adapters.md` §5 or D30 (`--cloud`, `--env`, `--full-auto`, `--trust`, `--bare`).
 /// Stops scanning at `--` so positional prompt text after the end-of-options marker is not misread as a flag.
 pub fn ensure_no_forbidden_codex_flags(args: &[String]) -> Result<()> {
@@ -1106,6 +1144,8 @@ pub fn parse_codex_stream(
 
             "turn.completed" => {
                 last_reported = Some("turn.completed".to_string());
+                // An `error` before it was a lost connection that the tool got over.
+                saw_error_event = false;
                 if let Some(usage) = val.get("usage").and_then(extract_codex_token_counts) {
                     if !usage.is_empty() {
                         push_event(NormalEventKind::Usage {
@@ -1222,6 +1262,9 @@ pub fn parse_codex_stream(
                         })
                     })
                     .unwrap_or("");
+                if !err_msg.is_empty() {
+                    parsed.last_error = Some(err_msg.to_string());
+                }
 
                 let structured_resets_at = val
                     .get("resetsAt")
@@ -1324,7 +1367,8 @@ pub fn parse_codex_stream(
     // Scan stderr for vendor diagnostics (auth loss, denials, quota, throttle, refusal).
     for err_line in raw_stderr.lines() {
         let trimmed = err_line.trim();
-        if trimmed.is_empty() {
+        // The tool renews an expired token by itself; a lost sign-in is said in other words too.
+        if trimmed.is_empty() || trimmed.contains("token has expired") {
             continue;
         }
         classify_codex_error_text_into(

@@ -467,6 +467,33 @@ fn m0_t08_rebuild_gives_byte_for_byte_identical_exports() {
 }
 
 #[test]
+fn a_job_that_waits_or_runs_again_keeps_no_fault() {
+    let dir = TempDir::new().unwrap();
+    let mut ledger = Ledger::open(dir.path()).unwrap();
+    let (_, _, series) = setup_base_and_series(&mut ledger);
+    let job =
+        json!({"id": "j1", "series": series, "state": "ready", "priority": 3, "commit": "2222222"});
+    ledger.append("job.created", "bench", job).unwrap();
+    let fault = |ledger: &Ledger| -> Option<String> {
+        let sql = "SELECT fault FROM job WHERE id = 'j1'";
+        ledger
+            .connection()
+            .query_row(sql, [], |r| r.get(0))
+            .unwrap()
+    };
+    let mut step = |state: &str, reason: Option<&str>| {
+        let ev = json!({"id": "j1", "state": state, "reason": reason});
+        ledger.append("job.changed", "bench", ev).unwrap();
+        fault(&ledger)
+    };
+    assert_eq!(step("running", None), None);
+    // The owner's stop puts it back in the queue.
+    assert_eq!(step("ready", Some("owner_stop")), None);
+    assert_eq!(step("running", None), None);
+    assert_eq!(step("void", Some("lost")).as_deref(), Some("lost"));
+}
+
+#[test]
 fn torn_last_line_is_archived_truncated_and_reported() {
     let dir = TempDir::new().unwrap();
     let mut ledger = Ledger::open(dir.path()).unwrap();

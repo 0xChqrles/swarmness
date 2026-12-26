@@ -467,6 +467,7 @@ name = "hx-adapters"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "fs2",
  "hx-core",
  "serde",
  "serde_json",
@@ -485,6 +486,8 @@ dependencies = [
  "hx-adapters",
  "hx-core",
  "hx-judge",
+ "hx-release",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",
@@ -505,9 +508,11 @@ dependencies = [
  "hx-judge",
  "hx-release",
  "hx-tui",
+ "rustix 0.38.44",
  "serde",
  "serde_json",
  "sha2",
+ "signal-hook",
  "tempfile",
  "thiserror",
 ]
@@ -564,10 +569,13 @@ dependencies = [
  "hx-release",
  "ratatui",
  "rusqlite",
- "serde",
+ "rustix 0.38.44",
  "serde_json",
+ "signal-hook",
  "tempfile",
  "thiserror",
+ "toml",
+ "unicode-width 0.2.0",
 ]
 
 [[package]]
@@ -874,6 +882,7 @@ checksum = "fdb5bc1ae2baa591800df16c9ca78619bf65c0488b41b96ccec5d11220d8c154"
 dependencies = [
  "bitflags",
  "errno",
+ "itoa",
  "libc",
  "linux-raw-sys 0.4.15",
  "windows-sys 0.59.0",

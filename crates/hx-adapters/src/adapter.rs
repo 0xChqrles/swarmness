@@ -530,8 +530,8 @@ pub(crate) fn read_bounded_to_eof<R: Read>(mut reader: R, max_bytes: usize) -> V
 }
 
 /// Spawns `cmd` in its own process group, drains stdout and stderr concurrently with bounded
-/// capture, and enforces `timeout`. On timeout, terminates the entire process group via
-/// `stop_child_process_group` and returns `io::ErrorKind::TimedOut`.
+/// capture, and enforces `timeout`. The rest of its process group ends with it. On timeout, returns
+/// `io::ErrorKind::TimedOut`.
 pub fn run_command_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
@@ -571,6 +571,8 @@ pub fn run_command_with_timeout(
 
     match status {
         Some(st) => {
+            // A program that it left behind would hold the output open, and the limit would not hold.
+            let _ = stop_child_process_group(&mut child, pgid, stop_grace);
             let stdout = stdout_handle.join().unwrap_or_default();
             let stderr = stderr_handle.join().unwrap_or_default();
             Ok(Output {

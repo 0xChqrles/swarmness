@@ -182,6 +182,9 @@ impl PreflightOutcome {
     }
 }
 
+/// The `window` of a row that says one thing only: the vendor would bill usage beyond the plan.
+pub const PAID_USAGE: &str = "paid extra usage";
+
 /// One row returned by `Adapter::probe_quota()` (`06-adapters.md` §2.2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaProbeRow {
@@ -197,6 +200,20 @@ pub struct QuotaProbeRow {
     pub source: String,
     /// Harness-stamped observation time.
     pub observed_at: DateTime<Utc>,
+}
+
+impl QuotaProbeRow {
+    pub(crate) fn paid_usage(provider: &str, now: DateTime<Utc>) -> Self {
+        Self {
+            provider: provider.to_string(),
+            window: PAID_USAGE.to_string(),
+            used_fraction: None,
+            resets_at: None,
+            window_duration_secs: None,
+            source: "probe".to_string(),
+            observed_at: now,
+        }
+    }
 }
 
 /// Ceilings supplied to `Adapter::start()` (`06-adapters.md` §2.3).
@@ -408,6 +425,9 @@ pub struct ParsedStream {
     pub auth_error: Option<String>,
     pub refused_error: Option<String>,
     pub context_error: Option<String>,
+    /// The tool's own words for its last error, also when no rule knows them (a wrong model name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
     /// Inline quota readings observed inside the stream (e.g. `rate_limit_event`, `system/api_retry`).
     pub quota_samples: Vec<QuotaProbeRow>,
 }

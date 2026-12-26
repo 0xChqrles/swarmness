@@ -11,8 +11,8 @@ calls.
 - `pack.toml`, `CONTRACT.md`, `RULES.md`, `notes.template.md`
 - Executables: `build`, `check`, `run` (with `--items`), `official` (`none: true`)
 - `judge/`: working-part criteria, gates (`gate_format`, `gate_anchor_similarity`),
-  detectors (`detector_instructions`, `detector_flatter`), and planters
-  (`plant_shuffle`, `plant_truncate`)
+  detectors (`detector_instructions`, `detector_flatter`)
+- `planters/`: `plant_shuffle`, `plant_truncate`, where no leg can write them
 - `anchors/anchors.json`: 12 owner items, 6 pilot items, and 53 rated pairs
   (30 `test`, 10 `fit`, 5 `retest`, 8 `audit`)
 - `tree/stories/01.txt` .. `12.txt`: 12 baseline items with planted `q`

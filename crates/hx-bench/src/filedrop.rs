@@ -23,7 +23,7 @@ use crate::common::{
 };
 use crate::worker_zone::{snapshot_and_commit, write_inbox_file, SnapshotCause, SnapshotOutcome};
 use chrono::Utc;
-use hx_core::{sha256_hex, to_canonical_json, Ledger};
+use hx_core::{goal_for_work, has_goals, sha256_hex, to_canonical_json, Ledger, WorkGoal};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -997,7 +997,7 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
                             ));
                         }
                     };
-                    if let Err(e) = hx_core::validate_measurement_plan(charter, &raw) {
+                    if let Err(e) = hx_core::validate_new_measurement_plan(charter, &raw) {
                         return Ok(FileDropAnswer::refused(
                             &req.id,
                             "plan_invalid",
@@ -1237,7 +1237,6 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
         };
 
         let q_kind = lookup_question_kind(ledger, &ctx.question_id)?;
-        let q_goal = lookup_question_goal(ledger, &ctx.question_id)?;
 
         // M5: `--kind exploit --mechanism TEXT` is permitted only for a `break` leg (02-data-model.md §12.6).
         if kind == "exploit" {
@@ -1261,33 +1260,54 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
                 ));
             }
         } else {
-            // M5: lock_mismatch and no_judge checks before queuing any non-exploit job.
-            if let Some(ref policy) = self.m5_policy {
-                if policy.lock_mismatch {
+            // M5: lock_mismatch, no_charter, goal_closed and no_judge before queuing any other job.
+            if self.m5_policy.as_ref().is_some_and(|p| p.lock_mismatch) {
+                return Ok(FileDropAnswer::refused(
+                    &req.id,
+                    "lock_mismatch",
+                    "judge files on disk do not match locked judge hash",
+                ));
+            }
+            let named = self.m5_policy.as_ref().and_then(|p| p.goal_id.clone());
+            let goal = match named {
+                Some(goal) => Some(goal),
+                None => lookup_question_goal(ledger, &ctx.question_id)?,
+            };
+            if let Some(goal) = goal {
+                let state = ledger.goal_state(&goal)?;
+                if let Some(state) = state.filter(|s| !matches!(s.as_str(), "draft" | "active")) {
                     return Ok(FileDropAnswer::refused(
                         &req.id,
-                        "lock_mismatch",
-                        "judge files on disk do not match locked judge hash",
+                        "goal_closed",
+                        format!("goal '{goal}' is '{state}'; nothing more is measured for it"),
                     ));
                 }
-                if policy.require_locked_judge {
-                    let goal_id = policy.goal_id.as_deref().or(q_goal.as_deref());
-                    if !goal_has_locked_judge(ledger, goal_id)? {
-                        return Ok(FileDropAnswer::refused(
-                            &req.id,
-                            "no_judge",
-                            "goal has no locked judge; no job runs and no verdict is written",
-                        ));
-                    }
-                }
-            } else if let Some(ref gid) = q_goal {
-                if !goal_has_locked_judge(ledger, Some(gid.as_str()))? {
+                if ledger.locked_judge_of(&goal)?.is_none() {
                     return Ok(FileDropAnswer::refused(
                         &req.id,
                         "no_judge",
-                        format!("goal '{gid}' has no locked judge; no job runs and no verdict is written"),
+                        format!("goal '{goal}' has no locked judge; no job runs and no verdict is written"),
                     ));
                 }
+            } else if has_goals(ledger)? {
+                return Ok(FileDropAnswer::refused(
+                    &req.id,
+                    "no_charter",
+                    format!(
+                        "question '{}' belongs to no goal; nothing is measured for it",
+                        ctx.question_id
+                    ),
+                ));
+            } else if self
+                .m5_policy
+                .as_ref()
+                .is_some_and(|p| p.require_locked_judge)
+            {
+                return Ok(FileDropAnswer::refused(
+                    &req.id,
+                    "no_judge",
+                    "no goal is recorded, so there is no locked judge; no job runs and no verdict is written",
+                ));
             }
         }
 
@@ -2077,7 +2097,9 @@ impl<H: FileDropHooks> FileDropProcessor<H> {
                                 "evidence: every entry must be a non-empty record id string",
                             ));
                         };
-                        if !evidence_exists_for_leg(ledger, eid, ctx)? {
+                        if !is_own_goal(ledger, eid, ctx)?
+                            && !evidence_exists_for_leg(ledger, eid, ctx)?
+                        {
                             return Ok(FileDropAnswer::refused(
                                 &req.id,
                                 "result_invalid",
@@ -2547,6 +2569,22 @@ fn resolve_commit_in_bare(source_git: &Path, commit: &str) -> Option<String> {
     }
 }
 
+/// The goal that this leg works for. A result may rest on it (what the owner asked is a record); a
+/// note may not, or every guess would pass for derived (`02-data-model.md` §12.7).
+fn is_own_goal(ledger: &Ledger, evidence_id: &str, ctx: &LegFileDropContext) -> Result<bool> {
+    let own = hx_core::goal_for_work(ledger, Some(&ctx.question_id))?;
+    if own != hx_core::WorkGoal::One(evidence_id.to_string()) {
+        return Ok(false);
+    }
+    let class: String = ledger
+        .connection()
+        .query_row("SELECT class FROM goal WHERE id = ?1", [evidence_id], |r| {
+            r.get(0)
+        })
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+    Ok(ctx.can_see_class(&class, None))
+}
+
 fn evidence_exists_for_leg(
     ledger: &Ledger,
     evidence_id: &str,
@@ -2638,41 +2676,10 @@ fn lookup_question_kind(ledger: &Ledger, question_id: &str) -> Result<Option<Str
 }
 
 fn lookup_question_goal(ledger: &Ledger, question_id: &str) -> Result<Option<String>> {
-    if question_id.is_empty() {
-        return Ok(None);
-    }
-    ledger
-        .connection()
-        .query_row(
-            "SELECT goal FROM question WHERE id = ?1",
-            [question_id],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .optional()
-        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))
-        .map(Option::flatten)
-}
-
-fn goal_has_locked_judge(ledger: &Ledger, goal_id: Option<&str>) -> Result<bool> {
-    let exists: i64 = match goal_id {
-        Some(gid) => ledger
-            .connection()
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM judge WHERE goal = ?1 AND state = 'locked')",
-                [gid],
-                |r| r.get(0),
-            )
-            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?,
-        None => ledger
-            .connection()
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM judge WHERE state = 'locked')",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?,
-    };
-    Ok(exists != 0)
+    Ok(match goal_for_work(ledger, Some(question_id))? {
+        WorkGoal::One(goal) => Some(goal),
+        WorkGoal::None | WorkGoal::Several(_) => None,
+    })
 }
 
 fn is_marked_exploit_commit(ledger: &Ledger, commit: &str) -> Result<bool> {

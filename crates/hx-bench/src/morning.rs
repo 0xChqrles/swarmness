@@ -8,13 +8,15 @@ use crate::alerts::read_latest_heartbeat_timestamp;
 use crate::common::{is_valid_sha256_hex, truncate_str_chars, BenchError, Result, ScratchDir};
 use chrono::{DateTime, Duration, Utc};
 use hx_adapters::quota::{evaluate_window_pace, WindowSample, DEFAULT_BURST_B, DEFAULT_RESERVE_Q};
-use hx_core::{sha256_hex, Ledger};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use hx_core::{sha256_hex, Ledger, SCHEMA_VERSION};
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::{Duration as StdDuration, Instant};
 
 /// Checks non-destructively whether another live supervisor currently holds
 /// `$HX_HOME/supervisor.lockfile`, using read-only open + shared lock probe (`EACCES`-safe).
@@ -99,113 +101,87 @@ pub fn format_duration_short(dur: Duration) -> String {
     }
 }
 
-/// RAII guard for a strictly read-only SQLite connection (keeping any ephemeral scratch rebuild
-/// directory alive for the duration of the read-only query, while NEVER writing to `$HX_HOME`).
-struct ReadOnlyViewConn {
-    conn: Connection,
+/// A ledger opened read-only on a view that matched the log when it was opened. The scratch copy,
+/// if one was needed, lives as long as this value.
+pub struct VerifiedLedger {
+    pub ledger: Ledger,
     _scratch: Option<ScratchDir>,
 }
 
-impl std::ops::Deref for ReadOnlyViewConn {
-    type Target = Connection;
-    fn deref(&self) -> &Self::Target {
-        &self.conn
-    }
-}
+/// How long the view may trail the log while a writer is at work, before a scratch view is built.
+const VIEW_CATCHES_UP: StdDuration = StdDuration::from_millis(300);
 
-/// Opens the ledger's SQLite view strictly read-only without EVER mutating `$HX_HOME`
-/// (`events.jsonl`, `view.sqlite`, or `torn/`).
-///
-/// - When `view.sqlite` exists and matches `events.jsonl` (or a supervisor is running), opens
-///   `view.sqlite` with `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`.
-/// - When `view.sqlite` is missing or behind/torn relative to `events.jsonl`, replays a read-only
-///   copy of `events.jsonl` inside an ephemeral scratch directory and opens that scratch
-///   `view.sqlite` strictly read-only, leaving `$HX_HOME` untouched.
-fn open_verified_readonly_conn(home_dir: &Path) -> Result<ReadOnlyViewConn> {
+/// Opens the ledger for reading without EVER writing in `$HX_HOME`: the view on disk when its
+/// schema, sequence and last line match `events.jsonl`, else a view rebuilt from a copy of the log
+/// in a scratch directory. Blobs are read from `$HX_HOME` in both cases.
+pub fn open_verified_ledger(home_dir: &Path) -> Result<VerifiedLedger> {
     let ledger_dir = home_dir.join("ledger");
     let events_path = ledger_dir.join("events.jsonl");
-    let view_path = ledger_dir.join("view.sqlite");
-
-    let view_matches = if view_path.exists() {
-        readonly_view_matches_log(&events_path, &view_path)?
-    } else {
-        false
-    };
-
-    if view_matches || (view_path.exists() && is_supervisor_running(home_dir)) {
-        let conn = Connection::open_with_flags(
-            &view_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
-        let _ = conn.execute_batch("PRAGMA query_only = ON;");
-        return Ok(ReadOnlyViewConn {
-            conn,
-            _scratch: None,
-        });
+    let start = Instant::now();
+    loop {
+        if let Ok(ledger) = Ledger::open_read_only(home_dir) {
+            if view_matches_log(ledger.connection(), &events_path)? {
+                return Ok(VerifiedLedger {
+                    ledger,
+                    _scratch: None,
+                });
+            }
+        }
+        if start.elapsed() >= VIEW_CATCHES_UP || !is_supervisor_running(home_dir) {
+            break;
+        }
+        std::thread::sleep(StdDuration::from_millis(20));
     }
 
-    if is_supervisor_running(home_dir) {
-        return Err(BenchError::InvalidJob(
-            "ledger view does not exist while supervisor holds lock".to_string(),
-        ));
+    let mut log = fs::read(&events_path).map_err(|e| unreadable(&events_path, e))?;
+    // A last line still being written, or torn, is not an event.
+    log.truncate(log.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1));
+    let scratch = ScratchDir::new("ledger-ro")?;
+    let copy = scratch.path().join("ledger");
+    fs::create_dir_all(&copy)?;
+    // The writer sets aside a line it cannot read. When it is the first one, this is no ledger.
+    let first = log.split(|&b| b == b'\n').next().unwrap_or_default();
+    if let Err(e) = serde_json::from_slice::<serde::de::IgnoredAny>(first) {
+        if !log.is_empty() {
+            return Err(unreadable(&events_path, e.into()));
+        }
     }
-
-    if !events_path.exists() {
-        return Err(BenchError::InvalidJob(
-            "ledger events.jsonl and view.sqlite do not exist".to_string(),
-        ));
-    }
-
-    // Strictly read-only rebuild: copy `events.jsonl` into an ephemeral scratch directory,
-    // rebuild SQLite there (never touching `$HX_HOME`), then open the scratch view read-only.
-    let scratch = ScratchDir::new("morning-ro")?;
-    let scratch_ledger_dir = scratch.path().join("ledger");
-    fs::create_dir_all(&scratch_ledger_dir)?;
-    fs::copy(&events_path, scratch_ledger_dir.join("events.jsonl"))?;
-
-    let temp_ledger = Ledger::open(scratch.path())?;
-    let scratch_view = temp_ledger.view_path().to_path_buf();
-    drop(temp_ledger);
-
-    let conn = Connection::open_with_flags(
-        &scratch_view,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
-    let _ = conn.execute_batch("PRAGMA query_only = ON;");
-    Ok(ReadOnlyViewConn {
-        conn,
+    fs::write(copy.join("events.jsonl"), log)?;
+    drop(Ledger::open(scratch.path())?);
+    // Only now, so that the rebuild cannot reach the real blobs.
+    fs::remove_dir_all(copy.join("blobs"))?;
+    std::os::unix::fs::symlink(
+        std::path::absolute(ledger_dir.join("blobs"))?,
+        copy.join("blobs"),
+    )?;
+    Ok(VerifiedLedger {
+        ledger: Ledger::open_read_only(scratch.path())?,
         _scratch: Some(scratch),
     })
 }
 
-fn readonly_view_matches_log(events_path: &Path, view_path: &Path) -> Result<bool> {
-    let Ok(conn) = Connection::open_with_flags(
-        view_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else {
-        return Ok(false);
-    };
-    let meta_seq: Option<String> = conn
-        .query_row("SELECT value FROM meta WHERE key = 'last_seq'", [], |r| {
-            r.get(0)
-        })
-        .optional()
-        .unwrap_or(None);
-    let meta_hash: Option<String> = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key = 'last_line_hash'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()
-        .unwrap_or(None);
+fn unreadable(path: &Path, e: std::io::Error) -> BenchError {
+    BenchError::Io(std::io::Error::new(
+        e.kind(),
+        format!("{}: {e}", path.display()),
+    ))
+}
 
-    if !events_path.exists() {
-        return Ok(meta_seq.as_deref() == Some("0"));
+/// Whether the view has this program's schema and holds exactly the events of the log.
+fn view_matches_log(conn: &Connection, events_path: &Path) -> Result<bool> {
+    let meta = |key: &str| -> Option<String> {
+        conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .ok()
+    };
+    let (schema, meta_seq, meta_hash) = (meta("schema"), meta("last_seq"), meta("last_line_hash"));
+    if schema.as_deref() != Some(SCHEMA_VERSION) {
+        return Ok(false);
     }
-    let raw = fs::read(events_path)?;
+    let raw = match fs::read(events_path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(unreadable(events_path, e)),
+    };
     if raw.is_empty() {
         return Ok(meta_seq.as_deref() == Some("0"));
     }
@@ -414,14 +390,24 @@ pub struct StatusView {
 
 /// Builds a complete read-only `StatusView` from `$HX_HOME/ledger/` alone.
 pub fn read_status_view(home_dir: &Path, now: DateTime<Utc>) -> Result<StatusView> {
-    let conn = open_verified_readonly_conn(home_dir)?;
-    let events_path = home_dir.join("ledger").join("events.jsonl");
+    read_status_view_from(&open_verified_ledger(home_dir)?.ledger, home_dir, now)
+}
+
+/// The same from a ledger that is already open, see [`open_verified_ledger`]. `home_dir` stays the
+/// real home, for the lock, the `STOP` file and the blobs.
+pub fn read_status_view_from(
+    ledger: &Ledger,
+    home_dir: &Path,
+    now: DateTime<Utc>,
+) -> Result<StatusView> {
+    let conn = ledger.connection();
+    let events_path = ledger.events_path();
 
     let supervisor_running = is_supervisor_running(home_dir);
     let stop_file_present = home_dir.join("STOP").exists();
-    let last_heartbeat = read_latest_heartbeat_timestamp(&events_path)?.map(|dt| dt.to_rfc3339());
+    let last_heartbeat = read_latest_heartbeat_timestamp(events_path)?.map(|dt| dt.to_rfc3339());
 
-    let state_map = load_state_table(&conn)?;
+    let state_map = load_state_table(conn)?;
     let supervisor_recorded_state = state_map
         .get("supervisor")
         .and_then(|(v, _)| v.get("state").and_then(Value::as_str))
@@ -573,41 +559,13 @@ pub fn read_status_view(home_dir: &Path, now: DateTime<Utc>) -> Result<StatusVie
             }
         });
 
-    // Open pools sorted by measured size descending
-    let mut open_pools = Vec::new();
-    {
-        let mut stmt = conn
-            .prepare(
-                "SELECT c.id, COALESCE(c.pool, c.removed, 'unspecified'), c.value, c.se, c.stale, c.base, \
-                        (SELECT q.id FROM question q WHERE (q.price = c.id OR q.pool = c.pool) AND q.state <> 'closed' LIMIT 1) \
-                 FROM claim c \
-                 WHERE c.kind = 'price' AND c.withdrawn = 0 \
-                 ORDER BY c.stale ASC, c.value DESC, c.id ASC",
-            )
-            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(OpenPoolStatus {
-                    claim_id: r.get(0)?,
-                    pool: r.get(1)?,
-                    value: r.get::<_, Option<f64>>(2)?.unwrap_or(0.0),
-                    se: r.get(3)?,
-                    stale: r.get::<_, i64>(4)? != 0,
-                    base: r.get(5)?,
-                    question_id: r.get(6)?,
-                })
-            })
-            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
-        for r in rows {
-            open_pools.push(r.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?);
-        }
-    }
+    let open_pools = load_open_pools(conn)?;
 
     // Card metrics
-    let card = load_card_status(&conn, &state_map)?;
+    let card = load_card_status(conn, &state_map)?;
 
     // Quota per provider/window
-    let quota = load_quota_status(&conn, &state_map, now)?;
+    let quota = load_quota_status(conn, &state_map, now)?;
 
     // Attestations & ages
     let mut attestations = Vec::new();
@@ -656,15 +614,15 @@ pub fn read_status_view(home_dir: &Path, now: DateTime<Utc>) -> Result<StatusVie
         .unwrap_or(0) as usize;
 
     // Per-goal status blocks (M5-18 & M6, 09-owner-controls.md §10.4 & §11.2)
-    let goals = load_goal_statuses(home_dir, &conn, &events_path, &state_map, now)?;
+    let goals = load_goal_statuses(home_dir, ledger, events_path, &state_map, now)?;
 
     // Multi-slot subscription pools, routing rules, and fleet dial telemetry (D65–D66)
     let (slots, routing_rules, fleet_max_legs) = load_slots_and_routing(&state_map, &quota);
 
     // Needs a decision (09-owner-controls.md §7, §10.4 & §11.2)
     let needs_decision = collect_needs_decision(
-        &conn,
-        &events_path,
+        conn,
+        events_path,
         &state_map,
         &card,
         &quarantined_providers,
@@ -1202,9 +1160,11 @@ pub struct MorningView {
 /// Builds the private Markdown morning view from the ledger alone (`09-owner-controls.md` §8).
 /// Every reported number carries its ledger record ID (`[id]`).
 pub fn build_morning_view(home_dir: &Path, now: DateTime<Utc>) -> Result<MorningView> {
-    let status = read_status_view(home_dir, now)?;
-    let conn = open_verified_readonly_conn(home_dir)?;
-    let events_path = home_dir.join("ledger").join("events.jsonl");
+    let verified = open_verified_ledger(home_dir)?;
+    let ledger = &verified.ledger;
+    let status = read_status_view_from(ledger, home_dir, now)?;
+    let conn = ledger.connection();
+    let events_path = ledger.events_path();
 
     // Verdicts
     let mut verdicts = Vec::new();
@@ -1274,7 +1234,7 @@ pub fn build_morning_view(home_dir: &Path, now: DateTime<Utc>) -> Result<Morning
     };
 
     // Null-arm health (last 10 done jobs copy - base diffs)
-    let null_health = compute_null_health(&conn, &status.card)?;
+    let null_health = compute_null_health(conn, &status.card)?;
 
     // Calibration / prediction against result
     let mut predictions = Vec::new();
@@ -1338,13 +1298,13 @@ pub fn build_morning_view(home_dir: &Path, now: DateTime<Utc>) -> Result<Morning
         }
     }
 
-    let state_map = load_state_table(&conn)?;
-    let judge_health = load_morning_judge_health(home_dir, &conn, &state_map)?;
-    let graded_vs_owner = load_morning_graded_vs_owner(&conn)?;
-    let relation_predictions = load_morning_relation_predictions(&conn)?;
-    let actions_summary = load_morning_actions_summary(&conn)?;
-    let approval_canaries = load_morning_canary_summary(&conn, &events_path)?;
-    let strategist_summary = load_morning_strategist_summary(&conn, &state_map, &status.goals)?;
+    let state_map = load_state_table(conn)?;
+    let judge_health = load_morning_judge_health(home_dir, conn, &state_map)?;
+    let graded_vs_owner = load_morning_graded_vs_owner(conn)?;
+    let relation_predictions = load_morning_relation_predictions(conn)?;
+    let actions_summary = load_morning_actions_summary(conn)?;
+    let approval_canaries = load_morning_canary_summary(conn, events_path)?;
+    let strategist_summary = load_morning_strategist_summary(conn, &state_map, &status.goals)?;
 
     let mut mv = MorningView {
         generated_at: now.to_rfc3339(),
@@ -1876,6 +1836,53 @@ pub fn verify_night_ledger(home_dir: &Path) -> Result<NightVerificationReport> {
 // Internal SQL / Event Query Helpers
 // ---------------------------------------------------------------------------
 
+/// Prices, the largest first, each with the first open question that cites it or its pool.
+fn load_open_pools(conn: &Connection) -> Result<Vec<OpenPoolStatus>> {
+    let sql = |e| BenchError::Core(hx_core::HxCoreError::Sql(e));
+    let mut by_price: HashMap<String, (usize, String)> = HashMap::new();
+    let mut by_pool: HashMap<String, (usize, String)> = HashMap::new();
+    let mut stmt = conn
+        .prepare("SELECT id, price, pool FROM question WHERE state <> 'closed' ORDER BY rowid")
+        .map_err(sql)?;
+    let questions = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(sql)?;
+    for (n, row) in questions.enumerate() {
+        let (id, price, pool): (String, Option<String>, Option<String>) = row.map_err(sql)?;
+        for (first, key) in [(&mut by_price, price), (&mut by_pool, pool)] {
+            if let Some(key) = key {
+                first.entry(key).or_insert_with(|| (n, id.clone()));
+            }
+        }
+    }
+
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, COALESCE(pool, removed, 'unspecified'), value, se, stale, base, pool \
+             FROM claim WHERE kind = 'price' AND withdrawn = 0 \
+             ORDER BY stale ASC, value DESC, id ASC",
+        )
+        .map_err(sql)?;
+    let pools = stmt
+        .query_map([], |r| {
+            let claim_id: String = r.get(0)?;
+            let pool: Option<String> = r.get(6)?;
+            let cites = by_price.get(&claim_id);
+            let question = cites.into_iter().chain(pool.and_then(|p| by_pool.get(&p)));
+            Ok(OpenPoolStatus {
+                question_id: question.min().map(|(_, id)| id.clone()),
+                claim_id,
+                pool: r.get(1)?,
+                value: r.get::<_, Option<f64>>(2)?.unwrap_or(0.0),
+                se: r.get(3)?,
+                stale: r.get::<_, i64>(4)? != 0,
+                base: r.get(5)?,
+            })
+        })
+        .map_err(sql)?;
+    pools.collect::<rusqlite::Result<_>>().map_err(sql)
+}
+
 fn load_state_table(conn: &Connection) -> Result<BTreeMap<String, (Value, String)>> {
     let mut map = BTreeMap::new();
     let mut stmt = conn
@@ -2284,11 +2291,19 @@ fn collect_needs_decision(
             let (gid, state, done_rule, horizon) =
                 row.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
             if state == "draft" && done_rule.is_none() {
+                let plans: Vec<String> = conn
+                    .prepare("SELECT id FROM plan WHERE goal = ?1 AND valid = 1 ORDER BY rowid")
+                    .and_then(|mut s| s.query_map([&gid], |r| r.get(0))?.collect())
+                    .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
                 items.push(NeedsDecisionItem {
                     kind: "plan_awaits_owner".to_string(),
                     record_id: Some(gid.clone()),
                     summary: format!("goal '{gid}' has no adopted measurement plan"),
-                    action: "hx judge adopt <plan>".to_string(),
+                    action: match plans.as_slice() {
+                        [] => format!("hx judge plan {gid} <plan.toml>"),
+                        [plan] => format!("hx judge adopt {plan}"),
+                        _ => format!("hx judge adopt <{}>", plans.join("|")),
+                    },
                 });
             }
             if state == "active" {
@@ -2566,11 +2581,12 @@ fn read_persisted_judge_agreement(
 
 fn load_goal_statuses(
     home_dir: &Path,
-    conn: &Connection,
+    ledger: &Ledger,
     events_path: &Path,
     state_map: &BTreeMap<String, (Value, String)>,
     now: DateTime<Utc>,
 ) -> Result<Vec<GoalStatus>> {
+    let conn = ledger.connection();
     let week_cutoff = now - Duration::days(7);
 
     // Pre-scan weekly rating, talk, and debrief minutes from events.jsonl (read-only).
@@ -2756,7 +2772,7 @@ fn load_goal_statuses(
             .as_ref()
             .and_then(|c| c.budget.owner_minutes_per_week);
 
-        // Format done_rule and compute distance from latest matching observation if available.
+        // The done rule, and how far the goal is from it.
         let (done_rule, done_distance) = match done_rule_raw
             .as_deref()
             .and_then(|s| serde_json::from_str::<Value>(s).ok())
@@ -2771,19 +2787,20 @@ fn load_goal_statuses(
                     Some(tv) => format!("{metric} {op} {tv} ({origin}/{rung})"),
                     None => format!("{metric} ({origin}/{rung})"),
                 };
-                let latest_obs: Option<f64> = conn
-                    .query_row(
-                        "SELECT value FROM observation WHERE metric = ?1 AND unexplained = 0 \
-                         ORDER BY read_at DESC, id DESC LIMIT 1",
-                        [metric],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .unwrap_or(None);
-                let dist = match (target_val, latest_obs) {
-                    (Some(tv), Some(obs)) => format!("{:+.4} (latest={obs:.4})", tv - obs),
-                    (Some(_), None) => "unmeasured".to_string(),
-                    _ => "-".to_string(),
+                // The same function as `hx goal close`. A charter that cannot be read is not a reason
+                // to show no page.
+                let dist = match hx_core::done_standing(ledger, &goal_id) {
+                    Ok(Some(hx_core::DoneStanding {
+                        evidence: Some(e),
+                        missing: Some(missing),
+                        ..
+                    })) => format!(
+                        "{missing:.4} (now {:.4}, {})",
+                        e.value,
+                        e.record_id.as_deref().unwrap_or("no record")
+                    ),
+                    Ok(Some(s)) => format!("unmeasured ({})", s.why),
+                    _ => "unmeasured".to_string(),
                 };
                 (Some(formatted), Some(dist))
             }

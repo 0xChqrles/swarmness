@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use hx_core::{
-    close_charter, load_charter, sha256_hex, verdict_permission_check, ActionMode, CharterState,
-    DoneEvidence, EvidenceOrigin, JudgeKind, Ledger, MetricRung, VerdictAction, VerdictMarks,
+    close_charter, done_standing, load_charter, sha256_hex, verdict_permission_check, ActionMode,
+    CharterState, DoneEvidence, EvidenceOrigin, JudgeKind, Ledger, MetricRung, VerdictAction,
+    VerdictMarks,
 };
 use hx_judge::{
     fit_relation_with_min_points, judge, resample_null_diffs, ArmRole, NullResampleConfig,
@@ -24,9 +25,8 @@ use hx_judge::{
 };
 
 use crate::actuator::{
-    compute_block_hash, load_observations, record_action_prediction, record_observation,
-    stage_action, ActionPrediction, ActuatorBackend, ImportedHistory, ObservationRecord,
-    StageActionRequest,
+    compute_block_hash, record_action_prediction, record_observation, stage_action,
+    ActionPrediction, ActuatorBackend, ImportedHistory, StageActionRequest,
 };
 use crate::error::{ReleaseError, Result};
 
@@ -1436,7 +1436,13 @@ pub struct GoalShowReport {
     pub done_text: String,
     pub done_metric: Option<String>,
     pub done_target: Option<f64>,
+    /// The value of the record that counts toward the done rule, as `hx goal close` finds it.
     pub latest_outcome_value: Option<f64>,
+    #[serde(default)]
+    pub outcome_record: Option<String>,
+    /// Why that record meets the rule, or why nothing does.
+    #[serde(default)]
+    pub outcome_why: Option<String>,
     pub distance_to_done: Option<f64>,
     pub judge_id: Option<String>,
     pub judge_state: Option<String>,
@@ -1478,18 +1484,11 @@ pub fn build_goal_show_report(
     let done_metric = done_rule.as_ref().map(|r| r.metric.clone());
     let done_target = done_rule.as_ref().map(|r| r.value);
 
-    // Latest non-unexplained observation for the done metric.
-    let latest_outcome_value: Option<f64> = if let Some(ref m) = done_metric {
-        let obs: Vec<ObservationRecord> = load_observations(ledger, Some(m), true)?;
-        obs.last().map(|o| o.value)
-    } else {
-        None
-    };
-
-    let distance_to_done = match (done_target, latest_outcome_value) {
-        (Some(target), Some(val)) => Some((target - val).max(0.0)),
-        _ => None,
-    };
+    let standing = done_standing(ledger, goal_id)?;
+    let evidence = standing.as_ref().and_then(|s| s.evidence.as_ref());
+    let latest_outcome_value = evidence.map(|e| e.value);
+    let outcome_record = evidence.and_then(|e| e.record_id.clone());
+    let distance_to_done = standing.as_ref().and_then(|s| s.missing);
 
     let relations = list_latest_relations_for_goal(ledger, goal_id)?;
 
@@ -1552,6 +1551,8 @@ pub fn build_goal_show_report(
         done_metric,
         done_target,
         latest_outcome_value,
+        outcome_record,
+        outcome_why: standing.map(|s| s.why),
         distance_to_done,
         judge_id,
         judge_state,
@@ -1573,17 +1574,18 @@ pub fn format_goal_show(report: &GoalShowReport) -> String {
     }
     out.push_str(&format!("done: {}\n", report.done_text));
     if let (Some(ref m), Some(t)) = (&report.done_metric, report.done_target) {
-        let cur = report
-            .latest_outcome_value
-            .map(|v| format!("{v:.1}"))
-            .unwrap_or_else(|| "none".to_string());
-        let dist = report
-            .distance_to_done
-            .map(|d| format!("{d:.1}"))
-            .unwrap_or_else(|| "unknown".to_string());
-        out.push_str(&format!(
-            "progress: {m} = {cur} / target {t:.1} (distance {dist})\n"
-        ));
+        out.push_str(
+            &match (report.latest_outcome_value, report.distance_to_done) {
+                (Some(v), Some(d)) => format!(
+                    "progress: {m} = {v:.1} / target {t:.1} (distance {d:.1}, {})\n",
+                    report.outcome_record.as_deref().unwrap_or("no record")
+                ),
+                _ => format!(
+                    "progress: {m} = none / target {t:.1} ({})\n",
+                    report.outcome_why.as_deref().unwrap_or("unknown")
+                ),
+            },
+        );
     }
     out.push_str(&format!("forecast: {}\n", report.chance_display));
     if let Some(ref jid) = report.judge_id {

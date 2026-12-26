@@ -4,11 +4,12 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use thiserror::Error;
 
 #[cfg(unix)]
@@ -76,6 +77,9 @@ pub enum BenchError {
     #[error("evaluator unavailable: {0}")]
     EvaluatorUnavailable(String),
 
+    #[error("the evaluator is in use")]
+    EvaluatorBusy,
+
     #[error("invalid attestation: {0}")]
     InvalidAttestation(String),
 
@@ -90,6 +94,22 @@ pub enum BenchError {
 
     #[error("control request refused: {0}")]
     Refused(String),
+
+    #[error("{0}")]
+    SupervisorSilent(String),
+
+    /// The request was taken up and never answered: it may have been carried out.
+    #[error("{0}")]
+    ResultUnknown(String),
+}
+
+/// The words of an error without what they are called inside hx.
+pub fn plain(e: BenchError) -> String {
+    match e {
+        BenchError::Refused(words) | BenchError::Git(words) => words,
+        BenchError::Adapter(e) => e.to_string(),
+        other => other.to_string(),
+    }
 }
 
 /// Result alias for `hx-bench`.
@@ -625,11 +645,66 @@ pub enum RefusalReason {
     Exactness,
     MarkedCeiling,
     BlindSpot,
+    /// The ledger has goals and this work belongs to none of them.
+    NoCharter,
+    /// The goal has no locked judge that can give a verdict here.
+    NoJudge,
+    GoalClosed,
+    /// A file of the judge's lock changed on disk.
+    LockMismatch,
+    /// A gate of the judge failed on this entry.
+    #[serde(untagged)]
+    Gate(GateReason),
+}
+
+/// The reason of a failed gate, `gate:<stage id>` (`11-goals-and-judges.md` §5.3).
+///
+/// The few words that a process meets are kept for its life, so that a reason stays a plain word
+/// like the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct GateReason(&'static str);
+
+impl GateReason {
+    pub fn of_stage(stage_id: &str) -> Self {
+        Self::interned(format!("gate:{stage_id}"))
+    }
+
+    fn interned(word: String) -> Self {
+        static WORDS: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+        let mut words = WORDS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(known) = words.get(word.as_str()) {
+            return Self(known);
+        }
+        let word: &'static str = Box::leak(word.into_boxed_str());
+        words.insert(word);
+        Self(word)
+    }
+}
+
+impl<'de> Deserialize<'de> for GateReason {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let word = String::deserialize(deserializer)?;
+        if word.starts_with("gate:") {
+            Ok(Self::interned(word))
+        } else {
+            Err(serde::de::Error::custom(format!(
+                "unknown refusal reason '{word}'"
+            )))
+        }
+    }
 }
 
 impl RefusalReason {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::NoCharter => "no_charter",
+            Self::NoJudge => "no_judge",
+            Self::GoalClosed => "goal_closed",
+            Self::LockMismatch => "lock_mismatch",
+            Self::Gate(gate) => gate.0,
             Self::Path => "path",
             Self::Build => "build",
             Self::Exactness => "exactness",
@@ -804,6 +879,50 @@ fn collect_manifest_entries(
         }
     }
     Ok(())
+}
+
+/// Every file below `root`, as sorted relative paths, without what version control and caches leave
+/// there. A link is one entry and is not followed.
+pub fn files_under(root: &Path) -> Result<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    let mut open = vec![root.to_path_buf()];
+    while let Some(dir) = open.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_leftover = matches!(name.as_str(), ".git" | ".DS_Store" | "__pycache__")
+                || name.ends_with(".pyc")
+                || name.ends_with("_cache");
+            if is_leftover {
+                continue;
+            }
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                open.push(path);
+            } else if let Ok(rel) = path.strip_prefix(root) {
+                out.insert(path_to_posix(rel));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether two paths hold the same file: its bytes and whether it can be executed. Links are equal
+/// when they point to the same place.
+pub fn is_same_file(a: &Path, b: &Path) -> bool {
+    let look = |p: &Path| -> io::Result<(bool, Vec<u8>)> {
+        let meta = fs::symlink_metadata(p)?;
+        if meta.file_type().is_symlink() {
+            let to = fs::read_link(p)?.to_string_lossy().into_owned();
+            return Ok((false, format!("link to {to}").into_bytes()));
+        }
+        #[cfg(unix)]
+        let is_exec = meta.permissions().mode() & 0o100 != 0;
+        #[cfg(not(unix))]
+        let is_exec = false;
+        Ok((is_exec, fs::read(p)?))
+    };
+    matches!((look(a), look(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Convert a relative path to forward-slash normalized string.

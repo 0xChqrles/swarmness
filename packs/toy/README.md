@@ -22,6 +22,7 @@ This file specifies the toy pack: a small CPU program with synthetic noise and p
 packs/toy/
   README.md  CONTRACT.md  RULES.md  notes.template.md
   pack.toml
+  plan.toml             how the pack is judged, for a goal called g1
   build  check  run  official
   noise.toml            the synthetic instrument: not editable by a leg
   tree/                 the starting source tree

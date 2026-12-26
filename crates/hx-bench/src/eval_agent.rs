@@ -473,18 +473,32 @@ impl EvalAgent {
 
     /// Acquire the single evaluator lock (`$HX_EVAL/lock`). Held ONLY during timed runs.
     pub fn acquire_lock(&self) -> Result<EvalLockGuard> {
+        let file = self.open_lock_file()?;
+        file.lock_exclusive()?;
+        Ok(EvalLockGuard { file })
+    }
+
+    /// The same lock, or `None` when it is held.
+    pub fn try_acquire_lock(&self) -> Result<Option<EvalLockGuard>> {
+        let file = self.open_lock_file()?;
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(Some(EvalLockGuard { file })),
+            Err(e) if e.kind() == fs2::lock_contended_error().kind() => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn open_lock_file(&self) -> Result<File> {
         let lock_path = self.lock_path();
         if let Some(parent) = lock_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new()
+        Ok(OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
-            .open(&lock_path)?;
-        file.lock_exclusive()?;
-        Ok(EvalLockGuard { file })
+            .open(&lock_path)?)
     }
 
     /// `hx-eval put <artifact-hash>` from a local source directory.

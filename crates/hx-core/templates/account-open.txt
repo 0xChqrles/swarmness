@@ -1,0 +1,9 @@
+An answer to the question, short enough to stand in your summary, and what it rests on:
+
+- what is known, and where it comes from
+- what is missing between that and an answer
+- what was tried and does not work, and why
+
+Post each thing that another leg could use with ./ask note: one sentence, and the ids it rests on. Longer work, such as a derivation or a list of sources, goes into a file you may change; name the file in the note.
+
+Do not start the next step yourself. If a part of the answer is a quantity, add one row to the account: what, must, does, excess and owner, each with the ids it was read from.

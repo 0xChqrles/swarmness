@@ -1,637 +1,575 @@
-//! `[5] Legs & Debrief` — Fleet Roster & Isolated 1-on-1 Debrief Studio (D63):
-//! - Left: Fleet roster table with family pills (`Claude`/`GPT`/`Gemini`), state badges + live spinner
-//!   for `running`, gold `UNSTEERED` shield badge, and verdict `Δ`
-//! - Right: 1-on-1 Debrief Studio:
-//!   - `running` / `starting` leg -> crimson `LEG_RUNNING — Debrief refused while active` guard shield
-//!   - `closed` / `waiting` / `lost` leg -> `ISOLATED • ./ask measure & done disabled • canary-walled`
-//!     studio with `1-on-1 Chat`, `brief.md`, `Diff`, and `Verdicts` tabs!
+//! Legs: who is working right now, and on what. The finished ones stand folded behind one row, and
+//! Enter opens the page of a leg in the same place: its work, its brief, its debrief.
+//! Nothing of a sealed leg is shown but its family.
 
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use crossterm::event::{KeyCode, KeyEvent};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
-use ratatui::Frame;
 
-use crate::app::{App, ClickTarget, DebriefTab, InputMode};
-use crate::data::LegSummary;
-use crate::theme::{
-    accent_card_block, card_block, family_pill, muted_style, pill, secondary_style, selected_style,
-    soft_pill, state_pill, tail_window, take_chars, truncate_ellipsis, ACCENT_CYAN, BG_CANVAS,
-    BG_CARD, SEM_AMBER, SEM_CRIMSON, SEM_EMERALD, SEM_GOLD, SEM_VIOLET, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+use crate::actions::Act;
+use crate::app::{App, Intent, Overlay, Purpose, Tone, View};
+use crate::data::{load_leg_detail, Leg, LegDetail, LegVerdict};
+use crate::kit::{
+    bold, column, editor, hairline, ink, level, line, row, scrollbar, short_outcome, Cursor,
+    Scroll, SEALED,
 };
+use crate::landscape::epoch;
+use crate::text::{ago, capital, cut, plain, span, width, worth, wrap};
+use crate::theme;
+use crate::ui::{held_up, travel, Entry, Hint, Item};
 
-pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
-    let split = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
-        .split(area);
+/// `hx leg debrief` refuses every leg without a stand-in.
+const NO_LIVE_DEBRIEF: &str = "No live debrief in this version of hx: only the demo answers";
+/// Id of the row that folds the finished legs.
+const FINISHED: &str = "finished";
 
-    app.legs_roster_rect = Some(split[0]);
-    render_fleet_roster(frame, app, split[0]);
-    render_debrief_studio(frame, app, split[1]);
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Section {
+    #[default]
+    Work,
+    Brief,
+    Debrief,
 }
 
-fn render_fleet_roster(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
-    let block = card_block(
-        Line::from(vec![Span::styled(
-            format!(" FLEET ROSTER ({}) ", app.snapshot.legs.len()),
-            Style::default()
-                .fg(ACCENT_CYAN)
-                .add_modifier(Modifier::BOLD),
-        )]),
-        true,
-        app.anim.flash_intensity("legs"),
-    );
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+impl Section {
+    pub const ALL: [Self; 3] = [Self::Work, Self::Brief, Self::Debrief];
 
-    if app.snapshot.legs.is_empty() {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                " No work legs recorded yet.",
-                muted_style(),
-            ))),
-            inner,
-        );
-        return;
+    pub fn label(self) -> &'static str {
+        ["Work", "Brief", "Debrief"][self as usize]
     }
-
-    let spinner = app.anim.spinner_glyph();
-    let narrow_roster = inner.width < 42;
-    let two_line = inner.height >= 14;
-    let row_h: usize = if two_line { 2 } else { 1 };
-    let visible_legs = (inner.height as usize / row_h).max(1);
-    let total_legs = app.snapshot.legs.len();
-    let start = app
-        .leg_idx
-        .saturating_sub(visible_legs / 2)
-        .min(total_legs.saturating_sub(visible_legs));
-
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let mut y = inner.y;
-
-    for (rel_idx, leg) in app
-        .snapshot
-        .legs
-        .iter()
-        .skip(start)
-        .take(visible_legs)
-        .enumerate()
-    {
-        let abs_idx = start + rel_idx;
-        let is_sel = abs_idx == app.leg_idx;
-        let prefix = if is_sel { "▸ " } else { "  " };
-        let is_running = matches!(leg.state.as_str(), "running" | "starting");
-
-        let mut spans = vec![
-            Span::styled(
-                prefix,
-                Style::default()
-                    .fg(if is_sel { ACCENT_CYAN } else { TEXT_SECONDARY })
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("{:<3} ", leg.id),
-                if is_sel {
-                    selected_style()
-                } else {
-                    Style::default()
-                        .fg(TEXT_PRIMARY)
-                        .add_modifier(Modifier::BOLD)
-                },
-            ),
-            family_pill(&leg.family),
-            Span::raw(" "),
-        ];
-
-        if is_running {
-            let lbl = if narrow_roster {
-                format!("{spinner} RUN")
-            } else {
-                format!("{spinner} RUNNING")
-            };
-            spans.push(pill(lbl, ACCENT_CYAN));
-        } else if narrow_roster {
-            spans.push(soft_pill(
-                take_chars(&leg.state, 4).to_uppercase(),
-                TEXT_SECONDARY,
-            ));
-        } else {
-            spans.push(state_pill(&leg.state));
-        }
-
-        if leg.unsteered {
-            spans.push(Span::raw(" "));
-            if narrow_roster {
-                spans.push(pill("★", SEM_GOLD));
-            } else {
-                spans.push(pill("UNSTEERED", SEM_GOLD));
-            }
-        }
-        if leg.embargoed {
-            spans.push(Span::raw(" "));
-            if narrow_roster {
-                spans.push(soft_pill("EMB", SEM_AMBER));
-            } else {
-                spans.push(soft_pill("EMBARGOED", SEM_AMBER));
-            }
-        }
-
-        if let Some(delta) = leg.latest_delta {
-            let color = if delta > 0.0 {
-                SEM_EMERALD
-            } else {
-                SEM_CRIMSON
-            };
-            let fmt = if narrow_roster {
-                format!(" Δ{:+.2}", delta)
-            } else {
-                format!("  Δ {:+.2}", delta)
-            };
-            spans.push(Span::styled(
-                fmt,
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-            ));
-        }
-
-        lines.push(Line::from(spans));
-        let remaining_h = inner.y.saturating_add(inner.height).saturating_sub(y);
-        let hit_h = (row_h as u16).min(remaining_h);
-        if hit_h > 0 {
-            app.hitboxes.push((
-                Rect::new(inner.x, y, inner.width, hit_h),
-                ClickTarget::LegRow(abs_idx),
-            ));
-        }
-        y = y.saturating_add(1);
-
-        if two_line {
-            let q_preview = truncate_ellipsis(
-                &leg.question_statement,
-                inner.width.saturating_sub(8) as usize,
-            );
-            lines.push(Line::from(Span::styled(
-                format!("      {q_preview}"),
-                muted_style(),
-            )));
-            y = y.saturating_add(1);
-        }
-    }
-
-    frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn render_debrief_studio(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
-    let Some(leg) = app.snapshot.legs.get(app.leg_idx).cloned() else {
-        let block = card_block(
-            Line::from(Span::styled(" 1-ON-1 DEBRIEF STUDIO ", secondary_style())),
-            false,
-            0.0,
-        );
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                " Select a leg from the fleet roster.",
-                muted_style(),
-            )))
-            .block(block),
-            area,
-        );
-        return;
-    };
+#[derive(Debug, Clone, Default)]
+pub struct State {
+    /// What was read for the open leg, or why it could not be.
+    pub detail: Option<(String, Result<LegDetail, String>)>,
+    pub talk_scroll_to_end: bool,
+    pub section: Section,
+    /// The leg whose page is open.
+    open: Option<String>,
+    /// What was in front when it was opened from elsewhere.
+    pub(crate) back: Option<(View, Vec<Overlay>)>,
+    /// The finished legs are listed too.
+    unfolded: bool,
+    cursor: Cursor,
+    scroll: Scroll,
+    /// Lines of the list or of the text that fit.
+    room: usize,
+}
 
-    let is_running = matches!(leg.state.as_str(), "running" | "starting");
-    if is_running {
-        render_running_leg_guard(frame, app, &leg, area);
+impl State {
+    fn turn_to(&mut self, section: Section) {
+        self.section = section;
+        self.scroll = Scroll::default();
+        self.talk_scroll_to_end = section == Section::Debrief;
+    }
+}
+
+/// The leg whose page is open.
+fn opened(app: &App) -> Option<&Leg> {
+    app.snap.leg(app.legs.open.as_deref()?)
+}
+
+/// The rows of the list: the legs at work, the longest first, then the fold, which is `None`.
+fn rows(app: &App) -> Vec<Option<&Leg>> {
+    let (live, done): (Vec<&Leg>, Vec<&Leg>) = app.snap.legs.iter().partition(|l| l.is_live());
+    let mut rows: Vec<_> = live.into_iter().rev().map(Some).collect();
+    if !done.is_empty() {
+        rows.push(None);
+        if app.legs.unfolded {
+            rows.extend(done.into_iter().map(Some));
+        }
+    }
+    rows
+}
+
+fn row_id<'a>(row: &Option<&'a Leg>) -> &'a str {
+    row.map_or(FINISHED, |l| &l.id)
+}
+
+pub fn select(app: &mut App, id: &str) {
+    if let Some(section) = Section::ALL.into_iter().find(|s| s.label() == id) {
+        app.legs.turn_to(section);
         return;
     }
-
-    let min_content = if area.height < 14 { 2 } else { 6 };
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),        // Isolation Shield Header
-            Constraint::Length(1),        // Sub-tabs (Chat / brief.md / Diff / Verdicts)
-            Constraint::Min(min_content), // Active Tab Content
-            Constraint::Length(3),        // 1-on-1 Isolated Debrief Composer
-        ])
-        .split(area);
-
-    // 1. Isolation shield banner
-    let shield_block = accent_card_block(
-        Line::from(vec![
-            Span::raw(" "),
-            pill("ISOLATED", SEM_EMERALD),
-            Span::styled(
-                format!(" 1-ON-1 DEBRIEF STUDIO — {} ", leg.id),
-                Style::default()
-                    .fg(TEXT_PRIMARY)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            family_pill(&leg.family),
-            Span::raw(" "),
-        ]),
-        SEM_EMERALD,
-    );
-    let shield_inner = shield_block.inner(rows[0]);
-    frame.render_widget(shield_block, rows[0]);
-    let shield_txt = if shield_inner.width >= 64 {
-        " ISOLATED • ./ask measure & done disabled • canary-walled"
-    } else if shield_inner.width >= 44 {
-        " ISOLATED • ./ask measure/done off • walled"
+    let again = app.legs.cursor.id() == Some(id);
+    let listed = app.legs.open.is_none() && rows(app).iter().any(|r| row_id(r) == id);
+    if id == FINISHED && again {
+        app.legs.unfolded = !app.legs.unfolded;
+    } else if listed && !again {
+        app.legs.cursor.select(id);
     } else {
-        " ISOLATED • read-only • walled"
-    };
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![Span::styled(
-            truncate_ellipsis(shield_txt, shield_inner.width as usize),
-            Style::default().fg(SEM_EMERALD),
-        )])),
-        shield_inner,
-    );
-
-    // 2. Studio sub-tabs
-    render_debrief_tabs(frame, app, rows[1]);
-
-    // 3. Content (all 4 tabs support scrolling via PageUp/PageDown/Home/End/J/K/mouse wheel!)
-    match app.debrief_tab {
-        DebriefTab::Chat => render_debrief_chat(frame, app, &leg, rows[2]),
-        DebriefTab::Brief => {
-            let block = card_block(
-                Line::from(Span::styled(
-                    " BRIEF.MD (READ-ONLY) ",
-                    Style::default().fg(ACCENT_CYAN),
-                )),
-                false,
-                0.0,
-            );
-            let inner = block.inner(rows[2]);
-            frame.render_widget(block, rows[2]);
-            let inner_w = inner.width.max(1) as usize;
-            let total_lines: usize = leg
-                .brief_md
-                .lines()
-                .map(|l| l.chars().count().div_ceil(inner_w).max(1))
-                .sum();
-            app.debrief_max_scroll = total_lines
-                .saturating_sub(inner.height as usize)
-                .min(u16::MAX as usize) as u16;
-            app.debrief_scroll = app.debrief_scroll.min(app.debrief_max_scroll);
-            frame.render_widget(
-                Paragraph::new(leg.brief_md.clone())
-                    .scroll((app.debrief_scroll, 0))
-                    .wrap(Wrap { trim: false }),
-                inner,
-            );
-        }
-        DebriefTab::Diff => {
-            let block = card_block(
-                Line::from(Span::styled(
-                    " SNAPSHOT DIFF (READ-ONLY) ",
-                    Style::default().fg(ACCENT_CYAN),
-                )),
-                false,
-                0.0,
-            );
-            let inner = block.inner(rows[2]);
-            frame.render_widget(block, rows[2]);
-            let inner_w = inner.width.max(1) as usize;
-            let diff_lines: Vec<Line<'static>> = leg
-                .diff_preview
-                .lines()
-                .map(|l| {
-                    let style = if l.starts_with('+') && !l.starts_with("+++") {
-                        Style::default().fg(SEM_EMERALD)
-                    } else if l.starts_with('-') && !l.starts_with("---") {
-                        Style::default().fg(SEM_CRIMSON)
-                    } else if l.starts_with("@@") {
-                        Style::default().fg(ACCENT_CYAN)
-                    } else {
-                        secondary_style()
-                    };
-                    Line::from(Span::styled(l.to_string(), style))
-                })
-                .collect();
-            let total_lines: usize = leg
-                .diff_preview
-                .lines()
-                .map(|l| l.chars().count().div_ceil(inner_w).max(1))
-                .sum();
-            app.debrief_max_scroll = total_lines
-                .saturating_sub(inner.height as usize)
-                .min(u16::MAX as usize) as u16;
-            app.debrief_scroll = app.debrief_scroll.min(app.debrief_max_scroll);
-            frame.render_widget(
-                Paragraph::new(diff_lines)
-                    .scroll((app.debrief_scroll, 0))
-                    .wrap(Wrap { trim: false }),
-                inner,
-            );
-        }
-        DebriefTab::Verdicts => {
-            let block = card_block(
-                Line::from(Span::styled(
-                    " LEG VERDICTS ",
-                    Style::default().fg(SEM_EMERALD),
-                )),
-                false,
-                0.0,
-            );
-            let inner = block.inner(rows[2]);
-            frame.render_widget(block, rows[2]);
-            if leg.embargoed {
-                app.debrief_max_scroll = 0;
-                app.debrief_scroll = 0;
-                frame.render_widget(
-                    Paragraph::new(vec![
-                        Line::from(vec![
-                            Span::raw(" "),
-                            pill("EMBARGOED", SEM_AMBER),
-                            Span::styled(
-                                " [EMBARGOED] — Verdicts withheld until embargo lifts.",
-                                Style::default().fg(SEM_AMBER).add_modifier(Modifier::BOLD),
-                            ),
-                        ]),
-                        Line::from(Span::styled(
-                            "  Blind-pair or claim embargo is active on this leg (D63).",
-                            muted_style(),
-                        )),
-                    ])
-                    .wrap(Wrap { trim: false }),
-                    inner,
-                );
-            } else if leg.verdicts.is_empty() {
-                app.debrief_max_scroll = 0;
-                app.debrief_scroll = 0;
-                frame.render_widget(
-                    Paragraph::new(Line::from(Span::styled(
-                        " No recorded non-exploit verdicts for this leg.",
-                        muted_style(),
-                    ))),
-                    inner,
-                );
-            } else {
-                let vlines: Vec<Line<'static>> = leg
-                    .verdicts
-                    .iter()
-                    .map(|v| {
-                        Line::from(vec![
-                            Span::styled(format!(" {} ", v.id), Style::default().fg(ACCENT_CYAN)),
-                            state_pill(&v.outcome),
-                            Span::styled(
-                                format!(
-                                    "  mean={:+.4} ± {:.4}  jobs={} ({})",
-                                    v.mean, v.se, v.jobs_used, v.origin
-                                ),
-                                Style::default().fg(TEXT_PRIMARY),
-                            ),
-                        ])
-                    })
-                    .collect();
-                app.debrief_max_scroll = vlines
-                    .len()
-                    .saturating_sub(inner.height as usize)
-                    .min(u16::MAX as usize) as u16;
-                app.debrief_scroll = app.debrief_scroll.min(app.debrief_max_scroll);
-                frame.render_widget(
-                    Paragraph::new(vlines).scroll((app.debrief_scroll, 0)),
-                    inner,
-                );
-            }
-        }
+        show(app, id);
     }
-
-    // 4. Composer
-    let default_hint = if app.demo_mode {
-        "Press [i] to send an isolated 1-on-1 debrief question (never leaks into feed/briefs)"
-            .to_string()
-    } else {
-        format!(
-            "Stub debrief disabled on real HX_HOME — run `hx leg debrief {}` in terminal",
-            leg.id
-        )
-    };
-    let (focused, text, badge) = match &app.input_mode {
-        InputMode::DebriefCompose { input } => {
-            (true, input.as_str(), pill("DEBRIEF INSERT", ACCENT_CYAN))
-        }
-        _ => (
-            false,
-            default_hint.as_str(),
-            soft_pill("NORMAL", TEXT_SECONDARY),
-        ),
-    };
-    let comp_block = card_block(
-        Line::from(vec![
-            Span::raw(" "),
-            badge,
-            Span::styled(" hx leg debrief ", muted_style()),
-        ]),
-        focused,
-        0.0,
-    );
-    let comp_inner = comp_block.inner(rows[3]);
-    frame.render_widget(comp_block, rows[3]);
-    let line = if focused {
-        let visible_input = tail_window(text, comp_inner.width.saturating_sub(5) as usize);
-        Line::from(vec![
-            Span::styled(
-                " > ",
-                Style::default()
-                    .fg(ACCENT_CYAN)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(visible_input, Style::default().fg(TEXT_PRIMARY)),
-            Span::styled("█", Style::default().fg(ACCENT_CYAN)),
-        ])
-    } else {
-        let hint = truncate_ellipsis(text, comp_inner.width.saturating_sub(2) as usize);
-        Line::from(Span::styled(format!(" {hint}"), muted_style()))
-    };
-    frame.render_widget(Paragraph::new(line), comp_inner);
 }
 
-fn render_running_leg_guard(frame: &mut Frame<'_>, app: &App, leg: &LegSummary, area: Rect) {
-    let spinner = app.anim.spinner_glyph();
-    let block = accent_card_block(
-        Line::from(vec![
-            Span::raw(" "),
-            pill("LEG_RUNNING", SEM_CRIMSON),
-            Span::styled(
-                format!(" Debrief refused while {} is active ", leg.id),
-                Style::default()
-                    .fg(SEM_CRIMSON)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        SEM_CRIMSON,
-    );
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let lines = vec![
-        Line::from(""),
-        Line::from(vec![
-            Span::raw(" "),
-            pill("LEG_RUNNING", SEM_CRIMSON),
-            Span::styled(
-                " — Debrief refused while active (D63)",
-                Style::default()
-                    .fg(SEM_CRIMSON)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled(
-                format!("  {spinner} Leg {} is currently ", leg.id),
-                Style::default().fg(ACCENT_CYAN),
-            ),
-            Span::styled(
-                leg.state.to_uppercase(),
-                Style::default()
-                    .fg(ACCENT_CYAN)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(" ({}, {}).", leg.family, leg.model),
-                secondary_style(),
-            ),
-        ]),
-        Line::from(""),
-        Line::from(Span::styled(
-            "  Direct owner debriefs are strictly blocked on in-flight legs so live timing, allowances, and blind pairs are never disturbed. Select any closed, waiting, or lost leg from the roster on the left to open an isolated 1-on-1 debrief.",
-            secondary_style(),
-        )),
-        Line::from(""),
-        Line::from(vec![
-            Span::styled("  Question: ", muted_style()),
-            Span::styled(
-                leg.question_statement.clone(),
-                Style::default().fg(TEXT_PRIMARY),
-            ),
-        ]),
-    ];
-
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
-}
-
-fn render_debrief_tabs(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
-    let compact = area.width < 46;
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut x = area.x;
-    for tab in DebriefTab::ALL {
-        let name = if compact {
-            match tab {
-                DebriefTab::Chat => "Chat",
-                DebriefTab::Brief => "Brief",
-                DebriefTab::Diff => "Diff",
-                DebriefTab::Verdicts => "Verd",
-            }
-        } else {
-            tab.label()
-        };
-        let label = format!(" {name} ");
-        let w = label.chars().count() as u16;
-        let rect = Rect::new(
-            x,
-            area.y,
-            w.min(area.x.saturating_add(area.width).saturating_sub(x)),
-            1,
-        );
-        if rect.width > 0 {
-            app.hitboxes.push((rect, ClickTarget::DebriefSubTab(tab)));
-        }
-        x = x.saturating_add(w + 1);
-
-        let style = if app.debrief_tab == tab {
-            Style::default()
-                .bg(ACCENT_CYAN)
-                .fg(BG_CANVAS)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().bg(BG_CARD).fg(TEXT_SECONDARY)
-        };
-        spans.push(Span::styled(label, style));
-        spans.push(Span::raw(" "));
-    }
-    if x.saturating_add(9) <= area.x.saturating_add(area.width) {
-        spans.push(Span::styled(" h/l Tab", muted_style()));
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
-}
-
-fn render_debrief_chat(frame: &mut Frame<'_>, app: &mut App, leg: &LegSummary, area: Rect) {
-    let block = card_block(
-        Line::from(vec![
-            Span::styled(
-                format!(" ISOLATED TRANSCRIPT ({}) ", leg.debrief_history.len()),
-                Style::default().fg(SEM_VIOLET).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("audit-only; zero ledger claim writes ", muted_style()),
-        ]),
-        matches!(app.input_mode, InputMode::DebriefCompose { .. }),
-        app.anim.flash_intensity("legs"),
-    );
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    if leg.debrief_history.is_empty() {
-        app.debrief_max_scroll = 0;
-        app.debrief_scroll = 0;
-        frame.render_widget(
-            Paragraph::new(vec![
-                Line::from(Span::styled(
-                    format!(" Ready for isolated 1-on-1 debrief with {} ({}).", leg.id, leg.model),
-                    Style::default().fg(TEXT_PRIMARY),
-                )),
-                Line::from(Span::styled(
-                    " Press [i] to ask about unexpected findings, dead ends, or trade-offs.",
-                    muted_style(),
-                )),
-                Line::from(Span::styled(
-                    " Transcript is stored strictly under legs/<id>/debrief/ (0o444) and never feeds future briefs.",
-                    muted_style(),
-                )),
-            ])
-            .wrap(Wrap { trim: false }),
-            inner,
-        );
+/// Opens the page of a leg.
+pub fn show(app: &mut App, id: &str) {
+    if app.snap.leg(id).is_none() {
+        app.say(Tone::Plain, format!("There is no leg {id} to show"));
         return;
     }
+    app.legs.open = Some(id.to_string());
+    app.legs.back = None;
+    app.legs.turn_to(Section::Work);
+}
 
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    for entry in &leg.debrief_history {
-        let badge = if entry.role == "owner" {
-            pill("OWNER", ACCENT_CYAN)
-        } else {
-            soft_pill(format!("LEG {}", leg.id), SEM_VIOLET)
-        };
-        lines.push(Line::from(vec![
-            Span::raw(" "),
-            badge,
-            Span::styled(
-                format!(" {}", entry.content),
-                Style::default().fg(TEXT_PRIMARY),
-            ),
-        ]));
+/// The same from another screen or from a page: Esc returns there.
+pub fn show_from(app: &mut App, id: &str) {
+    let from = (app.view, std::mem::take(&mut app.overlays));
+    app.put_text_away();
+    app.go(View::Legs);
+    show(app, id);
+    // From the list itself, Esc goes back to the list.
+    app.legs.back = (from.0 != View::Legs || !from.1.is_empty()).then_some(from);
+}
+
+/// Back to where it was opened from, or to the list with the leg in sight.
+fn close(app: &mut App) {
+    if let Some((view, overlays)) = app.legs.back.take() {
+        app.legs.open = None;
+        app.go(view);
+        app.overlays = overlays;
+        return;
     }
-    let inner_w = inner.width.max(1) as usize;
-    let total_wrapped: usize = lines
-        .iter()
-        .map(|l| {
-            let chars: usize = l.spans.iter().map(|s| s.content.chars().count()).sum();
-            chars.div_ceil(inner_w).max(1)
-        })
-        .sum();
-    app.debrief_max_scroll = total_wrapped
-        .saturating_sub(inner.height as usize)
-        .min(u16::MAX as usize) as u16;
-    app.debrief_scroll = app.debrief_scroll.min(app.debrief_max_scroll);
-    frame.render_widget(
-        Paragraph::new(lines)
-            .scroll((app.debrief_scroll, 0))
-            .wrap(Wrap { trim: false }),
-        inner,
-    );
+    if let Some(leg) = opened(app).cloned() {
+        app.legs.unfolded |= !leg.is_live();
+        app.legs.cursor.select(leg.id);
+    }
+    app.legs.open = None;
+}
+
+pub fn focused(app: &App) -> Option<String> {
+    let id = app.legs.open.as_deref().or(app.legs.cursor.id())?;
+    app.snap.leg(id).map(|l| l.id.clone())
+}
+
+// --------------------------------------------------------------------- keys
+
+pub fn hints(app: &App) -> Vec<Hint> {
+    let Some(leg) = opened(app) else {
+        let does = match app.legs.cursor.id() {
+            None => return vec![],
+            Some(FINISHED) if app.legs.unfolded => "hide them",
+            Some(FINISHED) => "show them",
+            Some(_) => "open",
+        };
+        return vec![("↑↓", "choose"), ("⏎", does)];
+    };
+    if leg.sealed {
+        return vec![("esc", "back")];
+    }
+    let third = match pin_act(app, leg) {
+        _ if app.legs.section == Section::Debrief && answers(app, leg) => ("i", "write"),
+        Some(Act::Pin { off: true, .. }) => ("p", "unpin"),
+        Some(_) => ("p", "pin"),
+        None => ("⏎", "its result"),
+    };
+    vec![("esc", "back"), ("←→", "parts"), third]
+}
+
+pub fn key(app: &mut App, key: KeyEvent) -> bool {
+    let page = app.legs.room.max(2) as isize - 1;
+    let by = travel(key.code, page).unwrap_or(0);
+    let Some(leg) = opened(app).cloned() else {
+        return list_key(app, key.code, by);
+    };
+    let part = app.legs.section as usize;
+    match key.code {
+        _ if by != 0 => app.legs.scroll.by(by),
+        KeyCode::Esc => close(app),
+        KeyCode::Enter => {
+            // The record the leg was for: what the judge found, or else what was asked.
+            let found = leg.verdicts.first().map(|v| v.id.clone());
+            match found.or(leg.question.clone()).filter(|_| !leg.sealed) {
+                Some(id) => app.open(&id),
+                None => app.say(Tone::Plain, "It has no result to show"),
+            }
+        }
+        KeyCode::Char('i' | 'p') if leg.sealed => app.say(Tone::Plain, capital(SEALED)),
+        KeyCode::Right | KeyCode::Char('l') if part < 2 => {
+            app.legs.turn_to(Section::ALL[part + 1]);
+        }
+        KeyCode::Left | KeyCode::Char('h') if part > 0 => {
+            app.legs.turn_to(Section::ALL[part - 1]);
+        }
+        KeyCode::Char('i') => {
+            // When it cannot answer, its page says why.
+            app.legs.turn_to(Section::Debrief);
+            if answers(app, &leg) {
+                app.compose(debrief(&leg));
+            }
+        }
+        KeyCode::Char('p') => match pin_act(app, &leg) {
+            Some(act) => app.arm(act),
+            None => app.say(Tone::Plain, "Only an open question can be put first"),
+        },
+        _ => return false,
+    }
+    true
+}
+
+fn list_key(app: &mut App, code: KeyCode, by: isize) -> bool {
+    let mut cursor = std::mem::take(&mut app.legs.cursor);
+    let ids: Vec<&str> = rows(app).iter().map(row_id).collect();
+    cursor.step(&ids, by);
+    let chosen = cursor.id().map(str::to_string);
+    app.legs.cursor = cursor;
+    if let Some(id) = chosen.filter(|_| code == KeyCode::Enter) {
+        select(app, &id);
+        return true;
+    }
+    by != 0
+}
+
+fn answers(app: &App, leg: &Leg) -> bool {
+    app.demo && leg.can_debrief()
+}
+
+fn debrief(leg: &Leg) -> Purpose {
+    let leg = leg.id.clone();
+    Purpose::Debrief { leg }
+}
+
+/// Puts the question of the leg first, or lets it go. `None` when that would change nothing.
+fn pin_act(app: &App, leg: &Leg) -> Option<Act> {
+    let (id, read) = app.legs.detail.as_ref()?;
+    let detail = read.as_ref().ok().filter(|_| *id == leg.id)?;
+    let open = detail.question_state.as_deref()? != "closed";
+    let question = leg.question.clone().filter(|_| open)?;
+    Some(Act::Pin {
+        question,
+        off: detail.pinned,
+    })
+}
+
+// -------------------------------------------------------------------- words
+
+fn question(leg: &Leg) -> String {
+    match &leg.pool {
+        _ if leg.sealed => format!("Work by {}", leg.family),
+        _ if !leg.statement.is_empty() => leg.statement.clone(),
+        Some(pool) => capital(&plain(pool)),
+        None => "No question on record".to_string(),
+    }
+}
+
+fn driven(app: &App) -> bool {
+    let status = app.snap.status.as_ref();
+    status.is_some_and(|s| s.controls.supervisor_running)
+}
+
+/// Who is on it and for how long, or who was.
+pub(super) fn who(app: &App, leg: &Leg) -> String {
+    let now = app.now();
+    let from = epoch(&leg.started_at).unwrap_or(now);
+    let words = match (leg.state.as_str(), leg.ended_at.as_deref().and_then(epoch)) {
+        ("waiting", _) => "waiting".to_string(),
+        ("starting" | "running", _) if !driven(app) => "left at work".to_string(),
+        ("starting", _) => "starting".to_string(),
+        ("running", _) => format!("for {}", span(now - from)),
+        (state, end) => {
+            let word = if state == "lost" { "lost" } else { "ended" };
+            end.map_or(word.to_string(), |to| {
+                format!("for {}, {word} {}", span(to - from), ago(now - to))
+            })
+        }
+    };
+    format!("{}, {words}", leg.family)
+}
+
+/// What the judge found, in a word or a number.
+fn result(v: &LegVerdict) -> String {
+    match v.outcome.as_str() {
+        "accepted" => worth(&v.origin, v.mean, v.unit.as_deref()),
+        "worse" => "a loss".to_string(),
+        "rider" => "not measurable here".to_string(),
+        other => short_outcome(other),
+    }
+}
+
+/// Its work was to say how to measure the goal, so no judge ever rules on it.
+fn designs(app: &App, leg: &Leg) -> bool {
+    let mut asked = app.snap.goal.iter().flat_map(|g| &g.questions);
+    asked.any(|q| q.kind == "measure-design" && leg.question.as_deref() == Some(&q.id))
+}
+
+/// Why a leg left nothing.
+fn trouble(leg: &Leg) -> &'static str {
+    match leg.end_class.as_deref().unwrap_or("") {
+        "QUOTA" => "Its plan ran out.",
+        "CONTEXT" => "The work became too long for it.",
+        "REFUSED" => "The model declined the work.",
+        "HUNG" => "It stopped answering.",
+        "ERROR" | "CRASHED" => "It ended on an error.",
+        "TAMPER" => "It was ended for touching what it may not change.",
+        _ => "It left no report.",
+    }
+}
+
+/// Who is at work, and what keeps others from joining.
+fn sentence(app: &App) -> String {
+    let n = app.snap.working();
+    let is = |n: usize, word| match n {
+        0 => format!("no {word} is"),
+        1 => format!("1 {word} is"),
+        n => format!("{n} {word}s are"),
+    };
+    match held_up(app) {
+        Some(why) if n > 0 => format!("{why}. {} still at work.", is(n, "leg")),
+        Some(why) => {
+            let (first, rest) = why.split_at(1);
+            format!("Nothing is at work: {}{rest}.", first.to_lowercase())
+        }
+        None => {
+            let places = app.snap.fleet.max_total_legs as usize;
+            let free = is(places.saturating_sub(n), "place");
+            format!("{} at work, {free} free.", capital(&is(n, "leg")))
+        }
+    }
+}
+
+// ------------------------------------------------------------------ drawing
+
+pub fn draw(app: &mut App, buf: &mut Buffer, area: Rect) {
+    let area = super::page(area);
+    if let Some(leg) = opened(app).cloned() {
+        return page(app, buf, area, &leg);
+    }
+    app.legs.open = None;
+    let room = super::headline(buf, area, &sentence(app));
+    app.legs.room = room.height as usize;
+    if app.snap.legs.is_empty() {
+        let words = "A leg is one work session of one agent. The first will stand here.";
+        crate::kit::paragraph(buf, room, 0, 0, words, ink(theme::FAINT));
+        return;
+    }
+    let rows = rows(app).into_iter();
+    let entries: Vec<Entry> = rows.map(|r| Entry::Item(item(app, r))).collect();
+    let mut cursor = std::mem::take(&mut app.legs.cursor);
+    super::list(app, buf, room, &entries, &mut cursor);
+    app.legs.cursor = cursor;
+}
+
+fn item(app: &App, leg: Option<&Leg>) -> Item {
+    let Some(leg) = leg else {
+        let done = app.snap.legs.len() - app.snap.live_legs();
+        return Item {
+            id: FINISHED.to_string(),
+            title: format!("{done} finished"),
+            ..Item::default()
+        };
+    };
+    let ruled = leg.verdicts.first();
+    let value = match ruled {
+        _ if leg.sealed => "sealed".to_string(),
+        _ if leg.is_live() => who(app, leg),
+        Some(v) => result(v),
+        None if leg.state == "lost" => "lost".to_string(),
+        None if designs(app, leg) => "wrote a plan".to_string(),
+        None => "not measured".to_string(),
+    };
+    let gain = !leg.is_live() && ruled.is_some_and(|v| v.outcome == "accepted");
+    Item {
+        id: leg.id.clone(),
+        title: question(leg),
+        value,
+        tone: gain.then_some(theme::GAIN),
+        ..Item::default()
+    }
+}
+
+fn page(app: &mut App, buf: &mut Buffer, area: Rect, leg: &Leg) {
+    if leg.sealed {
+        let room = super::headline(buf, area, &capital(SEALED));
+        line(buf, room, 0, &question(leg), ink(theme::MUTE));
+        return;
+    }
+    if app.legs.detail.as_ref().is_none_or(|(id, _)| *id != leg.id) {
+        app.legs.detail = Some((leg.id.clone(), load_leg_detail(&app.home, &leg.id)));
+    }
+    let w = area.width as usize;
+    let question = question(leg);
+    // The headline has two lines. Its record has the whole of a longer question.
+    let title = match &wrap(&question, w)[..] {
+        [a, b, c, ..] => format!("{a}\n{}", cut(&format!("{b} {c}"), w)),
+        _ => question,
+    };
+    let air = u16::from(area.height > 12);
+    let used = super::headline(buf, area, &title).y - area.y - air;
+    line(buf, area, used, &who(app, leg), ink(theme::MUTE));
+    tabs(app, buf, row(area, used + 1 + air));
+    let mut body = level(area, used + 2 + 2 * air, area.height);
+    if app.legs.section == Section::Debrief {
+        body.height -= ask(app, buf, body, leg);
+    }
+
+    let mut text = Text {
+        width: w,
+        lines: Vec::new(),
+    };
+    match &app.legs.detail {
+        Some((_, Ok(detail))) => match app.legs.section {
+            Section::Work => work(&mut text, leg, detail),
+            Section::Brief => brief(&mut text, detail),
+            Section::Debrief => talk(&mut text, app, leg, detail),
+        },
+        Some((_, Err(why))) => {
+            let words = format!("This leg could not be read: {why}. r reads it again.");
+            text.add(&words, ink(theme::MUTE));
+        }
+        None => {}
+    }
+    scrolled(app, buf, body, &text.lines);
+}
+
+fn tabs(app: &mut App, buf: &mut Buffer, at: Rect) {
+    let mut x = 0;
+    for section in Section::ALL {
+        let cell = column(at, x, width(section.label()) as u16);
+        let style = if section == app.legs.section {
+            bold(theme::INK).add_modifier(Modifier::UNDERLINED)
+        } else {
+            ink(theme::FAINT)
+        };
+        line(buf, cell, 0, section.label(), style);
+        app.hit(cell, Intent::Select(section.label().to_string()));
+        x += cell.width + 3;
+    }
+}
+
+fn scrolled(app: &mut App, buf: &mut Buffer, at: Rect, lines: &[Line<'_>]) {
+    let st = &mut app.legs;
+    st.room = at.height as usize;
+    st.scroll.fit(lines.len(), at.height);
+    if std::mem::take(&mut st.talk_scroll_to_end) {
+        st.scroll.at = st.scroll.max;
+    }
+    let offset = st.scroll.at;
+    for (y, line) in lines.iter().skip(offset).take(st.room).enumerate() {
+        buf.set_line(at.x, at.y + y as u16, line, at.width);
+    }
+    scrollbar(buf, at, offset, lines.len());
+}
+
+/// Where to write to a leg that can answer. Returns the lines it took.
+fn ask(app: &mut App, buf: &mut Buffer, body: Rect, leg: &Leg) -> u16 {
+    if !answers(app, leg) {
+        return 0;
+    }
+    let purpose = debrief(leg);
+    let writing = app.is_composing(|p| *p == purpose);
+    let kept = app.composer.as_ref().filter(|_| writing).map(|(_, c)| c);
+    let text = kept.or(app.draft(&purpose)).cloned().unwrap_or_default();
+    let lines = text.layout(body.width as usize).0.len() as u16;
+    let high = (lines + 1).min((body.height / 2).max(2));
+    let at = level(body, body.height.saturating_sub(high), high);
+    hairline(buf, at);
+    let (field, lit) = (level(at, 1, high), writing && app.blink());
+    editor(buf, field, &text, lit, "Ask it anything");
+    if !writing {
+        app.hit(at, Intent::Press(KeyCode::Char('i')));
+    }
+    at.height
+}
+
+// -------------------------------------------------------------------- parts
+
+struct Text {
+    width: usize,
+    lines: Vec<Line<'static>>,
+}
+
+impl Text {
+    fn add(&mut self, words: &str, style: Style) {
+        let lines = wrap(words, self.width).into_iter();
+        self.lines.extend(lines.map(|l| Line::styled(l, style)));
+    }
+
+    /// Words under a faint label, with air above. Nothing when there are no words.
+    fn part(&mut self, label: impl Into<Line<'static>>, words: &str, style: Style) {
+        if words.trim().is_empty() {
+            return;
+        }
+        if !self.lines.is_empty() {
+            self.lines.push(Line::default());
+        }
+        self.lines.push(label.into().style(ink(theme::FAINT)));
+        self.add(words, style);
+    }
+}
+
+fn work(text: &mut Text, leg: &Leg, detail: &LegDetail) {
+    let words = ink(theme::INK);
+    for v in &leg.verdicts {
+        let (label, style) = match v.outcome.as_str() {
+            "accepted" => ("Measured, a real gain", bold(theme::GAIN)),
+            "worse" => ("Measured, a real loss", bold(theme::INK)),
+            _ => ("Measured", words),
+        };
+        let found = match v.outcome.as_str() {
+            "worse" => worth(&v.origin, v.mean, v.unit.as_deref()),
+            _ => capital(&result(v)),
+        };
+        text.part(label, &found, style);
+    }
+    let Some(result) = &detail.result else {
+        let why = match leg.state.as_str() {
+            "waiting" => "It goes on when its measurement is back.",
+            _ if leg.is_live() => "It reports when it ends.",
+            _ => trouble(leg),
+        };
+        return text.part("What it says", why, words);
+    };
+    let answer = match result.answer.as_str() {
+        "decisive" => "It answers the question. ",
+        "partial" => "It answers part of the question. ",
+        "blocked" => "It could not do the work. ",
+        _ => "",
+    };
+    let says = format!("{answer}{}", result.summary);
+    text.part("What it says", &says, words);
+    let star = Span::styled("✦ ", ink(theme::SURPRISE));
+    let label = Line::from_iter([star, Span::raw("What surprised it")]);
+    text.part(label, &result.surprises.join("\n"), words);
+    text.part("What it left", &result.unfinished, words);
+    text.part("It rests on", &result.evidence.join(", "), ink(theme::MUTE));
+}
+
+/// The brief word for word, its headings bold.
+fn brief(text: &mut Text, detail: &LegDetail) {
+    if detail.brief.trim().is_empty() {
+        text.add("No brief on record", ink(theme::FAINT));
+    }
+    for l in detail.brief.lines() {
+        let heading = l.starts_with('#').then(|| bold(theme::INK));
+        text.add(l, heading.unwrap_or(ink(theme::MUTE)));
+    }
+}
+
+fn talk(page: &mut Text, app: &App, leg: &Leg, detail: &LegDetail) {
+    let first = if !leg.can_debrief() {
+        "It answers once it has ended, so that a question never disturbs its work."
+    } else if app.demo {
+        "No other leg reads what you say here, and it changes no result."
+    } else {
+        NO_LIVE_DEBRIEF
+    };
+    page.add(first, ink(theme::MUTE));
+    for (role, said) in &detail.talk {
+        if role == "owner" {
+            page.part("You", said, ink(theme::INK));
+        } else {
+            page.part(leg.family.clone(), said, ink(theme::MUTE));
+        }
+    }
+    // What was just sent and is not in the ledger yet.
+    match &app.busy {
+        Some((Act::Debrief { leg: to, text }, _)) if *to == leg.id => {
+            page.part("You", text, ink(theme::INK));
+        }
+        _ => {}
+    }
 }

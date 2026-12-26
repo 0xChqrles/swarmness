@@ -1,720 +1,686 @@
-//! Top-level Precision Mission Control UI renderer: Telemetry Strip, Navigation Tabs,
-//! View Router, Onboarding Screen, Footer Bar, Sliding Toasts, and Modal Overlays.
+//! The frame around every screen, and the skeleton they all share: one sentence that answers the
+//! question of the screen, then one list or one picture. What else there is stands behind Enter.
 
-pub mod cockpit;
-pub mod decisions;
+pub mod decide;
 pub mod feed;
+mod goal;
+pub mod help;
 pub mod legs;
+pub mod palette;
+pub mod range;
+pub mod record;
 pub mod strategist;
 pub mod system;
+pub mod welcome;
 
-use chrono::{DateTime, Duration, Utc};
-use hx_bench::morning::format_duration_short;
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use chrono::{Local, TimeZone};
+use crossterm::event::KeyCode;
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::Color;
 use ratatui::Frame;
 
-use crate::app::{App, ClickTarget, InputMode, ViewId};
-use crate::theme::{
-    accent_card_block, canvas_style, centered_rect, header_style, muted_style, pill,
-    secondary_style, selected_style, soft_pill, tail_window, truncate_ellipsis, ACCENT_CYAN,
-    BG_CANVAS, BG_CARD, BG_HEADER, BORDER_DIM, SEM_AMBER, SEM_CRIMSON, SEM_EMERALD, SEM_GOLD,
-    SEM_VIOLET, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+use crate::app::{App, Intent, Note, Overlay, Purpose, View};
+use crate::data::Slot;
+use crate::fx;
+use crate::kit::{
+    bold, clear, column, hint, ink, inset, level, lift, line, paragraph, right, row, scrollbar,
+    spans, Cursor,
 };
+use crate::text::{count, span, width, wrap};
+use crate::theme;
 
-/// Renders one complete Mission Control frame and updates mouse click hitboxes.
-pub fn render(frame: &mut Frame<'_>, app: &mut App) {
-    app.hitboxes.clear();
+/// A key and what it does here.
+pub type Hint = (&'static str, &'static str);
+
+/// Smallest screen that still shows something useful.
+pub const LEAST: (u16, u16) = (40, 12);
+
+pub fn render(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
-    frame.render_widget(Block::default().style(canvas_style()), area);
-
-    let main_min = if area.height < 16 { 4 } else { 8 };
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),     // Telemetry Strip
-            Constraint::Length(1),     // Nav Tabs
-            Constraint::Min(main_min), // Active View
-            Constraint::Length(1),     // Footer Keybind Strip
-        ])
-        .split(area);
-
-    render_telemetry_strip(frame, app, chunks[0]);
-    render_nav_bar(frame, app, chunks[1]);
-
-    if !app.snapshot.initialized {
-        render_onboarding(frame, app, chunks[2]);
+    let buf = frame.buffer_mut();
+    app.clear_hits();
+    for cell in &mut buf.content {
+        cell.reset();
+        cell.set_bg(theme::BG).set_fg(theme::INK);
+    }
+    if area.width < LEAST.0 || area.height < LEAST.1 {
+        too_small(buf, area, app);
+    } else if app.opening || app.is_unreadable() {
+        no_picture(app, buf, area);
+        overlays(app, buf, area);
+    } else if !app.snap.initialized {
+        welcome::draw(app, buf, area);
+        overlays(app, buf, area);
     } else {
+        header(app, buf, row(inset(area, 1), 0));
+        let body = level(area, 2, area.height - 3);
         match app.view {
-            ViewId::Cockpit => cockpit::render(frame, app, chunks[2]),
-            ViewId::Feed => feed::render(frame, app, chunks[2]),
-            ViewId::Decisions => decisions::render(frame, app, chunks[2]),
-            ViewId::Strategist => strategist::render(frame, app, chunks[2]),
-            ViewId::Legs => legs::render(frame, app, chunks[2]),
-            ViewId::System => system::render(frame, app, chunks[2]),
+            View::Range => range::draw(app, buf, body),
+            View::Feed => feed::draw(app, buf, body),
+            View::Decide => decide::draw(app, buf, body),
+            View::Strategist => strategist::draw(app, buf, body),
+            View::Legs => legs::draw(app, buf, body),
+            View::System => system::draw(app, buf, body),
         }
-    }
-
-    render_footer(frame, app, chunks[3]);
-
-    let modal_open = matches!(
-        app.input_mode,
-        InputMode::CommandPalette { .. } | InputMode::HelpOverlay | InputMode::StopConfirmModal
-    );
-    if !modal_open {
-        render_toasts(frame, app, area);
-    }
-
-    match &app.input_mode {
-        InputMode::CommandPalette { query, selected } => {
-            render_command_palette(frame, area, query, *selected);
+        if app.motion {
+            if let Some(before) = app.before.take() {
+                let progress = (app.time - app.entered) / 0.32;
+                fx::dissolve(buf, &before, body, progress);
+                if progress < 1.0 {
+                    app.before = Some(before);
+                }
+            }
         }
-        InputMode::HelpOverlay => render_help_overlay(frame, area),
-        InputMode::StopConfirmModal => render_stop_modal(frame, app, area),
-        _ => {}
+        app.last = Some(buf.clone());
+        footer(app, buf, inset(area, 1));
+        overlays(app, buf, area);
+    }
+    fx::finish(buf, app.depth);
+}
+
+fn too_small(buf: &mut Buffer, area: Rect, app: &App) {
+    let text = format!("Needs {} by {}", LEAST.0, LEAST.1);
+    line(buf, area, 0, &text, ink(theme::MUTE));
+    if app.is_stopped() {
+        line(buf, area, 1, "■ STOPPED", bold(theme::STOP));
     }
 }
 
-fn render_telemetry_strip(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let compact = area.width < 115;
-    let brand = if compact {
-        " ◆ HX "
-    } else {
-        " ◆ HX // MISSION CONTROL "
+/// Before the first picture, or when there never was one: says so and shows nothing that could
+/// pass for an empty ledger.
+fn no_picture(app: &mut App, buf: &mut Buffer, area: Rect) {
+    let room = inset(area, 3);
+    let from = area.height / 3;
+    let path = app.home.join("ledger").display().to_string();
+    let Some(why) = app.stale.clone() else {
+        line(buf, room, from, "Reading the ledger", bold(theme::INK));
+        line(buf, room, from + 1, &path, ink(theme::FAINT));
+        return;
     };
-    let mut spans: Vec<Span<'static>> = vec![
-        Span::styled(
-            brand,
-            Style::default()
-                .bg(BG_HEADER)
-                .fg(ACCENT_CYAN)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" ", header_style()),
-    ];
-
-    if app.demo_mode {
-        spans.push(pill("DEMO", SEM_GOLD));
-        spans.push(Span::styled(" ", header_style()));
+    let title = "The ledger could not be read";
+    line(buf, room, from, title, bold(theme::STOP));
+    line(buf, room, from + 1, &path, ink(theme::MUTE));
+    let words = level(room, 0, area.height.saturating_sub(3));
+    paragraph(buf, words, from + 3, 0, &why, ink(theme::INK));
+    if app.is_stopped() {
+        line(buf, room, from - 1, "■ STOPPED", bold(theme::STOP));
     }
-
-    if let Some(ref status) = app.snapshot.status {
-        let hb_fresh = status
-            .controls
-            .last_heartbeat
-            .as_deref()
-            .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
-            .is_some_and(|dt| {
-                Utc::now().signed_duration_since(dt.with_timezone(&Utc)) < Duration::minutes(5)
-            });
-        let alive = status.controls.supervisor_running || hb_fresh;
-        let hb = app.anim.heartbeat_glyph(alive);
-        let hb_color = if status.controls.stop_file_present {
-            SEM_CRIMSON
-        } else if alive {
-            SEM_EMERALD
-        } else {
-            SEM_AMBER
-        };
-        let sup_label = if status.controls.supervisor_running {
-            "LIVE"
-        } else if hb_fresh {
-            "IDLE"
-        } else if status.controls.last_heartbeat.is_some() {
-            "STALE"
-        } else {
-            "DOWN"
-        };
-        spans.push(Span::styled(
-            format!("{hb} {sup_label}"),
-            Style::default()
-                .bg(BG_HEADER)
-                .fg(hb_color)
-                .add_modifier(Modifier::BOLD),
-        ));
-
-        // Critical control flags FIRST so they are NEVER pushed off-screen on narrow terminals!
-        if status.controls.stop_file_present {
-            spans.push(Span::styled(" ", header_style()));
-            spans.push(pill("STOP", SEM_CRIMSON));
+    let foot = row(inset(area, 1), area.height - 1);
+    let mut x = 0;
+    for (key, label) in [
+        ("r", "read it again"),
+        ("S", "stop everything"),
+        ("q", "leave"),
+    ] {
+        let w = hint(buf, foot, x, key, label, theme::MUTE);
+        if let (Some(code), true) = (key_code(key), w > 0) {
+            app.hit(column(foot, x, w - 3), Intent::Press(code));
         }
-        if status.controls.paused {
-            spans.push(Span::styled(" ", header_style()));
-            spans.push(pill("PAUSED", SEM_AMBER));
-        }
-        if status.card.frozen
-            || app
-                .snapshot
-                .hard_header
-                .as_ref()
-                .is_some_and(|h| h.judge_frozen)
-        {
-            spans.push(Span::styled(" ", header_style()));
-            spans.push(pill("FROZEN", SEM_CRIMSON));
-        }
-
-        // Lease countdown
-        let lease_txt = match status.controls.lease_remaining_secs {
-            Some(rem) if rem > 0 => {
-                let d = format_duration_short(Duration::seconds(rem));
-                if compact {
-                    format!(" {d} ")
-                } else {
-                    format!(" LEASE {d} ")
-                }
-            }
-            Some(_) => {
-                if compact {
-                    " EXP ".to_string()
-                } else {
-                    " LEASE EXPIRED ".to_string()
-                }
-            }
-            None => {
-                if compact {
-                    " NO-L ".to_string()
-                } else {
-                    " NO LEASE ".to_string()
-                }
-            }
-        };
-        let lease_color = match status.controls.lease_remaining_secs {
-            Some(rem) if rem > 3600 => SEM_EMERALD,
-            Some(rem) if rem > 0 => SEM_AMBER,
-            _ => TEXT_MUTED,
-        };
-        spans.push(Span::styled(
-            if compact { "│" } else { " │ " },
-            Style::default().bg(BG_HEADER).fg(BORDER_DIM),
-        ));
-        spans.push(Span::styled(
-            lease_txt,
-            Style::default().bg(BG_HEADER).fg(lease_color),
-        ));
-
-        // Active goal & strategist badge
-        if let Some(ref gid) = app.snapshot.active_goal_id {
-            let mode_s = if app.snapshot.strategist_enabled {
-                format!("{}:{}", gid, app.snapshot.strategist_mode.as_str())
-            } else {
-                format!("{gid}:off")
-            };
-            spans.push(Span::styled(
-                if compact { "│" } else { " │ " },
-                Style::default().bg(BG_HEADER).fg(BORDER_DIM),
-            ));
-            spans.push(soft_pill(mode_s, SEM_VIOLET));
-        }
-
-        // Unsteered lane protected badge (strictly gated on active unsteered lane!)
-        if app.snapshot.strategist_unsteered_lane.is_some() {
-            spans.push(Span::styled(" ", header_style()));
-            let badge = if compact {
-                "UNSTEERED"
-            } else {
-                "UNSTEERED LANE PROTECTED"
-            };
-            spans.push(soft_pill(badge, SEM_GOLD));
-        }
-    } else {
-        spans.push(soft_pill("UNINITIALIZED", SEM_AMBER));
+        x += w;
     }
-
-    frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(header_style()),
-        area,
-    );
 }
 
-fn render_nav_bar(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
-    let pending_decisions = app.snapshot.waiting_proposals.len()
-        + app.snapshot.approvals.len()
-        + app.snapshot.blind_pairs.len();
-    let running_legs = app
-        .snapshot
-        .legs
-        .iter()
-        .filter(|l| matches!(l.state.as_str(), "running" | "starting"))
-        .count();
-    let ultra_compact = area.width < 62;
-    let compact = area.width < 102;
+/// How the swarm is doing: a shape, one word for narrow places, a sentence, and a colour.
+pub struct State {
+    pub glyph: &'static str,
+    pub short: &'static str,
+    pub words: String,
+    pub color: Color,
+}
 
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut cursor_x = area.x;
-
-    for v in ViewId::ALL {
-        let label = if ultra_compact {
-            let short = match v {
-                ViewId::Cockpit => "C",
-                ViewId::Feed => "F",
-                ViewId::Decisions => "D",
-                ViewId::Strategist => "S",
-                ViewId::Legs => "L",
-                ViewId::System => "Y",
-            };
-            let badge = match v {
-                ViewId::Decisions if pending_decisions > 0 => "!",
-                ViewId::Legs if running_legs > 0 => "*",
-                _ => "",
-            };
-            format!(" {}{short}{badge} ", v.number())
-        } else if compact {
-            let short = match v {
-                ViewId::Cockpit => "Cockpit",
-                ViewId::Feed => "Feed",
-                ViewId::Decisions => "Dec",
-                ViewId::Strategist => "Strat",
-                ViewId::Legs => "Legs",
-                ViewId::System => "Sys",
-            };
-            let badge = match v {
-                ViewId::Decisions if pending_decisions > 0 => format!("({pending_decisions})"),
-                ViewId::Legs if running_legs > 0 => app.anim.spinner_glyph().to_string(),
-                _ => String::new(),
-            };
-            format!(" {}:{short}{badge} ", v.number())
+pub fn state(app: &App) -> State {
+    let is = |glyph, short, words: &str, color| State {
+        glyph,
+        short,
+        words: words.to_string(),
+        color,
+    };
+    if app.is_stopped() {
+        return is("■", "STOPPED", "STOPPED: S clears it", theme::STOP);
+    }
+    let Some(status) = &app.snap.status else {
+        return is("○", "Unread", "The ledger could not be read", theme::STOP);
+    };
+    let c = &status.controls;
+    let working = app.snap.working();
+    let legs = count(working, "leg");
+    if status.card.frozen {
+        let (short, words) = if c.supervisor_running {
+            ("Drifting", "Measuring drifts, nothing is accepted")
         } else {
-            let badge = match v {
-                ViewId::Decisions if pending_decisions > 0 => format!(" ({pending_decisions})"),
-                ViewId::Legs if running_legs > 0 => format!(" {}", app.anim.spinner_glyph()),
-                _ => String::new(),
-            };
-            format!(" [{}] {}{} ", v.number(), v.label(), badge)
+            ("Drifting, down", "Measuring drifts, the harness is down")
         };
-        let width = label.chars().count() as u16;
-        let tab_rect = Rect::new(
-            cursor_x,
-            area.y,
-            width.min(area.x.saturating_add(area.width).saturating_sub(cursor_x)),
-            1,
+        return is("■", short, words, theme::STOP);
+    }
+    if !c.supervisor_running {
+        return is("○", "Down", "The harness is not running", theme::INK);
+    }
+    if c.paused {
+        let words = format!("Paused, {legs} still at work");
+        return is("‖", "Paused", &words, theme::MUTE);
+    }
+    if c.draining {
+        return is(
+            "‖",
+            "Draining",
+            &format!("Draining, {legs} left"),
+            theme::MUTE,
         );
-        if tab_rect.width > 0 {
-            app.hitboxes.push((tab_rect, ClickTarget::NavTab(v)));
+    }
+    if c.lease_remaining_secs.is_none_or(|s| s <= 0) {
+        let words = "No lease: no new leg may start";
+        return is("‖", "No lease", words, theme::SIGNAL);
+    }
+    if working > 0 {
+        return is("●", "At work", &format!("{legs} at work"), theme::INK);
+    }
+    match all_rest_until(app) {
+        Some(t) => {
+            let words = format!("Resting for {}", span(t - app.now()));
+            is("○", "Resting", &words, theme::MUTE)
         }
-        cursor_x = cursor_x.saturating_add(width + 1);
+        None if system::ready_plans(app) == 0 => {
+            is("○", "No plan", "No plan can start a leg", theme::SIGNAL)
+        }
+        None => is("○", "Idle", "Idle: nothing to start", theme::MUTE),
+    }
+}
 
-        let style = if app.view == v {
-            Style::default()
-                .bg(ACCENT_CYAN)
-                .fg(BG_CANVAS)
-                .add_modifier(Modifier::BOLD)
+/// A moment as the owner's clock shows it: `02:46`, with the day when it is not within a day.
+pub fn clock(app: &App, t: f64) -> String {
+    let near = (t - app.now()).abs() < 86_400.0;
+    let at = Local.timestamp_opt(t as i64, 0).single();
+    at.map_or(String::new(), |d| {
+        d.format(if near { "%H:%M" } else { "%a %H:%M" })
+            .to_string()
+    })
+}
+
+/// The first thing that keeps every new leg from starting, in a sentence. `None` when one can.
+pub fn held_up(app: &App) -> Option<String> {
+    let c = &app.snap.status.as_ref()?.controls;
+    if app.is_stopped() {
+        return Some("Everything is stopped".to_string());
+    }
+    if !c.supervisor_running {
+        return Some("The harness is not running".to_string());
+    }
+    if c.paused {
+        return Some("You paused the swarm".to_string());
+    }
+    if c.draining {
+        return Some("The swarm is draining".to_string());
+    }
+    if c.lease_remaining_secs.is_none_or(|s| s <= 0) {
+        return Some("There is no lease, so no leg may start".to_string());
+    }
+    if !app.snap.slots.iter().any(|s| s.slot.enabled) {
+        return Some("No plan is on, so no leg can start".to_string());
+    }
+    if let Some(first) = all_rest_until(app) {
+        return Some(format!("Every plan rests until {}", clock(app, first)));
+    }
+    (system::ready_plans(app) == 0).then(|| "No plan can start a leg now".to_string())
+}
+
+/// When the first plan is back. The swarm rests only when every plan it may use does.
+fn all_rest_until(app: &App) -> Option<f64> {
+    let plans = app.snap.slots.iter().filter(|s| s.slot.enabled);
+    let rests: Option<Vec<f64>> = plans.map(Slot::rests_until).collect();
+    rests?.into_iter().reduce(f64::min)
+}
+
+/// How far the keys of a list or a text go: a line, a page, or to an end.
+fn travel(code: KeyCode, page: isize) -> Option<isize> {
+    Some(match code {
+        KeyCode::Up | KeyCode::Char('k') => -1,
+        KeyCode::Down | KeyCode::Char('j') => 1,
+        KeyCode::PageUp => -page,
+        KeyCode::PageDown => page,
+        KeyCode::Home | KeyCode::Char('g') => isize::MIN,
+        KeyCode::End | KeyCode::Char('G') => isize::MAX,
+        _ => return None,
+    })
+}
+
+/// The state as the header says it. When the picture is old it says that too, and a stop still
+/// shows: that one is asked of the disk.
+fn state_now(app: &App) -> State {
+    let mut state = state(app);
+    if app.stale.is_some() {
+        let old = format!("last picture is {} old", span(app.now() - app.snap.read_at));
+        state.words = if app.is_stopped() {
+            format!("STOPPED, {old}")
         } else {
-            Style::default().bg(BG_CARD).fg(TEXT_SECONDARY)
+            state.short = "Old";
+            old
         };
-        spans.push(Span::styled(label, style));
-        spans.push(Span::styled(" ", Style::default().bg(BG_CANVAS)));
+        state.color = theme::STOP;
     }
-
-    frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(canvas_style()),
-        area,
-    );
+    state
 }
 
-fn render_onboarding(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let box_area = centered_rect(76, 65, area);
-    let block = accent_card_block(
-        Line::from(vec![
-            Span::raw(" "),
-            pill("WELCOME", ACCENT_CYAN),
-            Span::styled(
-                " No initialized ledger found ",
-                Style::default()
-                    .fg(TEXT_PRIMARY)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        ACCENT_CYAN,
-    );
-
-    let mut lines = vec![
-        Line::from(""),
-        Line::from(Span::styled(
-            "  No swarmness ledger (`ledger/events.jsonl`) was found in the selected HX_HOME.",
-            Style::default().fg(TEXT_PRIMARY),
-        )),
-        Line::from(""),
-        Line::from(Span::styled(
-            "  Quick-Start Commands:",
-            Style::default()
-                .fg(SEM_EMERALD)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(vec![
-            Span::styled("    • ", Style::default().fg(ACCENT_CYAN)),
-            Span::styled(
-                "hx tui --demo",
-                Style::default().fg(SEM_GOLD).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                "   Launch a full interactive temporary Mission Control sandbox",
-                secondary_style(),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("    • ", Style::default().fg(ACCENT_CYAN)),
-            Span::styled("hx goal new --from-pack", Style::default().fg(TEXT_PRIMARY)),
-            Span::styled(
-                "   Initialize a new goal charter from a pack",
-                secondary_style(),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("    • ", Style::default().fg(ACCENT_CYAN)),
-            Span::styled("hx doctor", Style::default().fg(TEXT_PRIMARY)),
-            Span::styled(
-                "                 Run offline D-01..D-25 environment checks",
-                secondary_style(),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("    • ", Style::default().fg(ACCENT_CYAN)),
-            Span::styled("hx status", Style::default().fg(TEXT_PRIMARY)),
-            Span::styled(
-                "                 Read one-screen telemetry directly from the ledger",
-                secondary_style(),
-            ),
-        ]),
-        Line::from(""),
-        Line::from(Span::styled(
-            "  Press [r] to re-scan, [Ctrl+P] for command palette, [?] for help, or [q] to quit.",
-            muted_style(),
-        )),
-    ];
-
-    if let Some(ref err) = app.snapshot.last_error {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            format!("  Note: {err}"),
-            Style::default().fg(SEM_AMBER),
-        )));
+/// The six views on the left, how the swarm is doing on the right.
+fn header(app: &mut App, buf: &mut Buffer, area: Rect) {
+    let mut state = state_now(app);
+    if app.demo {
+        state.words = format!("Demo. {}", state.words);
     }
-
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(block)
-            .wrap(Wrap { trim: false }),
-        box_area,
-    );
-}
-
-fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let context_hints = match &app.input_mode {
-        InputMode::Normal => match app.view {
-            ViewId::Cockpit => {
-                if app.demo_mode {
-                    "j/k Feed • Enter Open • d Decisions • Space DemoTick • Ctrl+P Palette • ? Help • q Quit"
-                } else {
-                    "j/k Feed • Enter Open • d Decisions • Ctrl+P Palette • ? Help • q Quit"
-                }
-            }
-            ViewId::Feed => {
-                "j/k Select • h/l Filter • d Debrief Leg • Ctrl+P Palette • ? Help • q Quit"
-            }
-            ViewId::Decisions => match app.decision_tab {
-                crate::app::DecisionTab::Proposals => {
-                    "h/l Sub-tab • j/k Select • a Accept • x Reject • Ctrl+P Palette • q Quit"
-                }
-                crate::app::DecisionTab::Approvals => {
-                    "h/l Sub-tab • j/k Select • a Approve • x Decline • Ctrl+P Palette • q Quit"
-                }
-                crate::app::DecisionTab::BlindRate => {
-                    "h/l Sub-tab • 1/← Left • 2/→ Right • = Tie • s Skip • j/k Scroll • q Quit"
-                }
-            },
-            ViewId::Strategist => {
-                "i Talk • m Mode • e Enable/Disable • R Reset Notebook • j/k Scroll • q Quit"
-            }
-            ViewId::Legs => {
-                "j/k Leg • h/l Studio Tab • PgUp/Dn Scroll • i Isolated Debrief • q Quit"
-            }
-            ViewId::System => {
-                "j/k Slot • [/] Cap ±5% • Spc Toggle • +/- Fleet • L Lease • P Pause • S STOP • q Quit"
-            }
-        },
-        InputMode::ProposalRejectReason { .. } => {
-            "Type rejection reason • Enter Confirm Reject • Esc Cancel"
-        }
-        InputMode::StrategistCompose { .. } => "INSERT (hx talk) • Enter Send • Esc Normal Mode",
-        InputMode::DebriefCompose { .. } => {
-            "INSERT (1-on-1 Isolated Debrief) • Enter Send • Esc Normal Mode"
-        }
-        InputMode::CommandPalette { .. } => {
-            "Type to filter • ↑/↓ Select • Enter Execute • Esc Close"
-        }
-        InputMode::HelpOverlay => "Esc / ? / q Close Help",
-        InputMode::StopConfirmModal => "y / Enter Confirm STOP Toggle • n / Esc Cancel",
+    let waiting = app.snap.waiting();
+    let badge = match waiting {
+        0 => String::new(),
+        n => format!("{n} "),
     };
-
-    let line = Line::from(vec![
-        Span::styled(
-            " 1-6/Tab Views │ ",
-            Style::default()
-                .bg(BG_HEADER)
-                .fg(ACCENT_CYAN)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            truncate_ellipsis(context_hints, area.width.saturating_sub(18) as usize),
-            Style::default().bg(BG_HEADER).fg(TEXT_SECONDARY),
-        ),
-    ]);
-    frame.render_widget(Paragraph::new(line).style(header_style()), area);
+    let label = |v: View, named: bool| {
+        let n = v as usize + 1;
+        if named {
+            format!(" {n} {} ", v.label())
+        } else {
+            format!(" {n} ")
+        }
+    };
+    let long: usize = View::ALL.iter().map(|v| width(&label(*v, true))).sum();
+    // The state is always in sight, in a word at least.
+    let room = area.width as usize - badge.len() - width(state.short) - 4;
+    let all = long <= room;
+    let own = width(&label(app.view, true)) + 15 <= room;
+    let mut x = 0;
+    for view in View::ALL {
+        let on = view == app.view;
+        let text = label(view, all || on && own);
+        let at = column(area, x, width(&text) as u16);
+        let style = if on {
+            bold(theme::BG).bg(theme::INK)
+        } else if app.hovers(at) {
+            ink(theme::INK).bg(theme::LIFT)
+        } else {
+            ink(theme::FAINT)
+        };
+        line(buf, at, 0, &text, style);
+        app.hit(at, Intent::Go(view));
+        x += at.width;
+        if view == View::Decide && waiting > 0 {
+            let at = column(area, x, badge.len() as u16);
+            line(buf, at, 0, &badge, bold(theme::SIGNAL));
+            app.hit(at, Intent::Go(view));
+            x += at.width;
+        }
+    }
+    let at = column(area, x + 2, area.width);
+    let texts = [&state.words, state.short, ""].map(|t| format!("{} {t}", state.glyph));
+    let fits = texts.iter().find(|t| width(t) <= at.width as usize);
+    let text = fits.map_or(state.glyph, |t| t.trim_end());
+    right(buf, at, 0, text, ink(state.color));
 }
 
-fn render_toasts(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    if app.anim.toasts.is_empty() || area.width < 30 || area.height < 8 {
+/// The column that text and lists stand in, never wider than is easy to read.
+pub fn page(area: Rect) -> Rect {
+    let w = area.width.saturating_sub(4).min(100);
+    column(area, (area.width - w) / 2, w)
+}
+
+/// The answer to the one question this screen is for, in a sentence. Returns the room under it.
+pub fn headline(buf: &mut Buffer, area: Rect, text: &str) -> Rect {
+    let lines = paragraph(buf, level(area, 0, 2), 0, 0, text, bold(theme::INK)) as u16;
+    let air = lines.min(2) + u16::from(area.height > 12);
+    level(area, air, area.height)
+}
+
+/// A line of a list. What it is on the left, the one value worth comparing on the right.
+#[derive(Debug, Clone, Default)]
+pub struct Item {
+    pub id: String,
+    pub title: String,
+    /// A second line, only where the title cannot be understood without it.
+    pub note: String,
+    pub value: String,
+    /// Colour of the value. Plain unless it is out of the ordinary.
+    pub tone: Option<Color>,
+}
+
+pub enum Entry {
+    Heading(String),
+    Item(Item),
+}
+
+/// The list every screen uses: arrows move, Enter opens, a click selects and a second one opens.
+/// The whole row is the target.
+pub fn list(app: &mut App, buf: &mut Buffer, area: Rect, entries: &[Entry], cursor: &mut Cursor) {
+    let items = || {
+        entries.iter().filter_map(|e| match e {
+            Entry::Item(i) => Some(i),
+            Entry::Heading(_) => None,
+        })
+    };
+    let ids: Vec<&str> = items().map(|i| i.id.as_str()).collect();
+    cursor.follow(&ids);
+    // A short plain list breathes: a line of air between its rows, where all of them have room.
+    let short = entries.len() <= 9 && entries.len() * 2 <= area.height as usize;
+    let is_plain = |e: &Entry| matches!(e, Entry::Item(i) if i.note.is_empty());
+    let air = usize::from(short && entries.iter().all(is_plain));
+    // Where every entry starts, counting the air above a heading.
+    let mut tops = Vec::new();
+    let mut total = 0;
+    for (n, entry) in entries.iter().enumerate() {
+        total += usize::from(n > 0 && matches!(entry, Entry::Heading(_)));
+        tops.push(total);
+        total += match entry {
+            Entry::Item(i) if !i.note.is_empty() => 2,
+            Entry::Item(_) => 1 + air,
+            Entry::Heading(_) => 1,
+        };
+    }
+    let chosen = cursor.id().map(str::to_string);
+    let is_chosen = |e: &Entry| matches!(e, Entry::Item(i) if Some(&i.id) == chosen.as_ref());
+    let room = area.height as usize;
+    if let Some(n) = entries.iter().position(is_chosen) {
+        let end = tops.get(n + 1).copied().unwrap_or(total);
+        // The first row brings its heading into sight with it.
+        let from = if cursor.index() == 0 { 0 } else { tops[n] };
+        cursor.top = cursor.top.max(end.saturating_sub(room)).min(from);
+    }
+    cursor.top = cursor.top.min(total.saturating_sub(room));
+    for (entry, top) in entries.iter().zip(&tops) {
+        let Some(y) = top.checked_sub(cursor.top).filter(|y| *y < room) else {
+            continue;
+        };
+        let at = level(area, y as u16, 2);
+        match entry {
+            Entry::Heading(text) => {
+                line(buf, at, 0, text, ink(theme::FAINT));
+            }
+            Entry::Item(item) => {
+                let at = level(at, 0, if item.note.is_empty() { 1 } else { 2 });
+                let on = is_chosen(entry);
+                if on {
+                    lift(buf, at);
+                } else if app.hovers(at) {
+                    lift(buf, row(at, 0));
+                }
+                let text = inset(at, 1);
+                let tone = item.tone.unwrap_or(theme::MUTE);
+                let used = right(buf, text, 0, &item.value, ink(tone));
+                let left = column(text, 0, text.width.saturating_sub(used + 2));
+                let style = if on {
+                    bold(theme::INK)
+                } else {
+                    ink(theme::INK)
+                };
+                line(buf, left, 0, &item.title, style);
+                if item.title.starts_with('✦') && left.width > 0 {
+                    buf[(left.x, left.y)].set_fg(theme::SURPRISE);
+                }
+                line(buf, text, 1, &item.note, ink(theme::FAINT));
+                app.hit(at, Intent::Select(item.id.clone()));
+            }
+        }
+    }
+    scrollbar(buf, area, cursor.top, total);
+}
+
+fn hints(app: &App) -> Vec<Hint> {
+    match app.view {
+        View::Range => range::hints(app),
+        View::Feed => feed::hints(app),
+        View::Decide => decide::hints(app),
+        View::Strategist => strategist::hints(app),
+        View::Legs => legs::hints(app),
+        View::System => system::hints(app),
+    }
+}
+
+/// The bottom line: what Enter is about to do, what just happened, or what the keys do. It grows
+/// upward rather than cut what Enter will do.
+fn footer(app: &mut App, buf: &mut Buffer, screen: Rect) {
+    let area = row(screen, screen.height - 1);
+    if let Some(armed) = app.armed.clone() {
+        return ready(app, buf, screen, &armed.act.consequence());
+    }
+    // A message that came while something is being recorded is worth more than the wait.
+    if let Some(note) = &app.note {
+        let mut room = area;
+        if width(&note.text) + 2 > area.width as usize {
+            let more = "! all of it";
+            let w = right(buf, area, 0, more, ink(theme::FAINT));
+            room.width -= w + 2;
+        }
+        return say(buf, room, note);
+    }
+    if let Some((act, since)) = &app.busy {
+        let dots = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        let glyph = dots[(app.time * 10.0) as usize % dots.len()];
+        let waited = app.time - since;
+        let status = app.snap.status.as_ref();
+        let asked = status.is_some_and(|s| s.controls.supervisor_running);
+        let words = match act.progress() {
+            words if waited <= 2.0 => words.to_string(),
+            "Recording" if asked => format!("Waiting for the harness, {}", span(waited)),
+            words => format!("{words}, {}", span(waited)),
+        };
+        spans(
+            buf,
+            area,
+            0,
+            &[
+                (glyph, ink(theme::INK)),
+                (" ", ink(theme::INK)),
+                (&words, ink(theme::MUTE)),
+            ],
+        );
         return;
     }
-    let toast_w = 42u16.min(area.width.saturating_sub(4));
-    let toast_h = 3u16;
-    let mut bottom_y = area.y + area.height.saturating_sub(2);
-
-    for toast in app.anim.toasts.iter().rev() {
-        if bottom_y < area.y + toast_h + 2 {
+    let mut x = 0;
+    let list: Vec<Hint> = match &app.composer {
+        Some((Purpose::Find, _)) => vec![("⏎", "keep"), ("esc", "close")],
+        Some((purpose, _)) => {
+            let does = match purpose {
+                Purpose::Reject { proposal } => format!("decline {proposal}"),
+                Purpose::Reopen { target } => format!("reopen {target}"),
+                _ => "send".to_string(),
+            };
+            x = hint(buf, area, 0, "⏎", &does, theme::SIGNAL);
+            app.hit(
+                column(area, 0, x.saturating_sub(3)),
+                Intent::Press(KeyCode::Enter),
+            );
+            vec![("alt ⏎", "new line"), ("esc", "keep as a draft")]
+        }
+        None => hints(app),
+    };
+    let mut end = area.width;
+    if app.composer.is_none() {
+        // Help keeps its place at any width. A view names three keys at most, help has the rest.
+        let mut kept = vec![("?", "all keys", '?')];
+        if app.demo {
+            kept.push(("t", "next in the demo", 't'));
+        }
+        for (key, label, code) in kept {
+            let w = (width(key) + 1 + width(label)) as u16;
+            if end > w + 14 {
+                end -= w;
+                let at = column(area, end, w);
+                hint(buf, at, 0, key, label, theme::MUTE);
+                app.hit(at, Intent::Press(KeyCode::Char(code)));
+                end -= 3;
+            }
+        }
+    }
+    let room = column(area, 0, end);
+    for (key, label) in list {
+        let w = hint(buf, room, x, key, label, theme::MUTE);
+        if w == 0 {
             break;
         }
-        let prog = toast.slide_progress();
-        let slide_offset = ((1.0 - prog) * (toast_w as f32 * 0.45)).round() as u16;
-        let x = area
-            .x
-            .saturating_add(area.width)
-            .saturating_sub(toast_w + 1)
-            .saturating_add(slide_offset)
-            .min(area.x + area.width.saturating_sub(4));
-        let y = bottom_y.saturating_sub(toast_h);
-        let avail_w = (area.x + area.width).saturating_sub(x);
-        if avail_w < 12 {
-            continue;
+        if let Some(code) = key_code(key) {
+            app.hit(column(area, x, w - 3), Intent::Press(code));
         }
-        let rect = Rect::new(x, y, toast_w.min(avail_w), toast_h);
-        let accent = toast.kind.accent_color();
-        frame.render_widget(Clear, rect);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(accent))
-            .style(Style::default().bg(BG_HEADER).fg(TEXT_PRIMARY))
-            .title(Line::from(vec![Span::styled(
-                format!(" {} {} ", toast.kind.icon(), toast.title),
-                Style::default().fg(accent).add_modifier(Modifier::BOLD),
-            )]));
-        let body = truncate_ellipsis(&toast.body, rect.width.saturating_sub(3) as usize);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                format!(" {body}"),
-                Style::default().fg(TEXT_PRIMARY),
-            )))
-            .block(block),
-            rect,
+        x += w;
+    }
+}
+
+/// What just happened, on one line.
+fn say(buf: &mut Buffer, area: Rect, note: &Note) {
+    let (glyph, color) = note.tone.mark();
+    let words = [
+        (glyph, bold(color)),
+        (" ", ink(color)),
+        (&*note.text, ink(theme::INK)),
+    ];
+    spans(buf, area, 0, &words);
+}
+
+/// What Enter will do, whole at any width, and the way out of it.
+fn ready(app: &mut App, buf: &mut Buffer, screen: Rect, words: &str) {
+    let (enter, out) = (2, "esc cancel");
+    let lines = wrap(words, screen.width.saturating_sub(enter) as usize);
+    let used = width(words) as u16 + enter + 3;
+    let alone = lines.len() == 1 && used + width(out) as u16 <= screen.width;
+    let high = lines.len() as u16 + u16::from(!alone);
+    let at = level(screen, screen.height - high, high);
+    if high > 1 {
+        clear(buf, at, theme::BG);
+    }
+    line(buf, at, 0, "⏎", bold(theme::SIGNAL));
+    for (i, l) in lines.iter().enumerate() {
+        line(
+            buf,
+            column(at, enter, at.width),
+            i as u16,
+            l,
+            ink(theme::INK),
         );
-        bottom_y = y.saturating_sub(1);
+    }
+    let what = if alone {
+        column(at, 0, used - 3)
+    } else {
+        level(at, 0, high - 1)
+    };
+    app.hit(what, Intent::Press(KeyCode::Enter));
+    let way = column(row(at, high - 1), if alone { used } else { enter }, 10);
+    hint(buf, way, 0, "esc", "cancel", theme::MUTE);
+    app.hit(way, Intent::Press(KeyCode::Esc));
+}
+
+/// The key behind a hint, when it is a single one.
+fn key_code(key: &str) -> Option<KeyCode> {
+    let mut chars = key.chars();
+    match (key, chars.next(), chars.next()) {
+        ("⏎", ..) => Some(KeyCode::Enter),
+        ("esc", ..) => Some(KeyCode::Esc),
+        ("space", ..) => Some(KeyCode::Char(' ')),
+        (_, Some(c), None) if c.is_ascii() => Some(KeyCode::Char(c)),
+        _ => None,
     }
 }
 
-fn render_command_palette(frame: &mut Frame<'_>, area: Rect, query: &str, selected: usize) {
-    let rect = centered_rect(64, 60, area);
-    frame.render_widget(Clear, rect);
-
-    let outer = accent_card_block(
-        Line::from(vec![
-            Span::raw(" "),
-            pill("COMMAND PALETTE", ACCENT_CYAN),
-            Span::styled(" Fuzzy Search ", secondary_style()),
-        ]),
-        ACCENT_CYAN,
-    );
-    let inner = outer.inner(rect);
-    frame.render_widget(outer, rect);
-
-    if inner.height < 3 {
+fn overlays(app: &mut App, buf: &mut Buffer, area: Rect) {
+    let Some(top) = app.overlays.last().cloned() else {
         return;
+    };
+    fx::dim(buf, 0.72);
+    app.clear_hits();
+    match top {
+        Overlay::Help(_) => help::draw(app, buf, area),
+        Overlay::Log(_) => help::draw_log(app, buf, area),
+        Overlay::Stop { clear, .. } => help::draw_stop(app, buf, area, clear),
+        Overlay::Palette(state) => palette::draw(app, buf, area, &state),
+        Overlay::Record(state) => record::draw(app, buf, area, &state),
     }
+}
 
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Min(1)])
-        .split(inner);
+/// Room for an overlay of at most `w` by `h`, in the middle and a little high. Clicks inside it
+/// go nowhere unless something in it says so; clicks outside close it.
+pub fn sheet(app: &mut App, buf: &mut Buffer, area: Rect, w: u16, h: u16) -> Rect {
+    let w = w.min(area.width.saturating_sub(2));
+    let h = h.min(area.height.saturating_sub(2));
+    let at = Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - h) * 2 / 5,
+        width: w,
+        height: h,
+    };
+    clear(buf, at, theme::BG);
+    app.hit(at, Intent::Nothing);
+    at
+}
 
-    let max_input_w = chunks[0].width.saturating_sub(5) as usize;
-    let visible_query = tail_window(query, max_input_w);
-    let prompt = Line::from(vec![
-        Span::styled(
-            " > ",
-            Style::default()
-                .fg(ACCENT_CYAN)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(visible_query, Style::default().fg(TEXT_PRIMARY)),
-        Span::styled("█", Style::default().fg(ACCENT_CYAN)),
-    ]);
-    frame.render_widget(Paragraph::new(prompt).style(header_style()), chunks[0]);
+/// A click on a row of the current view.
+pub fn select(app: &mut App, id: &str) {
+    match app.view {
+        View::Range => range::select(app, id),
+        View::Feed => feed::select(app, id),
+        View::Decide => decide::select(app, id),
+        View::Strategist => strategist::select(app, id),
+        View::Legs => legs::select(app, id),
+        View::System => system::select(app, id),
+    }
+}
 
-    let cmds = App::filtered_palette_commands(query);
-    let inner_w = chunks[1].width as usize;
-    let visible_rows = chunks[1].height.max(1) as usize;
-    let start = selected
-        .saturating_sub(visible_rows / 2)
-        .min(cmds.len().saturating_sub(visible_rows));
-    let items: Vec<ListItem<'_>> = cmds
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(visible_rows)
-        .map(|(idx, cmd)| {
-            let is_sel = idx == selected;
-            let prefix = if is_sel { " ▸ " } else { "   " };
-            let hint_str = format!(" [{}]", cmd.hint);
-            let reserved = 3 + hint_str.chars().count() + 1;
-            let max_label = inner_w.saturating_sub(reserved).max(8);
-            let label = truncate_ellipsis(cmd.label, max_label);
-            let line = Line::from(vec![
-                Span::styled(
-                    prefix,
-                    Style::default()
-                        .fg(if is_sel { ACCENT_CYAN } else { TEXT_MUTED })
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    label,
-                    if is_sel {
-                        selected_style()
+/// Id of the record in front of the owner, for `y`.
+pub fn focused_id(app: &App) -> Option<String> {
+    match app.view {
+        View::Range => range::focused(app),
+        View::Feed => feed::focused(app),
+        View::Decide => decide::focused(app),
+        View::Strategist => strategist::focused(app),
+        View::Legs => legs::focused(app),
+        View::System => system::focused(app),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_list_keeps_the_chosen_row_in_sight_and_its_heading_with_the_first() {
+        let mut app = App::inline(std::env::temp_dir().join("no-such-home"), false);
+        let mut entries = Vec::new();
+        for day in ["Today", "Yesterday"] {
+            entries.push(Entry::Heading(day.to_string()));
+            entries.extend((0..9).map(|i| {
+                Entry::Item(Item {
+                    id: format!("{day}{i}"),
+                    title: format!("Result {i} of {day}"),
+                    note: if i % 2 == 0 {
+                        "why".into()
                     } else {
-                        Style::default().fg(TEXT_PRIMARY)
+                        String::new()
                     },
-                ),
-                Span::styled(hint_str, muted_style()),
-            ]);
-            ListItem::new(line).style(if is_sel {
-                selected_style()
-            } else {
-                Style::default()
-            })
-        })
-        .collect();
-
-    frame.render_widget(
-        List::new(items).style(Style::default().bg(BG_CARD)),
-        chunks[1],
-    );
-}
-
-fn render_help_overlay(frame: &mut Frame<'_>, area: Rect) {
-    let rect = if area.width < 100 || area.height < 30 {
-        centered_rect(94, 92, area)
-    } else {
-        centered_rect(74, 72, area)
-    };
-    frame.render_widget(Clear, rect);
-
-    let block = accent_card_block(
-        Line::from(vec![
-            Span::raw(" "),
-            pill("HELP", ACCENT_CYAN),
-            Span::styled(
-                " Mission Control Keybinds ",
-                Style::default()
-                    .fg(TEXT_PRIMARY)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        ACCENT_CYAN,
-    );
-
-    let lines = vec![
-        Line::from(Span::styled(
-            " Global Navigation",
-            Style::default()
-                .fg(ACCENT_CYAN)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from("  1–6 / Tab / Click  Switch views • Ctrl+P or :  Command Palette"),
-        Line::from("  r Refresh • Space Demo tick • ? Help • q / Ctrl+C Quit"),
-        Line::from(""),
-        Line::from(Span::styled(
-            " [2] Feed & [3] Decisions",
-            Style::default().fg(SEM_VIOLET).add_modifier(Modifier::BOLD),
-        )),
-        Line::from("  Feed: h/l Filter • j/k Select • d Jump to 1-on-1 Leg Debrief"),
-        Line::from("  Proposals: a Accept (ask/pin/route) • x Reject │ Approvals: a/x"),
-        Line::from("  Blind A/B: 1/← Left • 2/→ Right • = Tie • s Skip (0 lineage)"),
-        Line::from(""),
-        Line::from(Span::styled(
-            " [4] Strategist, [5] Legs & Debrief, [6] System",
-            Style::default()
-                .fg(SEM_EMERALD)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from("  Strategist: i Talk (ask/route) • m Mode • e On/Off • R Reset NB"),
-        Line::from("  Legs/Debrief: h/l Tab • i Isolated Chat (running refused)"),
-        Line::from("  System: j/k Slot • [/] Cap ±5% • Spc On/Off • +/- Fleet"),
-        Line::from("  Controls: L Lease +12h • P Pause • S STOP • J/K Doctor"),
-        Line::from(""),
-        Line::from(Span::styled(
-            " Pure judge • Embargoes honored • No unattended live calls",
-            muted_style(),
-        )),
-    ];
-
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(block)
-            .wrap(Wrap { trim: false }),
-        rect,
-    );
-}
-
-fn render_stop_modal(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let rect = centered_rect(54, 34, area);
-    frame.render_widget(Clear, rect);
-
-    let stop_present = app
-        .snapshot
-        .status
-        .as_ref()
-        .is_some_and(|s| s.controls.stop_file_present);
-    let (title, prompt, accent) = if stop_present {
-        (
-            "CLEAR STOP FILE",
-            "Remove $HX_HOME/STOP and resume leg dispatching?",
-            SEM_EMERALD,
-        )
-    } else {
-        (
-            "ENGAGE EMERGENCY STOP",
-            "Write $HX_HOME/STOP and halt all leg dispatching immediately?",
-            SEM_CRIMSON,
-        )
-    };
-
-    let block = accent_card_block(
-        Line::from(vec![Span::raw(" "), pill(title, accent), Span::raw(" ")]),
-        accent,
-    );
-    let lines = vec![
-        Line::from(""),
-        Line::from(Span::styled(
-            prompt,
-            Style::default()
-                .fg(TEXT_PRIMARY)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-        Line::from(vec![
-            pill("Y / ENTER", accent),
-            Span::raw(" Confirm    "),
-            soft_pill("N / ESC", TEXT_SECONDARY),
-            Span::raw(" Cancel"),
-        ]),
-    ];
-
-    frame.render_widget(
-        Paragraph::new(lines)
-            .alignment(Alignment::Center)
-            .block(block)
-            .wrap(Wrap { trim: false }),
-        rect,
-    );
+                    value: "+0.31".to_string(),
+                    ..Item::default()
+                })
+            }));
+        }
+        for height in [1, 2, 5, 30] {
+            for w in [4, 30, 90] {
+                let area = Rect::new(0, 0, w, height);
+                let mut cursor = Cursor::default();
+                for i in 0..18 {
+                    let mut buf = Buffer::empty(Rect::new(0, 0, w + 1, height));
+                    app.clear_hits();
+                    list(&mut app, &mut buf, area, &entries, &mut cursor);
+                    let id = cursor.id().unwrap().to_string();
+                    let seen = app
+                        .hits()
+                        .iter()
+                        .any(|(_, h)| *h == Intent::Select(id.clone()));
+                    assert!(seen || height == 1, "{id} {i} at {w}x{height}");
+                    if i == 0 && height > 1 && w > 9 {
+                        let first: String = (0..5).map(|x| buf[(x, 0)].symbol()).collect();
+                        assert_eq!(first, "Today");
+                    }
+                    let ids: Vec<&str> = entries
+                        .iter()
+                        .filter_map(|e| match e {
+                            Entry::Item(i) => Some(i.id.as_str()),
+                            Entry::Heading(_) => None,
+                        })
+                        .collect();
+                    cursor.step(&ids, 1);
+                }
+            }
+        }
+    }
 }

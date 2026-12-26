@@ -1433,12 +1433,14 @@ fn run_m2_t03(opts: &M2RunOptions) -> std::result::Result<String, String> {
         sha256: leg_a.brief_hash.clone(),
         class: PrivacyClass::Private,
         line_count: leg_a.brief_text.lines().count(),
+        is_owner_question: false,
     };
     let comp_b = hx_core::CompiledBrief {
         text: leg_b.brief_text.clone(),
         sha256: leg_b.brief_hash.clone(),
         class: PrivacyClass::Private,
         line_count: leg_b.brief_text.lines().count(),
+        is_owner_question: false,
     };
     verify_blind_pair_briefs(
         &comp_a,

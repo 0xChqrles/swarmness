@@ -4,7 +4,7 @@ This file specifies a pack: the one place where everything specific to a problem
 
 The founding issue fixes the file name `pack.toml`, the four executables, the four values of `needs`, and the list of things a pack declares. The sample of section 2.1 is its own. **Everything else on this page is PROPOSED**: argument lists, environment names, JSON fields, exit codes and the extra tables of `pack.toml`.
 
-Amended by D45 (any-goal judges). Sections 1 to 10 describe a pack whose judge is of kind `program`: a score that a program computes. Section 11 adds two optional executables, `act` and `observe`, for a goal that acts in the world, and section 12 adds the judge's tables to `pack.toml`. Both elaborate [11-goals-and-judges.md](11-goals-and-judges.md).
+Amended by D45 (any-goal judges). Sections 1 to 10 describe a pack whose judge is of kind `program`: a score that a program computes. Section 11 adds two optional executables, `act` and `observe`, for a goal that acts in the world, and section 12 adds the judge's tables to `pack.toml`. Both elaborate [11-goals-and-judges.md](11-goals-and-judges.md). Section 13 describes the versions and the instrument of a goal that is started with `hx`.
 
 ## 1. What a pack is
 
@@ -120,7 +120,7 @@ The values are illustrations, except where the founding issue gives a planning v
 | `pack.score_direction` | no, `higher` | whether a higher or a lower score is better. The judge works on gains, so the sign is applied once, when a trial is read | bench |
 | `pack.unit` | no | name of the unit, for display only | `hx status` |
 | `pack.source` | yes | the starting source tree | runner |
-| `pack.contract`, `pack.rules` | yes | texts for briefs and for the release's reading of every changed line (D37) | runner, release |
+| `pack.contract`, `pack.rules` | yes | texts for briefs and for the release's reading of every changed line (D37). A contract whose work has no switches says so: "This work has no switches." Without that sentence a brief asks for one | runner, release |
 | `pack.subsystems` | no | names for "the least recently examined subsystem" (scheduling rule 6) | runner |
 | `<step>.cmd` | yes | the executable, relative to the pack | bench, watcher, release |
 | `<step>.needs` | yes, not for `official` | section 3 | bench |
@@ -128,7 +128,7 @@ The values are illustrations, except where the founding issue gives a planning v
 | `official.max_in_flight` | yes | official runs of ours that may be pending at once | release |
 | `official.min_seconds_between_calls` | no | the call-rate limit | watcher, release |
 | `protocol.version` | yes | raise it on any change in this table: it starts a new null history and re-confirms the champion | bench |
-| `protocol.rounds` | yes | counted rounds per job. The field record used four | bench |
+| `protocol.rounds` | yes | counted rounds per job. The field record used four. Under kind `program` it is even, since a job runs its arms there and back (D20); an odd number is refused at load | bench |
 | `protocol.lead_in` | yes | uncounted runs before the first round | bench |
 | `protocol.start_age_s` | yes | the process age at which every trial starts its timing (D20) | bench, `run` |
 | `protocol.age_tolerance_s` | yes | a larger difference between trials of one job is the fault `unequal_process_age` | bench |
@@ -386,7 +386,7 @@ PROPOSED: `hx test pack` runs these on any pack. Steps that need the evaluator a
 | exact | the starting tree passes `check` |
 | wrong | a build with the last output changed fails `check` with exit 1. The pack supplies this build |
 | trial | `run` prints a valid trial, with the age asked for |
-| late | a build with a longer set-up than `start_age_s` reports its true age |
+| late | a build with a longer set-up than `start_age_s` reports its true age. `n/a` when `start_age_s` is 0: no run waits for an age, so none is late |
 | device | `run --device` answers without starting work |
 | read | `official read` gives a bar, a step and a list, or `none` |
 | clean | no step writes outside its scratch and output directories |
@@ -401,6 +401,7 @@ PROPOSED: `hx test pack` runs these on any pack. Steps that need the evaluator a
 | D24, proxies prove exactness and never price | section 3 |
 | D37, export allow-list | section 7 |
 | D45, D54 and D57, added by the any-goal amendment | sections 11 and 12 |
+| D31, narrowed for a goal that is started with `hx` | section 13.1 |
 
 ## 11. `act` and `observe`
 
@@ -459,14 +460,14 @@ min_seconds_between_calls = 300
 | `judge.kind` | no, `program` | the kind of judge: the job protocol, the reducer and the origin of its verdicts | bench | M0 accepts `program` only |
 | `judge.lock` | from the first lock | the SHA-256 of the lock object. A pack whose files give another hash is refused with `lock_mismatch` | bench | M5 |
 | `judge.editable` | no | paths a `judge-build` leg may change. They are never in `editable` | runner | M5 |
-| `stage.id`, `stage.type`, `stage.part`, `stage.cmd` | per stage | one stage of the judge, in order of execution | bench | M5 |
+| `stage.id`, `stage.type`, `stage.part`, `stage.cmd` | per stage | one stage of the judge, in order of execution. Under kind `program` a gate answers with its exit code, and a tripwire prints `{"v":1,"value":N}` on its last line ([11](11-goals-and-judges.md#53-stages)) | bench | M5 |
 | `stage.decides` | exactly one working metric | the metric whose trials feed the verdict rule | bench | M5 |
 | `stage.needs` | per stage | section 3, or `graders` (grading sessions), `owner` (the owner's rating) or `world` (an action and its reading) | bench | M5 |
 | `stage.metric`, `stage.max_loss`, `stage.cost`, `stage.delay_s` | by type | the metric a stage produces; a tripwire's tolerance; its declared cost and delay | bench | M5 |
 | `act.cmd`, `observe.cmd` | when a stage needs `world` | section 11 | release, watcher | M5 |
 | `observe.min_seconds_between_calls` | no | the call-rate limit of `observe` | watcher | M5 |
 
-A pack of kind `pairwise` or `blocks` also holds `judge/` (the stages a leg built, the criteria, the planters) and, in zone H only, `anchors/` and `audit/`. Its `[verdict]` table is filled from the plan's `[decision]` table at the lock.
+A pack of kind `pairwise` or `blocks` also holds `judge/` (the stages a leg built, the criteria), `planters/` (the owner's, because a planter that a leg can write is not run) and, in zone H only, `anchors/` and `audit/`. Its `[verdict]` table is filled from the plan's `[decision]` table at the lock.
 
 ### 12.2 What `run` gives a `pairwise` judge
 
@@ -494,3 +495,59 @@ From M5 a pack is also loaded only if:
 | a candidate under a `blocks` judge | `build`; `check` and every working gate; `act prepare` for each slot; after approval, `act send` once per slot; `observe read` at each fixed horizon |
 | a promotion | the stages and cases of the audit |
 | the watcher's round, for a goal in the world | `observe read` |
+
+## 13. The versions and the instrument of a goal that is started with `hx`
+
+Added on 2026-12-26. The owner asked for a personal alpha made of basic primitives: they open a folder, say what they want, and never write a pack. So hx keeps the versions of the project, and starts whatever the keeper built to measure them. Such a goal has **no pack, no plan and no bench job**. Everything here is PROPOSED. The records are in [02](02-data-model.md#14-records-of-a-goal-with-a-keeper-and-workers), what this departs from in [11](11-goals-and-judges.md#19-a-goal-that-is-started-with-hx-has-an-instrument).
+
+The supervisor loads a pack when it starts. For these goals that is an empty one, `<home>/pack`, and nothing uses it.
+
+### 13.1 Versions
+
+The home of a goal is `goals/<name of the project>-<8 hex>/<n>/` under hx's root. The 8 hex digits are the start of the SHA-256 of the project's real path. A project has one open goal at most. A home is built under another name and renamed, so it is there whole or not at all, and of two starts at once one wins.
+
+`versions.git` in the home holds each version with its files. It has the tag `hx/<id>` for every version: `hx/t0` for the start, `hx/t3.2` for the second version of task `t3`.
+
+- **A kept version takes the place of `result.json` (D31).** A worker hands in nothing: hx keeps what is in its folder. An exit code still proves nothing. The reason: the basic primitives of the alpha are a folder and a measure, and a form to fill in is not one of them.
+- **The project is only read.** hx writes to it only when the keeper gives a version: a new branch `hx/<the first five words of the goal>`, or a new folder beside it when it has no git, each with a number when the name is taken. The branch that is checked out, the index and the files stay as they are.
+- **A start is the last commit.** What is not in it is named (`left_out` of `t0`): changed and new files, repositories inside the project, and files that git keeps as pointers. Without git, or without a commit, the start is the files that are there. A folder that is part of a repository's last commit means the whole repository. The home folder of the owner, a folder above it, and hx's own root are refused.
+- **What a version holds** is everything in the folder but what the project's own `.gitignore` names. The owner's ignore file for all projects does not count: it could drop a folder that the project needs. What is left out is named with the version (`left_out`, at most 100 names).
+- **The owner's list of commits** says what was done: the first line of the message is that of the worker's last words, or of its task when it said nothing, cut to 70 characters. `Version t3.2` stands below.
+- **A repository inside the project** stays the name that the start had, and a new one is left out. hx never lets git look into one: its settings can name programs, and an agent can write them.
+- hx starts git without the owner's settings, without hooks, and without any `GIT_*` variable.
+
+### 13.2 The instrument
+
+An instrument is a folder with anything in it. The keeper writes it in `instrument/` and puts it in use; hx copies it to `instruments/<o3>/`, which no session can write, so that what runs is what was put in use. **hx tests nothing and asks nobody.** A link in it is copied as a link, wherever it leads. A text without a program is an instrument too: the workers can read it.
+
+If the folder holds a program `run`, versions can be measured with it. For each measure hx starts `run <folder of the version> <its ID>`; that folder is a plain copy, and the current directory.
+
+| `run` | What hx does |
+|---|---|
+| ends with 0 | what it printed is the result. hx keeps the last 4 KB and shows the last line, at most 200 characters of it. It does not read it |
+| ends with 75 | "not yet". hx asks again in 5 minutes, with the same version and the same `$TMPDIR`, where the program can keep what it has started |
+| ends in any other way | it failed on this version. The result is its last lines, with those on standard error |
+| does not end | nothing: there is no time limit. After 45 minutes the keeper is told once, and it can stop the measure |
+
+- One call runs at a time, and one that waits holds up no other. `ask measure ID` on a version that waits asks at once; on one that was measured it measures again.
+- What a call leaves running after "not yet" goes on until the measure ends or the owner stops the goal.
+- When the instrument changes, the open measures of the one before end with "the instrument changed".
+- After a stop or a crash, what is left of the call is ended first. Then the version is asked for again, with the same `$TMPDIR`.
+- The keeper says for each task whether its worker may use the instrument. With `--no-instrument` its wall closes the folder, its prompt names none, and `ask measure` is refused. It does not see results either.
+
+### 13.3 The wall around a call
+
+`run` starts what is in a version, and agents wrote both. So it runs under the same `sandbox-exec` wall as a session ([06](06-adapters.md#111-the-wall)), with these folders:
+
+| | Folders |
+|---|---|
+| may be changed | the copy of the version, and `$TMPDIR` |
+| may be read | the instrument in use, and the keeper's folder: so it can wait for a choice or a result of the keeper |
+| closed | everything else under hx's root, with the output that hx catches |
+
+It gets the owner's `HOME` and `PATH`, with the usual places for programs added, and has the network.
+
+### 13.4 What this does not hold
+
+- A version runs as the owner. It can write to the rest of the machine, and it has the network.
+- A version that finds out how the instrument measures can print what it wants to see. That is for the keeper to think of when it builds one.

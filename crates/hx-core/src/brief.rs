@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::canonical::sha256_hex;
+use crate::charter::{goal_for_work, load_charter, parse_and_validate_charter, Charter, WorkGoal};
 use crate::error::{HxCoreError, Result};
 use crate::ledger::Ledger;
 use crate::privacy::DispatchGate;
@@ -53,6 +54,25 @@ pub const DEFAULT_CEILING_MINUTES: u32 = 90;
 
 /// Default leg ceiling in minutes for `lift` legs (`05-work-lifecycle.md` §5.3).
 pub const DEFAULT_LIFT_CEILING_MINUTES: u32 = 20;
+
+/// `{price_block}` of a step that names no pool and has no price (§8.7).
+const UNMEASURED_STEP_BLOCK: &str = "If your form would take you more than about an hour to build, look first for the cheapest check that could show that it cannot work, and run that check. If it takes minutes, build it and hand it to the judge.";
+
+/// The sentence before it: whether the judge has already ruled on this question.
+const NOTHING_MEASURED: &str = "Nothing was measured for this question yet.";
+const NO_PRICE_MEASURED: &str =
+    "No price was measured for this question. The verdicts that it has are listed below.";
+
+/// `{account_task}`, `{account_deliver}`, `{account_answer}` of an account of a subsystem (§8.7).
+const ACCOUNT_COST_TASK: &str = "Account for this subsystem: compare what the code must do with what the stored trials show it does.";
+const ACCOUNT_COST_DELIVER: &str = include_str!("../templates/account-cost.txt");
+const ACCOUNT_COST_ANSWER: &str = "decisive if the table is complete for this subsystem, partial if not, blocked if you could not work";
+
+/// The same three slots for an account that names no subsystem (§8.7).
+const ACCOUNT_OPEN_TASK: &str = "Find out what is known about this question, what is missing, and what already failed. Answer the question as it is asked.";
+const ACCOUNT_OPEN_DELIVER: &str = include_str!("../templates/account-open.txt");
+const ACCOUNT_OPEN_ANSWER: &str =
+    "decisive if your summary answers the question, partial if not, blocked if you could not work";
 
 /// Compilation mode controlling brief size (`Standard` vs `Compact` for M1-T01d `CONTEXT` recovery).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -280,6 +300,17 @@ pub struct CompiledBrief {
     pub sha256: String,
     pub class: PrivacyClass,
     pub line_count: usize,
+    /// The question is quoted as the owner's own words.
+    #[serde(default)]
+    pub is_owner_question: bool,
+}
+
+impl CompiledBrief {
+    /// `text`, this brief or this brief with an addition, as the dispatch gate reads it: without the
+    /// owner's own words, in which nothing is a record id (`05-work-lifecycle.md` §8.1 rule 3).
+    pub fn for_gate(&self, text: &str) -> String {
+        without_owner_words(text, self.is_owner_question)
+    }
 }
 
 /// One card inside `result.json` (`02-data-model.md` §9.2).
@@ -327,6 +358,22 @@ struct QuestionRow {
     goal: Option<String>,
     judge: Option<String>,
     sources: Vec<String>,
+}
+
+impl QuestionRow {
+    fn has_no_pool(&self) -> bool {
+        self.pool.as_deref().is_none_or(|p| p.trim().is_empty())
+    }
+
+    /// No pool, or the one that the harness makes up for its own check of a fact (D19): there is no
+    /// cost to account for.
+    fn has_no_subsystem(&self) -> bool {
+        self.has_no_pool()
+            || self
+                .pool
+                .as_deref()
+                .is_some_and(|p| p.starts_with("probe:"))
+    }
 }
 
 struct BaseRow {
@@ -469,6 +516,24 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
         req.editable.join(", ")
     };
 
+    // The goal this question is a step of, for the kinds that do the work itself.
+    let goal_id = goal_of_question(ledger, &question.id)?;
+    let goal = match &goal_id {
+        Some(id) if !is_question_about_a_judge(&question.kind) => {
+            load_goal_part(ledger, id, effective_clearance, &req.family)?
+        }
+        _ => None,
+    };
+    let (goal_part, goal_block, goal_class) = match &goal {
+        Some(g) => {
+            explicit_records.extend(citable(&g.id));
+            (format!(" | goal {}", g.id), g.block.as_str(), g.class)
+        }
+        None => (String::new(), "", PrivacyClass::Open),
+    };
+    let is_owner_text = goal_id.is_some() && owner_wrote_question(ledger, &question.id)?;
+    let statement = render_statement(&question, is_owner_text, goal_id.is_some());
+
     let (rendered, effective_class) = if question.kind == "measure-design" {
         let md = req.measure_design.as_ref().ok_or_else(|| {
             HxCoreError::Epistemic(format!(
@@ -486,7 +551,7 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
                 ))
             })?
         };
-        let (_gstate, charter, _, _) = crate::charter::load_charter(ledger, &goal_id)?;
+        let (_gstate, charter, _, _) = load_charter(ledger, &goal_id)?;
         let goal_class = PrivacyClass::parse(&charter.goal.class)?;
         if !goal_class.is_visible_to(effective_clearance, &req.family, None) {
             return Err(HxCoreError::Epistemic(format!(
@@ -496,7 +561,7 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
                 effective_clearance.as_str()
             )));
         }
-        explicit_records.push(goal_id.clone());
+        explicit_records.extend(citable(&goal_id));
         let eff = question.class.strictest(goal_class);
 
         let horizon = charter
@@ -507,8 +572,6 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
             .unwrap_or("none");
         let budget_lines = format_charter_budget(&charter, &goal_id);
         let actions = format_charter_actions(&charter, &goal_id);
-        let forbidden = format_charter_forbidden(&charter);
-        let limits = format_charter_limits(&charter);
         let plans_block = if md.merge_plan_files.is_empty() {
             String::new()
         } else {
@@ -523,22 +586,17 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
             md.plan_form.as_str()
         };
         let minutes_str = req.ceiling_minutes.to_string();
-        let safe_goal_statement = sanitize_quoted_delimiter_lines(&charter.goal.statement);
+        let goal_quote = render_goal_quote(&goal_id, &charter);
 
-        // Charter statement and done.text are quoted verbatim (with standalone `-----`
-        // delimiter lines escaped so they cannot break out of the quoted block).
         let replacements = [
             ("{leg}", req.leg_id.as_str()),
             ("{question}", question.id.as_str()),
             ("{goal}", goal_id.as_str()),
             ("{class}", eff.as_str()),
-            ("{goal_statement}", safe_goal_statement.as_str()),
-            ("{done_text}", charter.done.text.as_str()),
+            ("{goal_quote}", goal_quote.as_str()),
             ("{horizon}", horizon),
             ("{budget_lines}", budget_lines.as_str()),
             ("{actions}", actions.as_str()),
-            ("{forbidden}", forbidden.as_str()),
-            ("{limits}", limits.as_str()),
             ("{plans_block}", plans_block.as_str()),
             ("{plan_form}", plan_form),
             ("{minutes}", minutes_str.as_str()),
@@ -562,7 +620,7 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
                 ))
             })?
         };
-        let (_gstate, charter, _, _) = crate::charter::load_charter(ledger, &goal_id)?;
+        let (_gstate, charter, _, _) = load_charter(ledger, &goal_id)?;
         let goal_class = PrivacyClass::parse(&charter.goal.class)?;
         if !goal_class.is_visible_to(effective_clearance, &req.family, None) {
             return Err(HxCoreError::Epistemic(format!(
@@ -581,7 +639,7 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
                 ))
             })?
         };
-        explicit_records.push(goal_id.clone());
+        explicit_records.extend(citable(&goal_id));
         explicit_records.push(judge_id.clone());
         explicit_records.push(jb.plan_id.clone());
         let mut eff = question.class.strictest(goal_class);
@@ -709,7 +767,7 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
             jb.judge_editable.join(", ")
         };
         let minutes_str = req.ceiling_minutes.to_string();
-        let safe_goal_statement = sanitize_quoted_delimiter_lines(&charter.goal.statement);
+        let goal_quote = render_goal_quote(&goal_id, &charter);
 
         let replacements = [
             ("{leg}", req.leg_id.as_str()),
@@ -717,7 +775,7 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
             ("{goal}", goal_id.as_str()),
             ("{judge}", judge_id.as_str()),
             ("{class}", eff.as_str()),
-            ("{goal_statement}", safe_goal_statement.as_str()),
+            ("{goal_quote}", goal_quote.as_str()),
             ("{plan}", jb.plan_id.as_str()),
             ("{plan_file}", jb.plan_file.as_str()),
             ("{issue_block}", issue_block.as_str()),
@@ -762,7 +820,7 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
                 HxCoreError::Epistemic(format!("break question '{}' missing goal id", question.id))
             })?
         };
-        let (_gstate, charter, _, _) = crate::charter::load_charter(ledger, &goal_id)?;
+        let (_gstate, charter, _, _) = load_charter(ledger, &goal_id)?;
         let goal_class = PrivacyClass::parse(&charter.goal.class)?;
         if !goal_class.is_visible_to(effective_clearance, &req.family, None) {
             return Err(HxCoreError::Epistemic(format!(
@@ -778,7 +836,7 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
                 HxCoreError::Epistemic(format!("break question '{}' missing judge id", question.id))
             })?
         };
-        explicit_records.push(goal_id.clone());
+        explicit_records.extend(citable(&goal_id));
         explicit_records.push(judge_id.clone());
         let eff = question.class.strictest(goal_class);
 
@@ -789,7 +847,7 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
         };
         let allowance_str = question.card_allowance.to_string();
         let minutes_str = req.ceiling_minutes.to_string();
-        let safe_goal_statement = sanitize_quoted_delimiter_lines(&charter.goal.statement);
+        let goal_quote = render_goal_quote(&goal_id, &charter);
 
         let replacements = [
             ("{leg}", req.leg_id.as_str()),
@@ -798,7 +856,7 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
             ("{judge}", judge_id.as_str()),
             ("{class}", eff.as_str()),
             ("{exploit_allowance}", allowance_str.as_str()),
-            ("{goal_statement}", safe_goal_statement.as_str()),
+            ("{goal_quote}", goal_quote.as_str()),
             ("{working_part}", working_part),
             ("{editable}", editable_str.as_str()),
             ("{minutes}", minutes_str.as_str()),
@@ -870,7 +928,9 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
             ("{public_tree}", lift_item.public_tree.as_str()),
             ("{class}", eff.as_str()),
             ("{allowance}", allowance_str.as_str()),
-            ("{statement}", question.statement.as_str()),
+            ("{statement}", statement.as_str()),
+            ("{goal_part}", goal_part.as_str()),
+            ("{goal_block}", goal_block),
             ("{item}", lift_item.item_id.as_str()),
             ("{item_source}", lift_item.item_source.as_str()),
             ("{mechanism_text}", lift_item.mechanism_text.as_str()),
@@ -898,7 +958,7 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
         }
         explicit_records.push(base.id.clone());
 
-        let mut effective_class = question.class.strictest(base.class);
+        let mut effective_class = question.class.strictest(base.class).strictest(goal_class);
 
         let (facts_text, facts_class) = render_facts(
             ledger,
@@ -943,11 +1003,25 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
         effective_class = effective_class.strictest(handoff_class);
 
         let out = if question.kind == "account" {
-            let subsystem = req
-                .subsystem
-                .as_deref()
-                .or(question.pool.as_deref())
-                .unwrap_or("general");
+            let pool = question.pool.as_deref();
+            let is_cost = goal_id.is_none() || !question.has_no_subsystem();
+            let subsystem = req.subsystem.as_deref().or(pool.filter(|_| is_cost));
+            // Without a subsystem there is no cost to account for: the question is the subject.
+            let (account_task, account_deliver, account_answer) = match subsystem {
+                None if goal_id.is_some() => (
+                    ACCOUNT_OPEN_TASK.to_string(),
+                    ACCOUNT_OPEN_DELIVER,
+                    ACCOUNT_OPEN_ANSWER,
+                ),
+                s => (
+                    format!(
+                        "Subsystem: {}.\n\n{ACCOUNT_COST_TASK}",
+                        s.unwrap_or("general")
+                    ),
+                    ACCOUNT_COST_DELIVER,
+                    ACCOUNT_COST_ANSWER,
+                ),
+            };
             let sources = match &req.sources_description {
                 Some(s) if !s.trim().is_empty() => s.trim().to_string(),
                 _ => {
@@ -973,8 +1047,12 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
                 ("{base_commit}", base.commit_hash.as_str()),
                 ("{class}", effective_class.as_str()),
                 ("{allowance}", allowance_str.as_str()),
-                ("{statement}", question.statement.as_str()),
-                ("{subsystem}", subsystem),
+                ("{statement}", statement.as_str()),
+                ("{goal_part}", goal_part.as_str()),
+                ("{goal_block}", goal_block),
+                ("{account_task}", account_task.as_str()),
+                ("{account_deliver}", account_deliver),
+                ("{account_answer}", account_answer),
                 ("{sources}", sources.as_str()),
                 ("{contract}", req.contract_path.as_str()),
                 ("{facts}", facts_text.as_str()),
@@ -1006,7 +1084,9 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
                 ("{base_commit}", base.commit_hash.as_str()),
                 ("{class}", effective_class.as_str()),
                 ("{allowance}", allowance_str.as_str()),
-                ("{statement}", question.statement.as_str()),
+                ("{statement}", statement.as_str()),
+                ("{goal_part}", goal_part.as_str()),
+                ("{goal_block}", goal_block),
                 ("{patches}", patches_text.as_str()),
                 ("{facts}", facts_text.as_str()),
                 ("{closed}", closed_text.as_str()),
@@ -1094,11 +1174,32 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
                     explicit_records.push(reopen.fact_id.clone());
                     render_reopen_block(ledger, reopen, effective_clearance, &req.family)?
                 }
-                None => (String::new(), PrivacyClass::Open),
+                None => render_owner_reopen(ledger, &question, effective_clearance, &req.family)?,
             };
             effective_class = effective_class.strictest(reopen_class);
 
-            let pool = question.pool.as_deref().unwrap_or("unspecified");
+            // A step of a goal that names no pool has no pool, price or size to speak of.
+            let is_plain_step = goal_id.is_some() && question.has_no_pool();
+            let aim_line = if !is_plain_step {
+                format!(
+                    "Pool: {}. {target_line}",
+                    question.pool.as_deref().unwrap_or("unspecified")
+                )
+            } else if question.target.is_none() && measured_price.is_none() {
+                let goal_target = goal.as_ref().map_or("", |g| g.done_target.as_str());
+                format!("No number was set for this step.{goal_target}")
+            } else {
+                target_line
+            };
+            let price_block = if is_plain_step && measured_price.is_none() {
+                let said = match handoff_text.contains("\n- v") {
+                    true => NO_PRICE_MEASURED,
+                    false => NOTHING_MEASURED,
+                };
+                format!("{said}\n\n{UNMEASURED_STEP_BLOCK}")
+            } else {
+                price_block
+            };
             let allowance_str = question.card_allowance.to_string();
             let minutes_str = req.ceiling_minutes.to_string();
 
@@ -1117,9 +1218,10 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
                 ("{base_commit}", base.commit_hash.as_str()),
                 ("{class}", effective_class.as_str()),
                 ("{allowance}", allowance_str.as_str()),
-                ("{statement}", question.statement.as_str()),
-                ("{pool}", pool),
-                ("{target_line}", target_line.as_str()),
+                ("{statement}", statement.as_str()),
+                ("{goal_part}", goal_part.as_str()),
+                ("{goal_block}", goal_block),
+                ("{aim_line}", aim_line.as_str()),
                 ("{largest_pool_line}", largest_pool_line),
                 ("{price_block}", price_block.as_str()),
                 ("{account_rows}", account_rows_text.as_str()),
@@ -1142,7 +1244,8 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
 
     // 1. Run the single deterministic DispatchGate on every compiled brief (M2-05, M2-T03).
     let gate = DispatchGate::for_leg(effective_clearance, &req.family, &req.leg_id, &question.id);
-    let gated_class = gate.check_brief(ledger, &text, effective_class, &explicit_records)?;
+    let gated_text = without_owner_words(&text, is_owner_text);
+    let gated_class = gate.check_brief(ledger, &gated_text, effective_class, &explicit_records)?;
 
     // 2. Validate citations strictly before returning (M1-T04a).
     // If `req.leg_id` is not yet written to `leg` (normal flow: compile brief to get sha256
@@ -1164,6 +1267,7 @@ pub fn compile_brief(ledger: &Ledger, req: &BriefRequest) -> Result<CompiledBrie
         sha256,
         class: gated_class,
         line_count,
+        is_owner_question: is_owner_text,
     })
 }
 
@@ -1246,35 +1350,53 @@ fn validate_brief_citations_inner(
     let mut in_goal_section = false;
     let mut active_lift_item: Option<String> = None;
     let mut active_goal_id: Option<String> = None;
+    let mut owner_question_id: Option<String> = None;
+    let mut in_question_section = false;
 
     for (idx, line) in text.lines().enumerate() {
         let line_no = idx + 1;
-        let trimmed = line.trim();
+        let mut line = std::borrow::Cow::Borrowed(line);
 
-        if line_no == 1 && trimmed.starts_with("LEG ") {
-            for part in trimmed.split('|') {
-                let p = part.trim();
-                if let Some(rest) = p.strip_prefix("goal ") {
-                    let tok = rest.trim();
-                    if is_record_id(tok) && tok.starts_with('g') {
-                        active_goal_id = Some(tok.to_string());
+        if line_no == 1 && line.starts_with("LEG ") {
+            let parts: Vec<&str> = line.split('|').map(str::trim).collect();
+            for p in &parts {
+                if let Some(tok) = p.strip_prefix("question ") {
+                    if goal_of_question(ledger, tok)?.is_some()
+                        && owner_wrote_question(ledger, tok)?
+                    {
+                        owner_question_id = Some(tok.to_string());
                     }
                 }
+                if let Some(tok) = p.strip_prefix("goal ") {
+                    active_goal_id = Some(tok.to_string());
+                }
+            }
+            // The owner may name a goal as he likes: a digit in its id is not a number.
+            if active_goal_id.is_some() {
+                let parts = parts.into_iter().filter(|p| !p.starts_with("goal "));
+                line = parts.collect::<Vec<_>>().join(" | ").into();
             }
         }
+        let line = line.as_ref();
+        let trimmed = line.trim();
 
-        if trimmed == "# The goal" {
+        // What stands between two lines is quoted: nothing in it is a heading of the brief.
+        if trimmed == "-----" {
+            in_rival_data_block = !in_rival_data_block;
+            continue;
+        }
+        let heading = if in_rival_data_block { "" } else { trimmed };
+        if heading.starts_with("# ") {
+            in_question_section = heading == "# Question";
+        }
+
+        if heading == "# The goal" {
             in_goal_section = true;
             in_question_statement = false;
             continue;
         }
 
-        if trimmed == "-----" {
-            in_rival_data_block = !in_rival_data_block;
-            continue;
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("Public item ") {
+        if let Some(rest) = heading.strip_prefix("Public item ") {
             if let Some(tok) = rest.split(|c: char| !c.is_ascii_alphanumeric()).next() {
                 if is_record_id(tok) && tok.starts_with('u') {
                     if !record_exists(ledger, tok, pending_leg)? {
@@ -1287,20 +1409,20 @@ fn validate_brief_citations_inner(
             }
         }
 
-        if trimmed == "# Question" {
+        if heading == "# Question" {
             in_question_statement = true;
             in_goal_section = false;
             continue;
         }
-        if trimmed.starts_with("# ")
-            || trimmed.starts_with("Pool:")
-            || trimmed.starts_with("Subsystem:")
-            || trimmed.starts_with("Account for ")
-            || trimmed.starts_with("Public item ")
-            || trimmed.starts_with("Two pieces ")
+        if heading.starts_with("# ")
+            || heading.starts_with("Pool:")
+            || heading.starts_with("Subsystem:")
+            || heading.starts_with("Account for ")
+            || heading.starts_with("Public item ")
+            || heading.starts_with("Two pieces ")
         {
             in_question_statement = false;
-            if trimmed.starts_with("# ") {
+            if heading.starts_with("# ") {
                 in_goal_section = false;
             }
         }
@@ -1327,27 +1449,30 @@ fn validate_brief_citations_inner(
         }
 
         for num in numbers {
-            // 0a. Inside `# The goal` quoted charter block (`----- ... -----`) or
-            // `Done, in the owner's words: ...`, numbers resolve to the stored charter `g*`.
-            if in_goal_section
-                && (in_rival_data_block || trimmed.starts_with("Done, in the owner's words:"))
+            // 0a. Inside `# The goal`, every number between the two lines resolves to the stored
+            // charter. So does every other one when the goal's id is not of the form `[g1]`.
+            if let Some(goal_id) = active_goal_id
+                .as_deref()
+                .filter(|id| in_goal_section && (in_rival_data_block || citable(id).is_none()))
             {
-                if let Some(ref goal_id) = active_goal_id {
-                    let matched = verify_number_in_any_record(
-                        ledger,
-                        std::slice::from_ref(goal_id),
-                        num.value,
-                        pending_leg,
-                        &leg_ceilings,
-                    )?;
-                    if !matched {
-                        return Err(HxCoreError::Epistemic(format!(
-                            "uncited_number: line {line_no} quoted charter number '{}' is not held by goal '{goal_id}'",
-                            num.raw
-                        )));
+                if !goal_holds_number(ledger, goal_id, num.value)? {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "uncited_number: line {line_no} quoted charter number '{}' is not held by goal '{goal_id}'",
+                        num.raw
+                    )));
+                }
+                verified_numbers.push(num.value);
+                continue;
+            }
+
+            // 0c. Inside `# Question`, between the two lines, stand the owner's own words: a number
+            // there resolves to the question, whose stored statement holds it (§8.1 rule 3).
+            if in_question_section && in_rival_data_block {
+                if let Some(ref qid) = owner_question_id {
+                    if text_contains_number(&load_question(ledger, qid)?.statement, num.value) {
+                        verified_numbers.push(num.value);
+                        continue;
                     }
-                    verified_numbers.push(num.value);
-                    continue;
                 }
             }
 
@@ -1566,7 +1691,10 @@ pub fn validate_result_json(
         }
     }
 
-    if q.kind == "account" && result.answer == "decisive" && result.account.is_empty() {
+    // An account that names no subsystem answers the question itself, and needs no table.
+    let needs_rows = q.kind == "account"
+        && !(q.has_no_subsystem() && goal_of_question(ledger, &q.id)?.is_some());
+    if needs_rows && result.answer == "decisive" && result.account.is_empty() {
         return Err(HxCoreError::Epistemic(
             "result_invalid: account: decisive account result must include table rows".to_string(),
         ));
@@ -1627,6 +1755,144 @@ pub fn validate_result_json(
 // ---------------------------------------------------------------------------
 // Internal helpers: ledger loading & section rendering
 // ---------------------------------------------------------------------------
+
+/// The goal whose words stand in the brief of this question (`11-goals-and-judges.md` §3).
+fn goal_of_question(ledger: &Ledger, question_id: &str) -> Result<Option<String>> {
+    Ok(match goal_for_work(ledger, Some(question_id))? {
+        WorkGoal::One(goal) => Some(goal),
+        _ => None,
+    })
+}
+
+/// These kinds carry the goal in their own template, and are refused when the leg may not see it.
+fn is_question_about_a_judge(kind: &str) -> bool {
+    matches!(kind, "measure-design" | "judge-build" | "break")
+}
+
+/// `id` when it can stand between brackets as a record id. An owner may name a goal otherwise.
+fn citable(id: &str) -> Option<String> {
+    is_record_id(id).then(|| id.to_string())
+}
+
+/// True when the statement of `question_id` is the owner's own words: they are quoted, and the
+/// numbers in them resolve to the question itself (`05-work-lifecycle.md` §8.1 rule 3).
+fn owner_wrote_question(ledger: &Ledger, question_id: &str) -> Result<bool> {
+    Ok(ledger.connection().query_row(
+        "SELECT EXISTS(SELECT 1 FROM question q WHERE q.id = ?1 AND q.origin = 'owner' \
+           AND NOT EXISTS (SELECT 1 FROM proposal p WHERE p.question = q.id AND p.action = 'ask'))",
+        [question_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// The goal of a question, ready for the slots `{goal_part}` and `{goal_block}` (§8.7).
+struct GoalPart {
+    id: String,
+    class: PrivacyClass,
+    block: String,
+    done_target: String,
+}
+
+/// `None` when this reader may not see the goal's text.
+fn load_goal_part(
+    ledger: &Ledger,
+    goal_id: &str,
+    clearance: PrivacyClass,
+    family: &str,
+) -> Result<Option<GoalPart>> {
+    let (_, charter, _, done_rule) = load_charter(ledger, goal_id)?;
+    let class = PrivacyClass::parse(&charter.goal.class)?;
+    if !class.is_visible_to(clearance, family, None) {
+        return Ok(None);
+    }
+    let done_target = done_rule.filter(|_| citable(goal_id).is_some()).map(|r| {
+        format!(
+            " The goal itself is met when {} {} {} [{goal_id}].",
+            sanitize_single_line(&r.metric),
+            sanitize_single_line(&r.op),
+            format_number(r.value)
+        )
+    });
+    Ok(Some(GoalPart {
+        id: goal_id.to_string(),
+        class,
+        block: format!(
+            "# The goal\n\n{}\n\nThe question below is one step toward this goal. Answer the question, not the whole goal.",
+            render_goal_quote(goal_id, &charter)
+        ),
+        done_target: done_target.unwrap_or_default(),
+    }))
+}
+
+/// `{goal_quote}` (§8.7): the owner's own words, the same in every template. They are never cut or
+/// put in other words; only a line `-----` is escaped, so that the quote cannot be left. Each limit
+/// and each thing never allowed is followed by the goal's id.
+fn render_goal_quote(goal_id: &str, charter: &Charter) -> String {
+    let quote = |text: &str| format!("-----\n{}\n-----", keep_inside_quote(text.trim_end()));
+    let mut out = format!(
+        "The owner wrote the text between the lines. It is quoted, not summarised.\n\n{}\n\nDone, in the owner's words:\n\n{}",
+        quote(&charter.goal.statement),
+        quote(&charter.done.text)
+    );
+    let mark = citable(goal_id).map_or(String::new(), |id| format!(" [{id}]"));
+    let forbidden = &charter.forbidden;
+    let types = forbidden
+        .types
+        .iter()
+        .map(|t| format!("- the action {t}{mark}"));
+    let extra = forbidden.extra.iter().map(|t| format!("- {t}{mark}"));
+    for (title, lines) in [
+        (
+            "Limits that must not move:",
+            charter
+                .limit
+                .iter()
+                .map(|l| format!("- {}{mark}", l.text))
+                .collect::<Vec<_>>(),
+        ),
+        ("Never allowed:", types.chain(extra).collect()),
+    ] {
+        if !lines.is_empty() {
+            out.push_str(&format!("\n\n{title}\n\n{}", quote(&lines.join("\n"))));
+        }
+    }
+    out
+}
+
+/// `{statement}`: quoted between two lines when the owner wrote it. In a brief that quotes the owner,
+/// what a program or an agent wrote is one line that says so: it can open no section of its own.
+/// Without a goal, as stored.
+fn render_statement(question: &QuestionRow, is_owner_text: bool, has_goal: bool) -> String {
+    if !is_owner_text && has_goal {
+        return format!(
+            "A program or another agent wrote this question.\n\n{}",
+            sanitize_single_line(&question.statement)
+        );
+    }
+    if !is_owner_text {
+        return sanitize_quoted_delimiter_lines(question.statement.trim_end());
+    }
+    let text = keep_inside_quote(question.statement.trim_end());
+    format!("The owner wrote this question. It is quoted, not summarised.\n\n-----\n{text}\n-----")
+}
+
+/// The brief without what the owner wrote himself. The dispatch gate reads record ids between
+/// brackets, and an interval `[x1, x2]` in a goal is not one.
+fn without_owner_words(brief: &str, is_owner_text: bool) -> String {
+    let (mut is_quote, mut is_owner_section) = (false, false);
+    let mut out = Vec::new();
+    for line in brief.lines() {
+        if line == "-----" {
+            is_quote = !is_quote;
+        } else if !is_quote && line.starts_with("# ") {
+            is_owner_section = line == "# The goal" || (is_owner_text && line == "# Question");
+        }
+        if !(is_quote && is_owner_section) {
+            out.push(line);
+        }
+    }
+    out.join("\n")
+}
 
 fn load_question(ledger: &Ledger, question_id: &str) -> Result<QuestionRow> {
     #[allow(clippy::type_complexity)]
@@ -1690,7 +1956,7 @@ fn load_question(ledger: &Ledger, question_id: &str) -> Result<QuestionRow> {
     })
 }
 
-fn format_charter_budget(charter: &crate::charter::Charter, goal_id: &str) -> String {
+fn format_charter_budget(charter: &Charter, goal_id: &str) -> String {
     let mut parts = Vec::new();
     for (prov, &share) in &charter.budget.quota_share {
         parts.push(format!("{prov} share {} [{goal_id}]", format_number(share)));
@@ -1718,7 +1984,7 @@ fn format_charter_budget(charter: &crate::charter::Charter, goal_id: &str) -> St
     }
 }
 
-fn format_charter_actions(charter: &crate::charter::Charter, goal_id: &str) -> String {
+fn format_charter_actions(charter: &Charter, goal_id: &str) -> String {
     if charter.action.is_empty() {
         return "none".to_string();
     }
@@ -1735,33 +2001,6 @@ fn format_charter_actions(charter: &crate::charter::Charter, goal_id: &str) -> S
         parts.push(s);
     }
     parts.join("; ")
-}
-
-fn format_charter_forbidden(charter: &crate::charter::Charter) -> String {
-    let mut parts = Vec::new();
-    if !charter.forbidden.types.is_empty() {
-        parts.push(format!("types: {}", charter.forbidden.types.join(", ")));
-    }
-    if !charter.forbidden.extra.is_empty() {
-        parts.push(format!("extra: {}", charter.forbidden.extra.join("; ")));
-    }
-    if parts.is_empty() {
-        "core forbidden classes only".to_string()
-    } else {
-        parts.join("; ")
-    }
-}
-
-fn format_charter_limits(charter: &crate::charter::Charter) -> String {
-    if charter.limit.is_empty() {
-        return "none".to_string();
-    }
-    charter
-        .limit
-        .iter()
-        .map(|l| sanitize_single_line(&l.text))
-        .collect::<Vec<_>>()
-        .join("; ")
 }
 
 struct ResolvedLiftItem {
@@ -1871,6 +2110,15 @@ fn resolve_lift_item(
         public_tree,
         mechanism_text,
     })
+}
+
+/// The owner's words, in which only the line that would end their quote is replaced.
+fn keep_inside_quote(raw: &str) -> String {
+    let keep = |line| match str::trim(line) {
+        "-----" => "[escaped-delimiter]",
+        _ => line,
+    };
+    raw.lines().map(keep).collect::<Vec<_>>().join("\n")
 }
 
 fn sanitize_quoted_delimiter_lines(raw: &str) -> String {
@@ -2652,6 +2900,42 @@ fn render_reopen_block(
     Ok((block, closure.class.strictest(fact.class)))
 }
 
+/// The closure that the owner opened again with this question: its form is an agent's text, so it
+/// stands apart from the owner's words.
+fn render_owner_reopen(
+    ledger: &Ledger,
+    question: &QuestionRow,
+    vendor_clearance: PrivacyClass,
+    family: &str,
+) -> Result<(String, PrivacyClass)> {
+    let nothing = (String::new(), PrivacyClass::Open);
+    let id: Option<String> = ledger
+        .connection()
+        .query_row(
+            "SELECT id FROM claim WHERE kind = 'closure' AND withdrawn = 0 AND embargo IS NULL \
+               AND reopened_by = ?1",
+            [&question.id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(id) = id else {
+        return Ok(nothing);
+    };
+    let closure = load_claim(ledger, &id)?;
+    let sealed_to = closure.sealed_to.as_deref();
+    if !closure
+        .class
+        .is_visible_to(vendor_clearance, family, sealed_to)
+    {
+        return Ok(nothing);
+    }
+    let form = sanitize_single_line(closure.form.as_deref().unwrap_or(&closure.statement));
+    let block = format!(
+        "# A closure to test again\n\nAn earlier leg or a program described the closed form so: {form} [{id}].\nThe owner opened it again."
+    );
+    Ok((block, closure.class))
+}
+
 fn render_handoff(
     ledger: &Ledger,
     question_id: &str,
@@ -3094,7 +3378,11 @@ fn leg_exists_in_ledger(ledger: &Ledger, leg_id: &str) -> Result<bool> {
     Ok(exists != 0)
 }
 
-fn record_exists(ledger: &Ledger, rec_id: &str, pending_leg: Option<(&str, u32)>) -> Result<bool> {
+pub(crate) fn record_exists(
+    ledger: &Ledger,
+    rec_id: &str,
+    pending_leg: Option<(&str, u32)>,
+) -> Result<bool> {
     if let Some((pid, _)) = pending_leg {
         if rec_id == pid {
             return Ok(true);
@@ -3130,6 +3418,56 @@ fn record_exists(ledger: &Ledger, rec_id: &str, pending_leg: Option<(&str, u32)>
         .connection()
         .query_row(&sql, [rec_id], |r| r.get(0))?;
     Ok(exists != 0)
+}
+
+/// Whether the charter of `goal_id`, its horizon or its done rule holds `number`.
+fn goal_holds_number(ledger: &Ledger, goal_id: &str, number: f64) -> Result<bool> {
+    let row: Option<(String, Option<String>, Option<String>)> = ledger
+        .connection()
+        .query_row(
+            "SELECT charter, horizon, done_rule FROM goal WHERE id = ?1",
+            [goal_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((charter_blob, horizon, done_rule)) = row else {
+        return Ok(false);
+    };
+    if let Some(h) = horizon {
+        if text_contains_number(&h, number) {
+            return Ok(true);
+        }
+    }
+    if let Some(dr) = done_rule {
+        if let Ok(val) = serde_json::from_str::<Value>(&dr) {
+            if json_contains_number(&val, number) {
+                return Ok(true);
+            }
+        }
+    }
+    if let Ok(bytes) = ledger.read_blob(&charter_blob) {
+        let s = String::from_utf8_lossy(&bytes);
+        if text_contains_number(&s, number) {
+            return Ok(true);
+        }
+        if let Ok(ch) = parse_and_validate_charter(&s) {
+            if approx_eq(ch.budget.money, number) {
+                return Ok(true);
+            }
+            // The words as the brief quotes them: in the file a digit can follow an escape, `\n12`.
+            let words = [&ch.goal.statement, &ch.done.text];
+            let limits = ch.limit.iter().map(|l| &l.text);
+            let mut words = words
+                .into_iter()
+                .chain(limits)
+                .chain(&ch.forbidden.types)
+                .chain(&ch.forbidden.extra);
+            if words.any(|w| text_contains_number(w, number)) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn verify_number_in_any_record(
@@ -3425,42 +3763,7 @@ fn record_holds_number(
             }
             Ok(false)
         }
-        "g" => {
-            let row: Option<(String, Option<String>, Option<String>)> = conn
-                .query_row(
-                    "SELECT charter, horizon, done_rule FROM goal WHERE id = ?1",
-                    [rec_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?;
-            let Some((charter_blob, horizon, done_rule)) = row else {
-                return Ok(false);
-            };
-            if let Some(h) = horizon {
-                if text_contains_number(&h, number) {
-                    return Ok(true);
-                }
-            }
-            if let Some(dr) = done_rule {
-                if let Ok(val) = serde_json::from_str::<Value>(&dr) {
-                    if json_contains_number(&val, number) {
-                        return Ok(true);
-                    }
-                }
-            }
-            if let Ok(bytes) = ledger.read_blob(&charter_blob) {
-                let s = String::from_utf8_lossy(&bytes);
-                if text_contains_number(&s, number) {
-                    return Ok(true);
-                }
-                if let Ok(ch) = crate::charter::parse_and_validate_charter(&s) {
-                    if approx_eq(ch.budget.money, number) {
-                        return Ok(true);
-                    }
-                }
-            }
-            Ok(false)
-        }
+        "g" => goal_holds_number(ledger, rec_id, number),
         "m" => {
             let row: Option<(String, Option<String>)> = conn
                 .query_row(
@@ -3642,10 +3945,20 @@ fn format_number(v: f64) -> String {
     }
 }
 
+/// Drops the blank lines that an empty slot leaves.
 fn normalize_blank_lines(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut prev_blank = false;
+    let mut is_quote = false;
     for line in text.lines() {
+        // What is quoted between two lines stays as it was written.
+        if line == "-----" {
+            is_quote = !is_quote;
+        } else if is_quote {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
         let is_blank = line.trim().is_empty();
         if is_blank {
             if !prev_blank && !out.is_empty() {

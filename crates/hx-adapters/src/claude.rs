@@ -52,11 +52,21 @@ pub enum QuotaProbeMode {
     StatusLineFile(PathBuf),
     /// Run the configured binary with non-conversation probe args (e.g. `hx-stub --quota-probe`).
     SubprocessArgs(Vec<String>),
+    /// Ask for the tool's own `/usage`, which costs no tokens.
+    Usage,
     /// Return static readings (for deterministic unit/integration tests).
     Static(Vec<QuotaProbeRow>),
     /// No external probe source configured; returns empty (quota comes only from stream events).
     None,
 }
+
+const USAGE: [&str; 5] = [
+    "-p",
+    "/usage",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+];
 
 /// Configuration for `ClaudeAdapter`.
 #[derive(Clone)]
@@ -559,12 +569,19 @@ impl Adapter for ClaudeAdapter {
                 })?;
                 parse_claude_status_line(&raw, now)
             }
-            QuotaProbeMode::SubprocessArgs(probe_args) => {
+            QuotaProbeMode::Usage | QuotaProbeMode::SubprocessArgs(_) => {
+                let usage = USAGE.map(String::from);
+                let probe_args = match &cfg.quota_probe_mode {
+                    QuotaProbeMode::SubprocessArgs(args) => args.as_slice(),
+                    _ => usage.as_slice(),
+                };
                 ensure_no_bare_flag(probe_args)?;
                 let env = Self::build_leg_env(&cfg, &BTreeMap::new())?;
                 let mut cmd = Command::new(&cfg.binary_path);
                 cmd.args(&cfg.extra_args)
                     .args(probe_args)
+                    // Not in a project: its settings could start programs.
+                    .current_dir("/")
                     .env_clear()
                     .envs(env);
                 let grace = Duration::from_millis(cfg.stop_grace_ms.min(2_000));
@@ -580,7 +597,10 @@ impl Adapter for ClaudeAdapter {
                     )));
                 }
                 let stdout = String::from_utf8_lossy(&output.stdout);
-                parse_quota_probe_json(&stdout, "claude", now)
+                match cfg.quota_probe_mode {
+                    QuotaProbeMode::Usage => parse_claude_usage(&stdout, now),
+                    _ => parse_quota_probe_json(&stdout, "claude", now),
+                }
             }
         }
     }
@@ -656,12 +676,12 @@ impl Adapter for ClaudeAdapter {
     fn events(&self, handle: &SessionHandle) -> Result<ParsedStream> {
         let cfg = self.config_snapshot();
         let stdout_raw = if handle.raw_stdout.exists() {
-            fs::read_to_string(&handle.raw_stdout)?
+            String::from_utf8_lossy(&fs::read(&handle.raw_stdout)?).into_owned()
         } else {
             String::new()
         };
         let stderr_raw = if handle.raw_stderr.exists() {
-            fs::read_to_string(&handle.raw_stderr)?
+            String::from_utf8_lossy(&fs::read(&handle.raw_stderr)?).into_owned()
         } else {
             String::new()
         };
@@ -987,17 +1007,6 @@ pub fn parse_claude_stream(
                 if let Some(sid) = val.get("session_id").and_then(Value::as_str) {
                     parsed.session_id = Some(sid.to_string());
                 }
-                // Check for envelope-level error (distinct from normal assistant prose).
-                if let Some(err_str) = val.get("error").and_then(Value::as_str) {
-                    classify_error_text_into(
-                        err_str,
-                        clock.now(),
-                        &mut parsed.auth_error,
-                        &mut parsed.refused_error,
-                        &mut parsed.context_error,
-                        &mut push_event,
-                    );
-                }
                 if let Some(msg) = val.get("message").and_then(Value::as_object) {
                     if let Some(contents) = msg.get("content").and_then(Value::as_array) {
                         for block in contents {
@@ -1039,6 +1048,19 @@ pub fn parse_claude_stream(
                             });
                         }
                     }
+                }
+                // Check for envelope-level error (distinct from normal assistant prose). It comes
+                // after the text of the same message, which is then the tool's own and not the model's.
+                if let Some(err_str) = val.get("error").and_then(Value::as_str) {
+                    parsed.last_error = Some(err_str.to_string());
+                    classify_error_text_into(
+                        err_str,
+                        clock.now(),
+                        &mut parsed.auth_error,
+                        &mut parsed.refused_error,
+                        &mut parsed.context_error,
+                        &mut push_event,
+                    );
                 }
             }
 
@@ -1147,6 +1169,7 @@ pub fn parse_claude_stream(
                         }
                     }
                     for txt in err_texts {
+                        parsed.last_error = Some(txt.clone());
                         classify_error_text_into(
                             &txt,
                             clock.now(),
@@ -1176,6 +1199,7 @@ pub fn parse_claude_stream(
                     .or_else(|| val.get("message").and_then(Value::as_str))
                     .unwrap_or("");
                 if !err_txt.is_empty() {
+                    parsed.last_error = Some(err_txt.to_string());
                     classify_error_text_into(
                         err_txt,
                         clock.now(),
@@ -1274,6 +1298,39 @@ fn parse_claude_status_line_value(val: &Value, now: DateTime<Utc>) -> Result<Vec
     Ok(rows)
 }
 
+/// Reads the answer to `/usage`: how full each limit of the plan is, and whether usage beyond the
+/// plan would be billed. A limit for one model says nothing about the others and is left out.
+pub fn parse_claude_usage(stream: &str, now: DateTime<Utc>) -> Result<Vec<QuotaProbeRow>> {
+    let mut lines = stream
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok());
+    let limits = lines
+        .find_map(|mut line| Some(line.get_mut("usage_report")?.get_mut("rate_limits")?.take()))
+        .ok_or_else(|| AdapterError::ProbeFailed("/usage gave no report".to_string()))?;
+    let mut rows = Vec::new();
+    for limit in limits["limits"].as_array().into_iter().flatten() {
+        let has_scope = !limit["scope"].is_null();
+        let name = limit["kind"].as_str().or(limit["group"].as_str());
+        if let (false, Some(name)) = (has_scope, name) {
+            rows.push(QuotaProbeRow {
+                provider: "claude".to_string(),
+                window: name.to_string(),
+                used_fraction: limit["percent"]
+                    .as_f64()
+                    .map(|p| (p / 100.0).clamp(0.0, 1.0)),
+                resets_at: parse_timestamp_or_relative(&limit["resets_at"], now),
+                window_duration_secs: None,
+                source: "usage".to_string(),
+                observed_at: now,
+            });
+        }
+    }
+    if limits["extra_usage"]["is_enabled"] == true {
+        rows.push(QuotaProbeRow::paid_usage("claude", now));
+    }
+    Ok(rows)
+}
+
 /// Parses generic quota probe JSON array (used by `hx-stub --quota-probe`).
 pub fn parse_quota_probe_json(
     raw_json: &str,
@@ -1347,7 +1404,9 @@ fn classify_error_text_into<F>(
     if lower.contains("not logged in")
         || lower.contains("please run /login")
         || lower.contains("oauth token expired")
+        || lower.contains("login expired")
         || lower.contains("authentication_error")
+        || lower.contains("authentication_failed")
         || lower.contains("authentication failed")
         || lower.contains("invalid_api_key")
         || lower.contains("sign-in expired")

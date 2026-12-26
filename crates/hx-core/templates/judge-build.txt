@@ -2,9 +2,7 @@ LEG {leg} | question {question} | kind judge-build | goal {goal} | judge {judge}
 
 # The goal
 
------
-{goal_statement}
------
+{goal_quote}
 
 # Question
 
@@ -16,7 +14,7 @@ Build the working part of the judge for this goal, from the plan the owner adopt
 
 - Every stage the plan lists for the working part, under judge/: gates, detectors, the deciding metric, counters, tripwires.
 - The criteria, if graders are used, as one file. Name each fault a detector looks for.
-- The planters the plan lists: programs that make a case whose answer is known by construction.
+- The planted cases that the plan lists are the owner's, and lie where you may not write: what a leg can write is not run as the owner.
 {pilot_block}
 
 ./ask check runs the judge's own tests on your draft and returns the ids of those that fail. Hand in when only the agreement test and the gaming test are left: the owner's ratings and another family's attack come after you.
@@ -43,6 +41,6 @@ Write result.json in this directory, then call ./ask done.
 - summary: one or two sentences
 - commit: last
 - evidence: the id of the last report
-- cards: none
+- cards: an empty list
 - surprises: anything in the plan that the draft could not honour
 - unfinished: what a successor should know

@@ -1112,6 +1112,9 @@ if [ "$1" = "app-server" ]; then
     echo "$line" >&2
     i=$((i + 1))
   done
+  read -r _initialize
+  echo '{"id":0,"result":{}}'
+  read -r _initialized
   read -r _req
   echo '{"jsonrpc":"2.0","id":1,"result":{"usedPercent":25.0,"windowDurationMins":10080,"resetsAt":1800000000}}'
   exit 0

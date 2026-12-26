@@ -168,6 +168,7 @@ cost = {{ seconds = 1 }}
 id = "facts"
 type = "tripwire"
 part = "working"
+cmd = "./check"
 needs = "none"
 cost = {{ seconds = 1 }}
 {extra_stage}
@@ -671,7 +672,8 @@ fn item8_judge_test_and_lock_real_plan_csprng_and_fail_closed() {
     let taste_s = taste_dir.to_string_lossy().into_owned();
     let world_s = toy_world_pack_dir().to_string_lossy().into_owned();
 
-    // --- 8A: Program judge reports J-09 as N/A (not `not_run`) and passes with not_run == [] ---
+    // --- 8A: Program judge without a plan reports J-09 as N/A, and the tests that need a planted
+    // case as not run: it does not become `tested` ---
     assert_eq!(
         run_hx(&[
             "--home",
@@ -703,14 +705,21 @@ fn item8_judge_test_and_lock_real_plan_csprng_and_fail_closed() {
     ]);
     assert_eq!(
         prog_test.status.code(),
-        Some(0),
+        Some(1),
         "stderr={}",
         String::from_utf8_lossy(&prog_test.stderr)
     );
     let prog_json: Value = serde_json::from_slice(&prog_test.stdout).unwrap();
-    assert_eq!(prog_json["became_tested"], true);
-    assert_eq!(prog_json["report"]["not_run"], json!([]));
-    assert_eq!(prog_json["report"]["not_applicable"], json!(["J-09"]));
+    assert_eq!(prog_json["became_tested"], false);
+    assert_eq!(prog_json["report"]["failed"], json!([]));
+    let not_run = prog_json["report"]["not_run"].as_array().unwrap();
+    for id in ["J-02", "J-05"] {
+        assert!(not_run.contains(&json!(id)), "{not_run:?}");
+    }
+    let tests = prog_json["report"]["tests"].as_array().unwrap();
+    assert_eq!(tests.len(), 12);
+    let j09 = tests.iter().find(|t| t["id"] == "J-09").unwrap();
+    assert_eq!(j09["status"], "not_applicable");
 
     // --- 8B: Blocks judge reads custom metric from adopted plan (not hardcoded `follows_24h`) ---
     let world_charter_path = tmp.path().join("world_charter.toml");
@@ -868,6 +877,66 @@ fn item8_judge_test_and_lock_real_plan_csprng_and_fail_closed() {
         .unwrap()
         .iter()
         .any(|x| x == "J-03"));
+
+    // A gate that a leg can write is not run as the owner: J-03 is not run, and says so.
+    {
+        let mut ledger = Ledger::open(&home).unwrap();
+        let plan = valid_taste_plan("g_pw_bad", Some("judge/detector_flatter"), r#"["owner"]"#);
+        let p_blob = ledger.store_blob(plan.as_bytes()).unwrap();
+        ledger
+            .append(
+                "plan.recorded",
+                "runner",
+                json!({"id": "m_pw_leg", "goal": "g_pw_bad", "kind": "pairwise", "plan": p_blob, "leg": "l1", "valid": true}),
+            )
+            .unwrap();
+    }
+    let adopted = run_hx(&[
+        "--home", home_s, "judge", "adopt", "m_pw_leg", "--judge", "k_pw_leg",
+    ]);
+    assert_eq!(adopted.status.code(), Some(0));
+    let leg_stage_out = run_hx(&[
+        "--home", home_s, "--pack", &taste_s, "--json", "judge", "test", "k_pw_leg",
+    ]);
+    assert_eq!(leg_stage_out.status.code(), Some(1));
+    let ls_json: Value = serde_json::from_slice(&leg_stage_out.stdout).unwrap();
+    let tests = ls_json["report"]["tests"].as_array().unwrap();
+    let j03 = tests.iter().find(|t| t["id"] == "J-03").unwrap();
+    assert_eq!(j03["status"], "not_run");
+    let why = j03["detail"].as_str().unwrap();
+    assert!(
+        why.contains("'judge/detector_flatter' matches judge.editable"),
+        "{why}"
+    );
+
+    // So is a planter that a leg can write.
+    {
+        let mut ledger = Ledger::open(&home).unwrap();
+        let plan = valid_taste_plan("g_pw_bad", None, r#"["owner"]"#)
+            .replace("variants/worse-0.3", "judge/detector_flatter");
+        let blob = ledger.store_blob(plan.as_bytes()).unwrap();
+        let ev = json!({"id": "m_pw_made", "goal": "g_pw_bad", "kind": "pairwise", "plan": blob, "leg": "l1", "valid": true});
+        ledger.append("plan.recorded", "runner", ev).unwrap();
+    }
+    let args = ["judge", "adopt", "m_pw_made", "--judge", "k_pw_made"];
+    let adopted = run_hx(&[&["--home", home_s][..], &args].concat());
+    assert_eq!(adopted.status.code(), Some(0));
+    let args = [
+        "--home",
+        home_s,
+        "--pack",
+        &taste_s,
+        "--json",
+        "judge",
+        "test",
+        "k_pw_made",
+    ];
+    let tested: Value = serde_json::from_slice(&run_hx(&args).stdout).unwrap();
+    let tests = tested["report"]["tests"].as_array().unwrap();
+    let j03 = tests.iter().find(|t| t["id"] == "J-03").unwrap();
+    assert_eq!(j03["status"], "not_run");
+    let why = j03["detail"].as_str().unwrap();
+    assert!(why.starts_with("planted case 'worse_03': "), "{why}");
 
     // --- 8D: `hx judge lock` refuses dummy `"gen-01"` when `"generators"` has NO real executable ---
     assert_eq!(

@@ -7,6 +7,7 @@ use rusqlite::OptionalExtension;
 use serde_json::json;
 
 use crate::brief::ReopenContext;
+use crate::charter::goal_for_new_question;
 use crate::error::{HxCoreError, Result};
 use crate::ledger::Ledger;
 use crate::privacy::{compute_derived_class, effective_class_of_record, RecordClass};
@@ -172,6 +173,10 @@ pub fn check_and_file_reopens(ledger: &mut Ledger, new_fact_claim_id: &str) -> R
         if let Some(ref base_id) = target_base {
             q_data.insert("base".to_string(), json!(base_id));
         }
+        let parent = question_of_record(ledger, &closure.id)?;
+        if let Some(goal) = goal_for_new_question(ledger, parent.as_deref())? {
+            q_data.insert("goal".to_string(), json!(goal));
+        }
 
         ledger.append(
             "question.created",
@@ -182,6 +187,27 @@ pub fn check_and_file_reopens(ledger: &mut Ledger, new_fact_claim_id: &str) -> R
     }
 
     Ok(filed_questions)
+}
+
+/// The question that a claim or a piece comes from: the question of its leg, else of the series
+/// behind its verdict.
+pub fn question_of_record(ledger: &Ledger, record_id: &str) -> Result<Option<String>> {
+    Ok(ledger
+        .connection()
+        .query_row(
+            "SELECT question FROM piece WHERE id = ?1 \
+             UNION ALL \
+             SELECT COALESCE(l.question, s.question) \
+             FROM claim c \
+             LEFT JOIN leg l ON l.id = c.leg \
+             LEFT JOIN verdict v ON v.id = c.verdict \
+             LEFT JOIN series s ON s.id = v.series \
+             WHERE c.id = ?1",
+            [record_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten())
 }
 
 /// Extracts [`ReopenContext`] (`closure_id`, `fact_id`) from a `reopen`-origin question's

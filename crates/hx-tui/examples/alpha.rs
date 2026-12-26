@@ -1,0 +1,360 @@
+//! Every screen of the window of `hx`, on made-up records: no account, no tool, no supervisor.
+//!
+//! `cargo run -p hx-tui --example alpha -- 80x24 [scene…]`
+//!
+//! Prints each scene as text. The tests draw the same scenes.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, TimeDelta, Utc};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use hx_adapters::accounts::{Account, Closed, Limits};
+use hx_adapters::ProviderKind;
+use hx_core::keeper::{SessionState, TaskState, GOAL};
+use hx_core::{record_charter, Ledger};
+use hx_tui::alpha::data::{papers, read_goal, View};
+use hx_tui::alpha::App;
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+/// The home of a goal, written with the events that the loop writes.
+pub struct Home {
+    pub dir: TempDir,
+    l: Ledger,
+}
+
+impl Home {
+    pub fn new(goal: &str) -> Self {
+        let dir = TempDir::new().expect("folder");
+        let mut l = Ledger::open(dir.path()).expect("ledger");
+        let text = json!(goal);
+        let charter = format!(
+            "[goal]\nstatement = {text}\ntaste_of = \"owner\"\n[done]\ntext = {text}\n\
+             [budget]\nowner_minutes_per_week = 30\n"
+        );
+        record_charter(&mut l, GOAL, &charter, "owner").expect("charter");
+        let file = json!({"project": "shop"});
+        std::fs::write(dir.path().join("goal.json"), file.to_string()).expect("goal.json");
+        let mut home = Self { dir, l };
+        home.version("t0", json!([]));
+        home
+    }
+
+    pub fn add(&mut self, event: &str, by: &str, data: Value) {
+        let added = self.l.append(event, by, data);
+        added.unwrap_or_else(|e| panic!("{event}: {e}"));
+    }
+
+    pub fn message(&mut self, id: &str, who: &str, text: &str, result: Option<&str>) {
+        let by = if who == "owner" { "owner" } else { "runner" };
+        let data = json!({"id": id, "who": who, "text": text, "result": result,
+            "branch": result.map(|_| "hx/csv-export")});
+        self.add("message.said", by, data);
+    }
+
+    pub fn task(&mut self, id: &str, state: &str, text: &str) {
+        let data = json!({"id": id, "state": state, "text": text, "from": "t0"});
+        self.add("task.changed", "runner", data);
+    }
+
+    pub fn version(&mut self, id: &str, measures: Value) {
+        let task = id.split('.').next();
+        let data = json!({"id": id, "task": task, "commit": "c",
+            "left_out": [], "measures": measures});
+        self.add("version.kept", "runner", data);
+    }
+
+    /// A session at work: the keeper without a task, or a worker.
+    pub fn session(&mut self, id: &str, task: Option<&str>, account: &str) {
+        let role = if task.is_some() { "worker" } else { "keeper" };
+        let data = json!({"id": id, "role": role, "task": task, "account": account,
+            "tool_version": "1", "state": "started"});
+        self.add("session.changed", "runner", data);
+    }
+
+    /// `more` is the end, and the time to wake at if there is one.
+    pub fn session_ended(&mut self, id: &str, role: &str, account: &str, more: Value) {
+        let mut data = json!({"id": id, "role": role, "account": account, "tool_version": "1",
+            "state": "ended", "end": "ended"});
+        for (field, value) in more.as_object().expect("fields") {
+            data[field] = value.clone();
+        }
+        self.add("session.changed", "runner", data);
+    }
+
+    pub fn instrument(&mut self, id: &str, state: &str, text: &str) {
+        let data = json!({"id": id, "state": state, "text": text});
+        self.add("instrument.set", "runner", data);
+    }
+
+    /// The files of an instrument in use.
+    pub fn files(&self, id: &str, files: &[(&str, &str)]) {
+        for (name, text) in files {
+            let file = self.dir.path().join("instruments").join(id).join(name);
+            std::fs::create_dir_all(file.parent().expect("folder")).expect("folder");
+            std::fs::write(file, text).expect("file");
+        }
+    }
+
+    /// Puts a page online, at port 4711.
+    pub fn page(&mut self) {
+        let file = json!({"project": "shop", "port": 4711});
+        std::fs::write(self.dir.path().join("goal.json"), file.to_string()).expect("goal.json");
+        let page = json!({"id": "p1", "state": "online"});
+        self.add("page.set", "runner", page);
+    }
+
+    /// What the window reads, with a supervisor that seems to run and one account.
+    pub fn view(&self) -> View {
+        let mut view = read_goal(self.dir.path()).expect("records");
+        view.running = true;
+        view.accounts = vec![account("claude-1", Some(0.61)), account("codex-1", None)];
+        view
+    }
+}
+
+pub fn account(id: &str, used: Option<f64>) -> Account {
+    let vendor = match id.split('-').next() {
+        Some("claude") => ProviderKind::Claude,
+        Some("codex") => ProviderKind::Codex,
+        _ => ProviderKind::Agy,
+    };
+    let limits = Limits {
+        used,
+        ..Limits::default()
+    };
+    Account {
+        id: id.to_string(),
+        vendor,
+        signed_in: true,
+        signed_in_at: None,
+        already_here: false,
+        limits,
+    }
+}
+
+pub fn closed(mut a: Account, until: DateTime<Utc>) -> Account {
+    let why = "limit reached".to_string();
+    a.limits.closed = BTreeMap::from([(String::new(), Closed { until, why })]);
+    a
+}
+
+/// The vendor has just said that it would bill more than the plan.
+pub fn paid(mut a: Account) -> Account {
+    a.limits.is_paid = true;
+    a.limits.read_at = Some(Utc::now());
+    a
+}
+
+/// The sessions have ended before their tasks were done.
+pub fn cut_off(mut v: View) -> View {
+    v.sessions.retain(|s| s.state == SessionState::Ended);
+    let tasks = v.tasks.iter_mut();
+    for task in tasks.filter(|t| t.state == TaskState::Running) {
+        task.state = TaskState::Open;
+    }
+    v
+}
+
+/// A measure that has ended.
+pub fn measured(instrument: &str, result: &str) -> Value {
+    json!({"instrument": instrument, "end": "measured", "result": result, "at": Utc::now()})
+}
+
+pub fn app(view: View) -> App {
+    let mut app = App::new(Utc::now());
+    app.show_start(
+        "In shop, from the last commit (a1b2c3d). Not in it: app.py, notes.md, export/."
+            .to_string(),
+    );
+    app.show(view);
+    app
+}
+
+pub fn press(app: &mut App, codes: &[KeyCode]) {
+    for code in codes {
+        let _ = app.key(KeyEvent::new(*code, KeyModifiers::NONE));
+    }
+}
+
+const GOAL_WORDS: &str = "Let people download their orders as a CSV file";
+const INSTRUMENT_WORDS: &str =
+    "Counts the checks that pass: the button is on the orders page, the \
+    file opens in a spreadsheet, and every order is in it once.\nIt cannot see whether the button \
+    is easy to find.";
+
+fn at_work() -> Home {
+    let mut h = Home::new(GOAL_WORDS);
+    h.instrument("o1", "in_use", INSTRUMENT_WORDS);
+    h.task("t1", "ended", "Add the export.");
+    h.version(
+        "t1.1",
+        json!([measured("o1", "a list\n41 of 44 checks pass\n")]),
+    );
+    h.task(
+        "t2",
+        "running",
+        "Write dates and prices the way the page shows them.\nMore.",
+    );
+    h.task(
+        "t3",
+        "running",
+        "Give an empty list its own file, with the header row in it.",
+    );
+    h.task(
+        "t4",
+        "open",
+        "Look at the old pages with the new button on them.",
+    );
+    h.session("w1", None, "claude-1");
+    h.session_ended("w1", "keeper", "claude-1", json!({}));
+    h.session("w2", Some("t2"), "claude-1");
+    h.session("w3", Some("t3"), "codex-1");
+    let words = "The file works and holds every order. Dates still come out the wrong way round, \
+        so that is what I am after now.";
+    h.message("n1", "keeper", words, None);
+    h
+}
+
+/// Every screen, each by the name of what it shows.
+pub fn scenes() -> Vec<(&'static str, App)> {
+    let mut all: Vec<(&'static str, App)> = Vec::new();
+    let no_goal = |accounts| View {
+        accounts,
+        ..View::default()
+    };
+    let one = || vec![account("claude-1", Some(0.61))];
+    let ago = |hours: i64, minutes: i64| Utc::now() - TimeDelta::minutes(hours * 60 + minutes);
+
+    all.push(("accounts-none", app(no_goal(vec![]))));
+    let mut out = account("codex-1", None);
+    out.signed_in = false;
+    let mut first = no_goal(vec![]);
+    first.here = vec![ProviderKind::Claude, ProviderKind::Codex];
+    all.push(("accounts-first", app(first)));
+    let mut a = app(no_goal(vec![account("claude-1", Some(0.61)), out.clone()]));
+    press(
+        &mut a,
+        &[KeyCode::Esc, KeyCode::Down, KeyCode::Enter, KeyCode::Down],
+    );
+    all.push(("accounts", a));
+    all.push(("goal", app(no_goal(one()))));
+    let mut a = app(no_goal(one()));
+    a.composer.insert(GOAL_WORDS);
+    all.push(("goal-typed", a));
+
+    let mut h = Home::new("Show that every even number above two is a sum of two primes");
+    h.session("w1", None, "claude-1");
+    all.push(("talk-thinking", app(h.view())));
+    let words = "Before I build anything: do you want the whole statement, or is every number up \
+        to a bound enough for you? The whole one is open, so I would start with steps that a \
+        checker can confirm one by one.";
+    h.message("n1", "keeper", words, None);
+    all.push(("talk", app(h.view())));
+
+    let mut h = at_work();
+    all.push(("work", app(h.view())));
+    let mut a = app(h.view());
+    press(&mut a, &[KeyCode::Esc, KeyCode::Down]);
+    all.push(("menu", a));
+    // A night: the keeper asked, the owner answered, and it asked again before it went on.
+    h.message(
+        "n2",
+        "owner",
+        "The day first, and keep the old names.",
+        None,
+    );
+    let words = "Two ways are possible for the prices: with the sign, as on the page, or as plain \
+        numbers, which a spreadsheet can add up. Which do you want? Until you say, I take plain \
+        numbers.";
+    h.message("n3", "keeper", words, None);
+    let mut view = h.view();
+    let times = [ago(10, 0), ago(9, 20), ago(4, 10)];
+    for (message, at) in view.messages.iter_mut().zip(times) {
+        message.at = at;
+    }
+    view.instruments[0].at = ago(9, 50);
+    all.push(("night", app(view.clone())));
+    view.instruments[0].at = ago(4, 0);
+    all.push(("question", app(view)));
+    h.instrument("o2", "dropped", "It counted one list twice.");
+    h.page();
+    all.push(("dropped", app(h.view())));
+    let mut view = h.view();
+    let words = "Another program uses the address of the page, http://localhost:4711.";
+    view.page_trouble = Some(words.to_string());
+    all.push(("page-trouble", app(view)));
+    h.instrument(
+        "o3",
+        "in_use",
+        "Counts the checks that pass, the empty list once.",
+    );
+    let mut a = app(h.view());
+    press(&mut a, &[KeyCode::Esc]);
+    press(&mut a, &[KeyCode::Down; 2]);
+    press(&mut a, &[KeyCode::Enter]);
+    all.push(("history", a));
+    h.files("o1", &[("run", "#!/bin/sh\nfor c in checks/*; do\n")]);
+    h.files("o3", &[("run", "#!/bin/sh\nfor c in checks/[a-z]*; do\n")]);
+    let view = h.view();
+    let words = papers(h.dir.path(), &view.instruments, "o3").expect("papers");
+    let mut a = app(view);
+    press(&mut a, &[KeyCode::Esc]);
+    press(&mut a, &[KeyCode::Down; 2]);
+    press(&mut a, &[KeyCode::Enter]);
+    a.show_papers(words);
+    all.push(("papers", a));
+    let mut view = cut_off(h.view());
+    view.stopped = true;
+    all.push(("stopped", app(view)));
+    let mut view = cut_off(h.view());
+    let until = Utc::now() + TimeDelta::hours(3);
+    view.accounts = one().into_iter().map(|a| closed(a, until)).collect();
+    all.push(("used-up", app(view)));
+    let mut view = cut_off(h.view());
+    view.accounts = vec![out];
+    all.push(("signed-out", app(view)));
+    let mut view = cut_off(h.view());
+    view.accounts = vec![paid(account("claude-1", None))];
+    all.push(("paid", app(view)));
+    let mut view = h.view();
+    view.trouble = Some("Less than 1 GB is free. I go on when there is room.".to_string());
+    all.push(("trouble", app(view)));
+
+    let mut h = Home::new("Write the talk I give in May, twenty minutes, for people who sail");
+    h.task("t1", "ended", "Write it.");
+    h.version("t1.1", json!([]));
+    h.session("w1", None, "claude-1");
+    let words = "This is the version I would give. The storm comes first now, and the part about \
+        ropes is gone. Read it aloud once: I could not time it.";
+    h.message("n1", "keeper", words, Some("t1.1"));
+    h.session_ended("w1", "keeper", "claude-1", json!({}));
+    all.push(("given", app(h.view())));
+    let mut a = app(h.view());
+    let words = "I could not copy the project: the disk is full. Nothing was changed.";
+    a.say(words.to_string(), false);
+    all.push(("message", a));
+    all
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let size = args.first().map_or("80x24", String::as_str);
+    let (w, h) = size.split_once('x').expect("WxH");
+    let (w, h): (u16, u16) = (w.parse().expect("W"), h.parse().expect("H"));
+    for (name, mut app) in scenes() {
+        if args.len() > 1 && !args[1..].iter().any(|a| a == name) {
+            continue;
+        }
+        let mut term = Terminal::new(TestBackend::new(w, h)).expect("terminal");
+        term.draw(|f| app.draw(f)).expect("draw");
+        let buf = term.backend().buffer();
+        println!("---- {name}");
+        for y in 0..h {
+            let row: String = (0..w).map(|x| buf[(x, y)].symbol()).collect();
+            println!("{}", row.trim_end());
+        }
+    }
+}

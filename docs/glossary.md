@@ -42,6 +42,21 @@ This file defines, in one line each, the terms of art used by the [founding issu
 | `./ask` | the command a leg uses to write to the file drop; verbs `check`, `measure`, `runs`, `facts`, `note`, `done`; from M5 also `grade`, for grading sessions |
 | `hx doctor` | the check of the three tools and their sign-ins, run at every start and after any version change; it blocks M1 |
 
+## A goal started with `hx`
+
+| Term | Meaning |
+|---|---|
+| window | what `hx` without an argument opens: one goal in the current project ([09](spec/09-owner-controls.md#14-the-window-of-hx)) |
+| keeper | the one lasting agent of a goal: it talks with the owner, gives out tasks, builds the instrument and hands over the result. Each of its sessions is new and starts from its notes |
+| worker | an agent on one task, in a copy of a version |
+| task | a piece of work that the keeper gives out, `t1`; it starts from a version |
+| version | the files of a task as hx kept them, `t1.2`; `t0` is the start: the last commit of the project, or its files where there is no git |
+| instrument | what the keeper built to measure versions, `o1`. It is a folder with anything in it and rules on nothing |
+| given | said of a version that the keeper handed over: a new branch, or a folder beside the project |
+| page | an optional web page on this Mac that the keeper builds for the owner |
+| account | one sign-in of a vendor's tool that hx may use; another meaning than the kind of question below |
+| parent, engine | the two processes behind the window ([01](spec/01-architecture.md#45-the-processes-of-hx)) |
+
 ## The problem and its evaluator
 
 | Term | Meaning |

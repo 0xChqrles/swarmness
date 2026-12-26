@@ -183,9 +183,22 @@ Requirements:
 
 | Command type | Path |
 |---|---|
-| Reads (`hx status`) | opens the view read-only; works with the supervisor down |
-| Changes (`hx measure`, `hx pin`, `hx approve`, ...) | PROPOSED: a request file in `$HX_HOME/control/outbox/`, answered in `$HX_HOME/control/inbox/`, with the envelope of the legs' file drop. One mechanism, one set of tests |
-| Stop with the supervisor unreachable | the `STOP` file |
+| Reads (`hx status`, `hx morning`) | one verified source, see below; works with the supervisor down |
+| Changes made as the owner (`hx lease`, `hx pause`, `hx resume`, `hx drain`, `hx ask`, `hx pin`, `hx drop`, `hx reopen`, `hx class`) | PROPOSED: a request file in `$HX_HOME/control/outbox/`, answered in `$HX_HOME/control/inbox/`, see below. With the supervisor down, applied at once under `supervisor.lockfile` |
+| Decisions made in [`hx tui`](09-owner-controls.md#13-the-owners-screen) (proposals, approvals, ratings, the strategist's settings, slots, fleet) | PROPOSED: the same, command `decide`. A refusal is an answer, never an error of the supervisor |
+| `hx stop` | the `STOP` file first, so that it holds without a supervisor, then the same request |
+| The other commands that write | directly, under `supervisor.lockfile`; refused with code 3 while the supervisor runs |
+
+**A request** (PROPOSED). `control/outbox/<id>.json` holds `v`, `id`, `command` and, except for `hx stop`, `expires_at`: the moment when the owner stops waiting. Requests and answers are written aside and renamed, so that nobody reads half a file.
+
+- The supervisor takes a request up by renaming it to `<id>.taken`, before it reads it. It applies it, writes `control/inbox/<id>.json`, and removes the taken file. An unreadable request is answered as such.
+- An owner without an answer in time removes the request. If that succeeds nobody had taken it, and the owner is told that it was withdrawn and nothing was recorded. If it fails, the request was taken up: the owner waits 5 s more, and is then told that the result is not known yet and to look at the ledger before asking again.
+- A request past `expires_at` is answered as asked too long ago, and not applied. It is what remains when the owner's program ended while it waited. Both sides use the host's real clock, not the clock given to the supervisor.
+- A `.taken` file found at start-up is what a supervisor left when it ended. It is never applied again: it is answered as not known, and removed.
+- `hx stop` is never taken back and never expires. When the supervisor is silent, the owner is told that `STOP` is in place.
+- Silence ends a command with code 3.
+
+**A read** (PROPOSED) never writes in `$HX_HOME`. It opens `view.sqlite` read-only when its schema, its last sequence number and the hash of its last line match `events.jsonl`. While somebody holds `supervisor.lockfile` the view may trail the log for an instant, so the read tries again for 0.3 s. Otherwise it rebuilds a view from the complete lines of the log in a scratch directory, removed after the read. Blobs always come from `$HX_HOME`. Everything one read shows comes from that one source, but it holds no lock in between: a running supervisor may add to it. Rows are collected before they are worked on, so that a reader does not keep the writer waiting. The other reads of `hx` open `view.sqlite` read-only without this check.
 
 Only the harness user can write to `control/`, so a leg cannot issue an owner's command.
 
@@ -225,6 +238,23 @@ One leg is one headless session of one tool, in one clone, on one question. The 
 - PROPOSED: the tool's working directory is the root of its clone, because the file drop must lie inside the only directory that a sandbox lets it write.
 - Its standard output and error go to files owned by the harness, not to a pipe held by the supervisor. A supervisor restart then loses no output.
 - No tool call ever waits for the queue. `measure` answers at once with a job id (D15).
+
+### 4.5 The processes of `hx`
+
+A goal that is started with `hx` ([09](09-owner-controls.md#14-the-window-of-hx)) needs no service manager and no second user. Three processes of the owner run it (2026-12-26):
+
+| Process | What it does | Ends |
+|---|---|---|
+| `hx` | the window. It starts the parent when a goal is open and no supervisor runs | when the owner leaves |
+| `hx _goal <home>` | the parent, in a session of its own: closing the terminal does not end it. It starts the engine again 10 s after one that broke | when the engine ends well |
+| `hx _engine <home>` | the supervisor of this goal, with its keeper ([12](12-strategist-and-owner-loop.md)). It keeps the Mac awake (`caffeinate -i -w`) while an agent or the instrument is at work, a measure is open, a task is open that an account can take now or later, or the keeper waits for a time or an account; a page alone does not | when the goal is stopped or closed, nothing runs and no page is online |
+
+- **The folder of hx** is `$HX_ROOT`, or `~/.hx`; only the owner can read it. `goals/<project>/<n>/` is the home of one goal (its ledger, `log/`, `STOP`), `work/<project>/<n>/` holds the folders of its agents, `accounts/` the sign-ins, `tmp/` is the temporary folder of these processes. Nothing is made there when `hx` cannot open: not on a Mac, no terminal, a program missing beside it.
+- **`hx-ask-goal`** must stand in the same folder as `hx`.
+- **No API key** goes to these processes: the window drops every such variable from their environment (D30).
+- **One parent for each goal** (PROPOSED): it holds `log/parent.lock`. The window asks for one every 30 s while no supervisor runs, and an engine that fails at its start would otherwise gather parents.
+- **Trouble.** When an engine breaks, the parent writes one sentence in `log/trouble`, which the window shows until an engine runs again. If the engine ended with code 2, that is its last line, a whole sentence such as "The protection around the agents does not work on this Mac, so I start none." Otherwise it is "Something broke: ... It is written in .../log/engine.log. I try again." The file goes when an engine has run for a minute or has ended well.
+- **The wall** is tried once at the start of an engine, and only when something is left to do: a goal that was stopped ends well on a machine whose wall fails.
 
 ## 5. The channel between a leg and the harness (D3)
 
@@ -277,6 +307,7 @@ $HX_HOME/
   build/<job-id>/        clean build trees, deleted after the artifact is stored
   legs/<leg-id>/         brief.md, result.json, normalised and raw streams (copies owned by H)
   control/outbox|inbox/  requests from hx
+  tui-seen.json          when the owner last closed hx tui, for "since you left"; can be deleted at any time
   mirror/                the watcher's copy of the public list
   release/<release-id>/  staged exports (M3)
   log/
@@ -340,7 +371,11 @@ The service manager starts the supervisor. Each step finishes before the next be
 
 - Before M1, steps 6 to 8 do nothing.
 - PROPOSED in step 6: legs are ended, not adopted, after a supervisor restart. It is the simplest rule that loses no question. A leg in state `waiting` has no process and stays as it is.
+- In step 5 and after a stop or a fault, a measure whose last job ended while no loop read it goes on in the next pass: its missing jobs are queued, or its verdict or price is given.
 - An interrupted build or commit is repeated from its commit. Its half-written directory is deleted.
+- With no vendor registered the supervisor still runs: it takes the owner's commands and drives the measures, and starts no leg.
+- A brief that cannot be compiled blocks its question and no other.
+- A build or a check waits in the queue while another program uses the evaluator, and the loop goes on. A job whose build, check or commit breaks its contract is refused with `build` and does not end the supervisor.
 
 ## 9. Shut-down
 
@@ -349,6 +384,7 @@ The service manager starts the supervisor. Each step finishes before the next be
 | `hx pause` | none | go on | go on | goes on |
 | `hx drain` | none | finish | finish | finishes |
 | `hx stop`, `STOP` file | none | ended | stay queued in the ledger, not started | PROPOSED: cancelled, and queued again at the next start |
+| SIGINT, SIGTERM | none | ended by step 6 of the next start | stay queued | goes on, and is collected by id at the next start |
 
 Order for `hx stop`, all within 30 seconds:
 
@@ -360,6 +396,8 @@ Order for `hx stop`, all within 30 seconds:
 6. append `supervisor.stopped`. The process may stay up, idle, to answer `hx status`.
 
 If the evaluator cannot be reached in step 4, the stop does not wait. The job is reconciled by id at the next start.
+
+A signal ends the supervisor itself: it finishes its round, appends `supervisor.stopped` with reason `signal`, writes no `STOP` file and exits 0. For a goal with a keeper it ends every session, the instrument and the page first, and so does an engine that ends with an error.
 
 After a kill or a power loss there is no shut-down. Start-up steps 2, 5 and 6 are the recovery, and there is no other.
 

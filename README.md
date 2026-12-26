@@ -12,13 +12,31 @@ swarmness is a harness that lets a handful of coding agents from three model fam
 
 ## Status
 
-**Specification complete, no code yet.** Every command described here is a design, not something you can run. The implementation language is the builder's choice.
+**A first version for one person, on a Mac.** `hx` opens one window: connect the accounts you have, say what you want in the current project, and leave. One agent, the keeper, talks with you, gives the work to others, builds whatever it needs to measure it, and hands over the result as a new branch, or as a folder beside a project without git. Your files stay as they are.
+
+The measuring service of the specifications, for hard problems with a scarce evaluator, is written in Rust in the same repository and has its own commands (`hx --help`). It has not run on a real problem unattended.
 
 Amended by D42 to D58 (any-goal judges). The first kind of goal is the founding one: exact improvements to a hard problem with a numeric score. Other goals are specified in [docs/spec/11-goals-and-judges.md](docs/spec/11-goals-and-judges.md) and built in [M5](docs/milestones/M5.md); for them the agents also propose and build the judge, and never decide with it. The harness promises no outcome in the world and never fakes a metric.
 
 Amended by D59 to D64 (strategic partner and owner loop). For open-ended goals, an optional owner-side strategic partner (*strategist*), a read-only team feed (`hx feed`), and one-way isolated owner 1-on-1 debriefs (`hx leg debrief`) sit strictly above the ledger without placing a manager inside the execution loop. Specified in [docs/spec/12-strategist-and-owner-loop.md](docs/spec/12-strategist-and-owner-loop.md) and built in [M6](docs/milestones/M6.md); off by default.
 
-## How to start
+## Install
+
+It needs a Mac, a current stable Rust, git, and at least one of the vendors' tools (`claude`, `codex`, `agy`).
+
+```sh
+cargo install --path crates/hx-cli
+cargo install --path crates/hx-bench --bin hx-ask-goal
+```
+
+Both programs must end up in the same folder. Then, in the folder of a project, type `hx`. Its own files go to `~/.hx`, or to `$HX_ROOT`.
+
+- Agents work under your own user. hx closes its records and the accounts you add here to them. They can read your project folder and not change it. The rest of your home folder, with the sign-ins you use now, is not protected, and the network is open.
+- Switch off paid extra usage in the settings of each account first: hx cannot do that for you.
+- To take an account out, stop the work in every project and delete its file and its folder in `~/.hx/accounts`, for example `claude-2.json` and `claude-2`.
+- The work goes on without the window. The Mac does not go to sleep by itself while something is at work or planned. `Stop` in the panel of Esc ends both.
+
+## How to build on it
 
 1. Read [the founding issue](docs/FOUNDING_ISSUE.md): sections 1 to 4, 7 and 14 first.
 2. Open [docs/milestones/M0.md](docs/milestones/M0.md) and build it. M0 is the instrument alone: a budget of three days, and no agent is started.

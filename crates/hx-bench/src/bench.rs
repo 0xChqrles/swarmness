@@ -4,15 +4,17 @@
 
 use crate::common::{
     atomic_write_json, build_d20_order, build_step_env, compute_artifact_hash, copy_dir_writable,
-    default_safe_path, is_valid_git_sha40, matches_editable_patterns, remove_tree_force,
-    set_tree_readonly, truncate_str_chars, ArmRole, ArmSpec, BenchError, BuildUse, ForeignSighting,
-    JobState, PackConfig, RefusalReason, Result, ScoreDirection, ScratchDir, StepNeeds,
-    TrialRecord, VoidReason,
+    default_safe_path, files_under, is_same_file, is_valid_git_sha40, matches_editable_patterns,
+    remove_tree_force, set_tree_readonly, truncate_str_chars, ArmRole, ArmSpec, BenchError,
+    BuildUse, ForeignSighting, GateReason, JobState, PackConfig, RefusalReason, Result,
+    ScoreDirection, ScratchDir, StepNeeds, TrialRecord, VoidReason,
 };
 use crate::eval_agent::{
     DeviceProbe, DeviceState, EvalAgent, EvalCollectResult, EvalJobSpec, EvalJobStatus,
     FileDeviceProbe, PackDeviceProbe,
 };
+use crate::judge_suite::{JudgeSuiteReport, SUITE_TESTS};
+use crate::program_suite::changed_file;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -96,6 +98,72 @@ pub struct SeriesRecord {
     pub trace_counter: Option<String>,
     pub consecutive_voids: u32,
     pub opened_at: DateTime<Utc>,
+    /// Goal of this series, fixed when it is created.
+    #[serde(default)]
+    pub goal: Option<String>,
+    /// The locked judge of that goal. Without a goal the pack's own hash is the lock.
+    #[serde(default)]
+    pub judge: Option<SeriesJudge>,
+    /// Made by [`BenchService::submit_ungated`]: never timed.
+    #[serde(default)]
+    pub ungated: bool,
+    /// Why the series ended without a verdict: `reason: detail`. Nothing more is run for it.
+    #[serde(default)]
+    pub ended: Option<String>,
+}
+
+/// What a series takes from the locked judge of its goal, fixed when the series is created.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SeriesJudge {
+    pub id: String,
+    pub lock_hash: String,
+    /// Working gates, beside the pack's own `check`.
+    #[serde(default)]
+    pub gates: Vec<JudgeStage>,
+    #[serde(default)]
+    pub wires: Vec<JudgeWire>,
+    /// Whether the gates and the wires ran on the pinned artifact of this series.
+    #[serde(default)]
+    pub ran: bool,
+}
+
+/// One stage of a judge that is a program of the pack.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JudgeStage {
+    pub id: String,
+    pub cmd: String,
+    /// Whether it uses the evaluator, so that it waits for it as a run does.
+    #[serde(default)]
+    pub on_evaluator: bool,
+}
+
+impl SeriesJudge {
+    pub(crate) fn needs_evaluator(&self) -> bool {
+        let wires = self.wires.iter().map(|w| &w.stage);
+        self.gates.iter().chain(wires).any(|s| s.on_evaluator)
+    }
+}
+
+impl JudgeStage {
+    pub(crate) fn of(stage: &hx_core::PlanStage) -> Option<Self> {
+        Some(Self {
+            id: stage.id.clone(),
+            cmd: stage.cmd.clone()?,
+            on_evaluator: stage.needs == "evaluator",
+        })
+    }
+}
+
+/// One tripwire, with the level that the suite measured on the starting tree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JudgeWire {
+    pub id: String,
+    pub stage: JudgeStage,
+    pub reference: f64,
+    pub max_loss: f64,
+    /// The level of this series' artifact.
+    #[serde(default)]
+    pub observed: Option<f64>,
 }
 
 /// Persisted job record (02-data-model.md §7 & §10.1).
@@ -296,6 +364,13 @@ pub struct BenchService {
     repo_dir: PathBuf,
     path_var: String,
     state: BenchState,
+    /// Goal of the requests that name no question ([`BenchService::set_goal`]).
+    goal: Option<String>,
+    /// The draft judge of the suite's own bench, which has no goal ([`crate::program_suite`]).
+    pub(crate) draft_judge: Option<SeriesJudge>,
+    /// Whether a check that needs a busy evaluator waits for it. The supervisor's loop does not: it
+    /// has other work, and the job stays queued.
+    pub(crate) waits_for_evaluator: bool,
 }
 
 impl BenchService {
@@ -315,6 +390,8 @@ impl BenchService {
         let pack = PackConfig::from_core_pack(&core_pack)?;
 
         fs::create_dir_all(home_dir.join("artifacts"))?;
+        // What a killed bench left half built.
+        let _ = remove_tree_force(&home_dir.join("build"));
         fs::create_dir_all(home_dir.join("build"))?;
 
         let mut ledger = hx_core::Ledger::open(&home_dir)?;
@@ -385,7 +462,19 @@ impl BenchService {
             }
         }
 
-        Ok(Self {
+        let mut waiting = BTreeSet::new();
+        let series = &state.series;
+        for job in state.jobs.values_mut().filter(|j| !j.state.is_terminal()) {
+            // A check that was cut off: left as it is, it would be timed without a judge.
+            if series.get(&job.series).is_some_and(|s| s.ungated) {
+                job.state = JobState::Void;
+                job.detail = Some("the bench stopped during a check".to_string());
+            } else {
+                waiting.insert(job.series.clone());
+            }
+        }
+
+        let mut bench = Self {
             home_dir,
             pack_dir,
             core_pack,
@@ -394,7 +483,15 @@ impl BenchService {
             repo_dir,
             path_var: default_safe_path(),
             state,
-        })
+            goal: None,
+            draft_judge: None,
+            waits_for_evaluator: true,
+        };
+        // What the owner changed while the bench was closed ends the series that it concerns.
+        for series in waiting {
+            bench.end_if_it_may_not_go_on(&series, false)?;
+        }
+        Ok(bench)
     }
 
     /// Override `PATH` passed to pack build/check executables.
@@ -489,7 +586,10 @@ impl BenchService {
 
     /// Orient trial scores according to `pack.score_direction` so `hx-judge` always receives
     /// "higher is better" scores (03-pack-interface.md §2.3).
-    fn orient_trials(&self, mut trials: Vec<hx_judge::TrialInput>) -> Vec<hx_judge::TrialInput> {
+    pub(crate) fn orient_trials(
+        &self,
+        mut trials: Vec<hx_judge::TrialInput>,
+    ) -> Vec<hx_judge::TrialInput> {
         if self.pack.pack.score_direction == ScoreDirection::Lower {
             for t in &mut trials {
                 t.score = self.pack.pack.score_direction.orient_score(t.score);
@@ -500,13 +600,29 @@ impl BenchService {
 
     /// Orient null history diffs according to `pack.score_direction`.
     fn oriented_null_history(&self, evaluator_id: &str, proto: i64) -> Result<Vec<f64>> {
-        let mut diffs = self.ledger.null_history(evaluator_id, proto)?;
+        Ok(self.orient_null_diffs(self.ledger.null_history(evaluator_id, proto)?))
+    }
+
+    /// The null history that counts for a series: under a judge, only that judge's own (D57).
+    fn null_history_of_series(&self, series: &SeriesRecord) -> Result<Vec<f64>> {
+        let proto = series.protocol_version as i64;
+        let Some(ref judge) = series.judge else {
+            return self.oriented_null_history(&series.evaluator_id, proto);
+        };
+        Ok(self.orient_null_diffs(self.ledger.null_history_under_lock(
+            &series.evaluator_id,
+            proto,
+            &judge.lock_hash,
+        )?))
+    }
+
+    pub(crate) fn orient_null_diffs(&self, mut diffs: Vec<f64>) -> Vec<f64> {
         if self.pack.pack.score_direction == ScoreDirection::Lower {
             for d in &mut diffs {
                 *d = -*d;
             }
         }
-        Ok(diffs)
+        diffs
     }
 
     /// Enforce permanent `never_exact` ceiling mark for candidate, stack, or release inputs (M0-T05),
@@ -643,15 +759,293 @@ impl BenchService {
         Ok(record)
     }
 
+    /// Names the goal of the following requests that carry no question; `None` clears it. A request
+    /// with a question belongs to the goal of that question, whatever is set here.
+    pub fn set_goal(&mut self, goal: Option<String>) {
+        self.goal = goal;
+    }
+
+    /// The goal named by [`BenchService::set_goal`].
+    pub fn goal(&self) -> Option<&str> {
+        self.goal.as_deref()
+    }
+
+    /// Submit a request that gives no verdict (a leg's `./ask check`): it needs no locked judge.
+    pub fn submit_ungated(&mut self, req: MeasureRequest) -> Result<JobRecord> {
+        self.submit(req, false)
+    }
+
+    /// The goal of a request and the judge that decides about it, or why nothing is measured
+    /// (`11-goals-and-judges.md` §3, §6.1, §13.4). In a ledger without any goal: neither.
+    fn resolve_judge(
+        &self,
+        question: Option<&str>,
+    ) -> Result<(Option<String>, OrRefusal<Option<SeriesJudge>>)> {
+        let no_charter = |detail: String| (None, Err((RefusalReason::NoCharter, detail)));
+        let work = match (question, &self.goal) {
+            (None, Some(goal)) => hx_core::WorkGoal::One(goal.clone()),
+            _ => hx_core::goal_for_work(&self.ledger, question)?,
+        };
+        let goal = match work {
+            hx_core::WorkGoal::One(goal) => goal,
+            hx_core::WorkGoal::None if !hx_core::has_goals(&self.ledger)? => {
+                return Ok((None, Ok(None)));
+            }
+            hx_core::WorkGoal::None => {
+                return Ok(no_charter(match question {
+                    Some(q) => {
+                        format!("question '{q}' belongs to no goal; nothing is measured for it")
+                    }
+                    None => "no goal is named for this work; name one with --goal".to_string(),
+                }));
+            }
+            hx_core::WorkGoal::Several(goals) => {
+                return Ok(no_charter(format!(
+                    "no goal is named for this work; name one with --goal: {}",
+                    goals.join(", ")
+                )));
+            }
+        };
+        let state: Option<String> = self.ledger.goal_state(&goal)?;
+        let judge = match state.as_deref() {
+            None => return Ok(no_charter(format!("goal '{goal}' is not in the ledger"))),
+            Some("draft" | "active") => self.locked_judge(&goal)?,
+            Some(ended) => Err(goal_closed(&goal, ended)),
+        };
+        Ok((Some(goal), judge.map(Some)))
+    }
+
+    /// Why a request of the goal named by [`BenchService::set_goal`] would be refused whatever it
+    /// measures. Asked before its base is built, because building a base records it.
+    pub fn refusal_before_the_base(
+        &self,
+        base: Option<&str>,
+    ) -> Result<Option<(RefusalReason, String)>> {
+        match (self.resolve_judge(None)?.1, base) {
+            (Err(refusal), _) => Ok(Some(refusal)),
+            (Ok(Some(_)), Some(base)) => self.base_is_not_the_tested_tree(base),
+            (Ok(_), _) => Ok(None),
+        }
+    }
+
+    /// Outside `editable` a base must hold what the pack's source tree holds: the judge was tested
+    /// on that tree, and a later entry is only compared with its base
+    /// (`11-goals-and-judges.md` §6.1).
+    fn base_is_not_the_tested_tree(&self, base: &str) -> Result<Option<Refusal>> {
+        let scratch = ScratchDir::new("base")?;
+        let tree = scratch.path().join("tree");
+        fs::create_dir_all(&tree)?;
+        export_clean_git_tree(&self.repo_dir, base, &tree, scratch.path())?;
+        let source = &self.core_pack.source_dir;
+        let mut paths = files_under(&tree)?;
+        paths.extend(files_under(source)?);
+        paths.retain(|p| !matches_editable_patterns(p, &self.pack.editable));
+        let other: Vec<String> = paths
+            .into_iter()
+            .filter(|p| !is_same_file(&tree.join(p), &source.join(p)))
+            .take(5)
+            .collect();
+        Ok((!other.is_empty()).then(|| {
+            (
+                RefusalReason::Path,
+                format!(
+                    "the base {} is not the tree that the judge was tested on: {}",
+                    truncate_str_chars(base, 12),
+                    other.join(", ")
+                ),
+            )
+        }))
+    }
+
+    /// Why nothing more is run or decided for a series: its goal has ended, its judge is no longer
+    /// in force, or with `with_files` a file of the lock changed. `None`: it goes on.
+    fn why_it_may_not_go_on(
+        &self,
+        series: &SeriesRecord,
+        with_files: bool,
+    ) -> Result<Option<Refusal>> {
+        if self.draft_judge.is_some() || series.ungated {
+            return Ok(None);
+        }
+        let (Some(goal), Some(judge)) = (&series.goal, &series.judge) else {
+            let detail = "it was asked for before its goal had a judge; measure it again";
+            return Ok(hx_core::has_goals(&self.ledger)?
+                .then(|| (RefusalReason::NoCharter, detail.to_string())));
+        };
+        let state = self.ledger.goal_state(goal)?;
+        if let Some(ended) = state.filter(|s| s != "draft" && s != "active") {
+            return Ok(Some(goal_closed(goal, &ended)));
+        }
+        let id = &judge.id;
+        match self.ledger.locked_judge_of(goal)? {
+            Some((now, ..)) if now == *id => {}
+            Some((now, ..)) => {
+                let detail = format!("judge {id} was replaced by {now}");
+                return Ok(Some((RefusalReason::NoJudge, detail)));
+            }
+            None => {
+                let detail = format!("judge {id} is no longer locked");
+                return Ok(Some((RefusalReason::NoJudge, detail)));
+            }
+        }
+        if !with_files {
+            return Ok(None);
+        }
+        let Some(lock) = hx_core::JudgeLock::load(&self.ledger, &judge.lock_hash) else {
+            return Ok(Some((RefusalReason::NoJudge, OLD_LOCK.to_string())));
+        };
+        self.changed_since_the_lock(goal, &lock)
+    }
+
+    fn changed_since_the_lock(
+        &self,
+        goal: &str,
+        lock: &hx_core::JudgeLock,
+    ) -> Result<Option<Refusal>> {
+        let plan = self.ledger.read_blob(&lock.plan).ok();
+        let plan =
+            plan.and_then(|b| hx_core::MeasurementPlan::parse(&String::from_utf8_lossy(&b)).ok());
+        let changed = changed_file(&self.core_pack, plan.as_ref(), &lock.files);
+        Ok(changed.map(|path| {
+            (
+                RefusalReason::LockMismatch,
+                format!(
+                    "'{path}' is not what it was when the judge of {goal} was locked; restore it, or record a new plan, test and lock it"
+                ),
+            )
+        }))
+    }
+
+    /// Ends a series that may not go on: its waiting jobs are not run and it gets no verdict. A job
+    /// that runs is left to end.
+    fn end_if_it_may_not_go_on(&mut self, series_id: &str, with_files: bool) -> Result<bool> {
+        let Some(series) = self.state.series.get(series_id) else {
+            return Ok(false);
+        };
+        // A job that ran when the series ended may have left a next one behind it.
+        let (refusal, said) = match &series.ended {
+            Some(said) => (None, said.clone()),
+            None => match self.why_it_may_not_go_on(series, with_files)? {
+                Some((reason, detail)) => (Some(reason), format!("{}: {detail}", reason.as_str())),
+                None => return Ok(false),
+            },
+        };
+        let (reason, detail) = said.split_once(": ").unwrap_or(("", &said));
+        if let Some(series) = self.state.series.get_mut(series_id) {
+            series.ended = Some(said.clone());
+        }
+        let waiting = |j: &&mut JobRecord| {
+            j.series == series_id && !j.state.is_terminal() && j.state != JobState::Running
+        };
+        let mut ended = Vec::new();
+        for job in self.state.jobs.values_mut().filter(waiting) {
+            job.ended_at = Some(Utc::now());
+            job.detail = Some(detail.to_string());
+            if job.state == JobState::Ready {
+                job.state = JobState::Void;
+            } else {
+                job.state = JobState::Refused;
+                job.refusal = refusal;
+            }
+            ended.push((job.id.clone(), job.state));
+        }
+        for (id, state) in ended {
+            if state == JobState::Refused {
+                self.record_refused_job_in_ledger(&id)?;
+            } else if self.ledger_has_job(&id)? {
+                let ev = serde_json::json!({
+                    "id": id,
+                    "state": state.as_str(),
+                    "reason": reason,
+                    "detail": detail,
+                });
+                self.ledger.append("job.changed", "bench", ev)?;
+            }
+        }
+        self.persist()?;
+        Ok(true)
+    }
+
+    /// What `hx measure` says of a series that ended without a verdict.
+    fn void_series(&self, series_id: String) -> MeasureSeriesResult {
+        let ended = self.state.series[&series_id].ended.clone();
+        MeasureSeriesResult::Voided {
+            series_id,
+            reason: ended.unwrap_or_else(|| "consecutive_voids".to_string()),
+        }
+    }
+
+    /// The locked judge of `goal`, if it can give a verdict with this pack.
+    fn locked_judge(&self, goal: &str) -> Result<OrRefusal<SeriesJudge>> {
+        let no_judge = |detail: String| Ok(Err((RefusalReason::NoJudge, detail)));
+        let Some((id, kind, lock_hash)) = self.ledger.locked_judge_of(goal)? else {
+            return no_judge(format!(
+                "goal '{goal}' has no locked judge; no job runs and no verdict is written"
+            ));
+        };
+        if kind != hx_core::JudgeKind::Program.as_str() {
+            return no_judge(format!(
+                "judge '{id}' is of kind '{kind}'; no command gives verdicts under this kind yet"
+            ));
+        }
+
+        let read = |hash: &str| self.ledger.read_blob(hash).ok();
+        let Some(lock) = hx_core::JudgeLock::load(&self.ledger, &lock_hash) else {
+            return no_judge(OLD_LOCK.to_string());
+        };
+        let report: Option<JudgeSuiteReport> =
+            read(&lock.report).and_then(|b| serde_json::from_slice(&b).ok());
+        let plan: Option<hx_core::MeasurementPlan> = read(&lock.plan)
+            .and_then(|b| String::from_utf8(b).ok())
+            .and_then(|t| hx_core::MeasurementPlan::parse(&t).ok());
+        let (Some(report), Some(plan)) = (report, plan) else {
+            return no_judge(OLD_LOCK.to_string());
+        };
+        if is_old_lock(&self.ledger, &lock_hash) {
+            return no_judge(OLD_LOCK.to_string());
+        }
+        if let Some(refusal) = self.changed_since_the_lock(goal, &lock)? {
+            return Ok(Err(refusal));
+        }
+
+        let mut judge = SeriesJudge {
+            id,
+            lock_hash,
+            gates: gates_beside_check(&plan, &self.pack.check.cmd),
+            wires: Vec::new(),
+            ran: false,
+        };
+        for wire in &plan.tripwire {
+            let level = report.tripwires.iter().find(|l| l.id == wire.id);
+            let stage = plan.stage.iter().find(|s| s.id == wire.stage);
+            let (Some(level), Some(stage)) = (level, stage.and_then(JudgeStage::of)) else {
+                return no_judge(OLD_LOCK.to_string());
+            };
+            judge.wires.push(JudgeWire {
+                id: wire.id.clone(),
+                stage,
+                reference: level.reference,
+                max_loss: level.max_loss,
+                observed: None,
+            });
+        }
+        Ok(Ok(judge))
+    }
+
     /// Submit a measurement request.
     ///
-    /// Performs pre-queue checks:
+    /// In a ledger that has goals, a request whose goal has no locked judge is refused first.
+    /// Then performs pre-queue checks:
     /// 1. Validates `blind_spot` if named.
     /// 2. Checks changed paths against `pack.editable` BEFORE queueing (refused `path`, M0-T06).
     /// 3. Checks permanent `never_exact` ceiling mark for candidate/stack/release (refused `marked_ceiling`, M0-T05).
     ///
     /// If accepted, creates the series and queues its initial job in state `Queued`.
-    pub fn submit_measure(&mut self, mut req: MeasureRequest) -> Result<JobRecord> {
+    pub fn submit_measure(&mut self, req: MeasureRequest) -> Result<JobRecord> {
+        self.submit(req, true)
+    }
+
+    fn submit(&mut self, mut req: MeasureRequest, gives_verdict: bool) -> Result<JobRecord> {
         if !(1..=6).contains(&req.priority) {
             return Err(BenchError::InvalidJob(format!(
                 "priority must be in 1..=6, got {}",
@@ -665,6 +1059,24 @@ impl BenchService {
         let canonical_commit = verify_git_commit(&self.repo_dir, &req.commit_hash)?;
         req.base_commit = canonical_base;
         req.commit_hash = canonical_commit;
+
+        let (goal, judge) = if self.draft_judge.is_some() {
+            (None, Ok(self.draft_judge.clone()))
+        } else {
+            self.resolve_judge(req.question.as_deref())?
+        };
+        let (judge, refused) = match judge {
+            Ok(judge) => (judge, None),
+            // A check runs the gates of the judge when there is one, and needs none.
+            Err(_) if !gives_verdict => (None, None),
+            Err(refusal) => (None, Some(refusal)),
+        };
+        let refused = match (refused, &judge) {
+            (None, Some(_)) if self.draft_judge.is_none() => {
+                self.base_is_not_the_tested_tree(&req.base_commit)?
+            }
+            (refused, _) => refused,
+        };
 
         // Allocate globally unique IDs from the Ledger (single source of truth).
         let series_id = self.ledger.next_id("s")?;
@@ -691,6 +1103,10 @@ impl BenchService {
             trace_counter: req.trace_counter.clone(),
             consecutive_voids: 0,
             opened_at: now,
+            goal,
+            judge,
+            ungated: !gives_verdict,
+            ended: None,
         };
         self.state.series.insert(series_id.clone(), series);
 
@@ -722,6 +1138,15 @@ impl BenchService {
             poll_interval_ms: req.poll_interval_ms,
         };
 
+        // No judge, no job (D44).
+        if let Some((reason, detail)) = refused {
+            let job = make_refused(reason, detail);
+            self.state.jobs.insert(job.id.clone(), job.clone());
+            self.record_refused_job_in_ledger(&job.id)?;
+            self.persist()?;
+            return Ok(job);
+        }
+
         // 0. Validate blind spot if present.
         if let Some(ref bs) = req.blind_spot {
             if !self.pack.has_blind_spot(bs) {
@@ -737,12 +1162,16 @@ impl BenchService {
         }
 
         // 1. Validate every changed path is inside `pack.editable` BEFORE queueing (M0-T06).
-        let disallowed = check_editable_diff(
-            &self.repo_dir,
-            &req.base_commit,
-            &req.commit_hash,
-            &self.pack.editable,
-        )?;
+        // A planted case of the suite is the pack's own, and may change what no leg may.
+        let disallowed = match self.draft_judge {
+            Some(_) => Vec::new(),
+            None => check_editable_diff(
+                &self.repo_dir,
+                &req.base_commit,
+                &req.commit_hash,
+                &self.pack.editable,
+            )?,
+        };
         if !disallowed.is_empty() {
             let job = make_refused(
                 RefusalReason::Path,
@@ -805,6 +1234,56 @@ impl BenchService {
         Ok(job)
     }
 
+    /// [`BenchService::build_and_check_job`] for the supervisor, whose loop has other work: it does
+    /// not wait for an evaluator that is in use, and a fault of this one job does not end it. The job
+    /// is then still `Queued`, or `Refused` with the fault.
+    pub fn build_and_check_unless_busy(
+        &mut self,
+        job_id: &str,
+        eval_agent: &EvalAgent,
+    ) -> Result<JobRecord> {
+        self.waits_for_evaluator = false;
+        let built = self.build_if_free(job_id, eval_agent);
+        self.waits_for_evaluator = true;
+        let (state, refusal) = match built {
+            Err(BenchError::EvaluatorBusy) => (JobState::Queued, None),
+            Err(
+                fault @ (BenchError::Git(_)
+                | BenchError::PackContract(_)
+                | BenchError::InvalidJob(_)
+                | BenchError::ArtifactNotFound(_)
+                | BenchError::ArtifactHashMismatch { .. }),
+            ) => (JobState::Refused, Some(fault.to_string())),
+            other => return other,
+        };
+        if let Some(fault) = refusal {
+            if self.state.jobs[job_id].state == JobState::Queued {
+                self.transition_job(job_id, JobState::Building)?;
+            }
+            self.refuse_job(job_id, RefusalReason::Build, fault)?;
+        } else if self.state.jobs[job_id].state != state {
+            self.transition_job(job_id, state)?;
+        }
+        Ok(self.state.jobs[job_id].clone())
+    }
+
+    fn build_if_free(&mut self, job_id: &str, eval_agent: &EvalAgent) -> Result<JobRecord> {
+        let job = self.state.jobs.get(job_id).cloned();
+        let job = job.ok_or_else(|| BenchError::JobNotFound(job_id.to_string()))?;
+        let judge = self
+            .state
+            .series
+            .get(&job.series)
+            .and_then(|s| s.judge.as_ref());
+        let needs_evaluator = self.pack.check.needs == StepNeeds::Evaluator
+            || judge.is_some_and(SeriesJudge::needs_evaluator);
+        // Asked before the build too: a build whose check cannot run would be made in vain.
+        if needs_evaluator {
+            drop(self.wait_for_evaluator(&job, eval_agent)?);
+        }
+        self.build_and_check_job(job_id, eval_agent)
+    }
+
     /// Execute the `Queued -> Building -> Checking -> Ready` (or `Refused`) pipeline for a job.
     ///
     /// Runs outside the evaluator lock except when `pack.check.needs == StepNeeds::Evaluator`.
@@ -823,10 +1302,21 @@ impl BenchService {
             self.state.series.get(&job.series).cloned().ok_or_else(|| {
                 BenchError::InvalidJob(format!("missing series '{}'", job.series))
             })?;
+        // The programs of the pack are about to run.
+        if self.end_if_it_may_not_go_on(&job.series, true)? {
+            return Ok(self.state.jobs[job_id].clone());
+        }
 
         // If series already has a pinned artifact (later job of same series), jump `Queued -> Ready`.
+        // A series that stopped during its checks has the artifact and not their answer.
         if let Some(ref pinned_hash) = series.artifact {
-            if job.state == JobState::Queued && self.artifact_dir(pinned_hash).exists() {
+            let checked = self
+                .state
+                .artifacts
+                .get(pinned_hash)
+                .is_some_and(|a| a.exact.is_some())
+                && series.judge.as_ref().is_none_or(|j| j.ran);
+            if checked && job.state == JobState::Queued && self.artifact_dir(pinned_hash).exists() {
                 let artifact_rec = self.state.artifacts.get(pinned_hash).cloned();
                 self.prepare_job_arms_and_ready(
                     job_id,
@@ -842,8 +1332,9 @@ impl BenchService {
         // Transition Queued -> Building.
         self.transition_job(job_id, JobState::Building)?;
 
-        let build_dir = self.home_dir.join("build").join(job_id);
-        let _ = remove_tree_force(&build_dir);
+        // A name of its own: the build of a bench that was killed may still write into the old one.
+        let attempt = format!("{job_id}-{}", Utc::now().timestamp_micros());
+        let build_dir = self.home_dir.join("build").join(attempt);
         let built = self.run_clean_build(&job.commit_hash, &build_dir, &[])?;
         let _ = remove_tree_force(&build_dir);
 
@@ -960,6 +1451,11 @@ impl BenchService {
         ) && !check_result.exact
         {
             self.refuse_job(job_id, RefusalReason::Exactness, check_result.summary)?;
+            return Ok(self.state.jobs[job_id].clone());
+        }
+
+        if let Some((reason, detail)) = self.run_judge_stages(&job, &artifact_hash, eval_agent)? {
+            self.refuse_job(job_id, reason, detail)?;
             return Ok(self.state.jobs[job_id].clone());
         }
 
@@ -1122,6 +1618,9 @@ impl BenchService {
         eval_agent: &EvalAgent,
     ) -> Result<JobRecord> {
         let spec = self.build_eval_spec(job_id)?;
+        if self.end_if_it_may_not_go_on(&self.state.jobs[job_id].series.clone(), true)? {
+            return Ok(self.state.jobs[job_id].clone());
+        }
         // Transition to Running and persist BEFORE launching on evaluator so crash recovery finds it.
         self.transition_job(job_id, JobState::Running)?;
         if let Some(job) = self.state.jobs.get_mut(job_id) {
@@ -1140,6 +1639,9 @@ impl BenchService {
         eval_agent: &EvalAgent,
     ) -> Result<JobRecord> {
         let spec = self.build_eval_spec(job_id)?;
+        if self.end_if_it_may_not_go_on(&self.state.jobs[job_id].series.clone(), true)? {
+            return Ok(self.state.jobs[job_id].clone());
+        }
         self.transition_job(job_id, JobState::Running)?;
         if let Some(job) = self.state.jobs.get_mut(job_id) {
             job.started_at = Some(Utc::now());
@@ -1580,6 +2082,15 @@ impl BenchService {
         Ok(self.ledger.has_trial(job_id, idx)?)
     }
 
+    /// The hash that a series and its verdicts carry: the judge's lock, or without a goal the
+    /// pack's own (D57).
+    fn lock_of_series(&self, series: &SeriesRecord) -> String {
+        match series.judge {
+            Some(ref judge) => judge.lock_hash.clone(),
+            None => self.core_pack.judge_lock.clone(),
+        }
+    }
+
     fn ensure_series_and_job_in_ledger(
         &mut self,
         job_id: &str,
@@ -1615,9 +2126,12 @@ impl BenchService {
                 "artifact": art,
                 "evaluator_id": series.evaluator_id,
                 "protocol_version": series.protocol_version as i64,
-                "judge_lock": self.core_pack.judge_lock,
+                "judge_lock": self.lock_of_series(&series),
             });
             if let Some(obj) = s_ev.as_object_mut() {
+                if let Some(ref g) = series.goal {
+                    obj.insert("goal".to_string(), serde_json::json!(g));
+                }
                 if let Some(ref q) = series.question {
                     obj.insert("question".to_string(), serde_json::json!(q));
                 }
@@ -1875,14 +2389,27 @@ impl BenchService {
             return Ok(None);
         }
 
-        let null_diffs =
-            self.oriented_null_history(&series.evaluator_id, series.protocol_version as i64)?;
-        let plan = hx_judge::VerdictPlan::from_null_history(
+        // The goal, the judge and its files are what they were (11-goals-and-judges.md §7.2, §7.5),
+        // and the owner has not frozen the judge (§7.4).
+        if self.end_if_it_may_not_go_on(series_id, true)? {
+            return Ok(None);
+        }
+        if let Some(ref judge) = series.judge {
+            if hx_core::is_judge_frozen(&self.ledger, &judge.id)?.is_some() {
+                return Ok(None);
+            }
+        }
+
+        let null_diffs = self.null_history_of_series(&series)?;
+        let mut plan = hx_judge::VerdictPlan::from_null_history(
             &null_diffs,
             self.pack.verdict.planned_job_error,
             self.pack.verdict.smallest_gain,
             series.blind_spot.clone(),
         );
+        if let Some(ref judge) = series.judge {
+            plan.tripwires = judge.wires.iter().map(JudgeWire::spec).collect();
+        }
         let trials = self.orient_trials(self.ledger.trials_for_series(series_id)?);
         let verdict = hx_judge::judge(&trials, &plan);
 
@@ -1891,23 +2418,26 @@ impl BenchService {
         };
 
         let v_id = self.ledger.next_id("v")?;
-        let judge_lock = self.core_pack.judge_lock.clone();
-        self.ledger.append(
-            "verdict.recorded",
-            "bench",
-            serde_json::json!({
-                "id": v_id,
-                "series": series_id,
-                "outcome": verdict.outcome.as_str(),
-                "mean": mean,
-                "se": se,
-                "jobs": verdict.jobs,
-                "plan": verdict.plan,
-                "protocol_version": series.protocol_version as i64,
-                "judge_lock": judge_lock,
-                "origin": "measured",
-            }),
-        )?;
+        let judge_lock = self.lock_of_series(&series);
+        let mut v_ev = serde_json::json!({
+            "id": v_id,
+            "series": series_id,
+            "outcome": verdict.outcome.as_str(),
+            "mean": mean,
+            "se": se,
+            "jobs": verdict.jobs,
+            "plan": verdict.plan,
+            "protocol_version": series.protocol_version as i64,
+            "judge_lock": judge_lock,
+            "origin": "measured",
+        });
+        if let (Some(obj), Some(ref goal)) = (v_ev.as_object_mut(), &series.goal) {
+            obj.insert("goal".to_string(), serde_json::json!(goal));
+        }
+        if let (Some(obj), Some(ref wire)) = (v_ev.as_object_mut(), &verdict.tripwire) {
+            obj.insert("tripwire".to_string(), serde_json::json!(wire));
+        }
+        self.ledger.append("verdict.recorded", "bench", v_ev)?;
 
         Ok(Some(EvaluatedVerdict {
             id: v_id,
@@ -1925,7 +2455,6 @@ impl BenchService {
         eval_agent: &EvalAgent,
     ) -> Result<MeasureSeriesResult> {
         let use_kind = req.use_kind;
-        let removes = req.removes.clone();
         let evaluator_id = req.evaluator_id.clone();
 
         let job1 = self.submit_measure(req)?;
@@ -1957,6 +2486,9 @@ impl BenchService {
         match use_kind {
             BuildUse::Trace => {
                 let done = self.run_ready_job_sync(&after_check.id, eval_agent)?;
+                if self.state.series[&series_id].ended.is_some() {
+                    return Ok(self.void_series(series_id));
+                }
                 if done.state == JobState::Void {
                     return Ok(MeasureSeriesResult::Voided {
                         series_id,
@@ -1978,51 +2510,19 @@ impl BenchService {
                 // Ceiling runs 2 jobs and records a measured `price` claim (04-measuring-service.md §10.1).
                 let done_jobs = self.run_series_to_done_count(&series_id, 2, 4, eval_agent)?;
                 if done_jobs.len() < 2 {
-                    return Ok(MeasureSeriesResult::Voided {
-                        series_id,
-                        reason: "consecutive_voids".to_string(),
-                    });
+                    return Ok(self.void_series(series_id));
                 }
-                let trials = self.orient_trials(self.ledger.trials_for_series(&series_id)?);
-                let (summaries, _) = hx_judge::summarize_jobs(&trials);
-                let diffs: Vec<f64> = summaries.iter().map(|s| s.d).collect();
-                let mean = hx_judge::exact_mean(&diffs).unwrap_or(0.0);
-                let proto = self.pack.protocol.version as i64;
-                let null_diffs = self.oriented_null_history(&evaluator_id, proto)?;
-                let est =
-                    hx_judge::compute_job_error(&null_diffs, self.pack.verdict.planned_job_error);
-                let se = est.job_error / (diffs.len().max(1) as f64).sqrt();
-
-                let removed_name = removes.unwrap_or_else(|| "unspecified".to_string());
-                let base_commit = self.state.series[&series_id].base_commit.clone();
-                let base_id = self.resolve_base_id(&base_commit)?;
-                let claim_id = self.ledger.next_id("c")?;
-                let mut claim_ev = serde_json::json!({
-                    "id": claim_id,
-                    "kind": "price",
-                    "statement": format!("Removing {removed_name} changes score by {mean:+.4} (se {se:.4})"),
-                    "origin": "measured",
-                    "evidence": [series_id],
-                    "class": "private",
-                    "scope": format!("removing {removed_name}, by this ceiling arm"),
-                    "removed": removed_name,
-                    "value": mean,
-                    "se": se,
-                    "jobs": diffs.len() as i64,
-                });
-                if let (Some(obj), Some(b_id)) = (claim_ev.as_object_mut(), base_id) {
-                    obj.insert("base".to_string(), serde_json::json!(b_id));
-                }
-                self.ledger.append("claim.added", "bench", claim_ev)?;
-
+                let Some(price) = self.record_price(&series_id)? else {
+                    return Ok(self.void_series(series_id));
+                };
                 Ok(MeasureSeriesResult::Ceiling {
                     series_id,
                     artifact,
-                    claim_id,
-                    mean,
-                    se,
+                    claim_id: price.claim_id,
+                    mean: price.mean,
+                    se: price.se,
                     jobs: done_jobs,
-                    spread_provisional: est.spread_provisional,
+                    spread_provisional: price.spread_provisional,
                 })
             }
             _ => {
@@ -2032,6 +2532,14 @@ impl BenchService {
                     return Err(BenchError::Refused(format!(
                         "acceptances are frozen on evaluator '{evaluator_id}'"
                     )));
+                }
+                if let Some(ref judge) = self.state.series[&series_id].judge {
+                    if let Some(why) = hx_core::is_judge_frozen(&self.ledger, &judge.id)? {
+                        return Err(BenchError::Refused(format!(
+                            "judge '{}' is frozen ({why}); it accepts nothing until the owner rules or locks a new version",
+                            judge.id
+                        )));
+                    }
                 }
                 let mut looks = Vec::new();
                 for target_jobs in [2usize, 4usize, 8usize] {
@@ -2043,10 +2551,7 @@ impl BenchService {
                         eval_agent,
                     )?;
                     if done_jobs.len() < target_jobs {
-                        return Ok(MeasureSeriesResult::Voided {
-                            series_id,
-                            reason: "consecutive_voids".to_string(),
-                        });
+                        return Ok(self.void_series(series_id));
                     }
                     if let Some(ev) = self.evaluate_series_look(&series_id)? {
                         let is_term = ev.verdict.outcome.is_terminal();
@@ -2059,6 +2564,8 @@ impl BenchService {
                                 final_verdict: Box::new(ev),
                             });
                         }
+                    } else if self.state.series[&series_id].ended.is_some() {
+                        return Ok(self.void_series(series_id));
                     } else if self.check_null_freeze_now(&evaluator_id)? {
                         return Err(BenchError::Refused(format!(
                             "acceptances became frozen on evaluator '{evaluator_id}' during series '{series_id}'"
@@ -2078,6 +2585,49 @@ impl BenchService {
                 })
             }
         }
+    }
+
+    /// Records the measured price of a ceiling whose jobs are done, once. `None` when the series may
+    /// not go on.
+    pub(crate) fn record_price(&mut self, series_id: &str) -> Result<Option<Price>> {
+        if self.end_if_it_may_not_go_on(series_id, true)? {
+            return Ok(None);
+        }
+        let series = self.state.series[series_id].clone();
+        let trials = self.orient_trials(self.ledger.trials_for_series(series_id)?);
+        let (summaries, _) = hx_judge::summarize_jobs(&trials);
+        let diffs: Vec<f64> = summaries.iter().map(|s| s.d).collect();
+        let mean = hx_judge::exact_mean(&diffs).unwrap_or(0.0);
+        let null_diffs = self.null_history_of_series(&series)?;
+        let est = hx_judge::compute_job_error(&null_diffs, self.pack.verdict.planned_job_error);
+        let se = est.job_error / (diffs.len().max(1) as f64).sqrt();
+
+        let removed_name = series.removes.as_deref().unwrap_or("unspecified");
+        let base_id = self.resolve_base_id(&series.base_commit)?;
+        let claim_id = self.ledger.next_id("c")?;
+        let mut claim_ev = serde_json::json!({
+            "id": claim_id,
+            "kind": "price",
+            "statement": format!("Removing {removed_name} changes score by {mean:+.4} (se {se:.4})"),
+            "origin": "measured",
+            "evidence": [series_id],
+            "class": "private",
+            "scope": format!("removing {removed_name}, by this ceiling arm"),
+            "removed": removed_name,
+            "value": mean,
+            "se": se,
+            "jobs": diffs.len() as i64,
+        });
+        if let (Some(obj), Some(b_id)) = (claim_ev.as_object_mut(), base_id) {
+            obj.insert("base".to_string(), serde_json::json!(b_id));
+        }
+        self.ledger.append("claim.added", "bench", claim_ev)?;
+        Ok(Some(Price {
+            claim_id,
+            mean,
+            se,
+            spread_provisional: est.spread_provisional,
+        }))
     }
 
     /// Run jobs in `series_id` until `target_done` jobs are `Done` (or consecutive voids stop replacement).
@@ -2101,7 +2651,8 @@ impl BenchService {
                 .filter(|j| j.series == series_id && j.state == JobState::Done)
                 .map(|j| j.id.clone())
                 .collect();
-            if done_ids.len() >= target_done {
+            let has_ended = self.state.series[series_id].ended.is_some();
+            if done_ids.len() >= target_done || has_ended {
                 return Ok(done_ids);
             }
 
@@ -2411,6 +2962,14 @@ impl BenchService {
         if self.pack.check.needs != StepNeeds::Evaluator {
             return Ok(None);
         }
+        self.wait_for_evaluator(job, eval_agent).map(Some)
+    }
+
+    fn wait_for_evaluator(
+        &self,
+        job: &JobRecord,
+        eval_agent: &EvalAgent,
+    ) -> Result<crate::eval_agent::EvalLockGuard> {
         let probe: Box<dyn DeviceProbe> =
             if job.device_file.is_some() || job.foreign_pid_file.is_some() {
                 Box::new(FileDeviceProbe {
@@ -2428,20 +2987,26 @@ impl BenchService {
                 })
             };
         let poll_interval = Duration::from_millis(job.poll_interval_ms.max(5));
-        loop {
+        let is_busy = || -> Result<bool> {
             let report = eval_agent.device(Some(probe.as_ref()))?;
-            if report.state == DeviceState::Busy {
-                std::thread::sleep(poll_interval);
-                continue;
+            Ok(report.state == DeviceState::Busy)
+        };
+        loop {
+            if !is_busy()? {
+                let guard = match self.waits_for_evaluator {
+                    true => Some(eval_agent.acquire_lock()?),
+                    false => eval_agent.try_acquire_lock()?,
+                };
+                if let Some(guard) = guard {
+                    if !is_busy()? {
+                        return Ok(guard);
+                    }
+                }
             }
-            let guard = eval_agent.acquire_lock()?;
-            let report_after = eval_agent.device(Some(probe.as_ref()))?;
-            if report_after.state == DeviceState::Busy {
-                drop(guard);
-                std::thread::sleep(poll_interval);
-                continue;
+            if !self.waits_for_evaluator {
+                return Err(BenchError::EvaluatorBusy);
             }
-            return Ok(Some(guard));
+            std::thread::sleep(poll_interval);
         }
     }
 
@@ -2550,6 +3115,108 @@ impl BenchService {
         })
     }
 
+    /// Runs the gates and the tripwires of the series' judge once on its pinned artifact. Returns
+    /// why the job is refused, if it is; the levels of the wires stay with the series.
+    fn run_judge_stages(
+        &mut self,
+        job: &JobRecord,
+        artifact_hash: &str,
+        eval_agent: &EvalAgent,
+    ) -> Result<Option<Refusal>> {
+        // A ceiling and a trace give no verdict, and may be wrong on purpose.
+        if matches!(job.use_kind, BuildUse::Ceiling | BuildUse::Trace) {
+            return self.keep_levels(&job.series, None);
+        }
+        let Some(judge) = self.state.series[&job.series].judge.clone() else {
+            return Ok(None);
+        };
+        let dir = self.artifact_dir(artifact_hash);
+        let run = |stage: &JudgeStage| -> Result<StageAnswer> {
+            let _guard = match stage.on_evaluator {
+                true => Some(self.wait_for_evaluator(job, eval_agent)?),
+                false => None,
+            };
+            Ok(self.run_judge_stage(stage, &dir))
+        };
+        let refused = |stage: &JudgeStage, detail: String| {
+            Ok(Some((
+                RefusalReason::Gate(GateReason::of_stage(&stage.id)),
+                detail,
+            )))
+        };
+        for gate in &judge.gates {
+            match run(gate)? {
+                Ok((true, _)) => {}
+                Ok((false, last)) if last.is_empty() => {
+                    return refused(gate, format!("gate '{}' said no", gate.id));
+                }
+                Ok((false, last)) | Err(last) => return refused(gate, last),
+            }
+        }
+        let mut levels = Vec::new();
+        for wire in &judge.wires {
+            match run(&wire.stage)?.and_then(|answer| wire_level(&wire.stage, &answer)) {
+                Ok(level) => levels.push(level),
+                Err(why) => {
+                    let detail = format!("tripwire '{}' gave no value: {why}", wire.id);
+                    return refused(&wire.stage, detail);
+                }
+            }
+        }
+        self.keep_levels(&job.series, Some(levels))
+    }
+
+    fn keep_levels(&mut self, series: &str, levels: Option<Vec<f64>>) -> Result<Option<Refusal>> {
+        let series = self.state.series.get_mut(series);
+        if let Some(judge) = series.and_then(|s| s.judge.as_mut()) {
+            judge.ran = true;
+            for (wire, level) in judge.wires.iter_mut().zip(levels.unwrap_or_default()) {
+                wire.observed = Some(level);
+            }
+            self.persist()?;
+        }
+        Ok(None)
+    }
+
+    /// Runs one stage of a judge on an artifact, in the clean environment of `check`: whether it
+    /// ended with 0, and the last line it printed. An end other than 0 or 1 is no answer.
+    pub(crate) fn run_judge_stage(&self, stage: &JudgeStage, artifact_dir: &Path) -> StageAnswer {
+        let id = &stage.id;
+        let exe = self.core_pack.own_program(&stage.cmd)?;
+        let output = (|| {
+            let scratch = ScratchDir::new("stage")?;
+            let mut cmd = Command::new(exe);
+            cmd.arg(artifact_dir)
+                .current_dir(scratch.path())
+                .env_clear()
+                .envs(build_step_env(
+                    &self.path_var,
+                    scratch.path(),
+                    &self.pack_dir,
+                    None,
+                )?)
+                .stdin(Stdio::null());
+            run_command_with_timeout(cmd, self.pack.check.timeout_s)
+        })()
+        .map_err(|e| format!("stage '{id}' could not run: {e}"))?;
+        let last_line = |bytes: &[u8]| {
+            let text = String::from_utf8_lossy(bytes);
+            let line = text.lines().rfind(|l| !l.trim().is_empty());
+            line.unwrap_or_default().trim().chars().take(400).collect()
+        };
+        match output.status.code() {
+            Some(code @ (0 | 1)) => {
+                let mut said: String = last_line(&output.stdout);
+                if said.is_empty() {
+                    said = last_line(&output.stderr);
+                }
+                Ok((code == 0, said))
+            }
+            Some(code) => Err(format!("stage '{id}' ended with code {code}")),
+            None => Err(format!("stage '{id}' was stopped before it answered")),
+        }
+    }
+
     fn invoke_check(
         &self,
         artifact_dir: &Path,
@@ -2595,6 +3262,92 @@ impl BenchService {
         }
         Ok(parsed)
     }
+}
+
+/// A refusal before any job runs: the reason and its detail.
+type Refusal = (RefusalReason, String);
+type OrRefusal<T> = std::result::Result<T, Refusal>;
+
+fn goal_closed(goal: &str, state: &str) -> Refusal {
+    (
+        RefusalReason::GoalClosed,
+        format!("goal '{goal}' is '{state}'; nothing more is measured for it"),
+    )
+}
+
+/// The price that a ceiling gave.
+pub(crate) struct Price {
+    pub claim_id: String,
+    pub mean: f64,
+    pub se: f64,
+    pub spread_provisional: bool,
+}
+
+/// What the owner reads about a judge that was locked before its pack, its suite and its limits
+/// were tied to it. Its old verdicts stay.
+const OLD_LOCK: &str = "this judge was locked before packs were tied to it; test and lock it again";
+
+/// Whether a judge was locked before packs were tied to it: it gives no verdict.
+pub fn is_old_lock(ledger: &hx_core::Ledger, lock_hash: &str) -> bool {
+    let Some(lock) = hx_core::JudgeLock::load(ledger, lock_hash) else {
+        return true;
+    };
+    let report = ledger.read_blob(&lock.report).ok();
+    let report = report.and_then(|b| serde_json::from_slice::<JudgeSuiteReport>(&b).ok());
+    let names_all_tests = report.is_some_and(|r| r.tests_named() >= SUITE_TESTS.len());
+    !names_all_tests || !lock.files.iter().any(|f| f.path == "pack.toml")
+}
+
+/// Whether a stage of a judge ended with 0, and its last line. Or why it gave no answer.
+pub(crate) type StageAnswer = std::result::Result<(bool, String), String>;
+
+/// The level that a tripwire printed: `{"v":1,"value":N}` on its last line.
+pub(crate) fn wire_level(
+    stage: &JudgeStage,
+    (ok, last): &(bool, String),
+) -> std::result::Result<f64, String> {
+    let level = serde_json::from_str::<serde_json::Value>(last)
+        .ok()
+        .filter(|v| *ok && v["v"] == 1)
+        .and_then(|v| v["value"].as_f64());
+    level.ok_or_else(|| {
+        format!(
+            "stage '{}' did not print {{\"v\":1,\"value\":N}} on its last line and end with 0",
+            stage.id
+        )
+    })
+}
+
+impl JudgeWire {
+    /// What the verdict rule reads: a level with no error, higher is better (D44).
+    pub(crate) fn spec(&self) -> hx_judge::TripwireSpec {
+        hx_judge::TripwireSpec {
+            id: self.id.clone(),
+            max_loss: self.max_loss,
+            reference: self.reference,
+            noisy: false,
+            null_error: 0.0,
+            threshold_se: 2.0,
+            lower_is_worse: true,
+            observed: self.observed.into_iter().collect(),
+        }
+    }
+}
+
+/// The working gates of a plan that are not the pack's `check`, which runs on every entry anyway.
+pub(crate) fn gates_beside_check(
+    plan: &hx_core::MeasurementPlan,
+    check_cmd: &str,
+) -> Vec<JudgeStage> {
+    let bare = |cmd: &str| cmd.trim().trim_start_matches("./").to_string();
+    plan.stage
+        .iter()
+        .filter(|s| {
+            s.stage_type == hx_core::StageType::Gate && s.part == hx_core::StagePart::Working
+        })
+        .filter_map(JudgeStage::of)
+        .filter(|s| bare(&s.cmd) != bare(check_cmd))
+        .collect()
 }
 
 struct CleanBuildOutcome {
@@ -2751,7 +3504,7 @@ fn export_clean_git_tree(
     Ok(())
 }
 
-fn run_command_with_timeout(
+pub(crate) fn run_command_with_timeout(
     mut cmd: Command,
     timeout_s: Option<u64>,
 ) -> Result<std::process::Output> {

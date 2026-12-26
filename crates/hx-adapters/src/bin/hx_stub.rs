@@ -129,7 +129,12 @@ fn main() {
             | "-o" => {
                 idx += 2;
             }
-            "--verbose" | "--json" | "--no-server" | "--dangerously-skip-permissions" => {
+            "--verbose"
+            | "--json"
+            | "--no-server"
+            | "--dangerously-skip-permissions"
+            | "--dangerously-bypass-approvals-and-sandbox"
+            | "--skip-git-repo-check" => {
                 idx += 1;
             }
             "--" => {
@@ -169,6 +174,11 @@ fn main() {
 
     if show_version {
         println!("{} ({}-stub)", scenario.tool_version, scenario.imitates);
+        process::exit(0);
+    }
+
+    if scenario.imitates == "claude" && captured_prompt.as_deref() == Some("/usage") {
+        print_claude_usage(&scenario);
         process::exit(0);
     }
 
@@ -305,9 +315,12 @@ fn escape_json_inner(s: &str) -> String {
 }
 
 /// Simulates `codex app-server` JSON-RPC for `account/rateLimits/read` (`06-adapters.md` §5.2).
+/// Like the real one it refuses every request before `initialize` and `initialized`.
 fn run_codex_app_server(scenario: &StubScenario) {
     let stdin = io::stdin();
     let now = Utc::now();
+    let mut greeted = false;
+    let mut ready = false;
     for line_res in stdin.lock().lines() {
         let Ok(line) = line_res else {
             break;
@@ -326,6 +339,22 @@ fn run_codex_app_server(scenario: &StubScenario) {
                 "hx-stub: account/rateLimitResetCredit/consume is forbidden by 06-adapters.md §5.2"
             );
             process::exit(99);
+        }
+        if method == "initialize" {
+            greeted = true;
+            println!("{}", json!({"id": id, "result": {"userAgent": "hx-stub"}}));
+            continue;
+        }
+        if method == "initialized" {
+            ready = greeted;
+            continue;
+        }
+        if !ready {
+            println!(
+                "{}",
+                json!({"id": id, "error": {"code": -32600, "message": "Not initialized"}})
+            );
+            continue;
         }
         if method == "account/rateLimits/read" {
             let rate_limits: Vec<Value> = scenario
@@ -361,6 +390,21 @@ fn run_codex_app_server(scenario: &StubScenario) {
             break;
         }
     }
+}
+
+/// Prints the answer to `claude -p "/usage"` with the quota of the scenario.
+fn print_claude_usage(scenario: &StubScenario) {
+    let now = chrono::Utc::now();
+    let limits: Vec<Value> = scenario
+        .resolve_quota(now)
+        .iter()
+        .map(|q| {
+            json!({"kind": q.window, "percent": q.used_fraction.map(|u| u * 100.0),
+                "resets_at": q.resets_at, "scope": null})
+        })
+        .collect();
+    let report = json!({"rate_limits": {"limits": limits, "extra_usage": {"is_enabled": false}}});
+    println!("{}", json!({"type": "system", "usage_report": report}));
 }
 
 /// Prints `agy usage --json` native shape (`command.data.groups[].buckets[]`, `06-adapters.md` §6.2),

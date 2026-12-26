@@ -1,0 +1,96 @@
+//! Programs that a session has left running in its folder. Most of them are in its process group and
+//! end with it; one that made a group of its own is found by its working folder.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use hx_adapters::adapter::run_command_with_timeout;
+
+use crate::keeper_loop::STOP_GRACE;
+
+/// Ends each program of this user that works inside `folder` and has no terminal: one with a
+/// terminal is the owner's, who looks around there. The group `spared` is left alone.
+pub(crate) fn end_leftovers(folder: &Path, spared: Option<u32>) {
+    let Ok(folder) = fs::canonicalize(folder) else {
+        return;
+    };
+    let mut inside = working_folders();
+    inside.retain(|p| p.folder.starts_with(&folder) && Some(p.group) != spared);
+    let ids: Vec<i32> = inside.iter().map(|p| p.id).collect();
+    let left = without_terminal(&ids);
+    left.iter().for_each(|id| signal(*id, libc::SIGTERM));
+    let start = Instant::now();
+    while left.iter().any(|id| is_alive(*id)) && start.elapsed() < STOP_GRACE {
+        sleep(Duration::from_millis(20));
+    }
+    left.iter().for_each(|id| signal(*id, libc::SIGKILL));
+}
+
+struct Program {
+    id: i32,
+    group: u32,
+    folder: PathBuf,
+}
+
+/// The programs of this user, each with its working folder.
+fn working_folders() -> Vec<Program> {
+    // SAFETY: it takes nothing and cannot fail.
+    let user = unsafe { libc::getuid() }.to_string();
+    let mut lsof = Command::new("/usr/sbin/lsof");
+    // One letter begins each line: `p` the number, `g` the group, `n` the folder. In another
+    // language than this one it would write a name with an accent in signs of its own.
+    lsof.env("LC_ALL", "en_US.UTF-8")
+        .args(["-a", "-u", &user, "-d", "cwd", "-F", "pgn"]);
+    let mut found = Vec::new();
+    let (mut id, mut group) = (0, 0);
+    for line in said(&mut lsof).lines() {
+        let Some((kind, rest)) = line.split_at_checked(1) else {
+            continue;
+        };
+        match kind {
+            "p" => id = rest.parse().unwrap_or_default(),
+            "g" => group = rest.parse().unwrap_or_default(),
+            "n" if id > 1 => found.push(Program {
+                id,
+                group,
+                folder: rest.into(),
+            }),
+            _ => {}
+        }
+    }
+    found
+}
+
+fn without_terminal(ids: &[i32]) -> Vec<i32> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let ids: Vec<String> = ids.iter().map(i32::to_string).collect();
+    let mut ps = Command::new("/bin/ps");
+    ps.args(["-o", "pid=,tty=", "-p", &ids.join(",")]);
+    let said = said(&mut ps);
+    let lines = said.lines().filter_map(|l| l.trim().split_once(' '));
+    let without = lines.filter(|(_, terminal)| terminal.trim() == "??");
+    without.filter_map(|(id, _)| id.parse().ok()).collect()
+}
+
+fn said(command: &mut Command) -> String {
+    let answer = run_command_with_timeout(command, Duration::from_secs(10), STOP_GRACE);
+    let printed = answer.map(|a| a.stdout).unwrap_or_default();
+    String::from_utf8_lossy(&printed).into_owned()
+}
+
+fn is_alive(id: i32) -> bool {
+    // SAFETY: signal 0 only asks.
+    unsafe { libc::kill(id, 0) == 0 }
+}
+
+fn signal(id: i32, signal: i32) {
+    // SAFETY: a number above 1 names one program, and never a group.
+    unsafe {
+        libc::kill(id, signal);
+    }
+}

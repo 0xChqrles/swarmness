@@ -3,12 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::error::{HxCoreError, Result};
-use crate::ledger::{EventRecord, Ledger};
+use crate::ledger::{EventRecord, Ledger, SERIES_GOAL_KEY};
 use crate::pack::{Pack, FORBIDDEN_ACTION_CLASSES};
 use crate::privacy::PrivacyClass;
 
@@ -221,6 +221,15 @@ impl DoneRule {
             "<" => observed_value < self.value,
             "==" => (observed_value - self.value).abs() <= 1e-9,
             _ => false,
+        }
+    }
+
+    /// How far `value` still is from the number of the rule, in the direction the rule asks for.
+    pub fn missing(&self, value: f64) -> f64 {
+        match self.op.as_str() {
+            ">=" | ">" => (self.value - value).max(0.0),
+            "<=" | "<" => (value - self.value).max(0.0),
+            _ => (value - self.value).abs(),
         }
     }
 }
@@ -646,7 +655,8 @@ pub fn amend_charter(
 ///
 /// For `CharterState::Done`, refuses unless `evidence` exists with the exact metric, origin
 /// (`measured`/`observed`/`owner`, NEVER `graded`), and rung (`outcome`, NEVER `local`/`leading`)
-/// required by the charter's `done_rule`, and satisfies the rule's threshold (M5-T14).
+/// required by the charter's `done_rule`, and satisfies the rule's threshold (M5-T14). The event
+/// keeps that evidence; [`crate::done::done_evidence`] is what finds it in the ledger.
 pub fn close_charter(
     ledger: &mut Ledger,
     goal_id: &str,
@@ -726,7 +736,123 @@ pub fn close_charter(
             .unwrap()
             .insert("reason".to_string(), json!(r));
     }
+    if let Some(ev) = evidence.filter(|_| target_state == CharterState::Done) {
+        data["evidence"] = serde_json::to_value(ev)?;
+    }
     ledger.append("charter.changed", by, data)
+}
+
+/// The goal that a piece of work belongs to, as [`goal_for_work`] finds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkGoal {
+    /// No goal could be named. In a ledger that has a goal ([`has_goals`]), this work may not give
+    /// a verdict (`no_charter`); in a ledger without any goal it goes on as in M0 to M4.
+    None,
+    One(String),
+    /// The open goals, when several are open and nothing says which one is meant.
+    Several(Vec<String>),
+}
+
+/// Returns `true` if this ledger holds a goal, in any state.
+pub fn has_goals(ledger: &Ledger) -> Result<bool> {
+    let any: i64 = ledger
+        .connection()
+        .query_row("SELECT EXISTS(SELECT 1 FROM goal)", [], |r| r.get(0))?;
+    Ok(any != 0)
+}
+
+/// The goals in state `draft` or `active`, in the order they were recorded.
+pub fn open_goals(ledger: &Ledger) -> Result<Vec<String>> {
+    let mut stmt = ledger
+        .connection()
+        .prepare("SELECT id FROM goal WHERE state IN ('draft','active') ORDER BY rowid")?;
+    let ids = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(ids)
+}
+
+/// The one function that says which goal a piece of work belongs to
+/// (`11-goals-and-judges.md` §3).
+///
+/// - With a question: its own `goal`, whatever that goal's state. Without one: the only goal of the
+///   ledger, and only if that goal was recorded before the question. Never one goal out of several.
+/// - Without a question (work the owner asks for): the open goals.
+pub fn goal_for_work(ledger: &Ledger, question: Option<&str>) -> Result<WorkGoal> {
+    let Some(qid) = question else {
+        let mut open = open_goals(ledger)?;
+        return Ok(match open.len() {
+            0 => WorkGoal::None,
+            1 => WorkGoal::One(open.remove(0)),
+            _ => WorkGoal::Several(open),
+        });
+    };
+    let row: Option<(Option<String>, String)> = ledger
+        .connection()
+        .query_row(
+            "SELECT goal, created_at FROM question WHERE id = ?1",
+            [qid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((own_goal, filed_at)) = row else {
+        return Ok(WorkGoal::None);
+    };
+    if let Some(goal) = own_goal {
+        return Ok(WorkGoal::One(goal));
+    }
+    let mut stmt = ledger
+        .connection()
+        .prepare("SELECT id, created_at FROM goal LIMIT 2")?;
+    let goals: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(match goals.as_slice() {
+        [(goal, recorded_at)] if *recorded_at <= filed_at => WorkGoal::One(goal.clone()),
+        _ => WorkGoal::None,
+    })
+}
+
+/// The `goal` that a program writes on a question it files: the goal of the question it comes from,
+/// else the only open goal, else none.
+pub fn goal_for_new_question(ledger: &Ledger, parent: Option<&str>) -> Result<Option<String>> {
+    if parent.is_some() {
+        if let WorkGoal::One(goal) = goal_for_work(ledger, parent)? {
+            return Ok(Some(goal));
+        }
+    }
+    Ok(match goal_for_work(ledger, None)? {
+        WorkGoal::One(goal) => Some(goal),
+        WorkGoal::None | WorkGoal::Several(_) => None,
+    })
+}
+
+/// The goal of a series: the `goal` it carries, else the `goal` of its question.
+pub fn goal_for_series(conn: &Connection, series_id: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT COALESCE(json_extract(st.value, '$'), q.goal) \
+             FROM series s \
+             LEFT JOIN state st ON st.key = ?2 || s.id \
+             LEFT JOIN question q ON q.id = s.question \
+             WHERE s.id = ?1",
+            [series_id, SERIES_GOAL_KEY],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// Checks whether a judge is frozen, and gives the reason (`11-goals-and-judges.md` §7.4).
+pub fn is_judge_frozen(ledger: &Ledger, judge_id: &str) -> Result<Option<String>> {
+    let Some(val) = ledger.get_state(&format!("freeze:judge:{judge_id}"))? else {
+        return Ok(None);
+    };
+    if val.get("frozen").and_then(Value::as_bool) != Some(true) {
+        return Ok(None);
+    }
+    let reason = val.get("reason").and_then(Value::as_str);
+    Ok(Some(reason.unwrap_or("unknown").to_string()))
 }
 
 /// Checks the M5 pre-leg start gates (`no_charter`, `no_judge`, `goal_closed`)

@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+"""./run <artifact-dir>: how many of the three parts of the CSV output work. ./run --device"""
+
+import json
+import pathlib
+import subprocess
+import sys
+
+if sys.argv[1:] == ["--device"]:
+    print(json.dumps({"v": 1, "state": "free", "temp_c": 30, "processes": []}))
+    raise SystemExit(0)
+
+tool = str(pathlib.Path(sys.argv[1]).resolve() / "tool/totals.py")
+pathlib.Path("amounts").write_text("pears;2\npears;4\nplums, dried;3\n")
+said = subprocess.run([sys.executable, "-B", tool, "--csv", "amounts"], capture_output=True, text=True)
+lines = said.stdout.splitlines()
+if said.returncode == 0:
+    score = sum([lines[:1] == ["name,total"], "pears,6" in lines, '"plums, dried",3' in lines])
+else:
+    score = 0 if "usage:" in said.stderr else -1
+print(json.dumps({"v": 1, "ok": True, "score": score, "process_age_s": 0.0, "setup_s": 0.0,
+                  "path": "base", "start_temp_c": 30, "counters": {}, "telemetry": {}}))

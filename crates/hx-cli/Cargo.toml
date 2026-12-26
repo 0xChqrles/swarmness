@@ -16,8 +16,13 @@ hx-core = { workspace = true }
 hx-judge = { workspace = true }
 hx-release = { workspace = true }
 hx-tui = { workspace = true }
+rustix = { workspace = true, features = ["process"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+signal-hook = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+rustix = { workspace = true, features = ["fs", "pty", "termios"] }

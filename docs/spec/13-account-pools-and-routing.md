@@ -11,6 +11,8 @@ This document is an amendment: decisions **D65 to D68** of [decisions.md](../dec
 
 **Everything on this page is PROPOSED** unless it restates a numbered decision: field names, defaults, scoring weights, and command lines.
 
+**A goal started with `hx`** uses none of the slots, shares and rules below. Its accounts are in [section 9](#9-the-accounts-of-a-goal-started-with-hx).
+
 ## 1. Multi-account subscription pools (D65)
 
 ### 1.1 Motivation and honest terms-of-service note
@@ -186,8 +188,8 @@ To uphold D2 (zone isolation) and D58 (judge stages written by legs run without 
 
 To run the supervisor and external heartbeat checker cleanly on Linux or macOS without hand-writing daemon boilerplate:
 
-- `hx service print --systemd [--hx-bin PATH] [--pack-dir PATH] [--user NAME] [--restart-sec N]` prints a ready-to-install hardened `systemd` service unit (restarts on failure, `NoNewPrivileges=yes`, `PrivateTmp=yes`, clean `STOP`-file compatible shutdown, zero API-key environment variables).
-- `hx service print --launchd [--hx-bin PATH] [--pack-dir PATH]` prints a macOS `launchd` `.plist` file for the supervisor.
+- `hx service print --systemd [--hx-bin PATH] [--pack-dir PATH] [--work-dir PATH] [--user NAME] [--restart-sec N]` prints a ready-to-install hardened `systemd` service unit (restarts on failure, `NoNewPrivileges=yes`, `PrivateTmp=yes`, clean `STOP`-file compatible shutdown, zero API-key environment variables).
+- `hx service print --launchd [--hx-bin PATH] [--pack-dir PATH] [--work-dir PATH]` prints a macOS `launchd` `.plist` file for the supervisor.
 - `hx service print` is strictly read-only: it prints unit files to stdout and never installs, enables, or modifies system service managers without the owner.
 
 ## 5. Ledger persistence (zero breaking schema change)
@@ -220,7 +222,7 @@ Commands added on top of [09-owner-controls.md](09-owner-controls.md):
 | `hx route clear <rule_id>` | marks a routing rule removed |
 | `hx route explain --kind KIND [--goal G] [--tag T] [--class open\|private] [--unsteered]` | dry-runs `select_slot_for_task` and prints candidate score breakdowns |
 | `hx fleet [--max-legs N] [--auto-balance true\|false]` | inspects or adjusts `FleetResourceConfig` |
-| `hx service print --systemd\|--launchd [--hx-bin PATH] [--pack-dir PATH] [--user NAME] [--restart-sec N]` | prints `systemd` or `launchd` unit templates |
+| `hx service print --systemd\|--launchd [--hx-bin PATH] [--pack-dir PATH] [--work-dir PATH] [--user NAME] [--restart-sec N]` | prints `systemd` or `launchd` unit templates |
 
 ## 7. What this does not solve
 
@@ -236,3 +238,19 @@ Commands added on top of [09-owner-controls.md](09-owner-controls.md):
 | D66, fleet resource dial, usage-driven auto-routing, explicit rules, D62 exemption | section 2 |
 | D67, strategist `route` proposals (always owner-confirmed) | section 3 |
 | D68, Linux `bwrap` sandbox and `systemd`/`launchd` service unit export | section 4 |
+
+## 9. The accounts of a goal started with `hx`
+
+This departs from D65 for the personal alpha (decision of 2026-12-25). The owner wants one pool of accounts, used evenly and to the full, that is connected once and then needs no settings. So there are no slots in the ledger, no shares, no clearance per slot, and a sign-in instead of four attestations. The code is `hx-adapters/src/accounts.rs`.
+
+| File | Content |
+|---|---|
+| `accounts/<id>/` | the tool's own folder. `<id>` is `claude-1`, `codex-1`, `agy-1` |
+| `accounts/<id>.json` | the vendor, whether it is signed in and since when, whether it is the sign-in of this Mac (`already_here`), and its limits. Several goals change it: each reads it, changes it and writes it under the lock of `accounts/.lock`, which is held only for that |
+
+- **Connecting.** Signing in is the owner's yes to the account being used. The line above the accounts asks them to switch off paid extra usage first. Then the tool's own login command (`claude auth login`, `codex login`, `agy login`) runs in the owner's terminal, outside the wall, in the account's folder. hx never sees the sign-in. Afterwards the tool is asked for its status, exit code first. For Codex, `config.toml` keeps the sign-in in the account's folder.
+- **The sign-in of this Mac.** An account may be the one that the tool has here anyway, taken without a new sign-in. hx then sets no account variable at all. A first start needs no sign-in that way. The tool's own use by the owner and the sessions of hx share its allowance.
+- **Paid usage** is read from the vendor, before a start and after a session ([06](06-adapters.md#114-the-limits-and-paid-usage)). An account with it is not started.
+- **The choice.** Signed in and not closed for the model; then the fewest running sessions of this goal; then the lowest used part; then the one that has rested longest. The used part is that of the fullest window, and 0 when it is unknown or its reset has passed. An account takes any number of sessions at once ([07](07-quota.md), section 13).
+- **What a task or the keeper can name** is `claude`, `codex`, `agy` or one account (`claude-2`), with `/NAME` for a model. hx knows no model names. If no account is open for it, that task waits and others go on; the keeper is served by another one.
+- **After a session.** A limit closes the pair of account and model, as named, until the reset. Without a time, and after a throttle or a failure, it is closed for 10 minutes (PROPOSED). A lost sign-in is only cleared by a finished sign-in of the owner, because a status command may still say "signed in". A session that began before that sign-in does not sign the account out again.

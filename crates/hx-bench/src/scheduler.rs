@@ -3,9 +3,12 @@
 //! (`docs/spec/05-work-lifecycle.md` §3 & §7, `docs/spec/07-quota.md` §9, M2-13).
 
 use crate::common::{BenchError, Result};
-use crate::stacks::verify_question_price_not_stale;
+use crate::stacks::{verify_question_price_not_stale, PRICE_IS_STALE};
 use hx_adapters::types::{Clearance, ProviderKind};
-use hx_core::{Ledger, PrivacyClass};
+use hx_core::{
+    check_goal_start_gate, goal_for_new_question, goal_for_work, question_of_record, HxCoreError,
+    Ledger, PrivacyClass, WorkGoal,
+};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -141,6 +144,8 @@ pub struct SchedulerConfig {
     pub max_fleet_legs: usize,
     pub median_wait_shrink_secs: f64,
     pub all_hands_ceiling_units: f64,
+    /// Leave out the questions that the start gate of their goal refuses (11 §13.4).
+    pub require_charter: bool,
 }
 
 impl Default for SchedulerConfig {
@@ -152,6 +157,7 @@ impl Default for SchedulerConfig {
             max_fleet_legs: DEFAULT_MAX_FLEET_LEGS,
             median_wait_shrink_secs: DEFAULT_MEDIAN_WAIT_SHRINK_SECS,
             all_hands_ceiling_units: ALL_HANDS_CEILING_THRESHOLD,
+            require_charter: false,
         }
     }
 }
@@ -439,14 +445,14 @@ impl Scheduler {
 
         let mut stmt = ledger
             .connection()
-            .prepare(
+            .prepare(&format!(
                 "SELECT q.id, q.pool, c.id, c.value \
                  FROM question q \
                  JOIN claim c ON q.price = c.id \
                  WHERE q.kind = 'build' AND q.state IN ('open', 'active', 'waiting') \
                    AND c.kind = 'price' AND c.origin = 'measured' \
-                   AND c.stale = 0 AND c.withdrawn = 0 AND c.value IS NOT NULL",
-            )
+                   AND NOT {PRICE_IS_STALE} AND c.withdrawn = 0 AND c.value IS NOT NULL",
+            ))
             .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
 
         let mut ranked: Vec<RankedPricedQuestion> = stmt
@@ -613,9 +619,11 @@ impl Scheduler {
             };
 
             let qid = ledger.next_id("q")?;
+            let one_line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
             let statement = format!(
-                "Reopen closure {cid} ({}) after fact {fact_id}: {fact_stmt}",
-                form.as_deref().unwrap_or("closed form")
+                "Reopen closure {cid} ({}) after fact {fact_id}: {}",
+                one_line(form.as_deref().unwrap_or("closed form")),
+                one_line(fact_stmt)
             );
             let mut q_ev = json!({
                 "id": qid,
@@ -635,6 +643,10 @@ impl Scheduler {
             }
             if let Some(b) = latest_base.clone().or(cbase) {
                 q_ev["base"] = json!(b);
+            }
+            let parent = question_of_record(ledger, &cid)?;
+            if let Some(goal) = goal_for_new_question(ledger, parent.as_deref())? {
+                q_ev["goal"] = json!(goal);
             }
             ledger.append("question.created", "runner", q_ev)?;
             ledger.append(
@@ -677,13 +689,20 @@ impl Scheduler {
         let mut slots_left = input.free_slots;
         let mut card_lanes_used = input.active_card_lanes;
         let mut d17_occupied = input.d17_lane_occupied;
-        let mut d16_skipped: BTreeSet<String> = BTreeSet::new();
+        // A question that its goal does not let start takes no slot and is no barrier.
+        let refused: BTreeSet<String> = if self.config.require_charter {
+            questions_refused_by_goal(ledger)?.into_keys().collect()
+        } else {
+            BTreeSet::new()
+        };
+        let mut d16_skipped = refused.clone();
         let mut stale_checked: BTreeSet<String> = BTreeSet::new();
         // Track assignments made during THIS pass per question (families assigned so far).
         let mut assigned_this_pass: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
         // Check if Rule 2 new-base barrier is active (open `base_account:*` question with 0 legs).
-        let base_account_qid = find_pending_base_account_question(ledger)?;
+        let base_account_qid =
+            find_pending_base_account_question(ledger)?.filter(|q| !refused.contains(q));
 
         // Refuse open build questions citing a stale price, deduplicating `start.refused`
         // ledger events since the latest `base.changed` so repeated ticks do not spam the log.
@@ -737,7 +756,8 @@ impl Scheduler {
 
             // If we are down to the last reserved slot for D17 (or D17 is vacant and no higher Rule 1 lift exists),
             // let D17 claim the slot!
-            let has_open_lift = !find_rule1_lifts(ledger, &assigned_this_pass)?.is_empty();
+            let has_open_lift =
+                !find_rule1_lifts(ledger, &refused, &assigned_this_pass)?.is_empty();
             let use_d17_now = d17_candidate.is_some() && (slots_left == 1 || !has_open_lift);
 
             if use_d17_now {
@@ -792,7 +812,7 @@ impl Scheduler {
             }
 
             // Rule 1: New public piece with stated mechanism -> `lift` (within 30m, queue priority 3).
-            if let Some(qid) = find_rule1_lifts(ledger, &assigned_this_pass)?
+            if let Some(qid) = find_rule1_lifts(ledger, &refused, &assigned_this_pass)?
                 .into_iter()
                 .next()
             {
@@ -931,24 +951,37 @@ impl Scheduler {
             }
 
             // Rule 6: Fewer than 3 priced questions open -> `account` leg on least recently examined subsystem.
-            let open_priced_count = count_open_non_stale_priced_questions(ledger)?;
+            let open_priced_count = count_open_non_stale_priced_questions(ledger, &refused)?;
             if open_priced_count < 3 {
                 // First pick an already-open account question (including any D19 probe!), or file one for
                 // the least recently examined subsystem.
-                let acct_qid = match find_open_account_question(ledger, &assigned_this_pass)? {
-                    Some(existing) => Some(existing),
-                    None => {
-                        if let Some(subsys) =
-                            pick_least_recently_examined_subsystem(ledger, &self.config.subsystems)?
+                let acct_qid =
+                    match find_open_account_question(ledger, &refused, &assigned_this_pass)? {
+                        Some(existing) => Some(existing),
+                        // One that could not start would be filed anew at every pass.
+                        None if self.config.require_charter
+                            && refusal_of_goal(
+                                ledger,
+                                goal_for_new_question(ledger, None)?.as_deref(),
+                                "account",
+                            )?
+                            .is_some() =>
                         {
-                            let new_qid = file_subsystem_account_question(ledger, &subsys)?;
-                            out.account_questions_filed.push(new_qid.clone());
-                            Some(new_qid)
-                        } else {
                             None
                         }
-                    }
-                };
+                        None => {
+                            if let Some(subsys) = pick_least_recently_examined_subsystem(
+                                ledger,
+                                &self.config.subsystems,
+                            )? {
+                                let new_qid = file_subsystem_account_question(ledger, &subsys)?;
+                                out.account_questions_filed.push(new_qid.clone());
+                                Some(new_qid)
+                            } else {
+                                None
+                            }
+                        }
+                    };
                 if let Some(qid) = acct_qid {
                     if let Some(assign) = self.try_assign_question(
                         ledger,
@@ -1112,7 +1145,9 @@ impl Scheduler {
         if q.kind != "account" {
             let total_legs = count_all_legs(ledger, question_id)?;
             if total_legs == 0 {
-                if let Some(probe_qid) = check_or_file_d19_probe(ledger, &q)? {
+                if let Some(probe_qid) =
+                    check_or_file_d19_probe(ledger, &q, self.config.require_charter)?
+                {
                     if !out.d19_probes_filed.contains(&probe_qid) {
                         out.d19_probes_filed.push(probe_qid.clone());
                     }
@@ -1472,6 +1507,11 @@ impl Scheduler {
             if has_existing_combine(ledger, &pool, current_base.as_deref())? {
                 continue;
             }
+            // A pair of two goals would have no goal to be measured for.
+            let goal = goal_of_source(ledger, a)?;
+            if goal != goal_of_source(ledger, b)? {
+                continue;
+            }
             let qid = ledger.next_id("q")?;
             let mut ev = json!({
                 "id": qid,
@@ -1491,6 +1531,9 @@ impl Scheduler {
             }
             if let Some(ref base_id) = current_base {
                 ev["base"] = json!(base_id);
+            }
+            if let Some(goal) = goal {
+                ev["goal"] = json!(goal);
             }
             ledger.append("question.created", "runner", ev)?;
             filed.push(qid);
@@ -1533,22 +1576,33 @@ impl Scheduler {
             if has_existing_combine(ledger, &combine_pool, current_base.as_deref())? {
                 continue;
             }
-            // Find the first compatible pair (respecting `sealed_to` non-conflict).
-            let mut chosen: Option<(&CardInfo, &CardInfo, &'static str, Option<String>)> = None;
+            // Find the first compatible pair (one goal, and respecting `sealed_to` non-conflict).
+            let mut goals = Vec::with_capacity(group.len());
+            for card in &group {
+                goals.push(goal_of_source(ledger, &card.0)?);
+            }
+            type Pair<'a> = (&'a CardInfo, &'a CardInfo, &'static str, Option<String>);
+            let mut chosen: Option<(Pair, Option<String>)> = None;
             'outer: for i in 0..group.len() {
                 for j in (i + 1)..group.len() {
+                    if goals[i] != goals[j] {
+                        continue;
+                    }
                     if let Some((out_class, out_sealed_to)) = combine_strictest_class(
                         &group[i].2,
                         group[i].3.as_deref(),
                         &group[j].2,
                         group[j].3.as_deref(),
                     ) {
-                        chosen = Some((&group[i], &group[j], out_class, out_sealed_to));
+                        chosen = Some((
+                            (&group[i], &group[j], out_class, out_sealed_to),
+                            goals[i].clone(),
+                        ));
                         break 'outer;
                     }
                 }
             }
-            let Some((c1, c2, out_class, out_sealed_to)) = chosen else {
+            let Some(((c1, c2, out_class, out_sealed_to), goal)) = chosen else {
                 continue;
             };
             let qid = ledger.next_id("q")?;
@@ -1568,6 +1622,9 @@ impl Scheduler {
             }
             if let Some(ref base_id) = current_base {
                 ev["base"] = json!(base_id);
+            }
+            if let Some(goal) = goal {
+                ev["goal"] = json!(goal);
             }
             ledger.append("question.created", "runner", ev)?;
             filed.push(qid);
@@ -1593,6 +1650,51 @@ struct QuestionRow {
     base: Option<String>,
     sources: Vec<String>,
     pinned: bool,
+}
+
+/// The questions that `check_goal_start_gate` refuses, each with its reason and detail.
+pub(crate) fn questions_refused_by_goal(ledger: &Ledger) -> Result<BTreeMap<String, String>> {
+    let questions: Vec<(String, String)> = {
+        let mut stmt = ledger
+            .connection()
+            .prepare("SELECT id, kind FROM question WHERE state IN ('open', 'active', 'waiting')")
+            .map_err(|e| BenchError::Core(HxCoreError::Sql(e)))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| BenchError::Core(HxCoreError::Sql(e)))?;
+        rows.collect::<std::result::Result<_, _>>()
+            .map_err(|e| BenchError::Core(HxCoreError::Sql(e)))?
+    };
+    let mut refused = BTreeMap::new();
+    for (id, kind) in questions {
+        if let Some(why) = refusal_of_question(ledger, &id, &kind)? {
+            refused.insert(id, why);
+        }
+    }
+    Ok(refused)
+}
+
+fn refusal_of_question(ledger: &Ledger, question: &str, kind: &str) -> Result<Option<String>> {
+    match goal_for_work(ledger, Some(question))? {
+        WorkGoal::One(goal) => refusal_of_goal(ledger, Some(&goal), kind),
+        WorkGoal::None | WorkGoal::Several(_) => Ok(Some(format!(
+            "no_charter: question '{question}' belongs to no goal; no leg starts for it"
+        ))),
+    }
+}
+
+fn refusal_of_goal(ledger: &Ledger, goal: Option<&str>, kind: &str) -> Result<Option<String>> {
+    match check_goal_start_gate(ledger, goal, kind, false) {
+        Ok(()) => Ok(None),
+        Err(HxCoreError::Epistemic(why)) => Ok(Some(why)),
+        Err(e) => Err(BenchError::Core(e)),
+    }
+}
+
+/// The goal that a combine question takes from one of its two sources.
+fn goal_of_source(ledger: &Ledger, record_id: &str) -> Result<Option<String>> {
+    let parent = question_of_record(ledger, record_id)?;
+    Ok(goal_for_new_question(ledger, parent.as_deref())?)
 }
 
 fn load_question_row(ledger: &Ledger, question_id: &str) -> Result<QuestionRow> {
@@ -1701,12 +1803,13 @@ fn already_logged_stale_price_questions(ledger: &Ledger) -> Result<BTreeSet<Stri
 fn find_stale_price_build_questions(ledger: &Ledger) -> Result<Vec<(String, String)>> {
     let mut stmt = ledger
         .connection()
-        .prepare(
+        .prepare(&format!(
             "SELECT q.id, c.id \
              FROM question q JOIN claim c ON q.price = c.id \
-             WHERE q.kind = 'build' AND q.state IN ('open', 'active', 'waiting') AND c.stale = 1 \
+             WHERE q.kind = 'build' AND q.state IN ('open', 'active', 'waiting') \
+               AND {PRICE_IS_STALE} \
              ORDER BY q.id ASC",
-        )
+        ))
         .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
     let rows = stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
@@ -1751,6 +1854,7 @@ fn find_pinned_questions(
 
 fn find_rule1_lifts(
     ledger: &Ledger,
+    refused: &BTreeSet<String>,
     assigned: &BTreeMap<String, Vec<String>>,
 ) -> Result<Vec<String>> {
     let mut stmt = ledger
@@ -1768,7 +1872,7 @@ fn find_rule1_lifts(
         .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
     Ok(ids
         .into_iter()
-        .filter(|id| !assigned.contains_key(id))
+        .filter(|id| !refused.contains(id) && !assigned.contains_key(id))
         .collect())
 }
 
@@ -1849,15 +1953,15 @@ fn find_largest_non_stale_priced_question(
     // and prioritize explicitly `unsteered = 1` questions first.
     let mut stmt = ledger
         .connection()
-        .prepare(
+        .prepare(&format!(
             "SELECT q.id, c.value \
              FROM question q JOIN claim c ON q.price = c.id \
              WHERE q.kind = 'build' AND q.state IN ('open', 'active', 'waiting') \
                AND q.origin <> 'strategist' \
                AND c.kind = 'price' AND c.origin = 'measured' \
-               AND c.stale = 0 AND c.withdrawn = 0 AND c.value IS NOT NULL \
+               AND NOT {PRICE_IS_STALE} AND c.withdrawn = 0 AND c.value IS NOT NULL \
              ORDER BY q.unsteered DESC, c.value DESC, q.id ASC",
-        )
+        ))
         .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
     let rows: Vec<(String, f64)> = stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))
@@ -1892,24 +1996,31 @@ fn find_largest_non_stale_priced_question(
         .map(|id| (id, None)))
 }
 
-fn count_open_non_stale_priced_questions(ledger: &Ledger) -> Result<usize> {
-    let n: i64 = ledger
+fn count_open_non_stale_priced_questions(
+    ledger: &Ledger,
+    refused: &BTreeSet<String>,
+) -> Result<usize> {
+    let mut stmt = ledger
         .connection()
-        .query_row(
-            "SELECT COUNT(*) \
+        .prepare(&format!(
+            "SELECT q.id \
              FROM question q JOIN claim c ON q.price = c.id \
              WHERE q.kind = 'build' AND q.state IN ('open', 'active', 'waiting') \
                AND c.kind = 'price' AND c.origin = 'measured' \
-               AND c.stale = 0 AND c.withdrawn = 0",
-            [],
-            |r| r.get(0),
-        )
+               AND NOT {PRICE_IS_STALE} AND c.withdrawn = 0",
+        ))
         .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
-    Ok(n.max(0) as usize)
+    let ids: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+    Ok(ids.iter().filter(|id| !refused.contains(*id)).count())
 }
 
 fn find_open_account_question(
     ledger: &Ledger,
+    refused: &BTreeSet<String>,
     assigned: &BTreeMap<String, Vec<String>>,
 ) -> Result<Option<String>> {
     let mut stmt = ledger
@@ -1925,7 +2036,9 @@ fn find_open_account_question(
         .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
-    Ok(ids.into_iter().find(|id| !assigned.contains_key(id)))
+    Ok(ids
+        .into_iter()
+        .find(|id| !refused.contains(id) && !assigned.contains_key(id)))
 }
 
 fn pick_least_recently_examined_subsystem(
@@ -1982,6 +2095,9 @@ fn file_subsystem_account_question(ledger: &mut Ledger, subsystem: &str) -> Resu
     if let Some(b) = current_base {
         ev["base"] = json!(b);
     }
+    if let Some(goal) = goal_for_new_question(ledger, None)? {
+        ev["goal"] = json!(goal);
+    }
     ledger.append("question.created", "runner", ev)?;
     Ok(qid)
 }
@@ -2035,7 +2151,8 @@ fn is_all_hands_question(ledger: &Ledger, q: &QuestionRow, threshold: f64) -> Re
         .optional()
         .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?
         .flatten();
-    Ok(val.is_some_and(|v| v >= threshold))
+    let is_fresh = verify_question_price_not_stale(ledger, &q.id)?.is_ok();
+    Ok(is_fresh && val.is_some_and(|v| v >= threshold))
 }
 
 fn count_active_or_waiting_legs(ledger: &Ledger, question_id: &str) -> Result<usize> {
@@ -2148,16 +2265,23 @@ fn evaluate_d16(
     let mut stmt = ledger
         .connection()
         .prepare(
-            "SELECT id, family, end_class, ended_at \
+            "SELECT id, family, end_class, ended_at, result_hash \
              FROM leg \
              WHERE question = ?1 AND state IN ('closed', 'lost') \
              ORDER BY started_at ASC, id ASC",
         )
         .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
 
-    let ended_legs: Vec<(String, String, Option<String>, Option<String>)> = stmt
+    type EndedLeg = (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let ended_legs: Vec<EndedLeg> = stmt
         .query_map([&q.id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })
         .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?
         .collect::<std::result::Result<Vec<_>, _>>()
@@ -2174,12 +2298,17 @@ fn evaluate_d16(
     let mut first_full_coverage_count: Option<usize> = None;
     let mut last_leg_end: Option<String> = None;
 
-    for (_lid, fam, end_class, ended_at) in &ended_legs {
+    for (_lid, fam, end_class, ended_at, result) in &ended_legs {
         if matches!(
             end_class.as_deref(),
             Some("QUOTA") | Some("THROTTLE") | Some("CONTEXT") | Some("AUTH") | Some("DENIED")
         ) {
             continue;
+        }
+        if let Some(hash) = result {
+            if ended_on_judge_issue(ledger, hash)? {
+                continue;
+            }
         }
         qualifying_count += 1;
         tried_families.insert(fam.clone());
@@ -2317,6 +2446,27 @@ fn evaluate_d16(
     }
 }
 
+/// A leg that ended `blocked` on an issue about the judge says nothing about the question
+/// (`05 §5.6` and §10.4).
+fn ended_on_judge_issue(ledger: &Ledger, result_hash: &str) -> Result<bool> {
+    let Ok(bytes) = ledger.read_blob(result_hash) else {
+        return Ok(false);
+    };
+    let result: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    let (Some("blocked"), Some(issue)) = (result["answer"].as_str(), result["issue"].as_str())
+    else {
+        return Ok(false);
+    };
+    ledger
+        .connection()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM claim WHERE id = ?1 AND kind = 'issue')",
+            [issue.trim()],
+            |r| r.get(0),
+        )
+        .map_err(|e| BenchError::Core(HxCoreError::Sql(e)))
+}
+
 fn collect_tried_forms(ledger: &Ledger, q: &QuestionRow) -> Result<Vec<String>> {
     let mut forms = Vec::new();
     // Closures on the same pool or citing legs of this question.
@@ -2364,7 +2514,11 @@ fn collect_tried_forms(ledger: &Ledger, q: &QuestionRow) -> Result<Vec<String>> 
 /// D19: If `q` rests on a claim/fact that 3 other non-closed questions already rest on,
 /// and no closed independent probe exists for that fact, file one `account` probe
 /// (`origin = "scheduler"`) and return `Ok(Some(probe_qid))` so `q` waits until it closes.
-fn check_or_file_d19_probe(ledger: &mut Ledger, q: &QuestionRow) -> Result<Option<String>> {
+fn check_or_file_d19_probe(
+    ledger: &mut Ledger,
+    q: &QuestionRow,
+    require_charter: bool,
+) -> Result<Option<String>> {
     let my_facts = facts_question_rests_on(ledger, &q.sources, q.price.as_deref())?;
     if my_facts.is_empty() {
         return Ok(None);
@@ -2421,6 +2575,18 @@ fn check_or_file_d19_probe(ledger: &mut Ledger, q: &QuestionRow) -> Result<Optio
             .optional()
             .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
 
+        // The probe of a goal that lets no leg start would keep this question waiting for ever.
+        let existing_probe = match existing_probe {
+            Some((pid, state))
+                if require_charter
+                    && state != "closed"
+                    && refusal_of_question(ledger, &pid, "account")?.is_some() =>
+            {
+                None
+            }
+            other => other,
+        };
+
         match existing_probe {
             Some((_pid, state)) if state == "closed" => {
                 // Fact was already independently probed!
@@ -2470,6 +2636,9 @@ fn check_or_file_d19_probe(ledger: &mut Ledger, q: &QuestionRow) -> Result<Optio
                 }
                 if let Some(ref b) = q.base {
                     ev["base"] = json!(b);
+                }
+                if let Some(goal) = goal_for_new_question(ledger, Some(&q.id))? {
+                    ev["goal"] = json!(goal);
                 }
                 ledger.append("question.created", "runner", ev)?;
                 return Ok(Some(pid));

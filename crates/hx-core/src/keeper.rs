@@ -1,0 +1,429 @@
+//! The records of a goal that is worked on by one keeper and its workers
+//! (`docs/spec/02-data-model.md` §14): what was said, the tasks, the kept versions of the project,
+//! the sessions, the instruments that were put in use, and the page.
+//!
+//! Each record is one row of the `state` table, made only from its events ([`row_key`]). A writer
+//! may pass one of the structs below as the data of an event: the times are left out, because the
+//! ledger stamps them, and a field that is `None` is written as `null` and clears the one before.
+
+use std::path::PathBuf;
+
+use chrono::{DateTime, Utc};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::error::{HxCoreError, Result};
+use crate::ledger::Ledger;
+
+/// One home per goal, so the goal has the same id in every ledger.
+pub const GOAL: &str = "g1";
+
+/// The first version: the project as it was at the start. No task made it.
+pub const START: &str = "t0";
+
+/// The most that a record holds of a worker's last words, and of what an instrument printed.
+pub const SAID_MAX_BYTES: usize = 4096;
+/// The most of a printed line that stands for a measure.
+const LINE_MAX_CHARS: usize = 200;
+
+/// `goal.json` in the home of a goal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalFile {
+    pub project: PathBuf,
+    /// Where the page of this goal answers, from the first one on: the owner keeps the link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Who {
+    Owner,
+    Keeper,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Keeper,
+    Worker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    Open,
+    Running,
+    Ended,
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    Started,
+    Ended,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionEnd {
+    Ended,
+    Limit,
+    Throttle,
+    SignedOut,
+    Failed,
+    Silent,
+    Stopped,
+    Lost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstrumentState {
+    InUse,
+    Dropped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PageState {
+    Online,
+    Dropped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    pub id: String,
+    pub who: Who,
+    pub text: String,
+    /// The version that was put into the owner's project with these words.
+    pub result: Option<String>,
+    /// Where it is: a branch of the project, or a folder beside it when it has no git.
+    pub branch: Option<String>,
+    pub folder: Option<PathBuf>,
+    #[serde(skip_serializing)]
+    pub at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Task {
+    pub id: String,
+    pub state: TaskState,
+    pub text: String,
+    /// The version that the work goes on from.
+    pub from: String,
+    pub model: Option<String>,
+    /// The keeper gave it out without access to the instrument.
+    #[serde(default)]
+    pub no_instrument: bool,
+    /// The last words of its worker.
+    pub said: Option<String>,
+    pub why: Option<String>,
+    #[serde(skip_serializing)]
+    pub at: DateTime<Utc>,
+}
+
+/// One measurement of a version. Without `end` it runs, or it waits to be asked again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Measure {
+    pub instrument: String,
+    /// The end of what the instrument printed. hx shows it and does not read it.
+    pub result: Option<String>,
+    pub end: Option<String>,
+    /// When the instrument first said "not yet".
+    pub asked_at: Option<DateTime<Utc>>,
+    /// When it ended.
+    pub at: Option<DateTime<Utc>>,
+}
+
+/// The `end` of a measure whose result is there. Every other end says what went wrong.
+pub const MEASURED: &str = "measured";
+/// How the `end` begins when the instrument broke on the version.
+pub const FAILED: &str = "failed";
+
+impl Measure {
+    /// Not by a word of the keeper.
+    pub fn ended_by_itself(&self) -> bool {
+        let end = self.end.as_deref();
+        end.is_some_and(|end| end == MEASURED || end.starts_with(FAILED))
+    }
+
+    /// The one line that stands for it: the last one that the instrument printed.
+    pub fn line(&self) -> String {
+        let result = self.result.as_deref().unwrap_or_default();
+        let last = result.lines().rev().find(|l| !l.trim().is_empty());
+        let last = last.map(|l| l.trim().chars().take(LINE_MAX_CHARS).collect::<String>());
+        let end = match (self.end.as_deref(), self.asked_at) {
+            (Some(MEASURED), _) => return last.unwrap_or("it printed nothing".to_string()),
+            (Some(end), _) => end,
+            (None, Some(_)) => "not yet",
+            (None, None) => return "is being measured".to_string(),
+        };
+        last.map_or(end.to_string(), |last| format!("{end}: {last}"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Version {
+    pub id: String,
+    pub task: String,
+    pub from: Option<String>,
+    pub commit: String,
+    pub left_out: Vec<String>,
+    pub measures: Vec<Measure>,
+    #[serde(skip_serializing)]
+    pub at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Session {
+    pub id: String,
+    pub role: Role,
+    pub task: Option<String>,
+    pub account: String,
+    pub model: Option<String>,
+    pub tool_version: String,
+    /// What woke the keeper.
+    pub why: Option<String>,
+    pub state: SessionState,
+    pub end: Option<SessionEnd>,
+    /// The tool's own error.
+    pub words: Option<String>,
+    pub wake_at: Option<DateTime<Utc>>,
+    /// Who the keeper is from its next session on, in its own words: `claude-2/NAME`.
+    pub next_keeper: Option<String>,
+    #[serde(skip_serializing)]
+    pub started_at: DateTime<Utc>,
+    #[serde(skip_serializing)]
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+/// One entry of the history: the keeper put its instrument in use, or none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Instrument {
+    pub id: String,
+    pub state: InstrumentState,
+    /// What it measures, or why there is none.
+    pub text: String,
+    #[serde(skip_serializing)]
+    pub at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Page {
+    pub id: String,
+    pub state: PageState,
+    #[serde(skip_serializing)]
+    pub at: DateTime<Utc>,
+}
+
+/// Refuses an event with a wrong writer, a missing field or an id of another shape. What passes
+/// here can always be read back, so one bad event cannot close the ledger to its readers.
+pub fn validate_keeper_event(event: &str, by: &str, data: &Value) -> Result<()> {
+    for stamp in ["at", "started_at", "ended_at"] {
+        if data.get(stamp).is_some() {
+            return Err(refused(event, format!("the ledger stamps '{stamp}'")));
+        }
+    }
+    let row = lay_over(None, event, data, "1970-01-01T00:00:00Z");
+    match event {
+        "message.said" => {
+            let m: Message = read(event, row)?;
+            is_id(event, "id", is_plain("n", &m.id))?;
+            is_id(event, "result", m.result.iter().all(|v| is_version(v)))?;
+            written_by(event, by, m.who == Who::Owner)
+        }
+        "task.changed" => {
+            let t: Task = read(event, row)?;
+            is_id(event, "id", is_plain("t", &t.id))?;
+            is_id(event, "from", is_version(&t.from))?;
+            if t.said.is_some_and(|s| s.len() > SAID_MAX_BYTES) {
+                let words = format!("'said' is longer than {SAID_MAX_BYTES} bytes");
+                return Err(refused(event, words));
+            }
+            written_by(event, by, false)
+        }
+        "version.kept" => {
+            let v: Version = read(event, row)?;
+            is_id(event, "id", is_version(&v.id))?;
+            let of_task = number("t", &v.id).map(|(task, _)| format!("t{task}"));
+            is_id(event, "task", of_task.as_ref() == Some(&v.task))?;
+            is_id(event, "from", v.from.iter().all(|f| is_version(f)))?;
+            for m in &v.measures {
+                is_id(event, "instrument", is_plain("o", &m.instrument))?;
+                if m.result.as_ref().is_some_and(|r| r.len() > SAID_MAX_BYTES) {
+                    let words = format!("'result' is longer than {SAID_MAX_BYTES} bytes");
+                    return Err(refused(event, words));
+                }
+            }
+            written_by(event, by, false)
+        }
+        "session.changed" => {
+            let s: Session = read(event, row)?;
+            is_id(event, "id", is_plain("w", &s.id))?;
+            is_id(event, "task", s.task.iter().all(|t| is_plain("t", t)))?;
+            written_by(event, by, false)
+        }
+        "instrument.set" => {
+            let o: Instrument = read(event, row)?;
+            is_id(event, "id", is_plain("o", &o.id))?;
+            written_by(event, by, false)
+        }
+        "page.set" => {
+            let p: Page = read(event, row)?;
+            is_id(event, "id", is_plain("p", &p.id))?;
+            written_by(event, by, false)
+        }
+        _ => Err(refused(event, "not an event of the keeper".to_string())),
+    }
+}
+
+/// Where the row of a record stands in the `state` table.
+pub(crate) fn row_key(event: &str, id: &str) -> String {
+    format!("keeper:{event}:{id}")
+}
+
+/// The row of a record after one more event: its fields laid over the row that is there.
+pub(crate) fn lay_over(row: Option<Value>, event: &str, data: &Value, ts: &str) -> Value {
+    let mut row = match row {
+        Some(Value::Object(fields)) => fields,
+        _ => Map::new(),
+    };
+    row.extend(data.as_object().cloned().unwrap_or_default());
+    row.insert("at".to_string(), ts.into());
+    if event == "session.changed" {
+        let has_ended = row.get("state").and_then(Value::as_str) == Some("ended");
+        if has_ended {
+            row.insert("ended_at".to_string(), ts.into());
+        }
+        // An end without a start still gets a start: a row without one could not be read.
+        row.entry("started_at").or_insert_with(|| ts.into());
+    }
+    Value::Object(row)
+}
+
+/// The next free id of a task (`t`), message (`n`), session (`w`), instrument (`o`) or page (`p`).
+/// [`Ledger::next_id`] would skip: trials and other records count with the same letters.
+pub fn next_id(l: &Ledger, prefix: &str) -> Result<String> {
+    let event = match prefix {
+        "t" => "task.changed",
+        "n" => "message.said",
+        "w" => "session.changed",
+        "o" => "instrument.set",
+        "p" => "page.set",
+        _ => return Err(refused("next_id", format!("no record has ids '{prefix}'"))),
+    };
+    let last = numbered_rows(l, event, prefix)?.pop();
+    let next = last.map_or(1, |((n, _), _)| n + 1);
+    Ok(format!("{prefix}{next}"))
+}
+
+pub fn messages(l: &Ledger) -> Result<Vec<Message>> {
+    records(l, "message.said", "n")
+}
+
+pub fn tasks(l: &Ledger) -> Result<Vec<Task>> {
+    records(l, "task.changed", "t")
+}
+
+pub fn versions(l: &Ledger) -> Result<Vec<Version>> {
+    records(l, "version.kept", "t")
+}
+
+pub fn sessions(l: &Ledger) -> Result<Vec<Session>> {
+    records(l, "session.changed", "w")
+}
+
+/// The history of the instrument, with the times when the keeper dropped one.
+pub fn instruments(l: &Ledger) -> Result<Vec<Instrument>> {
+    records(l, "instrument.set", "o")
+}
+
+pub fn instrument_in_use(l: &Ledger) -> Result<Option<Instrument>> {
+    let last = instruments(l)?.pop();
+    Ok(last.filter(|o| o.state == InstrumentState::InUse))
+}
+
+/// The page that the owner can open now.
+pub fn page_online(l: &Ledger) -> Result<Option<Page>> {
+    let last = records::<Page>(l, "page.set", "p")?.pop();
+    Ok(last.filter(|p| p.state == PageState::Online))
+}
+
+/// The records that `event` writes, in the order of their number.
+fn records<T: DeserializeOwned>(l: &Ledger, event: &str, prefix: &str) -> Result<Vec<T>> {
+    numbered_rows(l, event, prefix)?
+        .into_iter()
+        .map(|(_, row)| Ok(serde_json::from_value(row)?))
+        .collect()
+}
+
+fn numbered_rows(l: &Ledger, event: &str, prefix: &str) -> Result<Vec<((u64, u64), Value)>> {
+    let mut stmt = l
+        .connection()
+        .prepare("SELECT value FROM state WHERE key LIKE ?1")?;
+    let mut rows = Vec::new();
+    for raw in stmt.query_map([row_key(event, "%")], |r| r.get::<_, String>(0))? {
+        let row: Value = serde_json::from_str(&raw?)?;
+        let id = row.get("id").and_then(Value::as_str);
+        if let Some(n) = id.and_then(|id| number(prefix, id)) {
+            rows.push((n, row));
+        }
+    }
+    rows.sort_by_key(|(n, _)| *n);
+    Ok(rows)
+}
+
+/// `t3` is (3, 0) and `t3.2` is (3, 2). Only the one plain spelling of an id counts: ids become
+/// names of folders and of git tags.
+fn number(prefix: &str, id: &str) -> Option<(u64, u64)> {
+    let digits = id.strip_prefix(prefix)?;
+    let (n, k) = digits.split_once('.').unwrap_or((digits, "0"));
+    let (n, k): (u64, u64) = (n.parse().ok()?, k.parse().ok()?);
+    let plain = match k {
+        0 => format!("{prefix}{n}"),
+        _ => format!("{prefix}{n}.{k}"),
+    };
+    (plain == id).then_some((n, k))
+}
+
+fn is_plain(prefix: &str, id: &str) -> bool {
+    number(prefix, id).is_some_and(|(_, k)| k == 0)
+}
+
+fn is_version(id: &str) -> bool {
+    id == START || number("t", id).is_some_and(|(_, k)| k > 0)
+}
+
+fn read<T: DeserializeOwned>(event: &str, row: Value) -> Result<T> {
+    serde_json::from_value(row).map_err(|e| refused(event, e.to_string()))
+}
+
+fn is_id(event: &str, field: &str, ok: bool) -> Result<()> {
+    if ok {
+        return Ok(());
+    }
+    Err(refused(
+        event,
+        format!("'{field}' is not an id it can have"),
+    ))
+}
+
+fn written_by(event: &str, by: &str, is_owners: bool) -> Result<()> {
+    let writer = if is_owners { "owner" } else { "runner" };
+    if by == writer {
+        return Ok(());
+    }
+    Err(HxCoreError::Epistemic(format!(
+        "this {event} is written by '{writer}', got by='{by}'"
+    )))
+}
+
+fn refused(event: &str, message: String) -> HxCoreError {
+    HxCoreError::InvalidEvent {
+        event_type: event.to_string(),
+        message,
+    }
+}

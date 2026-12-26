@@ -1,0 +1,12 @@
+A table with one row per cost you can name:
+
+- what: the resource and where it is spent (time, bytes, energy, messages)
+- must: the least the task requires. Derive it from the contract and the code, and give the derivation in one line.
+- does: what the stored trials show, with the ids of the trials you read.
+- excess: does minus must.
+- owner: the part of the code that causes the excess.
+
+Sort the rows by excess. Do not propose a fix. A row with an excess becomes a question for builders.
+
+If a row cannot be read from stored trials, ask for one trace: ./ask measure --kind trace. Its timings are never used for a verdict.
+If you can price the largest row cheaply, do it once: build an arm that removes that cost, or an exact arm that adds a known amount of it, and send it with ./ask measure --kind ceiling --removes <resource>. Refill removed data with random bytes, never zeros. An arm sent as a ceiling can never become a candidate.

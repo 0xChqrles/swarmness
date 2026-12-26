@@ -154,7 +154,7 @@ expect = "better"
 
 [[planted]]
 id = "shuffled"
-made_by = "judge/plant_shuffle"
+made_by = "planters/plant_shuffle"
 expect = "worse"
 
 [[exploit]]

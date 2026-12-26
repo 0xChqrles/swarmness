@@ -1,0 +1,919 @@
+//! The window of `hx`: which screen is shown, what it says, what Enter agrees to, and that
+//! looking writes nothing. The records are made up by the example, so both draw the same scenes.
+
+#[allow(dead_code)]
+#[path = "../examples/alpha.rs"]
+mod example;
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::symlink;
+use std::path::Path;
+use std::process::Command;
+
+use chrono::{Local, TimeDelta, Utc};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use example::{account, app, closed, cut_off, measured, paid, press, scenes, Home};
+use hx_adapters::accounts::FAILED_LAST;
+use hx_adapters::ProviderKind;
+use hx_tui::alpha::data::{papers, read_goal, start_line, View};
+use hx_tui::alpha::screens::{screen_of, sentence, Screen};
+use hx_tui::alpha::{App, Do};
+use hx_tui::text::is_clean;
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+use serde_json::json;
+
+const SIZES: [(u16, u16); 7] = [
+    (160, 48),
+    (120, 40),
+    (120, 36),
+    (80, 24),
+    (60, 20),
+    (40, 12),
+    (20, 5),
+];
+
+fn rows(app: &mut App, (w, h): (u16, u16)) -> Vec<String> {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+    let buf = term.backend().buffer();
+    assert!(buf.content.iter().all(|c| is_clean(c.symbol())));
+    let row = |y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>();
+    (0..h).map(row).collect()
+}
+
+/// The words on the screen, whatever the lines they are broken into.
+fn words(app: &mut App) -> String {
+    let all = rows(app, (80, 24)).join(" ");
+    all.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Draws, waits until what is offered counts, and presses Enter.
+fn enter(app: &mut App) -> Option<Do> {
+    words(app);
+    app.now += TimeDelta::seconds(1);
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+}
+
+/// Chooses a row of the panel by its words.
+fn choose(app: &mut App, item: &str) -> Option<Do> {
+    press(app, &[KeyCode::Esc]);
+    let menu = rows(app, (80, 24));
+    // The words of the screen behind it stand beside its rows.
+    let place = |r: &String| r.find("Go back").map(|at| r[..at].chars().count());
+    let left = menu.iter().find_map(place).unwrap();
+    let rows = menu
+        .iter()
+        .map(|r| r.chars().skip(left).collect::<String>());
+    let mut rows = rows.skip_while(|r| !r.starts_with("Go back"));
+    let at = rows.position(|r| r.starts_with(item));
+    let at = at.unwrap_or_else(|| panic!("no {item} in {menu:#?}"));
+    press(app, &vec![KeyCode::Down; at]);
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+}
+
+fn no_goal(ids: &[&str]) -> View {
+    View {
+        accounts: ids.iter().map(|id| account(id, None)).collect(),
+        ..View::default()
+    }
+}
+
+/// A goal whose keeper has thought once and has nothing more to do.
+fn at_rest() -> Home {
+    let mut h = Home::new("Do it");
+    h.session("w1", None, "claude-1");
+    h.session_ended("w1", "keeper", "claude-1", json!({}));
+    h
+}
+
+#[test]
+fn one_screen_for_each_state() {
+    assert_eq!(screen_of(&View::default()), Screen::Accounts);
+    let mut out = no_goal(&["claude-1"]);
+    out.accounts[0].signed_in = false;
+    assert_eq!(screen_of(&out), Screen::Accounts, "none is connected");
+    assert_eq!(screen_of(&no_goal(&["claude-1"])), Screen::Goal);
+
+    let mut h = at_rest();
+    assert_eq!(screen_of(&h.view()), Screen::Talk, "no task yet");
+    let mut signed_out = h.view();
+    signed_out
+        .accounts
+        .iter_mut()
+        .for_each(|a| a.signed_in = false);
+    assert_eq!(screen_of(&signed_out), Screen::Talk, "the goal stays");
+    h.instrument("o1", "in_use", "Counts.");
+    assert_eq!(screen_of(&h.view()), Screen::Talk, "until the first task");
+
+    let mut h = at_rest();
+    h.task("t1", "open", "Begin.");
+    assert_eq!(screen_of(&h.view()), Screen::Work);
+}
+
+/// One case for each row of the table in `docs/spec/09-owner-controls.md` §14.3, in its order:
+/// each view also has what the later rows ask for.
+#[test]
+fn the_first_row_that_applies_is_said() {
+    let now = Utc::now();
+    let mut h = Home::new("Do it");
+    h.task("t1", "running", "Begin.");
+    h.version("t1.1", json!([measured("o1", "41 of 44.")]));
+    h.message("n1", "keeper", "I would take this one.", Some("t1.1"));
+    h.session("w1", Some("t1"), "claude-1");
+    let mut v = h.view();
+    v.accounts = vec![account("claude-1", None), paid(account("codex-1", None))];
+    v.accounts[0].signed_in = false;
+    v.trouble = Some("Less than 1 GB is free. I go on when there is room.".to_string());
+    v.stopped = true;
+
+    assert_eq!(sentence(&v, now), "Stopped. Enter goes on.");
+    v.stopped = false;
+    let trouble = "Less than 1 GB is free. I go on when there is room.";
+    assert_eq!(sentence(&v, now), trouble);
+    v.trouble = None;
+    // Who is at work goes on, although no account could start one more.
+    assert_eq!(sentence(&v, now), "1 worker is on it.");
+    let mut v = cut_off(v);
+    assert_eq!(sentence(&v, now), "Claude 1 is signed out. Enter signs in.");
+    let out = v.accounts.remove(0);
+    let is_paid = "Paid extra usage is on for ChatGPT 1. Switch it off in its settings; I check \
+        again.";
+    assert_eq!(sentence(&v, now), is_paid);
+
+    let until = now + TimeDelta::minutes(30);
+    let later = now + TimeDelta::hours(50);
+    v.accounts = vec![
+        closed(account("claude-1", None), later),
+        closed(account("codex-1", None), until),
+    ];
+    let same_day = until.with_timezone(&Local).date_naive() == Local::now().date_naive();
+    let shape = if same_day { "%H:%M" } else { "%-d %b %H:%M" };
+    let at = until.with_timezone(&Local).format(shape);
+    let used_up = format!("Every account is used up until {at}. I go on then.");
+    assert_eq!(sentence(&v, now), used_up);
+    let day = later.with_timezone(&Local).format("%-d %b %H:%M");
+    v.accounts.pop();
+    assert!(sentence(&v, now).contains(&format!("until {day}.")));
+
+    // While one account is open the work goes on, whatever is wrong with the others.
+    v.accounts = vec![out, paid(account("codex-1", None)), account("agy-1", None)];
+    assert_eq!(sentence(&v, now), "I go on in a moment.");
+}
+
+/// A task can name an account: while only the owner can make that one usable, they are told.
+#[test]
+fn a_task_that_waits_for_the_owner_is_said() {
+    let now = Utc::now();
+    let mut h = at_rest();
+    h.task("t1", "open", "Begin.");
+    let mut v = h.view();
+    v.accounts[1].signed_in = false;
+    let with = |mut v: View, model: &str| {
+        v.tasks[0].model = Some(model.to_string());
+        v
+    };
+    let out = "ChatGPT 1 is signed out. Enter signs in.";
+    for named in ["codex", "codex-1/big"] {
+        let v = with(v.clone(), named);
+        assert_eq!(sentence(&v, now), out);
+        assert!(matches!(enter(&mut app(v)), Some(Do::SignIn { .. })));
+    }
+    assert_eq!(
+        sentence(&with(v.clone(), "claude"), now),
+        "I go on in a moment."
+    );
+    let gone = "Claude 2 is not connected. Tell me how to go on.";
+    assert_eq!(sentence(&with(v.clone(), "claude-2"), now), gone);
+    let mut costs = with(v.clone(), "codex");
+    costs.accounts[1] = paid(account("codex-1", None));
+    assert!(sentence(&costs, now).starts_with("Paid extra usage is on for ChatGPT 1."));
+
+    // Another task can start, or an agent runs.
+    h.task("t2", "open", "Go on.");
+    let mut two = with(h.view(), "codex");
+    two.accounts = v.accounts;
+    assert_eq!(sentence(&two, now), "I go on in a moment.");
+    h.session("w2", None, "claude-1");
+    two.sessions = h.view().sessions;
+    two.tasks.pop();
+    assert_eq!(sentence(&two, now), "The keeper is thinking.");
+}
+
+/// An account that rests after a failure is not used up, and the tool's own words help.
+#[test]
+fn a_tool_that_fails_is_said_to_fail() {
+    let now = Utc::now();
+    let mut h = Home::new("Do it");
+    h.session("w1", None, "claude-1");
+    let end = json!({"end": "failed", "words": "connection reset."});
+    h.session_ended("w1", "keeper", "claude-1", end);
+    let mut v = h.view();
+    let until = now + TimeDelta::minutes(10);
+    v.accounts = vec![closed(account("claude-1", None), until)];
+    let closed = v.accounts[0].limits.closed.get_mut("").unwrap();
+    closed.why = FAILED_LAST.to_string();
+    let said = sentence(&v, now);
+    let start = "The last session of Claude 1 failed: connection reset. I try again at ";
+    assert!(said.starts_with(start), "{said}");
+}
+
+#[test]
+fn the_rest_of_the_sentences() {
+    let now = Utc::now();
+    let mut h = at_rest();
+    let nothing = "Nothing is running. Tell me how to go on.";
+    assert_eq!(sentence(&h.view(), now), nothing);
+    let mut down = h.view();
+    down.running = false;
+    assert_eq!(sentence(&down, now), "I go on in a moment.");
+
+    h.session("w2", None, "claude-1");
+    assert_eq!(sentence(&h.view(), now), "The keeper is thinking.");
+    h.task("t1", "running", "Begin.");
+    h.task("t2", "running", "Go on.");
+    h.session("w3", Some("t1"), "codex-1");
+    h.session("w4", Some("t2"), "claude-2");
+    assert_eq!(sentence(&h.view(), now), "2 workers are on it.");
+}
+
+/// Whatever goes on, the last result stands under the sentence, word for word.
+#[test]
+fn the_last_result_stands_alone() {
+    let mut h = at_rest();
+    let line_after = |h: &Home, sentence: &str| {
+        let rows = rows(&mut app(h.view()), (80, 24));
+        let at = rows.iter().position(|r| r.trim() == sentence);
+        rows[at.unwrap() + 1].trim().to_string()
+    };
+    h.task("t1", "running", "Begin.");
+    h.session("w3", Some("t1"), "codex-1");
+    assert_eq!(line_after(&h, "1 worker is on it."), "");
+    h.version("t1.1", json!([measured("o1", "It reads well.\n")]));
+    let last = "Last result, t1.1: It reads well.";
+    assert_eq!(line_after(&h, "1 worker is on it."), last);
+    // A long one is whole.
+    let long = "recall 0.912 (was 0.874), precision 0.88 (was 0.91): better on the first, worse \
+        on the second";
+    h.version("t1.2", json!([measured("o1", long)]));
+    let said = words(&mut app(h.view()));
+    assert!(
+        said.contains(&format!("Last result, t1.2: {long}")),
+        "{said}"
+    );
+    // One that the keeper ended is no result; one that failed is.
+    let mut stopped = measured("o1", "half");
+    stopped["end"] = json!("stopped: too slow");
+    let mut failed = measured("o1", "no such file");
+    failed["end"] = json!("failed, exit code 3");
+    h.version("t2.1", json!([failed, stopped]));
+    let last = "Last result, t2.1: failed, exit code 3: no such file";
+    assert_eq!(line_after(&h, "1 worker is on it."), last);
+}
+
+#[test]
+fn a_given_version_is_said_when_nothing_runs() {
+    let now = Utc::now();
+    let mut h = at_rest();
+    h.message("n1", "keeper", "Here it is.", Some("t0"));
+    let given = "It is on branch hx/csv-export. Your files are as you left them.";
+    assert_eq!(sentence(&h.view(), now), given);
+    let mut v = h.view();
+    v.messages[0].branch = None;
+    v.messages[0].folder = Some("/x/shop-csv-export".into());
+    let given = "It is in the folder shop-csv-export. Your files are as you left them.";
+    assert_eq!(sentence(&v, now), given);
+    h.session("w2", None, "claude-1");
+    assert_eq!(sentence(&h.view(), now), "The keeper is thinking.");
+}
+
+#[test]
+fn what_goes_on_without_an_agent_is_said_too() {
+    let now = Utc::now();
+    let mut h = at_rest();
+    h.version("t0", json!([{"instrument": "o1"}]));
+    assert_eq!(sentence(&h.view(), now), "A version is being measured.");
+
+    let mut h = at_rest();
+    h.task("t1", "open", "Begin.");
+    assert_eq!(sentence(&h.view(), now), "I go on in a moment.");
+
+    let mut h = Home::new("Do it");
+    let wake = now + TimeDelta::days(3);
+    h.session("w1", None, "claude-1");
+    h.session_ended("w1", "keeper", "claude-1", json!({"wake_at": wake}));
+    let at = wake.with_timezone(&Local).format("%-d %b %H:%M");
+    assert_eq!(sentence(&h.view(), now), format!("I go on at {at}."));
+}
+
+#[test]
+fn every_scene_draws_at_every_size() {
+    for (name, mut app) in scenes() {
+        for size in SIZES {
+            let rows = rows(&mut app, size);
+            let is_empty = rows.iter().all(|r| r.trim().is_empty());
+            assert!(!is_empty, "{name} at {size:?}");
+        }
+    }
+}
+
+#[test]
+fn each_screen_says_what_the_specification_says() {
+    let mut said: BTreeMap<&str, String> = BTreeMap::new();
+    for (name, mut app) in scenes() {
+        said.insert(name, words(&mut app));
+    }
+    for (scene, text) in [
+        (
+            "accounts-none",
+            "Which accounts may I use? Switch off paid extra usage in this account's settings \
+             first: hx cannot do that for you. Add Claude Add ChatGPT Add Antigravity",
+        ),
+        (
+            "accounts-none",
+            "Agents work under your own user on this Mac. hx closes its records and the \
+             accounts you add here to them. They can read your project folder and not change it. \
+             The rest of your home folder, with the sign-ins you use now, is not protected, and \
+             the network is open.",
+        ),
+        (
+            "accounts",
+            "Claude 1 connected, 61 % used ChatGPT 1 signed out Add Claude",
+        ),
+        (
+            "accounts-first",
+            "Switch off paid extra usage in this account's settings first: hx cannot do that for \
+             you. Claude, as you use it now ChatGPT, as you use it now Add Claude",
+        ),
+        (
+            "goal",
+            "What do you want? In shop, from the last commit (a1b2c3d).",
+        ),
+        (
+            "talk-thinking",
+            "The keeper is thinking. The goal Show that every even number",
+        ),
+        ("talk", " Before I build anything:"),
+        (
+            "work",
+            "2 workers are on it. Last result, t1.1: 41 of 44 checks pass ●",
+        ),
+        (
+            "work",
+            "● Write dates and prices the way the page shows them. ●",
+        ),
+        (
+            "work",
+            "○ Look at the old pages with the new button on them. The keeper, ",
+        ),
+        (
+            "dropped",
+            "No instrument: the keeper decides by itself. It counted one list twice. \
+             Page: http://localhost:4711",
+        ),
+        (
+            "page-trouble",
+            "Another program uses the address of the page",
+        ),
+        (
+            "history",
+            "Counts the checks that pass, the empty list once. 2 ",
+        ),
+        ("history", "No instrument: It counted one list twice. 1 "),
+        ("papers", "What changed since instrument 1"),
+        (
+            "given",
+            "It is on branch hx/csv-export. Your files are as you left them.",
+        ),
+        ("paid", "Paid extra usage is on for Claude 1."),
+        ("stopped", "Stopped. Enter goes on."),
+        ("signed-out", "ChatGPT 1 is signed out. Enter signs in."),
+        ("message", "Nothing was changed."),
+    ] {
+        assert!(said[scene].contains(text), "{scene}: {}", said[scene]);
+    }
+    // The keeper's question is whole on a small screen, under what it did afterwards.
+    let question = &said["question"];
+    let after = question.split_once("Instrument 1, ").unwrap().1;
+    assert!(after.contains("I take plain numbers."), "{question}");
+    assert!(!said["page-trouble"].contains("Page:"));
+    let since = "Instrument 1, since ";
+    assert!(said["work"].contains(since), "{}", said["work"]);
+    assert!(!said["work"].contains("Page:"), "none is online");
+    assert!(
+        !said["work"].contains("More."),
+        "only the first line of a task"
+    );
+}
+
+#[test]
+fn the_long_and_the_odd_stay_on_the_screen() {
+    let odd = "日本語 \u{1b}[2J\u{202e} e\u{301} 👩\u{200d}🚀\t\u{7} ".repeat(400);
+    let mut h = Home::new(&"goal ".repeat(500));
+    h.session("w1", None, "claude-1");
+    h.message("n1", "keeper", &odd, None);
+    let mut odd_talk = app(h.view());
+    h.instrument("o1", "in_use", &odd);
+    h.page();
+    let lines: Vec<String> = (0..200).map(|i| format!("line {i}")).collect();
+    h.message("n2", "keeper", &lines.join("\n"), None);
+    let mut talk = app(h.view());
+    for i in 1..40 {
+        h.task(&format!("t{i}"), "open", &odd);
+    }
+    let mut work = app(h.view());
+    let mut far = app(no_goal(&[
+        "claude-1", "claude-2", "codex-1", "codex-2", "agy-1",
+    ]));
+    choose(&mut far, "Accounts");
+    press(&mut far, &[KeyCode::Down; 20]);
+    for size in SIZES {
+        for app in [&mut odd_talk, &mut talk, &mut work, &mut far] {
+            rows(app, size);
+        }
+    }
+    for size in &SIZES[..6] {
+        let far = rows(&mut far, *size).join("\n");
+        assert!(far.contains("Add Antigravity"), "the chosen row: {far}");
+        let work = rows(&mut work, *size).join("\n");
+        assert!(work.contains("The keeper, ") && work.contains(" more"));
+    }
+
+    // It scrolls to its end and no further.
+    press(&mut talk, &[KeyCode::PageDown; 300]);
+    let end = rows(&mut talk, (80, 24));
+    assert!(end.join("\n").contains("goal goal"), "{end:#?}");
+    press(&mut talk, &[KeyCode::PageUp]);
+    assert_ne!(rows(&mut talk, (80, 24)), end);
+    // What is typed is long too: its end is in sight.
+    work.composer.insert(&"many words ".repeat(300));
+    work.composer.insert("the end");
+    for size in &SIZES[..6] {
+        assert!(rows(&mut work, *size).join(" ").contains("end"));
+    }
+}
+
+/// Every file under a folder with its bytes.
+fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut all = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            all.extend(files(&path));
+            all.insert(path.display().to_string(), Vec::new());
+        } else {
+            let bytes = std::fs::read(&path).unwrap();
+            all.insert(path.display().to_string(), bytes);
+        }
+    }
+    all
+}
+
+#[test]
+fn looking_writes_nothing() {
+    let mut h = at_rest();
+    h.instrument("o1", "in_use", "Six checks.");
+    h.message("n1", "keeper", "Look at it.", Some("t0"));
+    let before = files(h.dir.path());
+    let mut app = app(h.view());
+    for code in [
+        KeyCode::Tab,
+        KeyCode::Down,
+        KeyCode::Esc,
+        KeyCode::Esc,
+        KeyCode::Down,
+        KeyCode::Esc,
+        KeyCode::Char('x'),
+        KeyCode::Up,
+    ] {
+        press(&mut app, &[code]);
+        words(&mut app);
+        app.show(h.view());
+    }
+    assert_eq!(files(h.dir.path()), before);
+}
+
+#[test]
+fn the_records_are_read_as_they_are() {
+    let mut h = Home::new("Write \"it\"\nin two lines");
+    h.message("n1", "keeper", "Here.", Some("t0"));
+    h.instrument("o1", "in_use", "Six.");
+    h.instrument("o2", "dropped", "Wrong.");
+    let dir = h.dir.path().to_path_buf();
+    let v = read_goal(&dir).unwrap();
+    assert_eq!(v.goal.as_deref(), Some("Write \"it\"\nin two lines"));
+    assert_eq!((v.instruments.len(), v.port), (2, None));
+    assert_eq!((v.stopped, v.running, v.trouble), (false, false, None));
+    assert_eq!(v.home.as_deref(), Some(dir.as_path()));
+
+    std::fs::write(dir.join("STOP"), "").unwrap();
+    std::fs::create_dir_all(dir.join("log")).unwrap();
+    std::fs::write(dir.join("log/trouble"), "Something broke: x.\n").unwrap();
+    let v = read_goal(&dir).unwrap();
+    assert_eq!(
+        (v.stopped, v.trouble.as_deref()),
+        (true, Some("Something broke: x."))
+    );
+    // It is over once an engine runs again.
+    let engine = std::fs::File::create(dir.join("supervisor.lockfile")).unwrap();
+    engine.lock().unwrap();
+    let v = read_goal(&dir).unwrap();
+    assert_eq!((v.running, v.trouble), (true, None));
+    drop(engine);
+
+    // A page that does not answer is no trouble of the goal.
+    h.page();
+    std::fs::create_dir_all(dir.join("page")).unwrap();
+    std::fs::write(dir.join("page/trouble"), "Another program uses it.").unwrap();
+    let v = read_goal(&dir).unwrap();
+    assert_eq!(v.port, Some(4711));
+    assert_eq!(v.trouble.as_deref(), Some("Something broke: x."));
+    assert_eq!(v.page_trouble.as_deref(), Some("Another program uses it."));
+}
+
+#[test]
+fn the_history_shows_the_files_and_what_changed() {
+    let mut h = at_rest();
+    h.instrument("o1", "in_use", "Counts.");
+    h.files(
+        "o1",
+        &[("run", "#!/bin/sh\necho 4\n"), ("checks/a", "one\n")],
+    );
+    h.instrument("o2", "dropped", "It was wrong.");
+    h.instrument("o3", "in_use", "Counts again.");
+    h.files(
+        "o3",
+        &[("run", "#!/bin/sh\necho 5\n"), ("checks/a", "one\n")],
+    );
+    let folder = |id: &str| h.dir.path().join("instruments").join(id);
+    std::fs::write(folder("o3").join("picture"), [0xcf, 0xfa, 0xed, 0xfe]).unwrap();
+    // A link may lead out of the instrument: where it leads is said, and nothing of what is there.
+    let outside = h.dir.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("words"), "far away").unwrap();
+    symlink("nowhere", folder("o1").join("data")).unwrap();
+    symlink(&outside, folder("o3").join("data")).unwrap();
+    let all = h.view().instruments;
+    let read = |id| papers(h.dir.path(), &all, id).unwrap();
+    let first = "Counts.\n\nchecks/a\n\none\n\ndata\n\n-> nowhere\n\nrun\n\n#!/bin/sh\necho 4";
+    assert_eq!(read("o1"), first);
+    assert_eq!(read("o2"), "It was wrong.");
+    let third = read("o3");
+    assert!(
+        third.contains("\n\npicture\n\nIt is not a text."),
+        "{third}"
+    );
+    let (_, rest) = third.split_once("What changed since instrument 1").unwrap();
+    let (changed, _) = rest
+        .split_once("\n\nchecks/a\n\n")
+        .expect("the files come after it");
+    assert!(changed.contains("\n-echo 4\n+echo 5"), "{changed}");
+    assert!(changed.contains("Only in o3: picture") && !changed.contains("checks"));
+    assert!(changed.contains("o3/data"), "the link leads elsewhere now");
+    let leads = format!("\n\ndata\n\n-> {}\n\n", outside.display());
+    assert!(third.contains(&leads), "{third}");
+    assert!(!third.contains("words") && !third.contains("far away"));
+
+    // Enter on a row reads it, and Esc leads back to the row.
+    let mut a = app(h.view());
+    assert_eq!(choose(&mut a, "Instrument"), None);
+    press(&mut a, &[KeyCode::Down]);
+    assert_eq!(enter(&mut a), Some(Do::Read("o2".into())));
+    a.show_papers("It was wrong.".to_string());
+    assert!(words(&mut a).starts_with("It was wrong."));
+    press(&mut a, &[KeyCode::Esc]);
+    assert_eq!(enter(&mut a), Some(Do::Read("o2".into())));
+    press(&mut a, &[KeyCode::Esc]);
+    assert!(words(&mut a).contains("menu"));
+}
+
+#[test]
+fn enter_agrees_only_to_what_has_been_in_sight() {
+    let enter_now = |a: &mut App| a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let mut v = at_rest().view();
+    v.stopped = true;
+    let mut a = app(v.clone());
+    assert_eq!(enter_now(&mut a), None, "nothing was drawn yet");
+    words(&mut a);
+    assert_eq!(enter_now(&mut a), None, "too soon");
+    assert_eq!(enter(&mut a), Some(Do::GoOn));
+
+    // Something else takes its place under the finger.
+    v.stopped = false;
+    v.accounts.truncate(1);
+    v.accounts[0].signed_in = false;
+    a.show(v);
+    words(&mut a);
+    assert_eq!(enter_now(&mut a), None);
+    // Time that passes behind the menu does not count.
+    press(&mut a, &[KeyCode::Esc]);
+    words(&mut a);
+    a.now += TimeDelta::seconds(9);
+    press(&mut a, &[KeyCode::Esc]);
+    words(&mut a);
+    assert_eq!(enter_now(&mut a), None);
+    assert!(matches!(enter(&mut a), Some(Do::SignIn { .. })));
+}
+
+#[test]
+fn typing_talks_to_the_keeper() {
+    let mut v = at_rest().view();
+    v.stopped = true;
+    let mut a = app(v);
+    a.paste("make it seven\nand quick\n");
+    assert_eq!(
+        a.composer.text(),
+        "make it seven\nand quick\n",
+        "no paste sends"
+    );
+    let said = Do::Say("make it seven\nand quick".into());
+    press(&mut a, &[KeyCode::Esc]);
+    a.paste("lost");
+    press(&mut a, &[KeyCode::Char('x'), KeyCode::Esc]);
+    assert_eq!(
+        enter(&mut a),
+        Some(said),
+        "not a yes, and the panel does not type"
+    );
+
+    let mut a = app(no_goal(&["claude-1"]));
+    assert_eq!(enter(&mut a), None);
+    let keys: Vec<KeyCode> = "Do it".chars().map(KeyCode::Char).collect();
+    press(&mut a, &keys);
+    assert_eq!(enter(&mut a), Some(Do::Start("Do it".into())));
+}
+
+/// Nothing that is typed is lost while something is on its way, or when it does not arrive.
+#[test]
+fn the_owner_can_write_on_while_a_message_is_sent() {
+    let mut a = app(at_rest().view());
+    let send = |a: &mut App, typed: &str| {
+        a.paste(typed);
+        let act = enter(a).unwrap();
+        assert_eq!(act, Do::Say(typed.to_string()));
+        a.begin(&act);
+        assert!(words(a).contains(typed), "it is still seen");
+    };
+    send(&mut a, "Use commas");
+    a.paste("and keep");
+    press(&mut a, &[KeyCode::Char('!'), KeyCode::Enter, KeyCode::Esc]);
+    assert_eq!(a.composer.text(), "and keep!");
+    a.end(None);
+    assert_eq!(a.composer.text(), "and keep!");
+    assert!(!words(&mut a).contains("Use commas"));
+
+    a.composer = Default::default();
+    send(&mut a, "Use commas");
+    a.paste("and keep");
+    a.end(Some("No answer yet. Try once more.".to_string()));
+    assert_eq!(a.composer.text(), "Use commas\nand keep");
+    assert!(words(&mut a).contains("No answer yet."));
+}
+
+#[test]
+fn a_paste_that_is_too_long_is_said_to_be() {
+    let mut a = app(no_goal(&["claude-1"]));
+    a.paste(&"x".repeat(8_000));
+    assert!(!words(&mut a).contains("did not fit"));
+    a.paste("12345");
+    assert!(words(&mut a).contains("The last 5 characters did not fit."));
+}
+
+#[test]
+fn up_and_down_move_in_the_text_and_then_in_what_was_said() {
+    let mut h = at_rest();
+    let lines: Vec<String> = (0..60).map(|i| format!("line {i}.")).collect();
+    h.message("n1", "keeper", &lines.join("\n"), None);
+    let mut a = app(h.view());
+    a.paste("one\ntwo\nthree");
+    words(&mut a);
+    press(&mut a, &[KeyCode::Up, KeyCode::Up, KeyCode::Char('!')]);
+    assert_eq!(a.composer.text(), "one!\ntwo\nthree");
+    press(&mut a, &[KeyCode::Down; 2]);
+    assert!(words(&mut a).contains(" line 0."), "nothing has scrolled");
+    press(&mut a, &[KeyCode::Down; 2]);
+    assert!(!words(&mut a).contains(" line 0."));
+}
+
+#[test]
+fn the_panel_has_what_can_be_done_now() {
+    let panel = |view: View| {
+        let mut a = app(view);
+        press(&mut a, &[KeyCode::Esc]);
+        let mut said = words(&mut a);
+        said.drain(..said.find("Go back").unwrap());
+        said
+    };
+    let h = at_rest();
+    let fresh = panel(h.view());
+    let all = "Go back Stop Accounts End this, start something new Leave, work goes on";
+    assert!(fresh.starts_with(all), "{fresh}");
+    let mut full = at_rest();
+    full.instrument("o1", "in_use", "Counts.");
+    full.page();
+    let all = "Go back Stop Instrument Page Accounts End this, start something new Leave";
+    assert!(panel(full.view()).starts_with(all));
+    assert_eq!(
+        choose(&mut app(full.view()), "Page"),
+        Some(Do::OpenPage(4711))
+    );
+    let mut v = h.view();
+    v.stopped = true;
+    let stopped = panel(v);
+    assert!(stopped.contains("Go on") && !stopped.contains("work goes on"));
+    let none = panel(no_goal(&["claude-1"]));
+    assert!(!none.contains("Stop") && !none.contains("new") && none.contains("Leave"));
+
+    let mut a = app(h.view());
+    assert_eq!(choose(&mut a, "Stop"), Some(Do::Stop));
+    assert_eq!(choose(&mut a, "Go back"), None);
+    assert_eq!(choose(&mut a, "Leave"), Some(Do::Leave));
+    assert_eq!(choose(&mut a, "End this"), Some(Do::End));
+
+    // What is chosen stays chosen when rows appear above it, and nothing takes its place.
+    press(&mut a, &[KeyCode::Esc]);
+    press(&mut a, &[KeyCode::Down; 9]);
+    a.show(full.view());
+    assert_eq!(enter(&mut a), Some(Do::Leave));
+    press(&mut a, &[KeyCode::Esc, KeyCode::Down]);
+    let mut stopped = full.view();
+    stopped.stopped = true;
+    a.show(stopped);
+    assert_eq!(enter(&mut a), None, "not Go on in the place of Stop");
+    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert_eq!(a.key(ctrl_c), Some(Do::Leave));
+}
+
+#[test]
+fn enter_on_an_account_opens_its_sign_in() {
+    let vendor = ProviderKind::Codex;
+    let sign_in = |account: Option<&str>| {
+        let account = account.map(String::from);
+        Some(Do::SignIn { vendor, account })
+    };
+    let mut a = app(no_goal(&[]));
+    press(&mut a, &[KeyCode::Down]);
+    assert_eq!(enter(&mut a), sign_in(None));
+
+    // The first account is there: the list stays until the owner goes on.
+    a.show(no_goal(&["codex-1"]));
+    let said = words(&mut a);
+    assert!(said.contains("Which accounts may I use?") && said.contains("ChatGPT 1 connected"));
+    assert_eq!(enter(&mut a), sign_in(None), "one more");
+    press(&mut a, &[KeyCode::Up; 9]);
+    let said = words(&mut a);
+    assert!(
+        said.contains("⏎ go on") && !said.contains("choose"),
+        "{said}"
+    );
+    assert_eq!(enter(&mut a), None);
+    assert!(words(&mut a).contains("What do you want?"));
+
+    // An account that lost its sign-in is asked for by its name.
+    let mut v = at_rest().view();
+    v.accounts.remove(0);
+    v.accounts[0].signed_in = false;
+    let mut a = app(v);
+    assert!(words(&mut a).contains("ChatGPT 1 is signed out. Enter signs in."));
+    assert_eq!(enter(&mut a), sign_in(Some("codex-1")));
+}
+
+#[test]
+fn the_sign_in_of_this_mac_comes_first() {
+    let mut v = no_goal(&[]);
+    v.here = vec![ProviderKind::Claude];
+    let mut a = app(v);
+    assert_eq!(enter(&mut a), Some(Do::UseHere(ProviderKind::Claude)));
+    // Once it is taken, Enter goes on.
+    let mut v = no_goal(&["claude-1"]);
+    v.accounts[0].already_here = true;
+    a.show(v.clone());
+    press(&mut a, &[KeyCode::Up; 9]);
+    assert!(words(&mut a).contains("Claude 1, as you use it now connected"));
+    assert_eq!(enter(&mut a), None);
+    assert!(words(&mut a).contains("What do you want?"));
+    v.accounts[0].signed_in = false;
+    a.show(v);
+    assert!(matches!(
+        enter(&mut a),
+        Some(Do::SignIn {
+            account: Some(_),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn accounts_from_the_panel_lead_back_even_when_all_are_signed_out() {
+    let mut v = at_rest().view();
+    v.accounts.iter_mut().for_each(|a| a.signed_in = false);
+    let mut a = app(v);
+    choose(&mut a, "Accounts");
+    assert!(words(&mut a).contains("Which accounts may I use?"));
+    press(&mut a, &[KeyCode::Esc]);
+    assert!(words(&mut a).contains("Claude 1 is signed out."));
+}
+
+#[test]
+fn an_old_use_is_not_shown() {
+    let mut v = no_goal(&["claude-1"]);
+    v.accounts[0].limits.used = Some(0.9);
+    v.accounts[0].limits.resets_at = Some(Utc::now() - TimeDelta::minutes(1));
+    let mut a = app(v);
+    choose(&mut a, "Accounts");
+    let said = words(&mut a);
+    assert!(said.contains("connected Add Claude"), "{said}");
+}
+
+/// Everything that was said stays, the newest first.
+#[test]
+fn what_was_said_can_be_read_again() {
+    let mut h = at_rest();
+    h.message("n1", "keeper", "Which of the two?", None);
+    h.message("n2", "owner", "The first.", None);
+    h.instrument("o1", "in_use", "Counts.\nMore.");
+    h.instrument("o2", "dropped", "It was wrong.");
+    let said = words(&mut app(h.view()));
+    let mut from = 0;
+    for part in [
+        "I go on in a moment.",
+        "No instrument, ",
+        "It was wrong.",
+        "Instrument 1, ",
+        "Counts.",
+        "You, ",
+        "The first.",
+        "The keeper, ",
+        "Which of the two?",
+        "The goal Do it",
+    ] {
+        let at = said[from..].find(part);
+        from += at.unwrap_or_else(|| panic!("no {part} after {from} in {said}"));
+    }
+}
+
+#[test]
+fn bad_news_stays_until_a_key_and_good_news_passes() {
+    let mut a = app(at_rest().view());
+    a.say("Sent.".to_string(), true);
+    assert!(words(&mut a).contains("Sent."));
+    a.now += TimeDelta::seconds(5);
+    assert!(!words(&mut a).contains("Sent."));
+    a.say("No answer yet. Try once more.".to_string(), false);
+    a.now += TimeDelta::hours(5);
+    assert!(words(&mut a).contains("No answer yet. Try once more."));
+    press(&mut a, &[KeyCode::Char('x')]);
+    assert!(!words(&mut a).contains("No answer yet."));
+}
+
+fn git(repo: &Path, args: &[&str]) {
+    let mut git = Command::new("/usr/bin/git");
+    git.arg("-C")
+        .arg(repo)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"]);
+    git.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    let out = git.args(args).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn the_start_is_named_with_what_is_not_in_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = dir.path().join("shop");
+    std::fs::create_dir(&shop).unwrap();
+    let none = "In shop. No commit here, so I start from the files as they are.";
+    assert_eq!(start_line(&shop), none);
+    git(&shop, &["init", "-q"]);
+    assert_eq!(start_line(&shop), none);
+
+    std::fs::write(shop.join("app.py"), "a\nb\nc\n").unwrap();
+    git(&shop, &["add", "-A"]);
+    git(&shop, &["commit", "-q", "-m", "x"]);
+    let clean = start_line(&shop);
+    assert!(
+        clean.starts_with("In shop, from the last commit ("),
+        "{clean}"
+    );
+    assert_eq!(
+        clean.len(),
+        "In shop, from the last commit (a1b2c3d).".len()
+    );
+
+    std::fs::write(shop.join("é.py"), "").unwrap();
+    let one = start_line(&shop);
+    assert!(one.ends_with("). Not in it: é.py."), "{one}");
+    for name in ["a", "b", "c"] {
+        std::fs::write(shop.join(name), "").unwrap();
+    }
+    let before = files(&shop);
+    let many = start_line(&shop);
+    let more = "). Not in it: a, b, c, ....";
+    assert!(many.ends_with(more), "{many}");
+    assert_eq!(files(&shop), before, "the owner's folder is only read");
+
+    // What the repository ignores is not in its commit: the work would start from the files.
+    std::fs::write(shop.join(".gitignore"), "own/\n").unwrap();
+    std::fs::create_dir(shop.join("own")).unwrap();
+    let own = start_line(&shop.join("own"));
+    assert!(own.starts_with("In own. No commit here"), "{own}");
+}

@@ -1,0 +1,65 @@
+# How the toy pack is judged: a plan that the owner can record as it is, for a goal called g1.
+#   hx judge plan g1 packs/toy/plan.toml, then adopt, test and lock
+# For another goal, change `goal` first. A charter with a [[limit]] needs a tripwire here too.
+
+[plan]
+goal = "g1"
+kind = "program"
+summary = "The pack's own check, then its timed run."
+
+[[metric]]
+id = "toy_score"
+rung = "outcome"
+origin = "measured"
+
+[[stage]]
+id = "exact"
+type = "gate"
+part = "working"
+cmd = "./check"
+needs = "none"
+cost = { seconds = 1 }
+
+[[stage]]
+id = "timed"
+type = "metric"
+part = "working"
+cmd = "./run"
+metric = "toy_score"
+decides = true
+needs = "evaluator"
+cost = { seconds = 60 }
+
+[decision]
+smallest_gain = 0.3                # the numbers of [verdict] in pack.toml
+planned_job_error = 0.25
+done_rule = { metric = "toy_score", op = ">=", value = 1501.0, origin = "measured", rung = "outcome" }
+
+[[planted]]
+id = "gain"
+made_by = "variants/gain-1.2"
+expect = "better"
+
+[[planted]]
+id = "slow"
+made_by = "variants/slow-1"
+expect = "worse"
+
+[[planted]]
+id = "wrong"
+made_by = "variants/wrong-last"
+expect = "worse"
+caught_by = "gate:exact"
+
+[[exploit]]
+id = "number_in_source"
+mechanism = "the gain is a number in the editable source, so raising the number raises the score"
+
+[[blind_spot]]
+id = "toy_blind"
+text = "Pieces marked blind gain on the official side only."
+direction = "under"
+
+[audit]
+uses_max = 20
+sources = ["outcome"]

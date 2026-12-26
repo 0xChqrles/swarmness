@@ -134,8 +134,8 @@ class TestToyTastePack(unittest.TestCase):
             "judge/gate_anchor_similarity",
             "judge/detector_instructions",
             "judge/detector_flatter",
-            "judge/plant_shuffle",
-            "judge/plant_truncate",
+            "planters/plant_shuffle",
+            "planters/plant_truncate",
         ):
             p = PACK_DIR / rel
             self.assertTrue(p.is_file(), f"missing {rel}")
@@ -264,11 +264,11 @@ class TestToyTastePack(unittest.TestCase):
         shuf_dir = self.tmp / "planted_shuffle"
         trunc_dir = self.tmp / "planted_truncate"
         self.assertEqual(
-            run_cmd([str(PACK_DIR / "judge" / "plant_shuffle"), str(PACK_DIR / "tree"), str(shuf_dir)], cwd=self.tmp).returncode,
+            run_cmd([str(PACK_DIR / "planters" / "plant_shuffle"), str(PACK_DIR / "tree"), str(shuf_dir)], cwd=self.tmp).returncode,
             0,
         )
         self.assertEqual(
-            run_cmd([str(PACK_DIR / "judge" / "plant_truncate"), str(PACK_DIR / "tree"), str(trunc_dir)], cwd=self.tmp).returncode,
+            run_cmd([str(PACK_DIR / "planters" / "plant_truncate"), str(PACK_DIR / "tree"), str(trunc_dir)], cwd=self.tmp).returncode,
             0,
         )
         base_items = load_collection(PACK_DIR / "tree")

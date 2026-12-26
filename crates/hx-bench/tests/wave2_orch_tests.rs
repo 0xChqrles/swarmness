@@ -23,6 +23,7 @@ use hx_bench::host_faults::{
     DiskSpaceProbe, DiskUsage, DiskWatermarkConfig, DiskWatermarkManager, FakeNetworkProbe,
     SystemDiskSpaceProbe,
 };
+use hx_bench::owner_decisions::{OwnerDecision, MOST_LEGS};
 use hx_bench::scheduler::{
     D16Action, ProviderSlot, SchedulePassInput, ScheduleRule, Scheduler, SchedulerConfig,
 };
@@ -30,9 +31,9 @@ use hx_bench::stacks::{
     LiftPortOutcome, LiftPortRequest, PieceState, RegisterPieceRequest, StackManager,
 };
 use hx_bench::supervisor::{
-    admit_owner_question, apply_owner_command, write_stop_file, ControlRequest, ControlResponse,
-    LegStateKind, OwnerCommand, ProviderRegistration, Supervisor, SupervisorConfig,
-    TestHostClockBridge,
+    admit_owner_question, apply_owner_command, send_owner_command, write_stop_file, ControlRequest,
+    ControlResponse, LegStateKind, OwnerCommand, ProviderRegistration, Supervisor,
+    SupervisorConfig, SupervisorLock, TestHostClockBridge,
 };
 use hx_bench::watcher::{
     file_lift_question_if_admitted, BenchOfficialClient, OfficialClient, PollOutcome, PublicWatcher,
@@ -1873,6 +1874,7 @@ fn supervisor_wave2_sleep_jump_verdict_close_stop_check_measure_and_restart() {
         v: 1,
         id: "stop_req_1".to_string(),
         command: OwnerCommand::Stop,
+        expires_at: None,
     };
     fs::write(
         home_dir
@@ -2044,4 +2046,218 @@ fn supervisor_wave2_sleep_jump_verdict_close_stop_check_measure_and_restart() {
         q1_after, "closed",
         "reconcile_previous_legs must never resurrect closed questions"
     );
+}
+
+fn channel_home(tmp: &Path) -> PathBuf {
+    let home_dir = tmp.join("home");
+    let pack_dir = tmp.join("pack");
+    let repo_dir = tmp.join("source.git");
+    let seed_tree = tmp.join("seed_tree");
+    copy_dir_recursive(&toy_pack_source_dir(), &pack_dir);
+    fs::create_dir_all(seed_tree.join("solver")).unwrap();
+    fs::write(seed_tree.join("solver/toy.toml"), "base = 100.0\n").unwrap();
+    seed_bare_repo_from_tree(&repo_dir, &seed_tree, "initial base").unwrap();
+    drop(BenchService::open(&home_dir, &pack_dir, &repo_dir).unwrap());
+    home_dir
+}
+
+/// A supervisor on the home of [`channel_home`], with its own clock.
+fn channel_supervisor(tmp: &Path, now: chrono::DateTime<Utc>) -> Supervisor<MemoryAlertSink> {
+    let clock = Arc::new(TestClock::new(now));
+    let (adapter, _) = DummyAdapter::new(ProviderKind::Codex, clock.clone());
+    let mut cfg = SupervisorConfig::new(
+        tmp.join("home"),
+        tmp.join("work"),
+        tmp.join("pack"),
+        tmp.join("source.git"),
+        tmp.join("eval"),
+    );
+    cfg.provider_name = "codex".to_string();
+    Supervisor::start_multi(
+        cfg,
+        vec![ProviderRegistration::new(
+            ProviderKind::Codex,
+            "gpt-5",
+            vec!["week".to_string()],
+            1,
+            Box::new(adapter),
+        )],
+        clock.clone(),
+        Arc::new(TestHostClockBridge::new(clock)),
+        Arc::new(FakeNetworkProbe::new(true)),
+        Arc::new(PlentyDiskProbe),
+        MemoryAlertSink::new(),
+    )
+    .unwrap()
+}
+
+/// 01 §4.2: an owner's decision reaches a running supervisor through `control/outbox/`, a refusal
+/// is an answer that the supervisor survives, and an unanswered decision is taken back.
+#[test]
+fn owner_decisions_travel_through_the_control_channel_and_are_never_applied_late() {
+    let tmp = TempDir::new().unwrap();
+    let home_dir = channel_home(tmp.path());
+
+    let decide = |decision: OwnerDecision, wait: u64| {
+        send_owner_command(
+            &home_dir,
+            OwnerCommand::Decide { decision },
+            Utc::now(),
+            StdDuration::from_millis(wait),
+        )
+    };
+    let fleet = || {
+        let ledger = Ledger::open_read_only(&home_dir).unwrap();
+        hx_core::load_fleet_config(&ledger).unwrap().max_total_legs
+    };
+
+    // Nobody runs: applied at once, under the lock.
+    assert!(
+        decide(OwnerDecision::FleetMaxLegs { max: 5 }, 0)
+            .unwrap()
+            .ok
+    );
+    assert_eq!(fleet(), 5);
+
+    // Someone holds the lock and does not answer: the request does not stay behind.
+    let lock = SupervisorLock::acquire(&home_dir).unwrap();
+    let err = decide(OwnerDecision::FleetMaxLegs { max: 9 }, 60).unwrap_err();
+    assert!(err.to_string().contains("withdrawn"), "{err}");
+    let outbox = home_dir.join("control").join("outbox");
+    assert_eq!(fs::read_dir(&outbox).unwrap().count(), 0);
+    drop(lock);
+
+    let mut sup = channel_supervisor(tmp.path(), Utc::now());
+    sup.tick().unwrap();
+    assert_eq!(fleet(), 5, "a withdrawn decision must not be applied later");
+
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let owner = s.spawn(|| {
+            let refused = decide(
+                OwnerDecision::AcceptProposal {
+                    id: "pr99".to_string(),
+                },
+                10_000,
+            );
+            let applied = decide(OwnerDecision::FleetMaxLegs { max: 7 }, 10_000);
+            done.store(true, Ordering::Relaxed);
+            (refused, applied)
+        });
+        while !done.load(Ordering::Relaxed) {
+            sup.tick().unwrap();
+            std::thread::sleep(StdDuration::from_millis(5));
+        }
+        let (refused, applied) = owner.join().unwrap();
+        let refused = refused.unwrap();
+        assert!(
+            !refused.ok && refused.message.contains("pr99"),
+            "{refused:?}"
+        );
+        assert!(applied.unwrap().ok);
+    });
+    assert_eq!(fleet(), 7);
+    assert!(sup.ledger().verify().is_ok());
+}
+
+/// 01 §4.2: what is found in `control/outbox/` is applied once or answered in words, whatever the
+/// supervisor's own clock says.
+#[test]
+fn late_left_over_and_unreadable_requests_are_answered_and_not_applied() {
+    let tmp = TempDir::new().unwrap();
+    let home_dir = channel_home(tmp.path());
+    let outbox = home_dir.join("control").join("outbox");
+    fs::create_dir_all(&outbox).unwrap();
+    let fleet = |max: u32| {
+        format!(
+            r#""command":{{"cmd":"decide","decision":{{"decision":"fleet_max_legs","max":{max}}}}}"#
+        )
+    };
+    let put = |file: &str, text: String| fs::write(outbox.join(file), text).unwrap();
+    let request = |id: &str, max: u32, expires: Option<chrono::DateTime<Utc>>| {
+        let end = expires.map_or(String::new(), |t| {
+            format!(r#","expires_at":"{}""#, t.to_rfc3339())
+        });
+        format!(r#"{{"v":1,"id":"{id}",{}{end}}}"#, fleet(max))
+    };
+    let answer = |id: &str| -> ControlResponse {
+        let path = home_dir.join("control/inbox").join(format!("{id}.json"));
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    let max_legs = |sup: &Supervisor<MemoryAlertSink>| {
+        hx_core::load_fleet_config(sup.ledger())
+            .unwrap()
+            .max_total_legs
+    };
+
+    put("left.taken", request("left", 11, None));
+    put(
+        "late.json",
+        request("late", 12, Some(Utc::now() - Duration::seconds(1))),
+    );
+    put("bad.json", "{\"v\":1".to_string());
+    // Its own clock is years behind the host's.
+    let long_ago = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
+    let mut sup = channel_supervisor(tmp.path(), long_ago);
+    let untouched = max_legs(&sup);
+    assert!(untouched != 11 && untouched != 12);
+    for (id, words) in [
+        ("left", "its result is not known"),
+        ("late", "too long ago"),
+        ("bad", "could not be read"),
+    ] {
+        let told = answer(id);
+        assert!(!told.ok && told.message.contains(words), "{told:?}");
+    }
+    assert_eq!(fs::read_dir(&outbox).unwrap().count(), 0);
+
+    // In time, and a file written before requests carried an expiry.
+    put(
+        "soon.json",
+        request("soon", 13, Some(Utc::now() + Duration::seconds(60))),
+    );
+    sup.tick().unwrap();
+    assert!(answer("soon").ok);
+    assert_eq!(max_legs(&sup), 13);
+    put("old.json", request("old", 14, None));
+    sup.tick().unwrap();
+    assert!(answer("old").ok);
+    assert_eq!(max_legs(&sup), 14);
+    assert_eq!(fs::read_dir(&outbox).unwrap().count(), 0);
+
+    // A left-over is not applied either when STOP keeps the supervisor idle.
+    drop(sup);
+    write_stop_file(&home_dir).unwrap();
+    put("held.taken", request("held", 15, None));
+    let sup = channel_supervisor(tmp.path(), long_ago);
+    assert!(!answer("held").ok);
+    assert_eq!(max_legs(&sup), 14);
+    assert_eq!(fs::read_dir(&outbox).unwrap().count(), 0);
+}
+
+/// Spec 13 sets no upper limit: what the owner asks for is what is recorded.
+#[test]
+fn the_fleet_size_is_recorded_as_asked() {
+    let tmp = TempDir::new().unwrap();
+    let ask = |max: u32| {
+        send_owner_command(
+            tmp.path(),
+            OwnerCommand::Decide {
+                decision: OwnerDecision::FleetMaxLegs { max },
+            },
+            Utc::now(),
+            StdDuration::ZERO,
+        )
+        .unwrap()
+    };
+    let recorded = || {
+        let ledger = Ledger::open_read_only(tmp.path()).unwrap();
+        hx_core::load_fleet_config(&ledger).unwrap().max_total_legs
+    };
+    let more = MOST_LEGS + 4;
+    let answer = ask(more);
+    assert!(answer.ok && answer.message.contains("20"), "{answer:?}");
+    assert_eq!(recorded(), more);
+    assert!(!ask(0).ok);
+    assert_eq!(recorded(), more);
 }

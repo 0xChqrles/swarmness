@@ -1,465 +1,605 @@
-//! `[4] Strategist` (`hx talk` Persistent Partner):
-//! - Pinned emerald-bordered `LEDGER TRUTH (PROGRAM-GENERATED; IMMUTABLE)` banner from `build_hard_ledger_header`
-//! - Controls strip (`enabled` / `mode` / `strategist_share` gauge / `unsteered lane`)
-//! - Scrollable conversation timeline with Owner vs Strategist bubbles, `[id]` citation chips, inline staged proposals
-//! - Interactive composer (`i`, `Enter`, `Esc`, `[m]`, `[e]`, `[R]`)
+//! The strategist: what it thinks should come next, as a conversation in one column.
+//!
+//! Above its words stands what a program wrote from the ledger (D64). Nothing it writes gets there.
 
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
-use ratatui::Frame;
-use serde_json::Value;
+use crossterm::event::{KeyCode, KeyEvent};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Style};
 
-use crate::app::{App, InputMode};
-use crate::theme::{
-    accent_card_block, card_block, muted_style, pill, precision_bar_spans, secondary_style,
-    soft_pill, styled_citation_spans, tail_window, truncate_ellipsis, ACCENT_CYAN, SEM_AMBER,
-    SEM_CRIMSON, SEM_EMERALD, SEM_GOLD, SEM_VIOLET, TEXT_PRIMARY, TEXT_SECONDARY,
+use super::decide::proposal_title;
+use crate::actions::Act;
+use crate::app::{App, Intent, Purpose, Tone, View};
+use crate::data::extract_cited_ids;
+use crate::kit::{
+    self, bold, clear, column, hint, ink, inset, level, lift, line, row, scrollbar, spans, Scroll,
 };
+use crate::landscape::{epoch, Fact as Known};
+use crate::text::{ago, capital, count, origin, plain, signed, width, wrap};
+use crate::theme;
+use crate::ui::{headline, page, travel, Hint};
 
-pub fn render(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
-    let header_h = if area.height >= 26 {
-        5
-    } else if area.height >= 14 {
-        4
-    } else {
-        3
-    };
-    let min_timeline = if area.height < 14 { 2 } else { 6 };
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(header_h), // Pinned Immutable LEDGER TRUTH Banner + Controls
-            Constraint::Min(min_timeline), // Conversation Timeline + Inline Staged Proposals
-            Constraint::Length(3),        // Composer Bar
-        ])
-        .split(area);
-
-    render_hard_ledger_banner(frame, app, rows[0]);
-    render_timeline(frame, app, rows[1]);
-    render_composer(frame, app, rows[2]);
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Talk,
+    Notebook,
+    Facts,
 }
 
-fn render_hard_ledger_banner(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let block = accent_card_block(
-        Line::from(vec![
-            Span::raw(" "),
-            pill("LEDGER TRUTH", SEM_EMERALD),
-            Span::styled(
-                " (PROGRAM-GENERATED; IMMUTABLE — D64) ",
-                Style::default()
-                    .fg(SEM_EMERALD)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        SEM_EMERALD,
-    );
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+#[derive(Debug, Clone, Default)]
+pub struct State {
+    page: Page,
+    /// What the owner said since the screen opened. The ledger keeps the answers only.
+    said: Vec<(String, f64)>,
+    scroll: Scroll,
+    /// The owner scrolled up: new lines must not move the text.
+    away: bool,
+    /// Every citation on the page and its line, as last drawn, and which one is chosen.
+    cites: Vec<(String, usize)>,
+    pick: Option<usize>,
+    room: u16,
+}
 
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    if let Some(ref hdr) = app.snapshot.hard_header {
-        let compact = inner.width < 100;
-        let freeze_pill = if hdr.judge_frozen {
-            pill("FROZEN", SEM_CRIMSON)
-        } else {
-            soft_pill("UNFROZEN", SEM_EMERALD)
+impl State {
+    /// Shows the owner's words before the answer is there.
+    pub fn said(&mut self, text: &str, at: f64) {
+        self.said.push((text.to_string(), at));
+        self.turn_to(Page::Talk);
+    }
+
+    fn turn_to(&mut self, page: Page) {
+        self.page = page;
+        self.pick = None;
+        self.cites.clear();
+        self.away = page != Page::Talk;
+        self.scroll = Scroll::default();
+    }
+
+    fn flip(&mut self, page: Page) {
+        self.turn_to(if self.page == page { Page::Talk } else { page });
+    }
+
+    fn scroll(&mut self, by: isize) {
+        self.scroll.by(by);
+        self.away = self.page != Page::Talk || self.scroll.at < self.scroll.max;
+    }
+
+    /// Chooses a citation and brings its line into sight.
+    fn choose(&mut self, i: usize) {
+        let Some(&(_, at)) = self.cites.get(i) else {
+            return;
         };
+        self.pick = Some(i);
+        let low = (at + 1).saturating_sub(self.room as usize);
+        self.scroll.at = self.scroll.at.clamp(low.min(at), at);
+        self.scroll(0);
+    }
 
-        if compact {
-            let base_short = hdr.confirmed_base.as_deref().unwrap_or("none").to_string();
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!(" {} ", hdr.goal_id),
-                    Style::default()
-                        .fg(ACCENT_CYAN)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled("│ Base:", muted_style()),
-                Span::styled(base_short, Style::default().fg(TEXT_PRIMARY)),
-                Span::styled(" │ Prov:", muted_style()),
-                Span::styled(
-                    format!("{}", hdr.provisional_pieces),
-                    Style::default().fg(SEM_VIOLET),
-                ),
-                Span::styled(" │ Rel:", muted_style()),
-                Span::styled(hdr.relation_state.clone(), Style::default().fg(SEM_EMERALD)),
-                Span::raw(" "),
-                freeze_pill,
-            ]));
+    /// The next citation, or the first one in sight.
+    fn step(&mut self, by: isize) {
+        let last = self.cites.len().saturating_sub(1);
+        let top = self.scroll.at;
+        let next = match self.pick {
+            Some(i) => i.saturating_add_signed(by).min(last),
+            None if by > 0 => self.cites.iter().position(|c| c.1 >= top).unwrap_or(last),
+            None => last,
+        };
+        self.choose(next);
+    }
+}
 
-            let share_ratio = app.anim.spring_value("strategist_share", 0.0);
-            let bar_w = inner.width.saturating_sub(54).clamp(4, 14) as usize;
-            let mut ctrl = vec![
-                Span::raw(" "),
-                if app.snapshot.strategist_enabled {
-                    pill("ON", SEM_EMERALD)
-                } else {
-                    pill("OFF", SEM_CRIMSON)
-                },
-                Span::raw(" "),
-                soft_pill(
-                    app.snapshot.strategist_mode.as_str().to_uppercase(),
-                    SEM_VIOLET,
-                ),
-            ];
-            if app.snapshot.strategist_unsteered_lane.is_some() {
-                ctrl.push(Span::raw(" "));
-                ctrl.push(soft_pill("UNSTEERED", SEM_GOLD));
+pub fn hints(app: &App) -> Vec<Hint> {
+    let s = &app.strategist;
+    if app.snap.goal.is_none() {
+        vec![]
+    } else if s.pick.is_some() {
+        vec![("⏎", "open"), ("←→", "next source"), ("esc", "back")]
+    } else if s.page == Page::Facts {
+        vec![("esc", "back"), ("↑↓", "read")]
+    } else if s.page == Page::Notebook {
+        vec![("esc", "back"), ("↑↓", "read"), ("←→", "sources")]
+    } else if !app.snap.strategist.enabled {
+        vec![("⏎", "turn it on"), ("←→", "sources"), ("n", "notebook")]
+    } else if app.demo {
+        vec![("i", "talk"), ("←→", "sources"), ("n", "notebook")]
+    } else {
+        vec![("←→", "sources"), ("n", "notebook"), ("f", "all the facts")]
+    }
+}
+
+pub fn focused(app: &App) -> Option<String> {
+    let s = &app.strategist;
+    Some(s.cites.get(s.pick?)?.0.clone())
+}
+
+/// A click on the citation with this number. Again, and it opens.
+pub fn select(app: &mut App, number: &str) {
+    match number.parse() {
+        Ok(i) if app.strategist.pick == Some(i) => open(app),
+        Ok(i) => app.strategist.choose(i),
+        Err(_) => {}
+    }
+}
+
+/// A question that waits is decided, everything else is read.
+fn open(app: &mut App) {
+    let Some(id) = focused(app) else { return };
+    let waits = staged(app).contains(&id);
+    let to = if waits { Intent::Decide } else { Intent::Open };
+    app.follow(to(id));
+}
+
+/// The proposals that wait for the owner.
+fn staged(app: &App) -> Vec<String> {
+    let waits = app.snap.proposals.iter().filter(|p| p.state == "staged");
+    waits.map(|p| p.id.clone()).collect()
+}
+
+pub fn key(app: &mut App, key: KeyEvent) -> bool {
+    let s = &mut app.strategist;
+    let page = s.room.max(2) as isize - 1;
+    if let Some(by) = travel(key.code, page) {
+        s.scroll(by);
+        return true;
+    }
+    match key.code {
+        KeyCode::Right | KeyCode::Char('l') => s.step(1),
+        KeyCode::Left | KeyCode::Char('h') => s.step(-1),
+        KeyCode::Char('n') => s.flip(Page::Notebook),
+        KeyCode::Char('f') => s.flip(Page::Facts),
+        KeyCode::Enter if s.pick.is_some() => open(app),
+        KeyCode::Enter => match app.snap.goal.as_ref().map(|g| g.id.clone()) {
+            Some(goal) if !app.snap.strategist.enabled => {
+                app.arm(Act::StrategistOn { goal, on: true });
             }
-            ctrl.push(Span::styled(" ", muted_style()));
-            ctrl.extend(precision_bar_spans(
-                share_ratio,
-                bar_w,
-                if share_ratio > 0.85 {
-                    SEM_AMBER
-                } else {
-                    ACCENT_CYAN
-                },
-                None,
-                SEM_GOLD,
-            ));
-            ctrl.push(Span::styled(
-                format!(
-                    " {:.3}/{:.2}",
-                    hdr.strategist_share_used, hdr.strategist_share_limit
-                ),
-                secondary_style(),
-            ));
-            lines.push(Line::from(ctrl));
+            _ => talk(app),
+        },
+        KeyCode::Char('i') => talk(app),
+        KeyCode::Char('d') => match staged(app).first() {
+            Some(id) => app.decide_on(id),
+            None => app.go(View::Decide),
+        },
+        KeyCode::Esc if s.pick.is_some() => s.pick = None,
+        KeyCode::Esc if s.page != Page::Talk || s.away => s.turn_to(Page::Talk),
+        _ => return false,
+    }
+    true
+}
+
+fn talk(app: &mut App) {
+    let why = if app.snap.goal.is_none() {
+        "There is no goal yet, so there is no strategist to talk to"
+    } else if !app.snap.strategist.enabled {
+        "The strategist is off. Enter turns it on"
+    } else if is_thinking(app) {
+        "It is still answering your last message"
+    } else {
+        app.strategist.turn_to(Page::Talk);
+        if app.demo {
+            return app.compose(Purpose::Talk);
+        }
+        // `hx talk` refuses every goal without a stand-in, and leaves a trace of it each time.
+        "No live talk yet, only in the demo"
+    };
+    app.say(Tone::Plain, why);
+}
+
+fn is_thinking(app: &App) -> bool {
+    matches!(app.busy, Some((Act::Talk { .. }, _)))
+}
+
+/// How much a fact matters, most first. The last kind shows only once unfolded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    Stopped,
+    Doubtful,
+    Main,
+    More,
+}
+use Rank::{Doubtful, Main, More, Stopped};
+
+/// A goal that nobody can judge yet, and nothing was.
+fn is_unmeasurable(app: &App) -> bool {
+    let goal = app.snap.goal.as_ref();
+    app.snap.landscape.noise.is_none()
+        && goal.is_some_and(|g| g.state == "draft" && g.judge.as_deref() != Some("locked"))
+}
+
+/// What the program holds true, in words.
+fn facts(app: &App) -> Vec<(Rank, String)> {
+    let s = &app.snap.strategist;
+    let Some(h) = &s.header else {
+        return Vec::new();
+    };
+    let version = match (&h.confirmed_base, h.base_owner_confirmed) {
+        (Some(b), true) => format!("version {b} is confirmed by you"),
+        (Some(b), false) => format!("version {b} is not confirmed by you"),
+        (None, _) => "no version is confirmed yet".to_string(),
+    };
+    let pieces = match h.provisional_pieces {
+        0 => "no piece waits to be confirmed".to_string(),
+        1 => "1 piece is not yet confirmed".to_string(),
+        n => format!("{n} pieces are not yet confirmed"),
+    };
+    let measuring = if h.judge_frozen {
+        let why = h.freeze_reason.as_deref();
+        let why = plain(why.unwrap_or("it drifts"));
+        (Stopped, format!("measuring is paused: {why}"))
+    } else if is_unmeasurable(app) {
+        (
+            Doubtful,
+            "nothing can be measured before there is a judge".to_string(),
+        )
+    } else {
+        (Main, "measuring is open".to_string())
+    };
+    let points = h.relation_points.map_or(String::new(), |n| {
+        format!(" on {}", count(n as usize, "point"))
+    });
+    let (rank, how) = match h.relation_state.as_str() {
+        "proven" => (Main, "proven to follow"),
+        "stale" => (Doubtful, "no longer proven to follow"),
+        "none" => (Doubtful, "not yet compared with"),
+        _ => (Doubtful, "not proven to follow"),
+    };
+    let relation = match h.relation_state.as_str() {
+        "none" if !app.snap.landscape.has_hills() => {
+            "there is no official result to compare with".to_string()
+        }
+        _ => format!("local results are {how} the official ones{points}"),
+    };
+    let check = match (&h.judge_id, h.audit_uses_max) {
+        (None, _) if h.audit_uses == 0 => "there is no judge yet".to_string(),
+        (_, Some(max)) => format!("uses of the hidden check: {} of {max}", h.audit_uses),
+        (_, None) => format!("uses of the hidden check: {}", h.audit_uses),
+    };
+    let share = format!(
+        "the strategist used {:.1} % of this goal's quota, and may use {:.1} %",
+        h.strategist_share_used * 100.0,
+        h.strategist_share_limit * 100.0
+    );
+    let lane = match &s.free_lane {
+        Some(id) => format!("the free lane is {id}, and the strategist cannot touch it"),
+        None => "no free lane is at work".to_string(),
+    };
+    let mut list = vec![(Main, version), (Main, pieces), measuring, (rank, relation)];
+    list.extend([check, share, lane].map(|words| (More, words)));
+    list.sort_by_key(|f| f.0.min(Main));
+    list
+}
+
+/// `text` on at most `most` lines. What does not fit goes on the last one, which is cut when drawn.
+fn fold(text: &str, width: u16, most: u16) -> Vec<String> {
+    let mut lines = wrap(text, width as usize);
+    let most = most.max(1) as usize;
+    if lines.len() > most {
+        let rest = lines.split_off(most - 1).join(" ");
+        lines.push(rest);
+    }
+    lines
+}
+
+/// The facts on top, folded: what is out of order in full, then the rest. Returns the room below.
+fn header(app: &mut App, buf: &mut Buffer, area: Rect) -> Rect {
+    if app.strategist.page == Page::Facts {
+        line(buf, area, 0, "The program says", ink(theme::FAINT));
+        return level(area, 1, area.height);
+    }
+    let list = facts(app);
+    let mut y = 0;
+    let mut by = "The program says: ";
+    for (is_wrong, most) in [(true, area.height / 2), (false, area.height / 4)] {
+        let shown = list.iter().filter(|f| f.0 < More);
+        let part = shown.filter(|f| (f.0 < Main) == is_wrong);
+        let part: Vec<&str> = part.map(|f| f.1.as_str()).collect();
+        if part.is_empty() {
+            continue;
+        }
+        let words = capital(&format!("{by}{}.", part.join(", ")));
+        let color = match list[0].0 {
+            _ if !is_wrong => theme::FAINT,
+            Stopped => theme::STOP,
+            _ => theme::INK,
+        };
+        for text in fold(&words, area.width, most) {
+            y += line(buf, level(area, y, 1), 0, &text, ink(color)).min(1);
+        }
+        by = "";
+    }
+    app.hit(level(area, 0, y), Intent::Press(KeyCode::Char('f')));
+    level(area, y + u16::from(area.height > 12), area.height)
+}
+
+/// What the ledger holds under an id, in words, and the number in them when it is a real gain.
+fn source(app: &App, id: &str) -> (String, Option<String>) {
+    let snap = &app.snap;
+    let plainly = |words: String| (words, None);
+    if let Some(p) = snap.proposals.iter().find(|p| p.id == id) {
+        let is_staged = p.state == "staged";
+        let state = if is_staged {
+            "waits for your word"
         } else {
-            let base_s = match (&hdr.confirmed_base, hdr.base_owner_confirmed) {
-                (Some(b), true) => format!("{b} (owner-confirmed)"),
-                (Some(b), false) => b.clone(),
-                (None, _) => "none".to_string(),
-            };
-            let rel_s = match hdr.relation_points {
-                Some(pts) => format!("{} ({pts} pts)", hdr.relation_state),
-                None => hdr.relation_state.clone(),
-            };
-            let audit_s = match hdr.audit_uses_max {
-                Some(max) => format!("{}/{max}", hdr.audit_uses),
-                None => format!("{}", hdr.audit_uses),
-            };
-            lines.push(Line::from(vec![
-                Span::styled(" Goal: ", muted_style()),
-                Span::styled(
-                    hdr.goal_id.clone(),
-                    Style::default()
-                        .fg(ACCENT_CYAN)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled("  │  Base: ", muted_style()),
-                Span::styled(base_s, Style::default().fg(TEXT_PRIMARY)),
-                Span::styled("  │  Prov: ", muted_style()),
-                Span::styled(
-                    format!("{}", hdr.provisional_pieces),
-                    Style::default().fg(SEM_VIOLET),
-                ),
-                Span::styled("  │  Rel: ", muted_style()),
-                Span::styled(rel_s, Style::default().fg(SEM_EMERALD)),
-                Span::styled("  │  Audit: ", muted_style()),
-                Span::styled(audit_s, secondary_style()),
-                Span::raw("  "),
-                freeze_pill,
-            ]));
-
-            // Strategist controls & budget share gauge
-            let share_ratio = app.anim.spring_value("strategist_share", 0.0);
-            let bar_w = inner.width.saturating_sub(68).clamp(6, 18) as usize;
-            let mut ctrl = vec![
-                Span::raw(" "),
-                if app.snapshot.strategist_enabled {
-                    pill("ENABLED", SEM_EMERALD)
-                } else {
-                    pill("DISABLED", SEM_CRIMSON)
-                },
-                Span::raw(" "),
-                soft_pill(
-                    format!(
-                        "MODE: {}",
-                        app.snapshot.strategist_mode.as_str().to_uppercase()
-                    ),
-                    SEM_VIOLET,
-                ),
-            ];
-            if app.snapshot.strategist_unsteered_lane.is_some() {
-                ctrl.push(Span::raw(" "));
-                ctrl.push(soft_pill("UNSTEERED LANE PROTECTED", SEM_GOLD));
-            }
-            ctrl.push(Span::styled("  Share: ", muted_style()));
-            ctrl.extend(precision_bar_spans(
-                share_ratio,
-                bar_w,
-                if share_ratio > 0.85 {
-                    SEM_AMBER
-                } else {
-                    ACCENT_CYAN
-                },
-                None,
-                SEM_GOLD,
-            ));
-            ctrl.push(Span::styled(
-                format!(
-                    " {:.3}/{:.2}",
-                    hdr.strategist_share_used, hdr.strategist_share_limit
-                ),
-                secondary_style(),
-            ));
-            lines.push(Line::from(ctrl));
-        }
-
-        if inner.height >= 3 {
-            lines.push(Line::from(vec![
-                Span::styled(" Controls: ", muted_style()),
-                soft_pill("i", ACCENT_CYAN),
-                Span::styled(" Talk  ", secondary_style()),
-                soft_pill("m", SEM_VIOLET),
-                Span::styled(" propose/file  ", secondary_style()),
-                soft_pill("e", SEM_EMERALD),
-                Span::styled(" On/Off  ", secondary_style()),
-                soft_pill("R", SEM_GOLD),
-                Span::styled(" Reset NB", secondary_style()),
-            ]));
-        }
-    } else {
-        lines.push(Line::from(Span::styled(
-            " No goal charter recorded. Run `hx goal new --from-pack` to initialize a goal.",
-            muted_style(),
-        )));
+            &p.state
+        };
+        return plainly(format!("{state}: {}", proposal_title(snap, p)));
     }
-
-    frame.render_widget(Paragraph::new(lines), inner);
+    if let Some(b) = snap.bases.iter().find(|b| b.id == id) {
+        let what = format!("a version of {}", count(b.pieces, "piece"));
+        return plainly(what);
+    }
+    if let Some(leg) = snap.leg(id) {
+        return match leg.verdicts.first() {
+            _ if leg.sealed => plainly(kit::SEALED.to_string()),
+            _ if leg.is_live() => plainly(format!("at work: {}", leg.statement)),
+            Some(v) => source(app, &v.id),
+            None => plainly(format!("ended without a verdict: {}", leg.statement)),
+        };
+    }
+    let Some(item) = snap.feed.iter().find(|f| f.record_id == id) else {
+        let asked = snap.landscape.records.iter().find(|r| r.id == id);
+        return plainly(match asked.map(|r| &r.fact) {
+            Some(Known::Asked { statement, .. }) => format!("a question: {statement}"),
+            _ => "Enter looks it up".to_string(),
+        });
+    };
+    let said = |key: &str| item.details[key].as_str().unwrap_or_default();
+    let number = |key: &str| item.details[key].as_f64().map(signed).unwrap_or_default();
+    let from = origin(said("origin"));
+    let on = match said("pool") {
+        "" => String::new(),
+        pool => format!(" on {}", plain(pool)),
+    };
+    let word = kit::outcome(said("outcome"));
+    match (item.kind.as_str(), said("outcome")) {
+        ("verdict", outcome @ ("accepted" | "worse")) => {
+            let mean = number("mean");
+            let words = format!("{word} of {mean}{on}, {from}");
+            (words, (outcome == "accepted").then_some(mean))
+        }
+        ("verdict", _) => plainly(format!("{word}{on}, {from}")),
+        ("price", _) => {
+            let is_old = item.details["stale"] == 1;
+            let old = if is_old { ", on an older version" } else { "" };
+            let value = number("value");
+            plainly(format!("at most {value} to win{on}, {from}{old}"))
+        }
+        ("closure", _) => plainly(format!("a dead end{on}, {from}: {}", said("killed_by"))),
+        _ => plainly(format!("{}, {from}", item.summary)),
+    }
 }
 
-fn render_timeline(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
-    let split = if area.width >= 100 {
-        Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
-            .split(area)
-    } else {
-        Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
-            .split(area)
-    };
+/// What the chosen citation stands for. The place for it is always kept.
+fn chosen(app: &mut App, buf: &mut Buffer, area: Rect) {
+    let Some(id) = focused(app) else { return };
+    let (words, gain) = source(app, &id);
+    let gain = gain.unwrap_or_default();
+    let said = fold(&format!("{id}, {words}"), area.width, area.height);
+    for (y, text) in said.iter().enumerate() {
+        let (before, won, after) = match text.split_once(&gain) {
+            Some((before, after)) if !gain.is_empty() => (before, gain.as_str(), after),
+            _ => (text.as_str(), "", ""),
+        };
+        let (mute, green) = (ink(theme::MUTE), ink(theme::GAIN));
+        spans(
+            buf,
+            area,
+            y as u16,
+            &[(before, mute), (won, green), (after, mute)],
+        );
+    }
+    app.hit(area, Intent::Press(KeyCode::Enter));
+}
 
-    // Left: Scrollable Owner <-> Strategist conversation timeline
-    let chat_block = card_block(
-        Line::from(vec![
-            Span::styled(
-                " STRATEGIST TIMELINE (hx talk) ",
-                Style::default()
-                    .fg(ACCENT_CYAN)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("offline stub-safe ", muted_style()),
-        ]),
-        matches!(app.input_mode, InputMode::StrategistCompose { .. }),
-        app.anim.flash_intensity("strategist"),
-    );
-    let chat_inner = chat_block.inner(split[0]);
-    frame.render_widget(chat_block, split[0]);
+struct Row {
+    text: String,
+    style: Style,
+    /// Bytes of the text that cite, and the number of the citation.
+    marks: Vec<(std::ops::Range<usize>, usize)>,
+}
 
-    let bubbles = app.combined_strategist_bubbles();
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    if bubbles.is_empty() {
-        lines.push(Line::from(Span::styled(
-            " No strategist turns yet. Press [i] to ask the persistent strategist about ledger discoveries.",
-            muted_style(),
-        )));
-    } else {
-        for b in &bubbles {
-            let is_owner = b.role == "owner";
-            let role_badge = if is_owner {
-                pill("OWNER", ACCENT_CYAN)
-            } else {
-                pill("STRATEGIST", SEM_VIOLET)
-            };
-            let run_tag = b
-                .run_id
-                .as_deref()
-                .map(|r| format!(" {r}"))
-                .unwrap_or_default();
-            lines.push(Line::from(vec![
-                Span::raw(" "),
-                role_badge,
-                Span::styled(run_tag, muted_style()),
-            ]));
-            for body_line in b.text.lines() {
-                let style = if is_owner {
-                    Style::default().fg(TEXT_PRIMARY)
-                } else {
-                    Style::default().fg(TEXT_SECONDARY)
-                };
-                lines.push(Line::from(styled_citation_spans(
-                    &format!("   {body_line}"),
-                    style,
-                )));
+/// The lines of the page, and the citations in them.
+#[derive(Default)]
+struct Text {
+    rows: Vec<Row>,
+    cites: Vec<(String, usize)>,
+    width: u16,
+}
+
+impl Text {
+    fn push(&mut self, text: String, style: Style, ids: &[String]) {
+        let mut marks = Vec::new();
+        for (range, id) in words(&text) {
+            if ids.iter().any(|i| i == id) {
+                marks.push((range, self.cites.len()));
+                self.cites.push((id.to_string(), self.rows.len()));
             }
-            if !b.cited_ids.is_empty() {
-                let mut chip_spans = vec![Span::styled("   Cited: ", muted_style())];
-                for cid in &b.cited_ids {
-                    chip_spans.push(soft_pill(format!("[{cid}]"), ACCENT_CYAN));
-                    chip_spans.push(Span::raw(" "));
-                }
-                lines.push(Line::from(chip_spans));
-            }
-            lines.push(Line::from(""));
         }
+        self.rows.push(Row { text, style, marks });
     }
 
-    let chat_w = chat_inner.width.max(1) as usize;
-    let total_wrapped_lines: usize = lines
-        .iter()
-        .map(|l| {
-            let char_len: usize = l.spans.iter().map(|s| s.content.chars().count()).sum();
-            char_len.div_ceil(chat_w).max(1)
+    fn turn(&mut self, label: &str, text: &str, color: Color) {
+        if !self.rows.is_empty() {
+            self.push(String::new(), Style::new(), &[]);
+        }
+        self.push(label.to_string(), ink(theme::FAINT), &[]);
+        self.say(text, color);
+    }
+
+    /// Words stand further in than labels, so none of them can pass for one.
+    fn say(&mut self, text: &str, color: Color) {
+        let ids = extract_cited_ids(text);
+        let mut is_entry = false;
+        for par in text.trim().lines() {
+            let (style, par) = match par.trim_start_matches('#') {
+                head if head.len() < par.len() => (bold(color), head.trim_start()),
+                _ => (ink(color), par),
+            };
+            // The lines of an entry hang under its first word.
+            let was_entry = is_entry;
+            is_entry = par.starts_with("- ") || par.starts_with("* ");
+            if was_entry && !is_entry && !par.is_empty() {
+                self.push(String::new(), style, &[]);
+            }
+            let mut start = if is_entry { "  - " } else { "  " };
+            let room = (self.width as usize).saturating_sub(start.len());
+            for l in wrap(&par[start.len() - 2..], room) {
+                self.push(format!("{start}{l}"), style, &ids);
+                start = &"    "[..start.len()];
+            }
+        }
+    }
+}
+
+/// The words of a line and where they stand.
+fn words(text: &str) -> impl Iterator<Item = (std::ops::Range<usize>, &str)> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let at = w.as_ptr() as usize - text.as_ptr() as usize;
+            (at..at + w.len(), w)
         })
-        .sum();
-    let max_scroll = total_wrapped_lines
-        .saturating_sub(chat_inner.height as usize)
-        .min(u16::MAX as usize) as u16;
-    app.strategist_max_scroll = max_scroll;
-    if app.strategist_follow_bottom {
-        app.strategist_scroll = max_scroll;
-    } else {
-        app.strategist_scroll = app.strategist_scroll.min(max_scroll);
-    }
-
-    frame.render_widget(
-        Paragraph::new(lines)
-            .scroll((app.strategist_scroll, 0))
-            .wrap(Wrap { trim: false }),
-        chat_inner,
-    );
-
-    // Right: Inline Staged Proposals & Latest Ledger Notebook
-    let side_title = if split[1].width < 36 {
-        format!(
-            " PROPOSALS ({}) & NB ",
-            app.snapshot.waiting_proposals.len()
-        )
-    } else {
-        format!(
-            " STAGED PROPOSALS ({}) & NOTEBOOK ",
-            app.snapshot.waiting_proposals.len()
-        )
-    };
-    let side_block = card_block(
-        Line::from(vec![Span::styled(
-            side_title,
-            Style::default().fg(SEM_VIOLET).add_modifier(Modifier::BOLD),
-        )]),
-        false,
-        app.anim.flash_intensity("strategist"),
-    );
-    let side_inner = side_block.inner(split[1]);
-    frame.render_widget(side_block, split[1]);
-
-    let mut side_lines: Vec<Line<'static>> = Vec::new();
-    if app.snapshot.waiting_proposals.is_empty() {
-        side_lines.push(Line::from(Span::styled(
-            " No waiting proposals.",
-            muted_style(),
-        )));
-    } else {
-        for p in app.snapshot.waiting_proposals.iter().take(4) {
-            let stmt = p
-                .payload
-                .get("statement")
-                .and_then(Value::as_str)
-                .or(p.question.as_deref())
-                .unwrap_or("");
-            side_lines.push(Line::from(vec![
-                Span::raw(" "),
-                soft_pill(&p.id, SEM_VIOLET),
-                Span::styled(format!(" {} ", p.action), Style::default().fg(ACCENT_CYAN)),
-            ]));
-            side_lines.push(Line::from(Span::styled(
-                format!(
-                    "  {}",
-                    truncate_ellipsis(stmt, side_inner.width.saturating_sub(4) as usize)
-                ),
-                Style::default().fg(TEXT_PRIMARY),
-            )));
-        }
-        side_lines.push(Line::from(Span::styled(
-            " Review & accept in [3] Decisions",
-            Style::default().fg(ACCENT_CYAN),
-        )));
-    }
-
-    side_lines.push(Line::from(""));
-    side_lines.push(Line::from(Span::styled(
-        " Anchored Notebook:",
-        Style::default()
-            .fg(SEM_EMERALD)
-            .add_modifier(Modifier::BOLD),
-    )));
-    if let Some(ref nb) = app.snapshot.strategist_notebook {
-        for nl in nb.lines().take(10) {
-            side_lines.push(Line::from(styled_citation_spans(
-                &format!(" {nl}"),
-                secondary_style(),
-            )));
-        }
-    } else {
-        side_lines.push(Line::from(Span::styled(
-            " (no notebook stored yet)",
-            muted_style(),
-        )));
-    }
-
-    frame.render_widget(
-        Paragraph::new(side_lines).wrap(Wrap { trim: false }),
-        side_inner,
-    );
 }
 
-fn render_composer(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let default_hint = if app.demo_mode {
-        "Press [i] to talk to strategist (tip: ask it to 'propose a follow-up')"
-    } else {
-        "Stub strategist disabled on real HX_HOME — run `hx talk` in your terminal"
+fn text(app: &App, width: u16) -> Text {
+    let s = &app.snap.strategist;
+    let mut out = Text {
+        width,
+        ..Text::default()
     };
-    let (focused, text, title_badge) = match &app.input_mode {
-        InputMode::StrategistCompose { input } => {
-            (true, input.as_str(), pill("INSERT", ACCENT_CYAN))
+    match app.strategist.page {
+        Page::Facts => {
+            let words = facts(app).into_iter().map(|f| capital(&f.1) + ".\n");
+            out.say(&words.collect::<String>(), theme::INK);
         }
-        _ => (false, default_hint, soft_pill("NORMAL", TEXT_SECONDARY)),
+        Page::Notebook => {
+            let none = "It is empty until the strategist wakes for the first time.";
+            let text = s.notebook.as_deref().unwrap_or(none);
+            out.turn("Its notebook", text, theme::INK);
+        }
+        Page::Talk => {
+            let own = &app.strategist.said;
+            let own = own.iter().map(|(t, at)| (Some(*at), "You", t, theme::MUTE));
+            let its = s.messages.iter();
+            let its = its.map(|m| (epoch(&m.at), "Strategist", &m.text, theme::INK));
+            let mut all: Vec<_> = its.chain(own).collect();
+            all.sort_by(|a, b| a.0.unwrap_or(0.0).total_cmp(&b.0.unwrap_or(0.0)));
+            for (at, who, text, color) in all {
+                let when = at.map_or(String::new(), |t| format!(", {}", ago(app.now() - t)));
+                out.turn(&format!("{who}{when}"), text, color);
+            }
+            if out.rows.is_empty() {
+                out.say(
+                    "Nothing said yet. Its digests and answers will stand here.",
+                    theme::FAINT,
+                );
+            }
+        }
+    }
+    out
+}
+
+/// Lets go of the owner's words when they were never sent: then they are back in the editor.
+fn settle(app: &mut App) {
+    let last = app.strategist.said.last().map(|s| s.0.as_str());
+    let draft = app.draft(&Purpose::Talk).map(|c| c.text().trim());
+    if last.is_some() && last == draft && !is_thinking(app) {
+        app.strategist.said.pop();
+    }
+}
+
+pub fn draw(app: &mut App, buf: &mut Buffer, area: Rect) {
+    settle(app);
+    let area = page(area);
+    if app.snap.goal.is_none() {
+        let none = "No goal yet, so no strategist. hx goal new sets one.";
+        headline(buf, area, none);
+        return;
+    }
+    let waiting = staged(app).len();
+    let answer = match (app.snap.strategist.enabled, waiting) {
+        (false, _) => "Your strategist is off. Enter turns it on.".to_string(),
+        (_, 0) => "Your strategist proposes nothing now.".to_string(),
+        (_, 1) => "1 proposal waits for your word.".to_string(),
+        (_, n) => format!("{n} proposals wait for your word."),
     };
+    let below = headline(buf, area, &answer);
+    if app.snap.strategist.enabled && waiting > 0 {
+        let top = row(area, 0);
+        let beside = column(top, width(&answer) as u16 + 3, top.width);
+        hint(buf, beside, 0, "d", "decide", theme::SIGNAL);
+        app.hit(top, Intent::Press(KeyCode::Char('d')));
+    }
+    let area = header(app, buf, below);
+    let box_h = box_height(app, area);
+    let gap = if area.width < 66 { 2 } else { 3 };
+    let text = text(app, area.width);
+    let total = text.rows.len();
+    let room = area.height.saturating_sub(box_h + gap);
+    let s = &mut app.strategist;
+    s.room = room;
+    s.cites = text.cites;
+    s.pick = s.pick.filter(|i| *i < s.cites.len());
+    s.scroll.fit(total, room);
+    if !s.away {
+        s.scroll.at = s.scroll.max;
+    }
+    let (top, pick) = (s.scroll.at, s.pick);
+    let view = level(area, 0, room.min(total as u16));
+    for (y, line) in text.rows.iter().skip(top).take(room as usize).enumerate() {
+        draw_row(app, buf, row(view, y as u16), line, pick);
+    }
+    scrollbar(buf, view, top, total);
+    chosen(app, buf, level(area, view.height + gap - 2, 2));
+    write_here(app, buf, level(area, view.height + gap, box_h));
+}
 
-    let block = card_block(
-        Line::from(vec![
-            Span::raw(" "),
-            title_badge,
-            Span::styled(" MESSAGE STRATEGIST ", secondary_style()),
-        ]),
-        focused,
-        0.0,
-    );
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+fn draw_row(app: &mut App, buf: &mut Buffer, area: Rect, row: &Row, pick: Option<usize>) {
+    line(buf, area, 0, &row.text, row.style);
+    for (range, number) in &row.marks {
+        let x = width(&row.text[..range.start]) as u16;
+        let at = column(area, x, range.len() as u16);
+        if pick == Some(*number) {
+            line(buf, at, 0, &row.text[range.clone()], bold(theme::INK));
+            lift(buf, column(area, x.saturating_sub(1), at.width + 2));
+        } else if app.hovers(at) {
+            lift(buf, at);
+        }
+        app.hit(at, Intent::Select(number.to_string()));
+    }
+}
 
-    let line = if focused {
-        let visible_input = tail_window(text, inner.width.saturating_sub(5) as usize);
-        Line::from(vec![
-            Span::styled(
-                " > ",
-                Style::default()
-                    .fg(ACCENT_CYAN)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(visible_input, Style::default().fg(TEXT_PRIMARY)),
-            Span::styled("█", Style::default().fg(ACCENT_CYAN)),
-        ])
-    } else {
-        let hint = truncate_ellipsis(text, inner.width.saturating_sub(2) as usize);
-        Line::from(Span::styled(format!(" {hint}"), muted_style()))
+/// There is a box only where something can be written.
+fn box_height(app: &App, area: Rect) -> u16 {
+    if app.strategist.page != Page::Talk || !app.snap.strategist.enabled || !app.demo {
+        return 0;
+    }
+    let lines = match &app.composer {
+        Some((Purpose::Talk, c)) => c.layout(area.width.saturating_sub(4) as usize).0.len(),
+        _ => 1,
     };
+    let air = if area.height < 14 { 0 } else { 2 };
+    (lines as u16).min(area.height / 2).max(1) + air
+}
 
-    frame.render_widget(Paragraph::new(line), inner);
+fn write_here(app: &mut App, buf: &mut Buffer, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+    clear(buf, area, theme::LIFT);
+    let pad = u16::from(area.height > 2);
+    let text = level(inset(area, 2), pad, area.height - 2 * pad);
+    if let Some((Purpose::Talk, composer)) = &app.composer {
+        return kit::editor(buf, text, composer, app.blink(), "Ask it anything");
+    }
+    if is_thinking(app) {
+        line(buf, text, 0, "Thinking", ink(theme::MUTE));
+        return;
+    }
+    let words = match app.draft(&Purpose::Talk) {
+        Some(_) => "go on with your draft",
+        None => "write to it (a demo stand-in)",
+    };
+    hint(buf, text, 0, "i", words, theme::MUTE);
+    app.hit(area, Intent::Press(KeyCode::Char('i')));
 }

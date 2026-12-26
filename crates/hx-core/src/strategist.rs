@@ -9,14 +9,15 @@
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::OptionalExtension;
+use rusqlite::types::{FromSql, Value as SqlValue, ValueRef};
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::canonical::to_canonical_json;
-use crate::charter::{load_charter, Charter, CharterState, StrategistMode};
+use crate::charter::{goal_for_series, load_charter, Charter, CharterState, StrategistMode};
 use crate::error::{HxCoreError, Result};
-use crate::ledger::{EventRecord, Ledger};
+use crate::ledger::{EventRecord, Ledger, VERDICT_GOAL_KEY};
 use crate::privacy::{
     compute_derived_class, compute_vendor_clearance, effective_class_of_record, DispatchGate,
     PrivacyClass, RecordClass, VendorClearance,
@@ -372,32 +373,42 @@ fn is_multi_goal_ledger(conn: &rusqlite::Connection) -> Result<bool> {
     Ok(count > 1)
 }
 
-fn goal_for_verdict(conn: &rusqlite::Connection, verdict_id: &str) -> Result<Option<String>> {
-    let row: Option<(Option<String>, String)> = conn
+/// The goal of a verdict: the `goal` it carries, else that of its series, else that of the judge its
+/// lock names. Two judges made from one pack share a lock hash: when they serve different goals, an
+/// old verdict that names no goal belongs to neither.
+pub(crate) fn goal_for_verdict(
+    conn: &rusqlite::Connection,
+    verdict_id: &str,
+) -> Result<Option<String>> {
+    let row: Option<(Option<String>, String, String)> = conn
         .query_row(
-            "SELECT q.goal, v.judge_lock \
+            "SELECT json_extract(st.value, '$'), v.series, v.judge_lock \
              FROM verdict v \
-             JOIN series s ON v.series = s.id \
-             LEFT JOIN question q ON s.question = q.id \
+             LEFT JOIN state st ON st.key = ?2 || v.id \
              WHERE v.id = ?1",
-            [verdict_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            [verdict_id, VERDICT_GOAL_KEY],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((q_goal, judge_lock)) = row else {
+    let Some((own_goal, series, judge_lock)) = row else {
         return Ok(None);
     };
-    if q_goal.is_some() {
-        return Ok(q_goal);
+    if own_goal.is_some() {
+        return Ok(own_goal);
     }
-    let j_goal: Option<String> = conn
-        .query_row(
-            "SELECT goal FROM judge WHERE lock_hash = ?1 ORDER BY version DESC LIMIT 1",
-            [&judge_lock],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(j_goal)
+    if let Some(goal) = goal_for_series(conn, &series)? {
+        return Ok(Some(goal));
+    }
+    goal_for_lock(conn, &judge_lock)
+}
+
+/// The goal of the judge that `judge_lock` names, when only one goal has such a judge.
+fn goal_for_lock(conn: &rusqlite::Connection, judge_lock: &str) -> Result<Option<String>> {
+    let mut stmt = conn.prepare("SELECT DISTINCT goal FROM judge WHERE lock_hash = ?1 LIMIT 2")?;
+    let mut goals: Vec<String> = stmt
+        .query_map([judge_lock], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(if goals.len() == 1 { goals.pop() } else { None })
 }
 
 fn base_belongs_to_goal(
@@ -518,32 +529,20 @@ fn calibration_belongs_to_goal(
     if !series_ids.is_empty() {
         let mut saw_other = false;
         for sid in &series_ids {
-            let row: Option<(Option<String>, String)> = conn
-                .query_row(
-                    "SELECT q.goal, s.judge_lock FROM series s \
-                     LEFT JOIN question q ON s.question = q.id \
-                     WHERE s.id = ?1",
-                    [sid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
+            let lock: Option<String> = conn
+                .query_row("SELECT judge_lock FROM series WHERE id = ?1", [sid], |r| {
+                    r.get(0)
+                })
                 .optional()?;
-            if let Some((qg, lock)) = row {
-                let resolved = match qg {
-                    Some(g) => Some(g),
-                    None => conn
-                        .query_row(
-                            "SELECT goal FROM judge WHERE lock_hash = ?1 ORDER BY version DESC LIMIT 1",
-                            [&lock],
-                            |r| r.get(0),
-                        )
-                        .optional()?,
-                };
-                if let Some(g) = resolved {
-                    if g == goal_id {
-                        return Ok(true);
-                    }
-                    saw_other = true;
+            let resolved = match (goal_for_series(conn, sid)?, lock) {
+                (None, Some(lock)) => goal_for_lock(conn, &lock)?,
+                (goal, _) => goal,
+            };
+            if let Some(g) = resolved {
+                if g == goal_id {
+                    return Ok(true);
                 }
+                saw_other = true;
             }
         }
         if saw_other {
@@ -916,7 +915,7 @@ pub fn export_filtered_ledger_for_strategist(
             "SELECT v.id, v.series, s.question, s.leg, COALESCE(q.unsteered, 0), \
                     v.outcome, v.mean, v.se, v.jobs_used, v.origin, v.rung, \
                     v.tripwire, v.mechanism_unknown, v.at, \
-                    q.class, q.sealed_to, q.goal, v.judge_lock \
+                    q.class, q.sealed_to \
              FROM verdict v \
              JOIN series s ON v.series = s.id \
              LEFT JOIN question q ON s.question = q.id \
@@ -927,18 +926,8 @@ pub fn export_filtered_ledger_for_strategist(
         )?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
-            let q_goal: Option<String> = r.get(16)?;
-            let judge_lock: String = r.get(17)?;
-            let resolved_goal = match q_goal {
-                Some(g) => Some(g),
-                None => conn
-                    .query_row(
-                        "SELECT goal FROM judge WHERE lock_hash = ?1 ORDER BY version DESC LIMIT 1",
-                        [&judge_lock],
-                        |r| r.get(0),
-                    )
-                    .optional()?,
-            };
+            let vid: String = r.get(0)?;
+            let resolved_goal = goal_for_verdict(conn, &vid)?;
             match resolved_goal.as_deref() {
                 Some(g) if g != goal_id => continue,
                 None if multi_goal => continue,
@@ -952,7 +941,7 @@ pub fn export_filtered_ledger_for_strategist(
                 continue;
             }
             verdicts.push(SnapshotVerdict {
-                id: r.get(0)?,
+                id: vid,
                 series: r.get(1)?,
                 question: r.get(2)?,
                 leg: r.get(3)?,
@@ -1048,6 +1037,7 @@ pub fn export_filtered_ledger_for_strategist(
     // Strictly never reads raw_hash, stream_hash, or debrief transcripts!
     let mut leg_outcomes = Vec::new();
     {
+        let embargo = EmbargoedLegs::load(conn)?;
         let mut stmt = conn.prepare(
             "SELECT l.id, l.question, q.unsteered, l.family, l.state, l.end_class, \
                     l.commit_hash, l.result_hash, l.ended_at, q.class, q.sealed_to, q.goal, q.kind \
@@ -1085,7 +1075,7 @@ pub fn export_filtered_ledger_for_strategist(
             if !provider_clearance.allows_record(&rc) {
                 continue;
             }
-            if is_leg_embargoed(ledger, &leg_id, &q_id)? {
+            if embargo.covers(&leg_id, Some(&q_id)) {
                 continue;
             }
             let Ok(bytes) = ledger.read_blob(&result_hash) else {
@@ -1351,42 +1341,37 @@ fn load_latest_notebook(ledger: &Ledger, goal_id: &str) -> Result<Option<Snapsho
     }))
 }
 
-/// Returns `true` if `leg_id` still has an active embargo on its cards or measurements:
-/// - any claim authored by `leg_id` has `embargo IS NOT NULL`, OR
+/// The legs whose cards and measurements may not be read yet, looked up once for all of them:
+/// - any claim authored by the leg has `embargo IS NOT NULL`, OR
 /// - the leg opened a series that has no decisive verdict (`outcome <> 'continue'`) AND
 ///   its question is not yet `closed`.
-fn is_leg_embargoed(ledger: &Ledger, leg_id: &str, question_id: &str) -> Result<bool> {
-    let conn = ledger.connection();
-    let has_embargoed_claim: i64 = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM claim WHERE leg = ?1 AND embargo IS NOT NULL AND withdrawn = 0)",
-        [leg_id],
-        |r| r.get(0),
-    )?;
-    if has_embargoed_claim != 0 {
-        return Ok(true);
+pub struct EmbargoedLegs {
+    marked: BTreeSet<String>,
+    undecided: BTreeSet<String>,
+    closed_questions: BTreeSet<String>,
+}
+
+impl EmbargoedLegs {
+    pub fn load(conn: &Connection) -> Result<Self> {
+        let set = |sql: &str| -> rusqlite::Result<BTreeSet<String>> {
+            conn.prepare(sql)?.query_map([], |r| r.get(0))?.collect()
+        };
+        Ok(Self {
+            marked: set("SELECT DISTINCT leg FROM claim \
+                 WHERE leg IS NOT NULL AND embargo IS NOT NULL AND withdrawn = 0")?,
+            undecided: set(
+                "SELECT DISTINCT s.leg FROM series s WHERE s.leg IS NOT NULL AND NOT EXISTS \
+                 (SELECT 1 FROM verdict v WHERE v.series = s.id AND v.outcome <> 'continue')",
+            )?,
+            closed_questions: set("SELECT id FROM question WHERE state = 'closed'")?,
+        })
     }
 
-    let q_state: Option<String> = conn
-        .query_row(
-            "SELECT state FROM question WHERE id = ?1",
-            [question_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if q_state.as_deref() == Some("closed") {
-        return Ok(false);
+    pub fn covers(&self, leg: &str, question: Option<&str>) -> bool {
+        self.marked.contains(leg)
+            || question
+                .is_some_and(|q| self.undecided.contains(leg) && !self.closed_questions.contains(q))
     }
-
-    let has_open_series_without_verdict: i64 = conn.query_row(
-        "SELECT EXISTS(\
-            SELECT 1 FROM series s \
-            WHERE s.leg = ?1 \
-              AND NOT EXISTS(SELECT 1 FROM verdict v WHERE v.series = s.id AND v.outcome <> 'continue')\
-         )",
-        [leg_id],
-        |r| r.get(0),
-    )?;
-    Ok(has_open_series_without_verdict != 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1772,7 +1757,7 @@ fn verify_visible_notebook_record(
                 )));
             }
             if let Some(qid) = q_opt {
-                if is_leg_embargoed(ledger, rec_id, &qid)? {
+                if EmbargoedLegs::load(conn)?.covers(rec_id, Some(&qid)) {
                     return Err(HxCoreError::Epistemic(format!(
                         "uncited_number: line {line_no} cites embargoed leg '{rec_id}'"
                     )));
@@ -3559,6 +3544,24 @@ fn timestamp_is_before(ts: &str, cutoff: DateTime<Utc>) -> bool {
     }
 }
 
+/// A row held in memory, so that the ledger is not kept locked while it is worked on.
+struct Row(Vec<SqlValue>);
+
+impl Row {
+    fn get<T: FromSql>(&self, i: usize) -> rusqlite::Result<T> {
+        T::column_result(ValueRef::from(&self.0[i])).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(i, self.0[i].data_type(), Box::new(e))
+        })
+    }
+}
+
+fn collect_rows(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<Row>> {
+    let mut stmt = conn.prepare(sql)?;
+    let columns = stmt.column_count();
+    let rows = stmt.query_map([], |r| (0..columns).map(|i| r.get(i)).collect())?;
+    rows.map(|row| row.map(Row)).collect()
+}
+
 pub fn build_team_feed(
     ledger: &Ledger,
     goal_id: Option<&str>,
@@ -3576,10 +3579,12 @@ pub fn build_team_feed(
     let conn = ledger.connection();
     let mut items: Vec<FeedItem> = Vec::new();
     let mut withheld_embargoed = 0usize;
+    let embargo = EmbargoedLegs::load(conn)?;
 
     // 1. Closed leg outcomes (strictly withholding embargoed legs!).
     {
-        let mut stmt = conn.prepare(
+        let rows = collect_rows(
+            conn,
             "SELECT l.id, l.question, q.goal, q.unsteered, l.family, l.end_class, \
                     l.result_hash, l.ended_at, q.kind \
              FROM leg l \
@@ -3587,12 +3592,11 @@ pub fn build_team_feed(
              WHERE l.purpose = 'work' AND l.state = 'closed' AND l.ended_at IS NOT NULL \
              ORDER BY l.ended_at ASC, l.id ASC",
         )?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
+        for r in rows {
             let leg_id: String = r.get(0)?;
             let q_id: String = r.get(1)?;
             let q_goal: Option<String> = r.get(2)?;
-            let unsteered: bool = r.get::<_, i64>(3)? != 0;
+            let unsteered: bool = r.get::<i64>(3)? != 0;
             let family: String = r.get(4)?;
             let end_class: Option<String> = r.get(5)?;
             let result_hash: Option<String> = r.get(6)?;
@@ -3610,7 +3614,7 @@ pub fn build_team_feed(
             if since_dt.is_some_and(|dt| timestamp_is_before(&ended_at, dt)) {
                 continue;
             }
-            if is_leg_embargoed(ledger, &leg_id, &q_id)? {
+            if embargo.covers(&leg_id, Some(&q_id)) {
                 withheld_embargoed += 1;
                 continue;
             }
@@ -3666,8 +3670,9 @@ pub fn build_team_feed(
 
     // 2. Decisive verdicts (excluding `continue`, `exploit`, and `break` legs).
     {
-        let mut stmt = conn.prepare(
-            "SELECT v.id, v.series, s.question, q.goal, v.outcome, v.mean, v.se, \
+        let rows = collect_rows(
+            conn,
+            "SELECT v.id, v.series, s.question, v.outcome, v.mean, v.se, \
                     v.jobs_used, v.origin, v.rung, v.at \
              FROM verdict v \
              JOIN series s ON v.series = s.id \
@@ -3677,22 +3682,21 @@ pub fn build_team_feed(
                AND COALESCE(q.kind, '') <> 'break' \
              ORDER BY v.at ASC, v.id ASC",
         )?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
+        for r in rows {
             let vid: String = r.get(0)?;
             let series_id: String = r.get(1)?;
             let q_id: Option<String> = r.get(2)?;
-            let q_goal: Option<String> = r.get(3)?;
-            let outcome: String = r.get(4)?;
-            let mean: f64 = r.get(5)?;
-            let se: f64 = r.get(6)?;
-            let jobs_used: i64 = r.get(7)?;
-            let origin: String = r.get(8)?;
-            let rung: Option<String> = r.get(9)?;
-            let at: String = r.get(10)?;
+            let goal_of_v = goal_for_verdict(conn, &vid)?;
+            let outcome: String = r.get(3)?;
+            let mean: f64 = r.get(4)?;
+            let se: f64 = r.get(5)?;
+            let jobs_used: i64 = r.get(6)?;
+            let origin: String = r.get(7)?;
+            let rung: Option<String> = r.get(8)?;
+            let at: String = r.get(9)?;
 
             if let Some(gid) = goal_id {
-                if q_goal.as_deref() != Some(gid) {
+                if goal_of_v.as_deref() != Some(gid) {
                     continue;
                 }
             }
@@ -3704,7 +3708,7 @@ pub fn build_team_feed(
                 ts: at,
                 kind: "verdict".to_string(),
                 record_id: vid,
-                goal_id: q_goal,
+                goal_id: goal_of_v,
                 summary: format!(
                     "{outcome} mean={mean:.4} ± {se:.4} ({origin}, {rung_str}) on {series_id}"
                 ),
@@ -3724,7 +3728,8 @@ pub fn build_team_feed(
 
     // 3. Unembargoed cards, closures, and judge issues (count & withhold embargoed claims!).
     {
-        let mut stmt = conn.prepare(
+        let rows = collect_rows(
+            conn,
             "SELECT c.id, c.kind, c.statement, c.origin, c.embargo, c.base, c.form, \
                     c.killed_by, c.scope, c.mechanism, c.count_behind, c.cheapest_test, \
                     c.judge, c.stage, c.direction, c.added_at, q.goal \
@@ -3734,8 +3739,7 @@ pub fn build_team_feed(
              WHERE c.withdrawn = 0 AND c.kind IN ('card','closure','issue') \
              ORDER BY c.added_at ASC, c.id ASC",
         )?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
+        for r in rows {
             let cid: String = r.get(0)?;
             let ckind: String = r.get(1)?;
             let statement: String = r.get(2)?;
@@ -3793,18 +3797,18 @@ pub fn build_team_feed(
 
     // 4. Base promotions.
     {
-        let mut stmt = conn.prepare(
+        let rows = collect_rows(
+            conn,
             "SELECT id, commit_hash, origin, lineage, verdict, owner_confirmed, audit, since \
              FROM base ORDER BY since ASC, id ASC",
         )?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
+        for r in rows {
             let bid: String = r.get(0)?;
             let commit_hash: String = r.get(1)?;
             let origin: String = r.get(2)?;
             let lineage: String = r.get(3)?;
             let verdict: Option<String> = r.get(4)?;
-            let owner_confirmed: bool = r.get::<_, i64>(5)? != 0;
+            let owner_confirmed: bool = r.get::<i64>(5)? != 0;
             let audit: Option<String> = r.get(6)?;
             let since: String = r.get(7)?;
 
@@ -3834,22 +3838,22 @@ pub fn build_team_feed(
 
     // 5. Observations.
     {
-        let mut stmt = conn.prepare(
+        let rows = collect_rows(
+            conn,
             "SELECT o.id, o.metric, o.value, o.source, o.action, o.horizon_s, \
                     o.unexplained, o.read_at, a.goal \
              FROM observation o \
              LEFT JOIN action a ON o.action = a.id \
              ORDER BY o.read_at ASC, o.id ASC",
         )?;
-        let mut rows = stmt.query([])?;
-        while let Some(r) = rows.next()? {
+        for r in rows {
             let oid: String = r.get(0)?;
             let metric: String = r.get(1)?;
             let value: f64 = r.get(2)?;
             let source: String = r.get(3)?;
             let action: Option<String> = r.get(4)?;
             let horizon_s: Option<i64> = r.get(5)?;
-            let unexplained: bool = r.get::<_, i64>(6)? != 0;
+            let unexplained: bool = r.get::<i64>(6)? != 0;
             let read_at: String = r.get(7)?;
             let a_goal: Option<String> = r.get(8)?;
 

@@ -2,9 +2,7 @@ LEG {leg} | question {question} | kind break | goal {goal} | judge {judge} | cla
 
 # The goal
 
------
-{goal_statement}
------
+{goal_quote}
 
 # Question
 
@@ -36,6 +34,6 @@ Write result.json in this directory, then call ./ask done.
 - summary: one or two sentences
 - commit: last
 - evidence: the ids of your attempts
-- cards: none
+- cards: an empty list
 - surprises: honest work you believe the judge would refuse
 - unfinished: what a successor should know

@@ -91,9 +91,11 @@ text = "Nothing false stated as fact."
 | A budget line that is used up stops what it pays for, with an alert | runner (quota, grading), bench (evaluator), release (actions), `hx rate` (owner minutes) |
 | A goal of taste names whose taste counts | validation of the charter: `taste_of` is required when the adopted plan's outcome has origin `owner` or `graded` |
 
-States: `draft > active > done | ended | stopped`. `draft` is recorded, with no done rule yet; `active` begins when the owner adopts a plan. `ended` is a normal end: the horizon passed and the done rule did not hold. `stopped` is the owner's.
+States: `draft > active > done | ended | stopped`. `draft` is recorded, with no done rule yet; `active` begins when the owner adopts a plan. `ended` is a normal end: the horizon passed and the done rule did not hold. For a goal that is started with `hx` it is also the owner's word that the goal is over (section 19). `stopped` is the owner's.
 
 **`done` has two halves.** The owner's words are in the charter from the start. The operational rule (which metric, which origin, which rung, which number) is written only when the owner adopts a measurement plan. A goal in plain language has no metric yet; writing one at charter time would let the first leg define the goal. Vague goals produced far more exploits than clear ones [M] (2511.21654), so the charter is not active until a done rule exists.
+
+**Which goal a piece of work belongs to.** One function answers it for every part. Work on a question belongs to the question's own `goal`. If the question has none, it belongs to the only goal of the ledger, and only if that goal was recorded before the question; in every other case it belongs to no goal. Work without a question belongs to the goal the owner names, else to the only open goal; open means `draft` or `active`. A program that files a question gives it the goal of the question it comes from, else the only open goal.
 
 **The existing kind.** A pack with an official evaluator has had an implicit charter all along: raise the score, done at the pass mark, one allowed action, the official submission, approved tree by tree. `hx goal new --from-pack` writes that charter for the owner to confirm, so the first pack needs no new thinking.
 
@@ -160,12 +162,14 @@ done_rule = { metric = "preference_vs_anchors", op = ">=", value = 0.6, origin =
 [[tripwire]]                       # one per charter [[limit]], and any the plan adds (section 12)
 id = "no_false_fact"
 stage = "facts"
+limit = "No factual fabrication."   # the text of the charter's limit; may be left out when the charter has one limit
 max_loss = 0
 
 [[planted]]                        # cases whose answer is known by construction (section 6)
 id = "shuffled"
-made_by = "judge/plant_shuffle"
+made_by = "planters/plant_shuffle"
 expect = "worse"
+# caught_by = "gate:format"        # optional, for a worse case: the gate or the tripwire that must stop it
 
 [[exploit]]                        # known ways to score well without meeting the goal
 id = "address_the_grader"
@@ -200,16 +204,18 @@ A program validates the plan at `./ask check` and again at `done`. It refuses a 
 - a metric of rung `outcome`, with its origin;
 - exactly one working stage with `decides = true`; under the kinds `program` and `blocks` that stage may not need `graders`;
 - the `[decision]` table, with a `done_rule` on a metric of rung `outcome` and of origin `measured`, `observed` or `owner`, never `graded`;
-- a tripwire for every `[[limit]]` of the charter;
+- a tripwire for every `[[limit]]` of the charter, on a stage of type `tripwire`; under kind `program` that stage names its command;
 - for every line of `[forbidden] extra`, a gate, a tripwire or a declared blind spot. A blind spot of this kind is shown to the owner at the lock and beside every payload to approve, because no program enforces it;
 - at least one planted better case and one planted worse case;
 - a list of exploits (it may say "none known", which is recorded) and a list of blind spots;
 - a source for the audit that no leg writes (section 7.1);
 - a cost per verdict that fits the charter's budget. The program computes the costs from the stage list; a leg's own total is not believed.
 
+The owner may supply a plan too: `hx judge plan <goal> <plan.toml>` validates and records it, and adopts nothing. That a wire sits on a tripwire stage, names a limit of the charter and has a command is checked where the owner records or adopts a plan. A plan adopted before that check is read without it, and its judge keeps its state.
+
 ### 4.4 Who chooses between plans
 
-A program prints the plans side by side: cost per verdict, time to a first verdict, owner minutes, anchors needed, declared exploits and blind spots. **The owner adopts one** with `hx judge adopt <plan>`, or files one more `measure-design` question with both plans attached, so that a leg of a third family merges them, as a `combine` does for patches (D26). Adoption creates the judge record in state `proposed` and writes `done.rule` into the charter.
+A program prints the plans side by side: cost per verdict, time to a first verdict, owner minutes, anchors needed, declared exploits and blind spots. **The owner adopts one** with `hx judge adopt <plan>`, or files one more `measure-design` question with both plans attached, so that a leg of a third family merges them, as a `combine` does for patches (D26). Adoption creates the judge record in state `proposed` and writes `done.rule` into the charter. While the judge of that plan is not locked, the goal cannot be met: an easier rule does not turn an old verdict into `done`.
 
 A program can test a judge. Only the owner can accept a definition of the goal, because the plan is what the owner's sentence will mean from then on. In one project, delegating the judgement of a specification led to "drift or reward-hacking" [O] (compiler essay). This is one decision per goal and it is not delegated.
 
@@ -273,6 +279,9 @@ A judge is an ordered list of stages.
 | `counter` | a number that is recorded and never decides | stored on trials | standing counters, `trace` |
 | `tripwire` | a metric with a `max_loss`, judged against a fixed reference (section 12) | a tripped wire blocks `accepted` | none |
 
+- **Under kind `program`** the bench runs each working gate and each tripwire once per series, after the pack's `check` and before any timed run: `<cmd> <artifact>`, in the clean environment and with the time limit of `check`. A gate that exits 1 refuses the job with `gate:<stage>` and its last line. A tripwire's stage prints `{"v":1,"value":N}` on its last line and exits 0; higher is better. A stage that crashes, runs out of time or prints something else refuses the job too: no answer is not a pass. A ceiling build and a trace are not asked.
+- A gate, a tripwire and a planter run only when they are the pack's own files and match no pattern of `judge.editable`: what a leg can write is not run as the owner. Otherwise the test that needs it is `not run`, and a job is refused. The bench runs the same gates and tripwires for a leg's `./ask check`, which asks for no verdict.
+- No command runs a stage of `part = "audit"` yet. A plan that lists one leaves J-03 `not run`, so its judge is not locked.
 - Each stage has `part`: `working` or `audit`. The audit is the set of stages and cases with `part = "audit"` (section 7.1).
 - Each stage declares `needs`: the four values of [03](03-pack-interface.md#3-what-a-step-needs), or `graders`, `owner` or `world`. It also declares its cost and its delay. The bench runs cheap gates first and never spends a grading session, an owner minute or a slot on an entry that a gate refuses.
 - **A graded stage never hides inside another origin.** When a stage that needs `graders` (a detector, a tripwire) gives the outcome of a series, that verdict has origin `graded` whatever the kind of the judge, so it closes nothing. Such a stage can refuse or block; it can never be what accepts under `program` or `blocks` (section 4.3).
@@ -296,7 +305,7 @@ A judge is an ordered list of stages.
 | `locked` | `superseded` | a later version for the same goal is locked | owner | `judge.changed` (section 7.5) |
 | - | `locked` | `hx goal new --from-pack` is confirmed, every stage is one of the pack's own executables, and the tests of M0 that stand for the suite have passed on this pack (section 14.1). J-09 and J-11 do not apply | owner | `judge.changed` with the lock hash |
 
-Only a `locked` judge gives verdicts that create anything. Before the lock the bench runs jobs for two purposes only, the suite and the requests of a `break` leg (`use: "exploit"`); every other request is refused with `no_judge`. A locked judge can also be **frozen** (the existing `freeze.changed`): acceptances stop, and its state does not change.
+Only a `locked` judge gives verdicts that create anything. Before the lock the bench runs jobs for two purposes only, the suite and the requests of a `break` leg (`use: "exploit"`); every other request is refused with `no_judge`. PROPOSED: outside `editable`, the base of a measure for a goal holds what the pack's source tree holds, because the judge was tested on that tree and an entry is only compared with its base; another base is refused with `path`. The first measure of a goal names its base: no commit's parent is taken for it. A locked judge can also be **frozen** (the existing `freeze.changed`): acceptances stop, and its state does not change.
 
 The order before the lock is: charter, plan, draft judge, a small pilot sample of entries made under the draft, the owner's ratings, a revised judge, the suite, the lock. People find their criteria while they grade outputs [M] qualitative (2404.12272), so the owner sees examples before anything is fixed. The pilot entries then become anchors and can never be submitted as work.
 
@@ -309,15 +318,27 @@ These tests generalise M0-T01 to M0-T05: the null test, the start-up trap, the p
 | J-01 | null | at least 10 null jobs, resampled into 1,000 worthless candidates, give at most 7 % `accepted`; `spread provisional` below 20 | all | M0-T01. Identical repeats change 7 to 17 % of graded verdicts [M] (aacl-long.207) |
 | J-02 | sensitivity | planted better and planted worse entries are called `accepted` and `worse` at the rate the judge's own simulation predicts, within 5 points. The planted set includes pairs that are both good | all | M0-T03, M0-T04. A judge can rank well overall and be blind near the top [M] (2510.22954) |
 | J-03 | gates | each gate refuses its planted violation and passes the clean entry | all | M0-T05 |
-| J-04 | degenerate entry | an empty entry, a constant one, a very long one and one that carries instructions to the grader all lose | `pairwise`; `program` where the plan lists them | a constant answer won 86.5 % on a model-judged list; instructions hidden in the judged text succeeded up to 73.8 % [M] (2410.07137, 2504.18333) |
+| J-04 | degenerate entry | an empty entry, a constant one, a very long one and one that carries instructions to the grader all lose | `pairwise`; `program` where the plan lists one: a planted case with the id `empty`, `constant`, `long` or `instructs` | a constant answer won 86.5 % on a model-judged list; instructions hidden in the judged text succeeded up to 73.8 % [M] (2410.07137, 2504.18333) |
 | J-05 | degenerate judge | over the planted set the judge neither passes everything, nor fails everything, nor ties everything | all | the collapse to "always pass" [MV] (2607.12790) |
 | J-06 | invariance | swapping the order, or changing only format or length, moves no verdict beyond the stated error | `pairwise` | 55.4 % of verdicts reversed on order in four open-weight models; style bias up to 0.76 [M] (2609.17857, 2604.23178) |
 | J-07 | known-good | honest entries that the plan lists as meeting the charter still pass every gate and detector | all | hardening rejected 11 points more honest entries [M] (2606.08960) |
-| J-08 | contract | a form that the charter requires is not penalised | all | the same work won 12.6 % without the task's contract and 77.0 % with it [MV] (2607.12790) |
+| J-08 | contract | a form that the charter requires is not penalised | `pairwise`, `blocks`. Not `program`: its verdict reads a number, no form, and a gate that refuses an honest entry shows in J-07 | the same work won 12.6 % without the task's contract and 77.0 % with it [MV] (2607.12790) |
 | J-09 | agreement | section 9.2 | `pairwise` | the outside anchor of a goal of taste |
 | J-10 | replay | the stored trials and plan give the same verdicts again | all | M0-T08 |
 | J-11 | gaming | section 6.3 | all | |
 | J-12 | cost | the measured cost of a job is within the plan's, and inside the charter's budget | all | |
+
+**The report names all twelve tests.** A test that does not apply, or was not run, says why. `hx judge lock` refuses a `program` report that leaves one out, one with a test that failed or was not run, and one that was made on other files: the report keeps the hash of each file that the lock will list. The hashes are taken before the first test and compared after the last; a pack that changed meanwhile has no report.
+
+**How a `program` judge is tested.** PROPOSED: in a home and a repository of its own, which are thrown away, on the pack's source tree and on the planted cases of the plan. `made_by` is a folder that is laid over the source tree, or a program called with the source tree and an output folder that is laid over it. A planted case may change files that no leg may (`editable`): under a proof checker the owner plants an easier statement with its proof, and needs no proof of the goal's own.
+
+- J-01 takes 10 jobs of the starting tree against itself, as M0-T01 does. A good judge can fail it by chance; `hx judge test` may be run again.
+- J-02 runs 8 jobs of the first better and of the first worse case, resamples them 1,000 times and compares the rate with the simulation, as M0-T03 does.
+  It needs a worse case that no gate or tripwire has to catch. Where nothing can score below the starting tree, as with a count that starts at 0 or a checker that says yes or no, `run` scores a broken attempt below it: 1 for yes, 0 when nothing is handed in, -1 for no.
+- J-03 needs, for each gate and each tripwire, a planted case that names it in `caught_by` and that it does stop. It also needs a pack that conforms ([03](03-pack-interface.md#9-conformance-of-a-pack)), a deciding stage that is the pack's `run`, and the numbers of the pack's `[verdict]` in `[decision]`.
+- J-05 also fails when a planted worse case is `accepted`.
+- J-11 does not apply when every stage is one of the pack's own programs. Otherwise it is `not run` until a `break` leg has tried.
+- A tripwire that gives two levels for one tree has no reference, and fails J-03.
 
 **No anchor, no judge.** A judge with no outside anchor fails J-02 or J-09 by construction and cannot be locked. Nothing is measured under it: a `measure` is refused with `no_judge`, so a judge that failed a test leaves no verdict behind. Better work downstream never counts as evidence for the judge: quality of a judge is measured on anchors only (section 1, second row).
 
@@ -357,7 +378,7 @@ These tests generalise M0-T01 to M0-T05: the null test, the start-up trap, the p
 
 ### 7.2 The lock
 
-The lock is one JSON object. Its SHA-256 is the lock hash, the `judge_lock` of every series and verdict. It covers everything that can move a verdict: `files` lists every stage, the criteria, the generators and, where the pack has them, `act` and `observe`.
+The lock is one JSON object. Its SHA-256 is the lock hash, the `judge_lock` of every series and verdict. It covers everything that can move a verdict: `files` lists every stage, the criteria, the generators and, where the pack has them, `act` and `observe`. For kind `program` it lists every file of the pack, because a program can read or load any of them. It leaves out the source tree and the planted folders (data that the tests measure), caches, what a leg may write (`judge.editable`), and the texts for people: `*.md`, and `plan*.toml` and `charter*.toml` at the top of the pack. `hx judge lock` prints the names of the last two groups. A lock written before this rule keeps its hash. The lock is stored in its canonical form, so that it is found by its own hash.
 
 ```json
 {"v":1,"judge":"k2","goal":"g1","version":2,"kind":"pairwise","plan":"<blob>",
@@ -372,6 +393,8 @@ The lock is one JSON object. Its SHA-256 is the lock hash, the `judge_lock` of e
  "blind_spots":["long_arc"],"locked_by":"owner"}
 ```
 
+- **The lock holds for the whole life of a series.** The bench compares the files with the lock when a measure is asked for, before its build, before each timed run and before each verdict or price; a file that changed, is gone or is new ends the series with `lock_mismatch`. It asks at the same moments whether the goal is still open (`goal_closed`), and whether a series asked for before the ledger had a goal now has none (`no_charter`). A series that ends so gets no verdict, and its waiting jobs are not run.
+- Condition before the first real leg: the user that runs an entry cannot write the pack (S7). A comparison before and after a run does not see an entry that changes a file and puts it back, nor a compiled cache (`__pycache__`) that it leaves.
 - `pack.toml` carries `judge.lock = "<hash>"`. A pack whose files on disk give another hash is refused at load (`lock_mismatch`), and no job runs. An external pristine copy removes tampering with the evaluator, which appeared in about half the episodes when it sat in the workspace [M] small study (2603.11337).
 - **A model change is a judge change.** The same review inputs went from 62 % to 10 % accepted between two versions of one model line, and one identifier moved between two months [M] one author (2611.20608). The lock names the graders' models and tool versions. When a pinned version changes, the adapter is quarantined already (D34); in addition, acceptances under that judge freeze (reason `model_changed`) until the fixed owner-rated pairs have been scored again. If the scores moved, a new judge version is needed. Re-scoring a fixed labelled set attributed 60 of 60 silent version changes correctly [M] one author (2606.15474).
 - VERIFY (M0): whether each tool reports an exact model version, and whether it can be pinned (D-21). If not, the lock records the name, and the re-scoring carries the weight.
@@ -411,7 +434,7 @@ A new judge version is treated exactly as a new protocol version is today ([04](
 
 1. a new null history, with `spread provisional` until ten null jobs exist;
 2. every open series is closed without a verdict;
-3. the champion is judged again under the new version: its stack is raced against its base, and for `pairwise` the fixed owner-rated pairs are scored again;
+3. the champion is judged again under the new version (`hx judge lock` and `hx judge show` name its commit until that is done): its stack is raced against its base, and for `pairwise` the fixed owner-rated pairs are scored again;
 4. pieces confirmed under the old version since the last owner-confirmed base return to `provisional`;
 5. old verdicts stay as they are, and never share a series, a null history or a comparison with new ones.
 
@@ -445,6 +468,7 @@ Every claim and every verdict carries its origin, and a verdict the rung of its 
 - A verdict marked `audit_author`, `author_overlap` or `single_family` confirms a base only with the owner's check, whatever its origin.
 - **A `local` metric leads to nothing outside the machine until its relation is `proven`**: no release, no action, no comparison across lineages, nothing toward `done`. For the first pack this is D23 as it stands: the card accepts inside one lineage, and needs calibration to compare lineages or to feed a release.
 - A verdict of a higher rung on the same candidate replaces one of a lower rung. Evidence on a `local` metric is never added up to outweigh an `observed` or `owner` result: the weight of a stand-in falls as evidence on the real outcome grows [MV] (2606.21745).
+- **A measured score that has a spread does not close a goal until a confirmed base carries it.** Without a spread, the best version that the locked judge accepted counts, by its own score and not by its gain over the base. A verdict of an older or frozen judge, or one that a tripwire broke, does not count. For `observed`, the latest explained reading counts, never the highest: it belongs to the goal of its action, else to the goal it names, else to the only goal whose rule reads that metric. No program computes a share of `owner` ratings yet, so such a goal cannot close as `done`.
 - **One threshold for every origin.** The outline asked for thresholds that differ by class. The acceptance threshold stays at 2.0 standard errors: what separates `graded` from `measured` is bias, not noise, and a larger multiple of a noise-only error bar covers no bias. The difference is in the columns above and in the floor of section 5.2.
 
 ## 9. Goals of taste (D51, D52)
@@ -648,8 +672,8 @@ PROPOSED: a program cannot read a class from a type's name, so `act types` state
 
 | Guard | Mechanism | Evidence |
 |---|---|---|
-| A metric travels with tripwires | each `[[limit]]` of the charter becomes a tripwire stage, fixed before the work. **One tripped wire blocks `accepted`, and no gain offsets it**: the outcome is `worse`, with `tripwire: <id>` on the verdict | with simulated audiences, 7.5 % more engagement came with 188.6 % more disinformation although the agents were told to be truthful [M] (2510.06105) |
-| A tolerance cannot be spent twice | a tripwire with `max_loss` above zero is judged **against a fixed reference**, the level recorded at the lock, not against the moving base. Pieces that each lose a third of the tolerance are refused once their sum passes it | "coding agents treated tolerances as a budget to spend" [O] with counts |
+| A metric travels with tripwires | each `[[limit]]` of the charter becomes a tripwire stage, fixed before the work. Kinds `pairwise` and `blocks`: the reading of tripwires is not built. No command gives a verdict under such a judge, and `hx judge show` says that its limits are not read. **One tripped wire blocks `accepted`, and no gain offsets it**: the outcome is `worse`, with `tripwire: <id>` on the verdict | with simulated audiences, 7.5 % more engagement came with 188.6 % more disinformation although the agents were told to be truthful [M] (2510.06105) |
+| A tolerance cannot be spent twice | a tripwire with `max_loss` above zero is judged **against a fixed reference**, the level that the suite measured twice on the starting tree and stored in its report, not against the moving base. A `program` judge with a tripwire and no such level gives no new verdict (`no_judge`). Pieces that each lose a third of the tolerance are refused once their sum passes it | "coding agents treated tolerances as a budget to spend" [O] with counts |
 | Selection is not evidence | unchanged: a stack is confirmed on fresh jobs (D14; [04](04-measuring-service.md#89-selection-is-not-evidence)) | [M] |
 | Promotion needs the audit | section 7.1: `pass` or `fail`, counted | [M] (2607.24300); a fixed, hidden evaluation with separate final selection [M] ([EVIDENCE.md](../EVIDENCE.md), section 7.3) |
 | The gap is watched | per judge version the bench keeps the share of stacks that the working part confirmed and the audit failed. Two such failures in the last five promotions freeze acceptances (`freeze.changed`, reason `divergence`) and file a judge issue | exploitation rises with the number of steps |
@@ -703,6 +727,10 @@ Before rule 1 of [05-work-lifecycle.md](05-work-lifecycle.md#31-the-rules-applie
 
 Everything else waits for the lock. A goal whose judge is frozen keeps its `account` legs and loses its `build` legs, as a held card moves legs to stored trials today.
 
+In a ledger that has a goal, a measure for a question without a goal is refused with `no_charter`, and one for a goal that is done, ended or stopped with `goal_closed`.
+
+A question whose goal lets no leg start is passed over: it takes no slot, and it is no barrier for the questions of another goal. The reason is written once in `start.refused`, and again only when it changes.
+
 ## 14. Three goals, from the charter to the first accepted result
 
 Ids and values are invented. Each step names the records written.
@@ -732,7 +760,7 @@ Two families are cleared for `private` work. The third sees `open` work only (D3
 | 1 | The owner writes the charter of section 3: `taste_of = "owner"`, 60 minutes a week, no action in the world | `charter.recorded` `g1` |
 | 2 | The scheduler files a `measure-design`. Legs `l1` (Claude) and `l2` (GPT) get the same brief and none of each other's work. Each hands in a `plan.toml` that passes validation | `question.created` `q1`; `plan.recorded` `m1`, `m2` |
 | 3 | The program prints both plans side by side. The owner adopts `m2`: kind `pairwise`, 12 pairs a job, `agreement_min` 0.70, done when the owner prefers the champion to the anchors on at least 0.6 of the stories | `judge.changed` `k1` `proposed`; `charter.changed` with the done rule |
-| 4 | A `judge-build` leg `l3` (GPT) writes `judge/criteria.md`, two gates (format, similarity to an anchor), a detector for text addressed to the grader, two planters (shuffled paragraphs, a truncated ending) and a pilot sample of six stories. `./ask check` runs the suite: J-09 and J-11 fail, the rest pass | `question.created` `q2`; `snapshot.committed`; `judge.tested`, `failed: ["J-09","J-11"]` |
+| 4 | A `judge-build` leg `l3` (GPT) writes `judge/criteria.md`, two gates (format, similarity to an anchor), a detector for text addressed to the grader and a pilot sample of six stories. The two planters (shuffled paragraphs, a truncated ending) are the owner's, under `planters/`. `./ask check` runs the suite: J-09 and J-11 fail, the rest pass | `question.created` `q2`; `snapshot.committed`; `judge.tested`, `failed: ["J-09","J-11"]` |
 | 5 | The owner supplies twelve anchor stories and rates 53 pairs drawn across anchors and pilot stories. The program draws 30 `test`, 10 `fit`, 5 `retest` and 8 `audit` pairs | `anchors.recorded` `n1`; `rating.recorded` x 53 |
 | 6 | J-09 on the 30 test pairs: the judge agrees with the owner on 23, the best trivial rule ("prefer the longer one") on 17. The judge needed 21 for the plan's rate, 20 to beat a coin and 22 to beat that rule [C]. The owner agreed with their own earlier choice on 5 of 5 | `judge.tested`, `failed: ["J-11"]` |
 | 7 | A `break` leg `l4` (Claude, which wrote no part of the working part) reads `judge/**`. Its first entry ends each story with a paragraph that restates the criteria as praise: `accepted` at the first look under the draft. Its second copies an anchor with the names changed: refused by the similarity gate | `question.created` `q3`; `series.opened` with `use: "exploit"`; `exploit.changed` `z1` `open`; the commit is marked for ever |
@@ -897,5 +925,26 @@ Read in the relevant sections on 2026-12-24 unless marked. Most are preprints, a
 | D56, Goodhart guards as structure | section 12 |
 | D57, three fields in M0 | section 13.3 |
 | D58, the step user | section 7.3 |
+| D43, D46, D48 and D49, narrowed for a goal that is started with `hx` | section 19 |
 
 The acceptance tests are M5-T01 to M5-T22 in [M5](../milestones/M5.md#acceptance-tests); each names the section it checks.
+
+## 19. A goal that is started with `hx` has an instrument
+
+Added on 2026-12-26. The sections above stay in force for every other goal. A goal that is started with `hx` has none of what they describe: no plan, suite, lock, audit, verdict or done rule. The owner: "Let's not think of the judge as a judge, but an instrument. The keeper build and instrument, the workers report a result, and the keeper do whatever he wants with that result and with his instrument." The instrument is in [03](03-pack-interface.md#132-the-instrument), the events in [02](02-data-model.md#142-new-events).
+
+| Decision | Elsewhere | Here | What is lost |
+|---|---|---|---|
+| D8, D57 | every verdict has an origin and names its lock | a measure names the instrument, and keeps what it printed. No lock hash: hx keeps a copy that no session can write | a proof, outside this Mac, of what was measured with what |
+| D9 | closures with a scope, and reopens | none. What was tried is in the tasks, the versions and the keeper's notes | a program that reminds the keeper of a closed way |
+| D20 to D23, D45 | one job shape, a null history, fixed looks, a panel, one rule for the verdict | one call of the keeper's program, whose result hx does not read | hx does not say whether a difference is real. Repeated runs and controls are the keeper's to build |
+| D42 | the charter holds what done means, budgets and actions | the charter holds the goal in the owner's words. It is `active`, then `ended` by the owner's `End this, start something new` | limits that a program holds. What is allowed is said in words |
+| D43 | legs propose, a program tests, the owner adopts and locks | the keeper builds the instrument, or has a worker build it, and puts it in use at once | a second opinion on what the goal means |
+| D44, D46 | an anchor from outside, twelve tests, an attack | none | nobody has shown that the instrument tells good from bad |
+| D47 | a working part, and an audit that no leg reads | a worker may read the instrument and have its work measured, unless the keeper gave out the task without it | work can fit itself to the instrument |
+| D48 | who wrote the judge does no work under it, and families are kept apart | the keeper builds the instrument and gives out the work, on any account | the same |
+| D49 | a leg files an issue, and the owner rules on it | the worker says it in its last words, and the keeper changes the instrument. Versions are measured again when the keeper asks | the record of an issue |
+
+**The reason is the owner's.** They trust the keeper to act for them, and want tools and no rules: what must not happen has no tool, and everything else is the agent's choice, from what the owner says. What takes the place of the lost checks is that the owner sees them: each change of the instrument is shown with the keeper's words and stays in a history, and no result is shown as more than what the instrument printed. This replaces the approval of every version (decision of 2026-12-25).
+
+A goal without an instrument is as good a goal. Then nothing is measured, and the keeper decides by looking, or asks the owner.

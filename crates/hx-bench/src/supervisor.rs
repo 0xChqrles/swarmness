@@ -6,7 +6,7 @@
 use crate::alerts::{
     emit_heartbeat, AlertCode, AlertDispatcher, AlertSink, HeartbeatCounts, HeartbeatWatcherConfig,
 };
-use crate::bench::{BenchService, MeasureRequest};
+use crate::bench::{BenchService, MeasureRequest, SeriesRecord};
 use crate::common::{
     atomic_write_bytes, atomic_write_json, BenchError, BuildUse, JobState, Result,
 };
@@ -19,14 +19,17 @@ use crate::host_faults::{
     ClockJumpConfig, DiskSpaceProbe, DiskWatermarkConfig, DiskWatermarkManager, HostClock,
     HostFaultCoordinator, NetworkProbe, NetworkState,
 };
+use crate::judge_suite::verify_issue_reproducible;
+use crate::keeper_loop::KeeperLoop;
 use crate::morning::is_supervisor_running;
+use crate::owner_decisions::{apply_owner_decision, OwnerDecision};
 use crate::scheduler::{
-    ConflictingPiecePair, FleetSizingDecision, FleetSizingInput, ProviderSlot, SchedulePassInput,
-    ScheduledAssignment, Scheduler, SchedulerConfig,
+    questions_refused_by_goal, ConflictingPiecePair, FleetSizingDecision, FleetSizingInput,
+    ProviderSlot, SchedulePassInput, ScheduledAssignment, Scheduler, SchedulerConfig,
 };
 use crate::stacks::{
     sync_bench_state, verify_question_price_not_stale, BaseChangeReport, LiftPortOutcome,
-    LiftPortRequest, NewPublicBaseSpec, StackManager,
+    LiftPortRequest, NewPublicBaseSpec, StackManager, PRICE_IS_STALE,
 };
 use crate::watcher::{OfficialClient, PollOutcome, PublicWatcher};
 use crate::worker_zone::{
@@ -46,9 +49,9 @@ use hx_adapters::types::{
 };
 use hx_core::{
     change_record_class, check_and_file_reopens, compile_brief, compute_vendor_clearance,
-    lift_embargo_on_question_closed, lift_embargo_on_verdict, reopen_context_for_question,
-    validate_result_json, BoardEntry, BriefMode, BriefRequest, DispatchGate, HandoffContext,
-    Ledger, PrivacyClass,
+    goal_for_new_question, goal_for_work, lift_embargo_on_question_closed, lift_embargo_on_verdict,
+    question_of_record, reopen_context_for_question, validate_result_json, BoardEntry, BriefMode,
+    BriefRequest, DispatchGate, HandoffContext, Ledger, PrivacyClass, WorkGoal,
 };
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -58,6 +61,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant};
 
@@ -89,8 +93,16 @@ pub const DEFAULT_STOP_SIGTERM_GRACE_MS: u64 = 1_000;
 /// Exclusive lock on `$HX_HOME/supervisor.lockfile` (`01-architecture.md` §4.1 & §8 step 1).
 /// A second supervisor instance fails immediately with `BenchError::SupervisorAlreadyRunning` (exit 3).
 pub struct SupervisorLock {
-    _file: File,
+    file: File,
     path: PathBuf,
+}
+
+/// Closing the file is not enough: a program that another thread is starting right now has it too,
+/// for a moment, and the lock with it.
+impl Drop for SupervisorLock {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.file);
+    }
 }
 
 impl SupervisorLock {
@@ -108,7 +120,7 @@ impl SupervisorLock {
         let _ = file.set_len(0);
         let _ = writeln!(file, "{}", std::process::id());
         let _ = file.sync_all();
-        Ok(Self { _file: file, path })
+        Ok(Self { file, path })
     }
 
     pub fn path(&self) -> &Path {
@@ -145,6 +157,8 @@ pub enum OwnerCommand {
         class: String,
         #[serde(default)]
         reopen_closure: Option<String>,
+        #[serde(default)]
+        goal: Option<String>,
     },
     Pin {
         question_id: String,
@@ -166,6 +180,10 @@ pub enum OwnerCommand {
         #[serde(default)]
         reason: Option<String>,
     },
+    /// A proposal, an approval, a rating, or a setting of the strategist, a slot or the fleet.
+    Decide {
+        decision: OwnerDecision,
+    },
 }
 
 /// Envelope written to `$HX_HOME/control/outbox/<id>.json`.
@@ -174,6 +192,10 @@ pub struct ControlRequest {
     pub v: u32,
     pub id: String,
     pub command: OwnerCommand,
+    /// When the owner stops waiting, by the host's own clock on both sides: neither the `now` of
+    /// a caller nor the clock given to a supervisor counts here. `None` never expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 /// Envelope written to `$HX_HOME/control/inbox/<id>.json`.
@@ -187,10 +209,30 @@ pub struct ControlResponse {
     pub data: Option<Value>,
 }
 
+impl ControlResponse {
+    fn refused(id: &str, message: &str) -> Self {
+        Self {
+            v: 1,
+            id: id.to_string(),
+            ok: false,
+            message: message.to_string(),
+            data: None,
+        }
+    }
+}
+
+/// The most bytes of a leg's note that a closure carries, and with it every later brief.
+const MAX_NOTE_IN_CLOSURE: usize = 600;
+
+/// How long an owner who gave up still waits for the answer to a request already taken up.
+const TAKEN_UP_WAIT: StdDuration = StdDuration::from_secs(5);
+
 /// Sends an owner control command:
 /// - For `Stop`, ALWAYS writes `$HX_HOME/STOP` first so it holds even if supervisor is unreachable.
-/// - If a live supervisor holds `supervisor.lockfile`, sends via `control/outbox/` and waits for
-///   `control/inbox/<id>.json` up to `timeout`.
+/// - If a live supervisor holds `supervisor.lockfile`, asks it through `control/`. Without an
+///   answer within `timeout` the request is withdrawn, unless it is `Stop`, and the error is
+///   [`BenchError::SupervisorSilent`]. When it was already taken up the error is
+///   [`BenchError::ResultUnknown`].
 /// - If no supervisor is running, acquires `supervisor.lockfile` briefly and applies the owner
 ///   event directly to the ledger (preserving D1 single-writer invariant).
 pub fn send_owner_command(
@@ -206,37 +248,7 @@ pub fn send_owner_command(
     }
 
     if is_supervisor_running(home_dir) {
-        let outbox = home_dir.join("control").join("outbox");
-        let inbox = home_dir.join("control").join("inbox");
-        fs::create_dir_all(&outbox)?;
-        fs::create_dir_all(&inbox)?;
-
-        let id = generate_request_id();
-        let req = ControlRequest {
-            v: 1,
-            id: id.clone(),
-            command,
-        };
-        let payload = serde_json::to_vec(&req)?;
-        atomic_write_bytes(&outbox.join(format!("{id}.json")), &payload)?;
-
-        let answer_path = inbox.join(format!("{id}.json"));
-        let deadline = Instant::now() + timeout;
-        loop {
-            if answer_path.exists() {
-                if let Ok(raw) = fs::read_to_string(&answer_path) {
-                    if let Ok(resp) = serde_json::from_str::<ControlResponse>(&raw) {
-                        return Ok(resp);
-                    }
-                }
-            }
-            if Instant::now() >= deadline {
-                return Err(BenchError::EvaluatorUnavailable(
-                    "no answer from supervisor in time".to_string(),
-                ));
-            }
-            std::thread::sleep(StdDuration::from_millis(25));
-        }
+        return ask_supervisor(home_dir, command, timeout);
     }
 
     // Supervisor is down: briefly acquire single-writer lock and apply directly to Ledger.
@@ -244,6 +256,69 @@ pub fn send_owner_command(
     let mut ledger = Ledger::open(home_dir)?;
     let id = generate_request_id();
     apply_owner_command(home_dir, &mut ledger, &id, &command, now)
+}
+
+fn ask_supervisor(
+    home_dir: &Path,
+    command: OwnerCommand,
+    timeout: StdDuration,
+) -> Result<ControlResponse> {
+    let control = home_dir.join("control");
+    let id = generate_request_id();
+    let request_path = control.join("outbox").join(format!("{id}.json"));
+    let answer_path = control.join("inbox").join(format!("{id}.json"));
+    let is_stop = matches!(command, OwnerCommand::Stop);
+    let request = ControlRequest {
+        v: 1,
+        id,
+        command,
+        expires_at: Duration::from_std(timeout)
+            .ok()
+            .and_then(|wait| Utc::now().checked_add_signed(wait))
+            .filter(|_| !is_stop),
+    };
+    atomic_write_bytes(&request_path, &serde_json::to_vec(&request)?)?;
+
+    if let Some(answer) = wait_for_answer(&answer_path, timeout) {
+        return Ok(answer);
+    }
+    let silence = if is_stop {
+        "STOP is in place and no new leg starts, but the supervisor has not answered: \
+         running legs may not have ended yet"
+    } else if withdraw(&request_path) {
+        "the supervisor did not answer: the request was withdrawn, nothing was recorded"
+    } else if let Some(answer) = wait_for_answer(&answer_path, TAKEN_UP_WAIT) {
+        return Ok(answer);
+    } else {
+        let unknown = "the supervisor took the request up and has not answered: its result is not \
+                       known yet, look at the ledger before asking again";
+        return Err(BenchError::ResultUnknown(unknown.to_string()));
+    };
+    Err(BenchError::SupervisorSilent(silence.to_string()))
+}
+
+/// Takes a request back. `false`: its reader was first. Both rename, because one name can leave a
+/// folder only once; a removal that meets the rename of the reader can succeed too (seen on APFS).
+pub(crate) fn withdraw(request: &Path) -> bool {
+    let withdrawn = request.with_extension("withdrawn");
+    let is_ours = fs::rename(request, &withdrawn).is_ok();
+    if is_ours {
+        let _ = fs::remove_file(withdrawn);
+    }
+    is_ours
+}
+
+fn wait_for_answer(answer_path: &Path, wait: StdDuration) -> Option<ControlResponse> {
+    let start = Instant::now();
+    loop {
+        let answer = fs::read(answer_path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok());
+        if answer.is_some() || start.elapsed() >= wait {
+            return answer;
+        }
+        std::thread::sleep(StdDuration::from_millis(25));
+    }
 }
 
 /// Creates `$HX_HOME/STOP` atomically.
@@ -274,6 +349,17 @@ pub fn apply_owner_command(
     now: DateTime<Utc>,
 ) -> Result<ControlResponse> {
     match cmd {
+        OwnerCommand::Decide { decision } => {
+            let answer = apply_owner_decision(ledger, decision, now);
+            Ok(ControlResponse {
+                v: 1,
+                id: req_id.to_string(),
+                ok: answer.is_ok(),
+                message: answer.unwrap_or_else(|refusal| refusal),
+                data: None,
+            })
+        }
+
         OwnerCommand::Lease { duration_secs, off } => {
             if *off {
                 ledger.append(
@@ -303,7 +389,16 @@ pub fn apply_owner_command(
                         data: None,
                     });
                 }
-                let until = now + Duration::seconds(secs);
+                let until = Duration::try_seconds(secs).and_then(|d| now.checked_add_signed(d));
+                let Some(until) = until else {
+                    return Ok(ControlResponse {
+                        v: 1,
+                        id: req_id.to_string(),
+                        ok: false,
+                        message: "the lease is too long".to_string(),
+                        data: None,
+                    });
+                };
                 let until_str = until.to_rfc3339();
                 ledger.append(
                     "control.changed",
@@ -436,8 +531,27 @@ pub fn apply_owner_command(
             target,
             class,
             reopen_closure,
+            goal,
         } => {
-            match admit_owner_question(
+            // No goal named: the only open one, else none in a ledger without open goals.
+            let goal = match (goal, goal_for_work(ledger, None)?) {
+                (Some(goal), _) => Some(goal.clone()),
+                (None, WorkGoal::One(goal)) => Some(goal),
+                (None, WorkGoal::None) => None,
+                (None, WorkGoal::Several(open)) => {
+                    return Ok(ControlResponse {
+                        v: 1,
+                        id: req_id.to_string(),
+                        ok: false,
+                        message: format!(
+                            "several goals are open ({}); add --goal",
+                            open.join(", ")
+                        ),
+                        data: Some(json!({"reason": "several_goals", "goals": open})),
+                    });
+                }
+            };
+            match admit_question_for_goal(
                 ledger,
                 kind,
                 statement,
@@ -445,13 +559,24 @@ pub fn apply_owner_command(
                 *target,
                 class,
                 reopen_closure.as_deref(),
+                goal.as_deref(),
             )? {
                 Ok(qid) => Ok(ControlResponse {
                     v: 1,
                     id: req_id.to_string(),
                     ok: true,
-                    message: format!("created question {qid}"),
-                    data: Some(json!({"id": qid})),
+                    message: match &goal {
+                        Some(goal) => format!("question {qid} filed for goal {goal}"),
+                        None => format!("created question {qid}"),
+                    },
+                    data: Some(json!({"id": qid, "goal": goal})),
+                }),
+                Err((reason, blocker)) if reason == "goal" => Ok(ControlResponse {
+                    v: 1,
+                    id: req_id.to_string(),
+                    ok: false,
+                    message: blocker,
+                    data: Some(json!({"reason": reason})),
                 }),
                 Err((reason, blocker)) => Ok(ControlResponse {
                     v: 1,
@@ -597,24 +722,18 @@ pub fn apply_owner_command(
             }
 
             // Otherwise check if target_id is a closure claim (`09-owner-controls.md` §3).
-            type ClosureRow = (
-                String,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                String,
-            );
+            type ClosureRow = (String, Option<String>, Option<String>, String);
             let closure_row: Option<ClosureRow> = ledger
                 .connection()
                 .query_row(
-                    "SELECT kind, form, pool, base, class FROM claim WHERE id = ?1",
+                    "SELECT kind, pool, base, class FROM claim WHERE id = ?1",
                     [target_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()
                 .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
 
-            if let Some((kind, form, pool, base, class)) = closure_row {
+            if let Some((kind, pool, base, class)) = closure_row {
                 if kind != "closure" {
                     return Ok(ControlResponse {
                         v: 1,
@@ -626,10 +745,8 @@ pub fn apply_owner_command(
                 }
                 let qid = ledger.next_id("q")?;
                 let latest_base = ledger.latest_base()?.map(|b| b.0).or(base);
-                let stmt = format!(
-                    "Reopen closure {target_id} ({}): {reason}",
-                    form.as_deref().unwrap_or("closed form")
-                );
+                // The owner's words alone: the brief shows the form, which an agent may have written.
+                let stmt = format!("Reopen closure {target_id}: {reason}");
                 let mut q_ev = json!({
                     "id": qid,
                     "kind": "build",
@@ -645,6 +762,10 @@ pub fn apply_owner_command(
                 }
                 if let Some(b) = latest_base {
                     q_ev["base"] = json!(b);
+                }
+                let parent = question_of_record(ledger, target_id)?;
+                if let Some(goal) = goal_for_new_question(ledger, parent.as_deref())? {
+                    q_ev["goal"] = json!(goal);
                 }
                 ledger.append("question.created", "owner", q_ev)?;
                 // Closure keeps its text and gets `reopened_by` so it no longer blocks (Spec 05 §7.2).
@@ -754,6 +875,31 @@ pub fn admit_owner_question(
     class: &str,
     reopen_closure: Option<&str>,
 ) -> Result<std::result::Result<String, (String, String)>> {
+    admit_question_for_goal(
+        ledger,
+        kind,
+        statement,
+        pool,
+        target,
+        class,
+        reopen_closure,
+        None,
+    )
+}
+
+/// [`admit_owner_question`] for a question that belongs to `goal`. A goal that is unknown or closed
+/// gives `Err(("goal", message))`; a question of another goal is no duplicate.
+#[allow(clippy::too_many_arguments)]
+pub fn admit_question_for_goal(
+    ledger: &mut Ledger,
+    kind: &str,
+    statement: &str,
+    pool: Option<&str>,
+    target: Option<f64>,
+    class: &str,
+    reopen_closure: Option<&str>,
+    goal: Option<&str>,
+) -> Result<std::result::Result<String, (String, String)>> {
     if !matches!(kind, "account" | "build" | "lift" | "combine") {
         return Ok(Err(("bad_kind".to_string(), kind.to_string())));
     }
@@ -767,6 +913,17 @@ pub fn admit_owner_question(
         )));
     }
 
+    if let Some(goal) = goal {
+        let refusal = match ledger.goal_state(goal)?.as_deref() {
+            None => format!("goal {goal} does not exist"),
+            Some("draft" | "active") => String::new(),
+            Some(closed) => format!("goal {goal} is {closed}; it takes no more questions"),
+        };
+        if !refusal.is_empty() {
+            return Ok(Err(("goal".to_string(), refusal)));
+        }
+    }
+
     let current_base = ledger.latest_base()?.map(|b| b.0);
 
     // 1. Duplicate check: non-closed question of same kind and pool on same base.
@@ -778,8 +935,9 @@ pub fn admit_owner_question(
                  WHERE kind = ?1 AND lower(COALESCE(pool, '')) = lower(?2) \
                    AND state <> 'closed' \
                    AND (?3 IS NULL OR base IS NULL OR base = ?3) \
+                   AND (?4 IS NULL OR goal IS NULL OR goal = ?4) \
                  LIMIT 1",
-                params![kind, pool_name, current_base],
+                params![kind, pool_name, current_base, goal],
                 |r| r.get(0),
             )
             .optional()
@@ -842,6 +1000,8 @@ pub fn admit_owner_question(
                 .query_row(
                     "SELECT id FROM claim \
                      WHERE kind = 'price' AND origin = 'measured' AND stale = 0 AND withdrawn = 0 \
+                       AND COALESCE(base = \
+                             (SELECT id FROM base ORDER BY since DESC, id DESC LIMIT 1), 1) \
                        AND (lower(COALESCE(pool,'')) = lower(?1) OR lower(COALESCE(removed,'')) = lower(?1)) \
                      ORDER BY added_at DESC, id DESC LIMIT 1",
                     [pool_name],
@@ -878,6 +1038,9 @@ pub fn admit_owner_question(
     }
     if let Some(pr) = linked_price {
         ev["price"] = json!(pr);
+    }
+    if let Some(goal) = goal {
+        ev["goal"] = json!(goal);
     }
 
     ledger.append("question.created", "owner", ev)?;
@@ -955,6 +1118,8 @@ pub struct SupervisorConfig {
     pub scheduler_config: SchedulerConfig,
     /// Enable the M2 6-rule scheduler (automatically enabled by `start_multi` when >1 provider).
     pub use_m2_scheduler: bool,
+    /// Start a leg only for a goal that is ready for it (`check_goal_start_gate`, 11 §13.4).
+    pub require_charter: bool,
     /// Require dated ledger attestations (`training_switch=off`, `clearance=private`) for private work.
     pub enforce_ledger_attestations: bool,
     pub clock_jump_config: ClockJumpConfig,
@@ -998,6 +1163,7 @@ impl SupervisorConfig {
             pacer_config: QuotaPacerConfig::default(),
             scheduler_config: SchedulerConfig::default(),
             use_m2_scheduler: false,
+            require_charter: false,
             enforce_ledger_attestations: false,
             clock_jump_config: ClockJumpConfig::default(),
             disk_watermark_config: DiskWatermarkConfig::default(),
@@ -1152,6 +1318,12 @@ impl FileDropHooks for BenchMeasureQueue<'_> {
         req: &FileDropRequest,
         _ledger: &mut Ledger,
     ) -> Result<MeasureHookOutcome> {
+        if req.kind.as_deref() == Some("exploit") {
+            return Ok(MeasureHookOutcome::Refused {
+                reason: "not_supported".to_string(),
+                detail: "exploit requests are not measured yet; nothing was run".to_string(),
+            });
+        }
         let key = (ctx.base_id.clone(), commit.to_string());
         if let Some(existing_job) = self.allocated_jobs.get(&key) {
             let mut ans = FileDropAnswer::empty(request_id, "queued", false);
@@ -1180,8 +1352,10 @@ pub struct Supervisor<S: AlertSink> {
     _lock: SupervisorLock,
     config: SupervisorConfig,
     run_id: String,
-    bench: BenchService,
+    pub(crate) bench: BenchService,
     eval_agent: EvalAgent,
+    /// The goal with a keeper that takes the place of the scheduler (`12`, section 15).
+    pub(crate) keeper: Option<KeeperLoop>,
     zone: WorkerZoneLayout,
     providers: BTreeMap<String, RegisteredProvider>,
     provider_order: Vec<String>,
@@ -1189,11 +1363,11 @@ pub struct Supervisor<S: AlertSink> {
     watcher: PublicWatcher,
     stack_manager: StackManager,
     pacer: QuotaPacer,
-    clock: Arc<dyn Clock>,
+    pub(crate) clock: Arc<dyn Clock>,
     host_clock: Arc<dyn HostClock>,
     net_probe: Arc<dyn NetworkProbe>,
     disk_probe: Arc<dyn DiskSpaceProbe>,
-    host_faults: HostFaultCoordinator,
+    pub(crate) host_faults: HostFaultCoordinator,
     disk_manager: DiskWatermarkManager,
     alerts: AlertDispatcher<S>,
     active_legs: BTreeMap<String, ActiveLegRuntime>,
@@ -1209,6 +1383,8 @@ pub struct Supervisor<S: AlertSink> {
     hung_requeued_questions: BTreeSet<String>,
     /// Last `start.refused` reason per provider (deduplicates repeated refusals per Spec 07 §8).
     last_refusal: BTreeMap<String, String>,
+    /// What the start gate of its goal said last of each question that it refuses.
+    goal_refusals: BTreeMap<String, String>,
     /// Timestamp when foreign evaluator process was first continuously seen (M1-T01o).
     foreign_held_since: Option<DateTime<Utc>>,
     /// Last scheduled heartbeat hour we already emitted `heartbeat.sent` for.
@@ -1218,9 +1394,74 @@ pub struct Supervisor<S: AlertSink> {
     /// Conflicting piece pairs needing a Rule 4 `combine` leg.
     conflicting_piece_pairs: Vec<ConflictingPiecePair>,
     /// Cached control flags synchronized from ledger & `STOP` file.
-    stopped: bool,
-    disk_above_watermark: bool,
+    pub(crate) stopped: bool,
+    /// A job may have ended where no loop read it: the next pass looks once.
+    has_idle_series: bool,
+    pub(crate) disk_above_watermark: bool,
     startup_report: StartupReport,
+}
+
+/// The reason of a question that waits for the owner's ruling on a judge issue; the id follows.
+const JUDGE_ISSUE_REASON: &str = "judge_issue:";
+
+/// The issue, if it holds a question back: it is posted, not dismissed, its example is in the
+/// ledger and reproduces, and no newer version of its judge is locked.
+fn open_judge_issue(ledger: &Ledger, issue: &str) -> Result<Option<String>> {
+    if !verify_issue_reproducible(ledger, issue)? {
+        return Ok(None);
+    }
+    ledger
+        .connection()
+        .query_row(
+            "SELECT c.id FROM claim c LEFT JOIN judge j ON j.id = c.judge \
+             WHERE c.id = ?1 AND COALESCE(j.state, '') <> 'superseded'",
+            [issue],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))
+}
+
+fn judge_issue_of_blocked_question(ledger: &Ledger, question: &str) -> Result<Option<String>> {
+    ledger
+        .connection()
+        .query_row(
+            "SELECT substr(reason, length(?2) + 1) FROM question \
+             WHERE id = ?1 AND state = 'blocked' AND substr(reason, 1, length(?2)) = ?2",
+            [question, JUDGE_ISSUE_REASON],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))
+}
+
+/// Reopens the questions whose judge issue is settled: dismissed, or answered by a new version of
+/// the judge.
+fn reopen_ruled_questions(ledger: &mut Ledger) -> Result<()> {
+    let ruled: Vec<String> = {
+        let mut stmt = ledger
+            .connection()
+            .prepare(
+                "SELECT q.id FROM question q JOIN claim c ON q.reason = ?1 || c.id \
+                 LEFT JOIN judge j ON j.id = c.judge \
+                 WHERE q.state = 'blocked' AND (c.withdrawn = 1 OR j.state = 'superseded') \
+                 ORDER BY q.id",
+            )
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        let rows = stmt
+            .query_map([JUDGE_ISSUE_REASON], |r| r.get(0))
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+        rows.collect::<std::result::Result<_, _>>()
+            .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?
+    };
+    for id in ruled {
+        ledger.append(
+            "question.changed",
+            "runner",
+            json!({"id": id, "state": "open", "reason": "judge_issue_ruled"}),
+        )?;
+    }
+    Ok(())
 }
 
 fn parse_provider_kind(name: &str) -> ProviderKind {
@@ -1245,6 +1486,40 @@ fn privacy_to_clearance(p: PrivacyClass) -> Clearance {
         PrivacyClass::Private => Clearance::Private,
         PrivacyClass::Sealed => Clearance::Sealed,
     }
+}
+
+/// Runs the supervisor's loop until `stop` is set by a signal (`01-architecture.md` §9). A leg that
+/// still runs is recovered by the next start, and no `STOP` file is written.
+pub fn run_supervisor<S: AlertSink>(sup: &mut Supervisor<S>, stop: &AtomicBool) -> Result<()> {
+    run_until(sup, stop, |_| false)
+}
+
+/// [`run_supervisor`] that also ends once `is_over` says so after a pass.
+pub(crate) fn run_until<S: AlertSink>(
+    sup: &mut Supervisor<S>,
+    stop: &AtomicBool,
+    is_over: impl Fn(&Supervisor<S>) -> bool,
+) -> Result<()> {
+    let mut reason = "signal";
+    while !stop.load(Ordering::SeqCst) {
+        sup.tick()?;
+        if is_over(sup) {
+            reason = "nothing left to do";
+            break;
+        }
+        for _ in 0..10 {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(StdDuration::from_millis(100));
+        }
+    }
+    sup.bench.ledger_mut().append(
+        "supervisor.stopped",
+        "supervisor",
+        json!({"run": sup.run_id, "reason": reason}),
+    )?;
+    Ok(())
 }
 
 impl<S: AlertSink> Supervisor<S> {
@@ -1281,7 +1556,8 @@ impl<S: AlertSink> Supervisor<S> {
 
     /// Runs the 9-step startup sequence (`01-architecture.md` §8) for one or more vendor families
     /// (`claude`, `codex`, `agy`), wiring `Scheduler`, `PublicWatcher`, `StackManager`,
-    /// `VendorClearance`, and `DispatchGate` (M2-06).
+    /// `VendorClearance`, and `DispatchGate` (M2-06). Without a registration no leg starts; owner
+    /// commands and measures still run.
     #[allow(clippy::too_many_arguments)]
     pub fn start_multi(
         mut config: SupervisorConfig,
@@ -1292,12 +1568,6 @@ impl<S: AlertSink> Supervisor<S> {
         disk_probe: Arc<dyn DiskSpaceProbe>,
         alert_sink: S,
     ) -> Result<Self> {
-        if registrations.is_empty() {
-            return Err(BenchError::InvalidJob(
-                "Supervisor::start_multi requires at least one provider registration".to_string(),
-            ));
-        }
-
         if registrations.len() > 1 {
             if !config.use_m2_scheduler && config.fleet_ceiling < registrations.len() as u32 {
                 config.fleet_ceiling = registrations.len() as u32;
@@ -1324,6 +1594,7 @@ impl<S: AlertSink> Supervisor<S> {
         let zone = WorkerZoneLayout::new(&config.work_dir, &config.repo_dir);
         let watcher = PublicWatcher::open(&config.home_dir)?;
         let stack_manager = StackManager::new(&config.repo_dir);
+        config.scheduler_config.require_charter = config.require_charter;
         let scheduler = Scheduler::new(config.scheduler_config.clone());
         let mut alerts =
             AlertDispatcher::with_state_file(alert_sink, config.home_dir.join("alerts_state.json"));
@@ -1344,7 +1615,7 @@ impl<S: AlertSink> Supervisor<S> {
                 "run": run_id,
                 "pid": std::process::id(),
                 "settings": {
-                    "provider": config.provider_name,
+                    "provider": (!provider_names.is_empty()).then_some(&config.provider_name),
                     "providers": provider_names,
                     "fleet_ceiling": config.fleet_ceiling,
                     "reserve_q": config.pacer_config.reserve_q,
@@ -1420,7 +1691,7 @@ impl<S: AlertSink> Supervisor<S> {
 
             // Step 8: Probe quota for every open provider BEFORE any dispatch (M1-T01m!).
             let mut probed_this = false;
-            if !stop_file_present {
+            if preflight.ok && !stop_file_present {
                 if let Ok(rows) = reg.adapter.probe_quota() {
                     if !rows.is_empty() {
                         probed_this = true;
@@ -1473,6 +1744,7 @@ impl<S: AlertSink> Supervisor<S> {
             run_id,
             bench,
             eval_agent,
+            keeper: None,
             zone,
             providers,
             provider_order,
@@ -1494,16 +1766,19 @@ impl<S: AlertSink> Supervisor<S> {
             compact_brief_questions: BTreeSet::new(),
             hung_requeued_questions,
             last_refusal: BTreeMap::new(),
+            goal_refusals: BTreeMap::new(),
             foreign_held_since: None,
             last_heartbeat_slot: None,
             d17_leg_id: None,
             conflicting_piece_pairs: Vec::new(),
             stopped: stop_file_present,
+            has_idle_series: true,
             disk_above_watermark: false,
             startup_report,
         };
 
         // Step 9: Process any waiting owner control requests (unless STOP file forces idle).
+        sup.give_up_taken_requests()?;
         if !stop_file_present {
             let _ = sup.process_control_outbox(now);
         }
@@ -1964,10 +2239,11 @@ impl<S: AlertSink> Supervisor<S> {
     /// Returns `true` if every leg's process group is confirmed gone and ledger verification passed.
     pub fn execute_stop(&mut self) -> Result<bool> {
         write_stop_file(&self.config.home_dir)?;
+        let sessions_gone = self.stop_sessions();
 
         if self.stopped && self.active_legs.is_empty() {
             let consistent = self.bench.ledger().verify()?;
-            return Ok(consistent);
+            return Ok(sessions_gone && consistent);
         }
 
         // 1. Append control event; from here nothing is dispatched.
@@ -1988,7 +2264,7 @@ impl<S: AlertSink> Supervisor<S> {
         let repo = self.config.repo_dir.clone();
 
         let leg_ids: Vec<String> = self.active_legs.keys().cloned().collect();
-        let mut all_groups_gone = true;
+        let mut all_groups_gone = sessions_gone;
 
         for lid in leg_ids {
             let Some(mut leg) = self.active_legs.remove(&lid) else {
@@ -2090,6 +2366,7 @@ impl<S: AlertSink> Supervisor<S> {
         let mut report = TickReport::default();
         let now = self.clock.now();
         let now_mono = self.host_clock.monotonic_now();
+        self.tick_page(now, now_mono)?;
 
         // 0. Check STOP file on disk. Always answer any pending `control/outbox/` commands
         //    (such as `hx stop`, which writes `STOP` before writing `control/outbox/<id>.json`!)
@@ -2106,6 +2383,7 @@ impl<S: AlertSink> Supervisor<S> {
         } else if !stop_file_present && self.stopped {
             // Owner removed STOP file / ran `hx resume`.
             self.stopped = false;
+            self.has_idle_series = true;
         }
 
         // 1. Process owner control outbox (`$HX_HOME/control/outbox/`) early so stop/pause/resume/lease take effect now.
@@ -2178,6 +2456,7 @@ impl<S: AlertSink> Supervisor<S> {
                 quota_ok,
                 Some(&mut self.alerts),
             )?;
+            self.has_idle_series = true;
             report.leases_suspended = self.host_faults.leases_suspended();
         }
 
@@ -2215,80 +2494,119 @@ impl<S: AlertSink> Supervisor<S> {
         // 8. Collect active leg outboxes (`./ask` verbs) and monitor running leg processes.
         self.collect_active_legs(now, now_mono, suppress_hung_this_tick, &mut report)?;
 
-        // 9. Schedule & Dispatch next open question (checks 1..9 in exact order!).
-        if !self.stopped {
+        // A question that waited for a ruling on the judge goes on once the owner has ruled.
+        reopen_ruled_questions(self.bench.ledger_mut())?;
+
+        // 9. Schedule & Dispatch next open question (checks 1..9 in exact order!). A goal with a
+        //    keeper has tasks and no questions.
+        if self.keeper.is_some() {
+            self.tick_keeper(now, now_mono)?;
+        } else if !self.stopped {
             self.schedule_and_dispatch(now, &mut report)?;
         }
 
         Ok(report)
     }
 
-    /// Processes all pending requests in `$HX_HOME/control/outbox/`.
-    fn process_control_outbox(&mut self, now: DateTime<Utc>) -> Result<usize> {
+    /// The files of `$HX_HOME/control/outbox/` with this extension, in order, each with its id.
+    fn control_files(&self, extension: &str) -> Result<Vec<(String, PathBuf)>> {
         let outbox = self.config.home_dir.join("control").join("outbox");
-        let inbox = self.config.home_dir.join("control").join("inbox");
-        if !outbox.exists() {
-            return Ok(0);
-        }
-        let mut files: Vec<PathBuf> = Vec::new();
+        let mut files = Vec::new();
         for entry in fs::read_dir(&outbox)? {
-            let entry = entry?;
-            let path = entry.path();
-            if let Some(name) = entry.file_name().to_str() {
-                if !name.starts_with('.') && name.ends_with(".json") && path.is_file() {
-                    files.push(path);
+            let path = entry?.path();
+            let id = path.file_stem().and_then(|s| s.to_str());
+            if let Some(id) = id.filter(|id| !id.starts_with('.')) {
+                if path.extension().is_some_and(|e| e == extension) && path.is_file() {
+                    files.push((id.to_string(), path));
                 }
             }
         }
         files.sort();
+        Ok(files)
+    }
 
+    fn answer_control(&self, id: &str, taken: &Path, answer: &ControlResponse) -> Result<()> {
+        let inbox = self.config.home_dir.join("control").join("inbox");
+        atomic_write_bytes(
+            &inbox.join(format!("{id}.json")),
+            &serde_json::to_vec(answer)?,
+        )?;
+        let _ = fs::remove_file(taken);
+        Ok(())
+    }
+
+    /// A request that an earlier supervisor took up and did not answer is never applied again.
+    fn give_up_taken_requests(&self) -> Result<()> {
+        for (id, taken) in self.control_files("taken")? {
+            let answer = ControlResponse::refused(
+                &id,
+                "the supervisor ended while it held this request: its result is not known, \
+                 look at the ledger before asking again",
+            );
+            self.answer_control(&id, &taken, &answer)?;
+        }
+        Ok(())
+    }
+
+    /// Processes all pending requests in `$HX_HOME/control/outbox/`.
+    fn process_control_outbox(&mut self, now: DateTime<Utc>) -> Result<usize> {
         let mut count = 0usize;
-        for path in files {
-            let raw = match fs::read_to_string(&path) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            let req: ControlRequest = match serde_json::from_str(&raw) {
-                Ok(r) => r,
-                Err(_) => {
-                    let _ = fs::remove_file(&path);
-                    continue;
+        for (id, path) in self.control_files("json")? {
+            // One rename decides between this supervisor and an owner who withdraws.
+            let taken = path.with_extension("taken");
+            if fs::rename(&path, &taken).is_err() {
+                continue;
+            }
+            let request = fs::read(&taken)
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<ControlRequest>(&raw).ok());
+            let answer = match request {
+                None => ControlResponse::refused(
+                    &id,
+                    "the request could not be read: nothing was recorded",
+                ),
+                Some(req) if req.expires_at.is_some_and(|end| Utc::now() > end) => {
+                    ControlResponse::refused(&id, "asked too long ago: nothing was recorded")
                 }
+                Some(req) => self.apply_control(&req, now)?,
             };
-
-            let resp = if matches!(req.command, OwnerCommand::Stop) {
-                let clean = self.execute_stop()?;
-                ControlResponse {
-                    v: 1,
-                    id: req.id.clone(),
-                    ok: clean,
-                    message: if clean {
-                        "stopped cleanly; all process groups gone and ledger verified".to_string()
-                    } else {
-                        "stop completed with warnings (check process groups / ledger)".to_string()
-                    },
-                    data: Some(json!({"all_groups_gone": clean})),
-                }
-            } else {
-                let r = apply_owner_command(
-                    &self.config.home_dir,
-                    self.bench.ledger_mut(),
-                    &req.id,
-                    &req.command,
-                    now,
-                )?;
-                if matches!(req.command, OwnerCommand::Resume { provider: None }) {
-                    self.stopped = false;
-                }
-                r
-            };
-
-            let bytes = serde_json::to_vec(&resp)?;
-            atomic_write_bytes(&inbox.join(format!("{}.json", req.id)), &bytes)?;
-            let _ = fs::remove_file(&path);
+            self.answer_control(&id, &taken, &answer)?;
             count += 1;
         }
         Ok(count)
+    }
+
+    fn apply_control(
+        &mut self,
+        req: &ControlRequest,
+        now: DateTime<Utc>,
+    ) -> Result<ControlResponse> {
+        if matches!(req.command, OwnerCommand::Stop) {
+            let clean = self.execute_stop()?;
+            return Ok(ControlResponse {
+                v: 1,
+                id: req.id.clone(),
+                ok: clean,
+                message: if clean {
+                    "stopped cleanly; all process groups gone and ledger verified".to_string()
+                } else {
+                    "stop completed with warnings (check process groups / ledger)".to_string()
+                },
+                data: Some(json!({"all_groups_gone": clean})),
+            });
+        }
+        let answer = apply_owner_command(
+            &self.config.home_dir,
+            self.bench.ledger_mut(),
+            &req.id,
+            &req.command,
+            now,
+        )?;
+        if matches!(req.command, OwnerCommand::Resume { provider: None }) {
+            self.stopped = false;
+            self.has_idle_series = true;
+        }
+        Ok(answer)
     }
 
     /// Returns true if probing `provider` right now would violate D4 / isolation because
@@ -2610,6 +2928,10 @@ impl<S: AlertSink> Supervisor<S> {
             }
         }
 
+        if std::mem::take(&mut self.has_idle_series) {
+            self.resume_idle_series(now, report)?;
+        }
+
         // 2. Build/check any queued jobs.
         let queued_ids: Vec<String> = self
             .bench
@@ -2620,7 +2942,12 @@ impl<S: AlertSink> Supervisor<S> {
             .map(|j| j.id.clone())
             .collect();
         for job_id in queued_ids {
-            let checked = self.bench.build_and_check_job(&job_id, &self.eval_agent)?;
+            let checked = self
+                .bench
+                .build_and_check_unless_busy(&job_id, &self.eval_agent)?;
+            if checked.state == JobState::Queued {
+                continue;
+            }
             advanced += 1;
             if checked.state == JobState::Refused {
                 self.notify_leg_series_refused(
@@ -2654,11 +2981,99 @@ impl<S: AlertSink> Supervisor<S> {
                             self.on_job_completed(&done.series, now, report)?;
                         }
                     }
+                } else {
+                    self.notify_if_ended(&job.series)?;
                 }
             }
         }
 
         Ok(advanced)
+    }
+
+    /// Moves on each measure that waits for nothing: its last job ended while no loop was there to
+    /// read it (a stop, a crash, a fault), so no next job was asked for and no verdict was given.
+    fn resume_idle_series(&mut self, now: DateTime<Utc>, report: &mut TickReport) -> Result<()> {
+        let is_measure = |s: &&SeriesRecord| {
+            matches!(s.use_kind, BuildUse::Candidate | BuildUse::Ceiling)
+                && !s.ungated
+                && s.ended.is_none()
+                && s.consecutive_voids < 2
+        };
+        let series: Vec<SeriesRecord> = self
+            .bench
+            .state()
+            .series
+            .values()
+            .filter(is_measure)
+            .cloned()
+            .collect();
+        for s in series {
+            let (done, in_flight) = self.count_jobs(&s.id);
+            if done == 0 || in_flight > 0 {
+                continue;
+            }
+            let (has_ended, has_look): (bool, bool) = self
+                .bench
+                .ledger()
+                .connection()
+                .query_row(
+                    "SELECT COALESCE(MAX(outcome <> 'continue'), 0), \
+                            COALESCE(MAX(jobs_used = ?2), 0) FROM verdict WHERE series = ?1",
+                    params![s.id, done as i64],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
+            let is_ceiling = s.use_kind == BuildUse::Ceiling;
+            if has_ended || (is_ceiling && self.has_price(&s.id)?) {
+                continue;
+            }
+            if is_ceiling || done == 1 || (matches!(done, 2 | 4 | 8) && !has_look) {
+                self.on_job_completed(&s.id, now, report)?;
+            } else {
+                self.queue_to_next_look(&s.id);
+            }
+        }
+        Ok(())
+    }
+
+    /// The jobs of a series that are done, and those that wait or run.
+    fn count_jobs(&self, series_id: &str) -> (usize, usize) {
+        let jobs = self.bench.state().jobs.values();
+        let states = jobs.filter(|j| j.series == series_id).map(|j| j.state);
+        states.fold((0, 0), |(done, in_flight), state| match state {
+            JobState::Done => (done + 1, in_flight),
+            state if state.is_terminal() => (done, in_flight),
+            _ => (done, in_flight + 1),
+        })
+    }
+
+    /// Queues the jobs that a series lacks to its next look, at 4 or 8.
+    fn queue_to_next_look(&mut self, series_id: &str) {
+        let (done, in_flight) = self.count_jobs(series_id);
+        let next_look: usize = if done < 4 { 4 } else { 8 };
+        for _ in 0..next_look.saturating_sub(done + in_flight) {
+            let _ = self.bench.queue_followup_job(series_id, 2);
+        }
+    }
+
+    fn has_price(&self, series_id: &str) -> Result<bool> {
+        let sql = "SELECT EXISTS(SELECT 1 FROM claim c, json_each(c.evidence) e \
+                   WHERE c.kind = 'price' AND e.value = ?1)";
+        let ledger = self.bench.ledger();
+        let found = ledger
+            .connection()
+            .query_row(sql, [series_id], |r| r.get(0));
+        found.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))
+    }
+
+    /// Tells the leg that its measure ended without a verdict, and why.
+    fn notify_if_ended(&mut self, series_id: &str) -> Result<()> {
+        let series = self.bench.state().series.get(series_id);
+        let Some(ended) = series.and_then(|s| s.ended.clone()) else {
+            return Ok(());
+        };
+        let (reason, detail) = ended.split_once(": ").unwrap_or(("refused", &ended));
+        self.notify_leg_series_refused(series_id, reason, detail)
     }
 
     fn on_job_completed(
@@ -2670,13 +3085,10 @@ impl<S: AlertSink> Supervisor<S> {
         let Some(series) = self.bench.state().series.get(series_id).cloned() else {
             return Ok(());
         };
-        let done_count = self
-            .bench
-            .state()
-            .jobs
-            .values()
-            .filter(|j| j.series == series_id && j.state == JobState::Done)
-            .count();
+        let (done_count, _) = self.count_jobs(series_id);
+        if series.ended.is_some() {
+            return self.notify_if_ended(series_id);
+        }
 
         // Check null freeze after every completed job (D21, M1-T01q).
         if self.bench.check_null_freeze_now(&series.evaluator_id)? {
@@ -2714,44 +3126,14 @@ impl<S: AlertSink> Supervisor<S> {
                                 self.notify_verdict_on_question(qid, &ev.id, &outcome)?;
                             }
                         } else if done_count < 8 {
-                            // Queue follow-up jobs to reach next look (4 or 8).
-                            let next_target: usize = if done_count < 4 { 4 } else { 8 };
-                            let existing_in_flight = self
-                                .bench
-                                .state()
-                                .jobs
-                                .values()
-                                .filter(|j| {
-                                    j.series == series_id
-                                        && matches!(
-                                            j.state,
-                                            JobState::Queued | JobState::Ready | JobState::Running
-                                        )
-                                })
-                                .count();
-                            let to_add =
-                                next_target.saturating_sub(done_count + existing_in_flight);
-                            for _ in 0..to_add {
-                                let _ = self.bench.queue_followup_job(series_id, 2);
-                            }
+                            self.queue_to_next_look(series_id);
                         }
+                    } else {
+                        self.notify_if_ended(series_id)?;
                     }
                 } else if done_count == 1 {
                     // Queue 2nd job for first look (2 jobs).
-                    let existing_in_flight = self
-                        .bench
-                        .state()
-                        .jobs
-                        .values()
-                        .filter(|j| {
-                            j.series == series_id
-                                && matches!(
-                                    j.state,
-                                    JobState::Queued | JobState::Ready | JobState::Running
-                                )
-                        })
-                        .count();
-                    if existing_in_flight == 0 {
+                    if self.count_jobs(series_id).1 == 0 {
                         let _ = self.bench.queue_followup_job(series_id, 5);
                     }
                 }
@@ -2760,6 +3142,10 @@ impl<S: AlertSink> Supervisor<S> {
                 if done_count == 1 {
                     let _ = self.bench.queue_followup_job(series_id, 4);
                 } else if done_count >= 2 {
+                    if !self.has_price(series_id)? && self.bench.record_price(series_id)?.is_none()
+                    {
+                        return self.notify_if_ended(series_id);
+                    }
                     // Price complete -> wake any parked leg waiting on this series.
                     if let Some(ref qid) = series.question {
                         self.notify_verdict_on_question(qid, series_id, "priced")?;
@@ -2800,6 +3186,11 @@ impl<S: AlertSink> Supervisor<S> {
         let form = format!("series {series_id} switch {sw}");
         let scope = format!("form {sw} on base {base_id}");
         let outcome = ev.verdict.outcome.as_str();
+        // What the leg said the form does, so that others read more than a number.
+        let reason = match self.note_of_series(&series)? {
+            Some(note) => format!("verdict {} ({outcome}); the leg's note: {note}", ev.id),
+            None => format!("verdict {} ({outcome})", ev.id),
+        };
         self.bench.ledger_mut().append(
             "claim.added",
             "runner",
@@ -2813,11 +3204,57 @@ impl<S: AlertSink> Supervisor<S> {
                 "scope": scope,
                 "class": "private",
                 "form": form,
-                "reason": format!("verdict {} ({outcome})", ev.id),
+                "reason": reason,
                 "verdict": ev.id,
             }),
         )?;
         Ok(())
+    }
+
+    /// The `note` of the `measure` request behind a series: one line, without a bracket that a brief
+    /// could take for a citation. None for a sealed question, because a closure is only private.
+    fn note_of_series(&self, series: &SeriesRecord) -> Result<Option<String>> {
+        let (Some(leg), Some(question)) = (&series.leg, &series.question) else {
+            return Ok(None);
+        };
+        let ledger = self.bench.ledger();
+        if query_question_sealed_to(ledger, question)?.is_some() {
+            return Ok(None);
+        }
+        let jobs = &self.bench.state().jobs;
+        let mut notes: BTreeMap<String, String> = BTreeMap::new();
+        let mut note = None;
+        for ev in ledger.all_events()? {
+            let text = |v: &Value| v.as_str().map(str::to_string);
+            if text(&ev.data["leg"]).as_ref() != Some(leg) {
+                continue;
+            }
+            let Some(request) = text(&ev.data["request"]) else {
+                continue;
+            };
+            if ev.event_type == "request.received" {
+                if let Some(said) = text(&ev.data["body"]["note"]) {
+                    notes.insert(request, said);
+                }
+            } else if ev.event_type == "request.answered" {
+                let job = text(&ev.data["answer"]["job"]).and_then(|j| jobs.get(&j));
+                if job.is_some_and(|j| j.series == series.id) {
+                    note = notes.get(&request).cloned();
+                }
+            }
+        }
+        // Whole words only: a cut number would be another number.
+        let mut line = String::new();
+        for word in note.unwrap_or_default().split_whitespace() {
+            if line.len() + word.len() >= MAX_NOTE_IN_CLOSURE {
+                break;
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+        Ok(Some(line.replace('[', "(").replace(']', ")")).filter(|l| !l.is_empty()))
     }
 
     fn update_leg_inbox_with_verdict(
@@ -3188,11 +3625,13 @@ impl<S: AlertSink> Supervisor<S> {
             foreign_pid_file: self.config.foreign_pid_file.clone(),
             poll_interval_ms: self.config.poll_interval_ms,
         };
-        let job = self.bench.submit_measure(mreq)?;
+        // A check gives no verdict, so it needs no locked judge.
+        let job = self.bench.submit_ungated(mreq)?;
         let checked = if job.state == JobState::Refused {
             job
         } else {
-            self.bench.build_and_check_job(&job.id, &self.eval_agent)?
+            self.bench
+                .build_and_check_unless_busy(&job.id, &self.eval_agent)?
         };
 
         let answer = if checked.state == JobState::Ready {
@@ -3203,14 +3642,17 @@ impl<S: AlertSink> Supervisor<S> {
                 .get(&checked.series)
                 .and_then(|s| s.artifact.clone());
             // Remove check-only Ready job so `advance_evaluator_jobs` does not run it timed.
-            let checked_job_id = checked.id.clone();
-            sync_bench_state(&mut self.bench, &self.config.repo_dir, |st| {
-                st.jobs.remove(&checked_job_id);
-            })?;
+            self.forget_check(&checked.id)?;
             let mut ans = FileDropAnswer::empty(req_id, "done", true);
             ans.commit = Some(commit.to_string());
             ans.artifact = art_hash;
             ans.exact = Some(true);
+            ans
+        } else if checked.state == JobState::Queued {
+            self.forget_check(&checked.id)?;
+            let detail = "another program uses the evaluator; ask again later";
+            let mut ans = FileDropAnswer::refused(req_id, "evaluator_busy", detail);
+            ans.commit = Some(commit.to_string());
             ans
         } else {
             let reason = checked
@@ -3228,6 +3670,12 @@ impl<S: AlertSink> Supervisor<S> {
         };
         let _ = update_request_answer(self.bench.ledger_mut(), &clone_dir, leg_id, req_id, &answer);
         Ok(())
+    }
+
+    fn forget_check(&mut self, job_id: &str) -> Result<()> {
+        sync_bench_state(&mut self.bench, &self.config.repo_dir, |st| {
+            st.jobs.remove(job_id);
+        })
     }
 
     fn submit_leg_measure_to_bench(
@@ -3827,6 +4275,11 @@ impl<S: AlertSink> Supervisor<S> {
             return Ok(());
         }
 
+        // An issue about the judge waits for the owner's ruling, whoever else worked on the question.
+        if judge_issue_of_blocked_question(self.bench.ledger(), qid)?.is_some() {
+            return Ok(());
+        }
+
         let reopen_if_alone = |ledger: &mut Ledger, qid: &str| -> Result<()> {
             if !any_other_leg_on_q {
                 ledger.append(
@@ -3899,7 +4352,25 @@ impl<S: AlertSink> Supervisor<S> {
                     )?;
                     let _ = lift_embargo_on_question_closed(self.bench.ledger_mut(), qid);
                 } else if let Some(res) = result {
-                    if res.answer == "blocked" {
+                    let issue = match res.issue.as_deref() {
+                        Some(id) if res.answer == "blocked" => {
+                            open_judge_issue(self.bench.ledger(), id.trim())?
+                        }
+                        _ => None,
+                    };
+                    if let Some(issue) = issue {
+                        // The honest exit (05 §10.4): no failure is counted. The leg's end and its
+                        // own result are already recorded.
+                        self.bench.ledger_mut().append(
+                            "question.changed",
+                            "runner",
+                            json!({
+                                "id": qid,
+                                "state": "blocked",
+                                "reason": format!("{JUDGE_ISSUE_REASON}{issue}"),
+                            }),
+                        )?;
+                    } else if res.answer == "blocked" {
                         self.record_question_failure(
                             qid,
                             current_failures + 1,
@@ -3992,11 +4463,21 @@ impl<S: AlertSink> Supervisor<S> {
     ///   board snapshot, and cross-family takeover (M2-06 / M2-13).
     /// - Otherwise runs the single-provider M1 dispatch path.
     fn schedule_and_dispatch(&mut self, now: DateTime<Utc>, report: &mut TickReport) -> Result<()> {
+        if self.providers.is_empty() {
+            return Ok(());
+        }
         if self.config.use_m2_scheduler {
             return self.schedule_and_dispatch_m2(now, report);
         }
 
-        let Some((q_id, q_kind, q_class, rule_num)) = self.select_next_question()? else {
+        let lease_live = !self.host_faults.leases_suspended()
+            && self.read_lease_expires_at()?.is_some_and(|e| e > now);
+        let refused = if lease_live {
+            self.record_goal_refusals(report)?
+        } else {
+            BTreeSet::new()
+        };
+        let Some((q_id, q_kind, q_class, rule_num)) = self.select_next_question(&refused)? else {
             return Ok(());
         };
 
@@ -4154,6 +4635,7 @@ impl<S: AlertSink> Supervisor<S> {
             report.refused_reasons.push("no_lease".to_string());
             return Ok(());
         }
+        self.record_goal_refusals(report)?;
 
         // Preflight + quota freshness + pace pre-filtering + clearance check for every registered provider.
         let mut slots: Vec<ProviderSlot> = Vec::new();
@@ -4292,11 +4774,13 @@ impl<S: AlertSink> Supervisor<S> {
             .ledger()
             .connection()
             .query_row(
-                "SELECT COUNT(*) FROM question q JOIN claim c ON q.price = c.id \
-                 WHERE q.kind = 'build' AND q.state = 'open' \
-                   AND c.kind = 'price' AND c.origin = 'measured' \
-                   AND c.stale = 0 AND c.withdrawn = 0 \
-                   AND NOT EXISTS (SELECT 1 FROM leg l WHERE l.question = q.id AND l.state IN ('starting','running','waiting'))",
+                &format!(
+                    "SELECT COUNT(*) FROM question q JOIN claim c ON q.price = c.id \
+                     WHERE q.kind = 'build' AND q.state = 'open' \
+                       AND c.kind = 'price' AND c.origin = 'measured' \
+                       AND NOT {PRICE_IS_STALE} AND c.withdrawn = 0 \
+                       AND NOT EXISTS (SELECT 1 FROM leg l WHERE l.question = q.id AND l.state IN ('starting','running','waiting'))"
+                ),
                 [],
                 |r| r.get::<_, i64>(0),
             )
@@ -4525,6 +5009,35 @@ impl<S: AlertSink> Supervisor<S> {
             .collect()
     }
 
+    /// The questions whose goal lets no leg start (11 §13.4). They take no slot and hold up no other
+    /// goal. Each reason is written once, and again only when it changes.
+    fn record_goal_refusals(&mut self, report: &mut TickReport) -> Result<BTreeSet<String>> {
+        if !self.config.require_charter {
+            return Ok(BTreeSet::new());
+        }
+        let refused = questions_refused_by_goal(self.bench.ledger())?;
+        for (question, why) in &refused {
+            let (reason, detail) = why.split_once(": ").unwrap_or((why, ""));
+            report.refused_reasons.push(reason.to_string());
+            if self.goal_refusals.get(question) == Some(why) {
+                continue;
+            }
+            self.bench.ledger_mut().append(
+                "start.refused",
+                "runner",
+                json!({
+                    "provider": self.provider_order.first(),
+                    "question": question,
+                    "reason": reason,
+                    "detail": detail,
+                }),
+            )?;
+        }
+        let ids = refused.keys().cloned().collect();
+        self.goal_refusals = refused;
+        Ok(ids)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn check_and_record_start_gate(
         &mut self,
@@ -4729,7 +5242,10 @@ impl<S: AlertSink> Supervisor<S> {
             });
         }
 
-        let mut compiled = compile_brief(self.bench.ledger(), &breq)?;
+        let mut compiled = match compile_brief(self.bench.ledger(), &breq) {
+            Ok(compiled) => compiled,
+            Err(refusal) => return self.refuse_brief(q_id, refusal, report),
+        };
 
         // Thread D16 `forbidden_forms` (ChangeDesign) and D27 `can_request_card == false` into
         // the brief while preserving `DispatchGate` citation safety.
@@ -4749,7 +5265,7 @@ impl<S: AlertSink> Supervisor<S> {
             if gate
                 .check_brief(
                     self.bench.ledger(),
-                    &candidate_text,
+                    &compiled.for_gate(&candidate_text),
                     compiled.class,
                     &[q_id.to_string()],
                 )
@@ -4761,18 +5277,19 @@ impl<S: AlertSink> Supervisor<S> {
         if !can_request_card {
             compiled
                 .text
-                .push_str("\nNote: this lane is non-card-requesting (card allowance is 0); use ./ask check and hand off cleanly.\n");
+                .push_str("\nIn this lane you have no requests for a measurement, whatever is said above. Use ./ask check, then hand in.\n");
         }
 
         // Final explicit DispatchGate verification before creating clone or spawning adapter (M2-05).
         let gate = DispatchGate::for_leg(gate_clearance, &family_name, &leg_id, q_id);
-        gate.check_brief(
+        if let Err(refusal) = gate.check_brief(
             self.bench.ledger(),
-            &compiled.text,
+            &compiled.for_gate(&compiled.text),
             compiled.class,
             &[q_id.to_string()],
-        )
-        .map_err(BenchError::Core)?;
+        ) {
+            return self.refuse_brief(q_id, refusal, report);
+        }
 
         let brief_hash = self.bench.ledger().store_blob(compiled.text.as_bytes())?;
 
@@ -4942,24 +5459,54 @@ impl<S: AlertSink> Supervisor<S> {
         Ok(())
     }
 
+    /// A brief that is refused blocks its own question and no other. One that rests on a stale price
+    /// waits for the new price.
+    fn refuse_brief(
+        &mut self,
+        q_id: &str,
+        refusal: hx_core::HxCoreError,
+        report: &mut TickReport,
+    ) -> Result<()> {
+        let why = match refusal {
+            hx_core::HxCoreError::Epistemic(why) => why,
+            hx_core::HxCoreError::NotFound(what) => format!("{what} is not in the ledger"),
+            other => return Err(BenchError::Core(other)),
+        };
+        report.refused_reasons.push(format!("brief_refused:{q_id}"));
+        if why.starts_with("stale_price") {
+            return Ok(());
+        }
+        self.bench.ledger_mut().append(
+            "question.changed",
+            "runner",
+            json!({"id": q_id, "state": "blocked", "reason": format!("brief_refused: {why}")}),
+        )?;
+        Ok(())
+    }
+
     /// Picks the next schedulable `open` question according to `05-work-lifecycle.md` §3.1-3.2:
     /// 1. Owner-pinned questions first (skipping stale-price builds).
     /// 2. Priced `build` questions ranked by `measured_ceiling * capture_ratio / expected_card_mins`.
     /// 3. `account` questions (rule 6).
     /// 4. Unpriced `build` / other open questions.
-    fn select_next_question(&self) -> Result<Option<(String, String, String, u32)>> {
+    ///
+    /// `refused` are the questions that the start gate of their goal refuses.
+    fn select_next_question(
+        &self,
+        refused: &BTreeSet<String>,
+    ) -> Result<Option<(String, String, String, u32)>> {
         let mut stmt = self
             .bench
             .ledger()
             .connection()
-            .prepare(
+            .prepare(&format!(
                 "SELECT q.id, q.kind, q.class, q.pinned, q.price, \
-                        c.value, c.stale, c.origin \
+                        c.value, {PRICE_IS_STALE}, c.origin \
                  FROM question q \
                  LEFT JOIN claim c ON c.id = q.price \
                  WHERE q.state = 'open' \
                  ORDER BY q.pinned DESC, q.created_at ASC, q.id ASC",
-            )
+            ))
             .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
 
         struct Cand {
@@ -4992,6 +5539,9 @@ impl<S: AlertSink> Supervisor<S> {
             let c = r.map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
             // D11: never dispatch a build citing a stale price.
             if c.kind == "build" && c.has_price && c.price_stale {
+                continue;
+            }
+            if refused.contains(&c.id) {
                 continue;
             }
             cands.push(c);

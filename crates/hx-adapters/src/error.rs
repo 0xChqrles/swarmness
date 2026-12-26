@@ -41,4 +41,8 @@ pub enum AdapterError {
 
     #[error("invalid quota data: {0}")]
     InvalidQuota(String),
+
+    /// A whole sentence for the owner, shown as it is.
+    #[error("{0}")]
+    Plain(String),
 }

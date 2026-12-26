@@ -61,10 +61,12 @@ These are the exit codes of `./ask`, so one rule covers both programs. `hx test`
 | [`hx attest`](#hx-attest) | record that a switch or a plan fact was checked | M0 |
 | [`hx lease`](#hx-lease) | allow legs to start for a limited time | M1 |
 | [`hx pause`, `hx drain`, `hx stop`](#hx-pause-hx-drain-hx-stop) | no new legs; finish current legs; end everything | M1 |
+| [`hx supervisor`](#hx-supervisor) | run the supervisor in the foreground | M1 |
 | [`hx pin`, `hx drop`, `hx ask`, `hx reopen`](#hx-pin-hx-drop-hx-ask-hx-reopen) | reorder, close, file or reopen a question | M1 |
 | [`hx import`](#hx-import) | turn old notes into records | M1 |
 | [`hx class`](#hx-class) | lower a class | M2 |
 | [`hx approve`](#hx-approve) | approve one tree hash for release | M3 |
+| [`hx tui`](#13-the-owners-screen) (`hx ui`) | the owner's screen: see everything above, and decide | M6 |
 
 ### hx status
 
@@ -98,18 +100,19 @@ Why a piece's base is shown: one piece fell from 1.3 to 0.33 units across three 
 ### hx measure
 
 ```
-hx measure <commit> [--kind candidate|ceiling|trace] [--switch NAME] [--removes RESOURCE] [--blind-spot ID] [--wait]
+hx measure <commit> [--kind candidate|ceiling|trace] [--switch NAME] [--removes RESOURCE] [--blind-spot ID] [--base COMMIT] [--goal ID] [--wait]
 ```
 
 | | |
 |---|---|
 | Does | what `./ask measure` does for a leg, for a commit the owner names: clean build, exactness check, then jobs in the queue |
 | Reads | the commit in the harness's repository, the pack, the null history |
-| Writes | through the bench: artifacts, jobs, trials, verdicts. From a terminal it belongs to no question |
+| Writes | through the bench: artifacts, jobs, trials, verdicts. From a terminal it belongs to no question; it belongs to the goal named with `--goal`, else to the only open goal, which is printed. With several open goals and no `--goal` the command exits 2 and names them. A ledger without any goal measures under the pack's own hash |
 | Output | at once: the job id and the commit. With `--wait`: each look as it comes (`continue`, with mean, standard error and jobs used), then the verdict |
-| Exit | 0 queued, or with `--wait` a verdict was reached; 1 refused (reason `path`, `build`, `exactness`, `marked_ceiling`, `blind_spot`); 3 no answer in time |
+| Exit | 0 queued, or with `--wait` a verdict was reached; 1 refused (reason `path`, `build`, `exactness`, `marked_ceiling`, `blind_spot`, and for a goal `no_charter`, `no_judge`, `goal_closed`, `lock_mismatch`, `gate:<stage>`); 3 no answer in time |
 
 - The default kind is `candidate`. `ceiling` needs `--removes` and marks the commit non-exact for ever (M0-T05).
+- `--base` names the commit that the work starts from; without it the ledger's latest base is used. When none is recorded, a measure for a goal exits 2 and asks for `--base`, and one without a goal takes the commit's parent. A request that its goal refuses records no base.
 - A commit, never a path: the service builds its own copy and runs that copy (M0-T06).
 - Until 20 real null jobs exist, every verdict prints `spread provisional` (M0-T01).
 - The verdict words are those of D22: `accepted`, `worse`, `stopped`, `level`, `unresolved`, `rider`. The rule is in [04-measuring-service.md](04-measuring-service.md).
@@ -239,12 +242,22 @@ hx stop
 - PROPOSED: `hx pause --provider` pauses one vendor; it is how the owner switches a provider off.
 - `hx stop` works with the supervisor down: it then only writes the `STOP` file (section 5).
 
+### hx supervisor
+
+`hx supervisor [--work DIR]` runs the supervisor in the foreground until it receives SIGINT or SIGTERM. It takes the pack, the repository and the work folder from its options, from HX_PACK, HX_REPO and HX_WORK, or for the first two from `$HX_HOME/pack` and `$HX_HOME/source.git`, and never from a default pack or the current folder. Exit: 0 stopped by a signal, 1 failed, 2 a setting is missing, 3 another `hx` command or supervisor holds the home. A repository that git does not know is a failure at the start.
+
+- The work folder holds the legs' working copies.
+- A leg starts only for a goal that is ready for it ([11](11-goals-and-judges.md#134-scheduling)).
+- It registers no vendor yet, and says so in one line at its start: no leg starts. Questions, pauses and measures already queued go on; `hx measure`, `hx judge` and `hx goal` need the home, so the owner stops it to use them.
+- Alerts are appended to `$HX_HOME/log/alerts.jsonl`.
+- To run it unattended, install the unit that [`hx service print`](#12-account-pools-routing-and-service-units) prints.
+
 ### hx pin, hx drop, hx ask, hx reopen
 
 ```
 hx pin <question> [--off]
 hx drop <question> --reason TEXT
-hx ask --kind account|build|lift|combine [--pool NAME] [--target NUMBER] [--class open|private] TEXT
+hx ask --kind account|build|lift|combine [--pool NAME] [--target NUMBER] [--class open|private] [--goal ID] TEXT
 hx reopen <question or closure> --reason TEXT
 ```
 
@@ -256,6 +269,7 @@ hx reopen <question or closure> --reason TEXT
 | `hx reopen` | reopens a closed question, or files a `build` question with the named closure attached | a question event; the closure keeps its text |
 
 - Exit: 0 done; 1 refused (unknown id, duplicate, already in that state); 2 wrong command line.
+- `hx ask --goal <goal>` attaches the question to a goal. Without it, the only open goal is used and named in the answer; when several are open the command exits 2 and names them. A goal that is unknown or closed is refused with exit 1. A question of another goal is no duplicate.
 - PROPOSED: the default class of `hx ask` is `private`. A question filed as `open` must rest on public material only, and the class check of the brief still applies.
 - A pinned question still passes every check before a leg starts ([07](07-quota.md), section 8). Pinning reorders; it overrides no limit.
 
@@ -479,13 +493,14 @@ Amended by D42, D43, D47, D51 and D54 (any-goal judges). This section adds the o
 | Command | Effect | Writes |
 |---|---|---|
 | `hx goal new <charter.toml>` | records a charter. `hx goal new --from-pack` writes the implicit charter of a pack with an official evaluator, for the owner to confirm | `charter.recorded` |
-| `hx goal show [<goal>]` | the statement, the horizon, the done rule and the distance to it, the budget lines used, the judge and its state, relations and their state. For a goal in the world it prints a chance only from a forecast that is `proven`; otherwise "no chance", with the reason | nothing |
+| `hx goal show [<goal>]` | the statement, the horizon, the done rule and the distance to it with the record it comes from, as `hx goal close` finds it, the budget lines used, the judge and its state, relations and their state. For a goal in the world it prints a chance only from a forecast that is `proven`; otherwise "no chance", with the reason | nothing |
 | `hx goal amend <goal> <charter.toml>` | changes a charter. A change to done, actions, forbidden or limits supersedes the judge | `charter.changed` |
-| `hx goal close <goal>` | ends a goal as `done`, `ended` or `stopped`. `done` is refused unless evidence of the origin and rung that the done rule names meets it | `charter.changed` |
-| `hx judge list`, `hx judge show <judge>` | states, the suite's report, trust, audit uses, open exploits and issues | nothing |
+| `hx goal close <goal>` | ends a goal as `done`, `ended` or `stopped`. For `done` the command finds the record itself, prints it and stores it in the event. It exits 1 when no record meets the done rule, when a record named by the owner does not exist, or when a typed value differs from the record | `charter.changed` |
+| `hx judge list`, `hx judge show <judge>` | states, the suite's report, trust, audit uses, open exploits and issues. `show` also says when a judge was locked before packs were tied to it, and what to do then, when the best version was only judged by an earlier version, and for `pairwise` and `blocks` that no command gives verdicts under this kind yet and its limits are not read | nothing |
+| `hx judge plan <goal> <plan.toml>` | validates and records a measurement plan that the owner supplies, and prints its cost and its id. It adopts nothing. A refused plan is not recorded | `plan.recorded` |
 | `hx judge adopt <plan>` | the owner accepts one plan as the meaning of the goal | `judge.changed`, `charter.changed` |
-| `hx judge test <judge>` | runs the suite now | `judge.tested` |
-| `hx judge lock <judge>` | exits 1 unless the state is `tested`. It shows the blind spots, the declared exploits and the audit's size by source, and refuses an audit with no source that no leg wrote | `judge.changed`; the pack's `judge.lock` |
+| `hx judge test <judge>` | runs the suite now, and for `program` prints its twelve tests with their reasons and the seed. Exits 1 when a test failed or was not run. A judge that is `locked`, `superseded` or `rejected` is refused before anything is written: a change needs a new plan | `judge.tested` |
+| `hx judge lock <judge>` | exits 1 unless the state is `tested`, and when no program of the plan reads a `[[limit]]` of the charter, which it names, whatever the kind. For `program` it also refuses a report that does not name the twelve tests, shows one that failed or was not run, or was made on other files. A judge that is `locked`, `superseded` or `rejected` is refused: a change needs a new plan. When the goal already has a locked judge, the new one replaces it ([11](11-goals-and-judges.md#75-a-new-version-of-a-judge)); the command then says how many series it closed, and that the best version has not been judged again until it has. It shows the blind spots, the declared exploits, the exploits that the plan names without a guard (which count as declared), the files of the pack that the lock does not cover and the audit's size by source, and refuses an audit with no source that no leg wrote | `judge.changed`; the pack's `judge.lock` |
 | `hx judge rule <issue or exploit> --uphold or --dismiss` | the owner's ruling | `claim.changed` or `exploit.changed`; `freeze.changed` |
 | `hx rate [--set <id>] [--minutes N]` | shows blind pairs to the owner: anchors, fresh pairs, promotion checks. Two items, no source, a seeded order; the answer is `a`, `b` or `tie`. It stops at the charter's minutes | `rating.recorded` |
 | `hx approve <action-hash> --expires <time>`, `hx approve --block <block-hash> --expires <time>` | as for a tree hash ([08](08-privacy-and-release.md#144-approval-of-an-action)) | `action.changed` |
@@ -503,7 +518,7 @@ PROPOSED codes, under the rules of section 6.1.
 
 | Code | When |
 |---|---|
-| `plan_awaits_owner` | two valid plans exist and none is adopted |
+| `plan_awaits_owner` | a goal has no adopted plan. It names `hx judge plan` when no plan is recorded, else `hx judge adopt` with the plans to choose from |
 | `judge_awaits_lock` | a judge is `tested` |
 | `judge_issue` | a judge issue passed its check and waits for a ruling |
 | `ratings_needed` | pairs wait for `hx rate`: anchors, fresh pairs or a promotion check |
@@ -557,4 +572,106 @@ Amended by D65 to D68 (account pools and routing). Full specification in [13-acc
 | `hx route list\|set\|clear\|explain` | manages and dry-runs explicit task-type `RoutingRule` overrides (`fallback: auto\|wait`); unsteered lanes remain exempt (D62) | `control.changed` (`routing_rule:<rule_id>`) |
 | `hx fleet [--max-legs N] [--auto-balance true\|false]` | inspects or adjusts `FleetResourceConfig` (`max_total_legs`, `auto_balance`) | `control.changed` (`fleet:config`) |
 | `hx proposal accept <id>` | when `<id>` is a strategist `route` proposal (D67), persists the resulting `RoutingRule` as owner-confirmed | `control.changed`, `proposal.changed` |
-| `hx service print --systemd\|--launchd` | prints ready-to-install Linux `systemd` or macOS `launchd` supervisor unit templates (D68) | nothing |
+| `hx service print --systemd\|--launchd [--work-dir DIR]` | prints ready-to-install Linux `systemd` or macOS `launchd` supervisor unit templates (D68). The unit sets `HX_WORK` from `--work-dir`, else from `HX_WORK`, else `$HX_HOME/work`. `systemd` does not restart after exit 2 or 3. The `launchd` output goes to `$HX_HOME/log/`, which must exist before it is loaded | nothing |
+
+## 13. The owner's screen
+
+All of this section is PROPOSED. `hx tui` (alias `hx ui`) shows the ledger as one full-screen picture and lets the owner answer what waits for them. It adds no power: every change it makes is one that a command of this file makes too, written as an event with `by: owner`.
+
+```
+hx tui [--demo] [--refresh-ms N]
+```
+
+`--demo` opens an invented ledger in a temporary directory, which is deleted on leaving. Without a terminal on both ends the command refuses and names `hx status` and `hx feed`.
+
+### 13.1 Rules
+
+- **Looking never writes.** The view is opened read-only, needs no lock and works while the supervisor runs. Moving, scrolling, searching and changing screens never append an event.
+- **Two steps to decide.** The first key gets a decision ready and the last line says in words what Enter will do; Enter does it, Esc, another key or ten seconds let go of it. A decision is bound to the record that was shown, by its id and, for an approval, by its hash. It is never bound to a place in a list. `hx stop` is the exception: `S`, then `y`.
+- **After an answer, a pause.** When the item in front goes away, its neighbour comes forward and no key counts as an answer for 0.4 s.
+- **Paste is text.** Pasted text goes into the text being written, or nowhere. It is never a command and never sends anything.
+- **What was typed is kept** until it is recorded: closing the text, changing screens, a refusal or a lost supervisor keep the draft. It is not kept after `q`.
+- **Sealed stays sealed.** What is under embargo (D26) is counted, never shown, on any screen, in any search and in the replay. Legs of kind `break` do not appear. A blind pair is shown without lineage, model, family, source, purpose or canary ([11-goals-and-judges.md](11-goals-and-judges.md)).
+- **Only measured numbers.** Gains that were measured apart are never added up. A total is shown only when the whole tree was measured. What was measured on an older base says so. Unknown is written as unknown.
+- **A failed read is said.** The last picture stays, with its age, until a read succeeds.
+- **Nothing depends on colour alone.** Each colour comes with a shape or a word. The screen follows `NO_COLOR` and terminals with 256, 16 or no colours. `HX_TUI_MOTION=off` stops all movement; without it the picture comes to rest by itself when nobody touches it.
+- Text from the ledger is stripped of control characters before it reaches the terminal.
+
+### 13.2 Screens
+
+Each screen answers one question with one sentence, and under it stands one list or one picture. What else there is stands behind Enter. Ids, errors, hashes and clock times are on the page of a record, not in the lists. Colour marks only what is out of the ordinary: a real gain, a surprise (`✦`), what waits for the owner, what is stopped.
+
+| Key | Screen | Its question | Shows |
+|---|---|---|---|
+| `1` | Goal | how far are we, and what is still to do? | what the goal itself allows to say. **With at least one ceiling** (a claim of kind `price`): each pool as a hill. Its height is the ceiling, the lit part is gain already won, the sea is as rough as the instrument's error, mist covers what is sealed. At most three hills carry a name and one number. One line tells about the hill in front. Space replays the past. **Without a ceiling**: one sentence, a bar where the outcome was read outside or counted by the judge without error, and one list, what is to do and what was kept. Only the goal in front is shown: two goals share no list and no scale |
+| `2` | Feed | what happened since I last looked? | one line per result, newest first, with a mark where the owner left. `f` adds measured ceilings, closed ideas and notes; `/` searches all of it |
+| `3` | Decide | what do you need from me, and what happens if I say yes? | section 7 as one ranked list: alerts, approvals, proposals, blind pairs. The item in front says what follows from a yes, what it costs and what it rests on, with the answers right under it. An approval shows its hash whole, and is accepted only once the hash has been on screen. An action that was handed to the owner stays here until it is done. A release lists the files it sends. A measurement plan is shown with what it checks, when the goal is done and what it cannot see; the answer is the command, for the owner to run. While no plan is valid, nothing is asked. A rating records the seconds since the pair was first shown, 300 at most |
+| `4` | Strategist | what does my strategist think we should do next? | the conversation with the strategist (D59). Above it, always, the facts written by the program ([12-strategist-and-owner-loop.md](12-strategist-and-owner-loop.md), D64): folded into one line that starts with what is out of order, unfolded by `f`. Left and right go from one cited record to the next, each with its origin. `n` shows the notebook |
+| `5` | Legs | who is working right now, and on what? | the legs at work, then the finished ones behind one row. A leg opens to one page: its work, its brief and its debrief |
+| `6` | System | can the swarm work right now, and if not, what do I do? | seven rows, each of which opens to its controls: lease (2 to 48 h), work (pause, resume; `:` also finds drain), plans with their share in steps of 5 % and the routing rules, legs at once (1 to 16), measuring (drift, frozen judges, the current version), the strategist (on or off, asks first or files itself, fresh start), the checks of the doctor |
+
+**One goal is not another.** The words follow the goal's judge and the origin of each result, never the name of a pack. A graded result is a share of blind pairs (`preferred 83 %`), any other is a number in the unit of the pack that judged it (`+12 follows`), and a plain number where the pack names no unit. The sentence of the first screen is, in this order: the state of a closed goal; for a draft, who is working out how to measure it or how many plans wait for the owner; for a judge that is not locked, that nothing counts yet; the distance to the done rule, where its metric was read outside, or where the deciding stage of the adopted plan counts it upwards, without error and in a unit (then it is the best accepted score that the judge in use gave to a question of this goal, and a full count still says that only the owner can call it done, with what the plan says it cannot see); how often the owner preferred the newest version; else how many questions were kept and how many are left. A measured score that has an error, and a done rule of origin `owner`, show no distance.
+
+Keys mean the same on every screen: arrows move, Enter opens what is in front or does what is ready, Esc goes back. `a` and `x` get a yes or a no ready in Decide. A click chooses a row and a second one opens it; what a click got ready is done by a later click, not by a double click.
+
+Everywhere: `1` to `6` or Tab change screens, `d` goes to Decide, `?` lists the keys of the screen in front, `:` or Ctrl+P finds a record or an action, `!` shows past messages, `S` stops everything, and clears a stop (its `y` counts only after 0.6 s), `r` reads the ledger again, `y` copies the id in front, `M` gives the mouse back to the terminal, `q` leaves. In the demo `t` makes the next thing happen. The page of a record says what it is, its number with its error, why the judge ruled so, and what it rests on; `m` shows the rest.
+
+- Talking to the strategist and debriefing a leg answer in the demo only, through a stand-in that says so. On a real home the two keys say that `hx talk` and `hx leg debrief` have no live session yet; nothing is started or written.
+- A fresh start of the strategist needs the ledger, so it is offered only while the harness is not running.
+- The screen cannot start the harness. When it is down, the screen says so.
+- The moment the owner leaves is kept in `$HX_HOME/tui-seen.json`, for "since you left". It is not part of the ledger.
+
+## 14. The window of `hx`
+
+`hx` without an argument opens one window on one goal in the current project (2026-12-26). The owner asked for a personal alpha made of basic primitives, with calm screens that show one thing at a time: so this window does not extend `hx tui`, which stays as section 13 describes it. It shares its colours, its parts and its text field.
+
+**What it may do.** The owner says something, stops and goes on, connects accounts, starts something new, or leaves. There is nothing to approve: the owner said "I'm not approving anything, the keeper is me basically, I trust him, and if I want to be more involved I ask him to delegate me more decisions". What is said and the end of a goal go to the supervisor, or under its lock when none runs, as an event with `by: owner` (`Say` and `End` of `owner_decisions.rs`). The window starts the supervisor of an open goal when none runs, unless the goal is stopped and has no page online. Closing the window changes nothing.
+
+### 14.1 Rules
+
+- **Looking never writes.** The rules of 13.1 on this, on text that was typed and on pasted text hold here too.
+- **Typing always talks to the keeper.** No letter is a command.
+- **Enter on the empty field does what the screen offers**, and only what has been in sight for 0.6 s: an Enter meant for the screen before does nothing. This takes the place of the two steps of 13.1.
+- **Nothing that was typed is lost.** While something is on its way the owner can write on, and what did not arrive comes back into the field. A paste that is longer than the field holds is said to be. Up and Down move in the text, and from its first and last line in what was said.
+- **hx says what an instrument printed and never what it means.** It shows the last line, word for word.
+- **Colour** marks what is blocked, nothing else. The words say the same.
+- The mouse stays with the terminal, so a path on the screen can be selected.
+
+Esc opens one panel: `Go back`, `Stop` or `Go on`, `Instrument` (once there was one), `Page` (while one is online; it opens it in the browser), `Accounts`, `End this, start something new` (it cannot be undone, so its words say it), `Leave, work goes on`. What is chosen stays chosen when an entry appears; when it is gone, `Go back` is.
+
+### 14.2 Screens
+
+| Screen | When | Shows |
+|---|---|---|
+| Accounts | none is connected, or from the panel | "Which accounts may I use?", then "Switch off paid extra usage in this account's settings first: hx cannot do that for you.", the accounts with their state, a row such as "Claude, as you use it now" for each installed tool whose own sign-in is not taken yet, one row to add for each vendor, and what hx closes to the agents and what not: "hx closes its records and the accounts you add here to them. They can read your project folder and not change it. The rest of your home folder, with the sign-ins you use now, is not protected, and the network is open." Enter opens the sign-in; on "as you use it now" it takes the sign-in that is there, and on an account that is connected it goes on. The list stays until the owner goes on |
+| Goal | no open goal | "What do you want?", the field, and where the work starts, with what is not in it. While something is typed the keys name `ctrl+j` for a new line: Shift and Enter is plain Enter in many terminals |
+| Talk | until the first task | the sentence of 14.3, and what was said |
+| Work | else | the same, with the last result under the sentence, whole ("Last result, t3.2: 41 of 44 checks pass"), the tasks at work (`●`) and waiting (`○`) with their first line, and one faint line on the instrument |
+
+**What was said** is one text that scrolls, the newest first, each part under a faint line with its time: "The keeper, 06:50", "You, 23:45", "Instrument 2, 04:19" or "No instrument, 04:19" with the first line of the keeper's text, and "The goal" as the last one. In a small window the tasks give way until the keeper's newest words are in sight; an instrument has one line there for the same reason, and the panel has the whole of its text.
+
+The line on the instrument is "Instrument 3, since 14:20: counts the checks that pass." with the first line of that text, or "No instrument: the keeper decides by itself." with the reason when it dropped one. While a page is online, "Page: http://localhost:4711" stands under it, on Talk and on Work, or the line in `page/trouble`: a page is optional, so its trouble hides nothing of the work.
+
+**The history of the instrument**, from the panel: the newest first, each with its number, its time and the keeper's text, dropped ones too. Enter on one shows what changed since the one before, as `diff -ru` says it, and then its files as text. A link is shown as `-> ` and where it leads, and is not followed: it may lead out of the instrument. It only reads. The owner: "I just have to be aware of that, but I'm not accepting or refusing at harness level, but at the agent level".
+
+### 14.3 The sentence
+
+The first row that applies, on Talk and on Work.
+
+| When | Sentence |
+|---|---|
+| stopped | "Stopped. Enter goes on." |
+| trouble | the line in `log/trouble` while no engine runs, else "Less than 1 GB is free. I go on when there is room." (PROPOSED: the window looks at the disk itself) |
+| an agent is at work, whatever the accounts say: others may share the one that is closed | "2 workers are on it.", or "The keeper is thinking." when it runs alone |
+| no account can start a session, and one is signed out | "Claude 1 is signed out. Enter signs in." |
+| the same, and a vendor would bill extra usage | "Paid extra usage is on for Claude 1. Switch it off in its settings; I check again." |
+| the same, and the accounts are closed | "Every account is used up until 14:20. I go on then." |
+| the same, and the first to open rests after a session that failed | "The last session of Claude 1 failed: connection reset. I try again at 14:20." with the words of the tool: it is not used up (PROPOSED) |
+| every open task names an account that only the owner can make usable | the sentence above on that account being signed out or billing extra usage, or "Claude 2 is not connected. Tell me how to go on." when it is gone |
+| nothing is left, and a version was given | "It is on branch hx/csv-export. Your files are as you left them.", or "It is in the folder shop-csv-export. ..." |
+| nothing is left | "Nothing is running. Tell me how to go on." |
+| else | what comes by itself |
+
+PROPOSED: three sentences for the last row: "A version is being measured.", "I go on at 07:10." (the keeper's time, or the next limit that ends) and "I go on in a moment."
+
+`cargo run -p hx-tui --example alpha -- 80x24` prints all of them on made-up records.

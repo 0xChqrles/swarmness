@@ -185,6 +185,18 @@ pub enum StageType {
     Tripwire,
 }
 
+impl StageType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Gate => "gate",
+            Self::Detector => "detector",
+            Self::Metric => "metric",
+            Self::Counter => "counter",
+            Self::Tripwire => "tripwire",
+        }
+    }
+}
+
 /// Stage part (`11-goals-and-judges.md` §5.3 & §7.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -276,6 +288,9 @@ pub struct PlanPlanted {
     pub id: String,
     pub made_by: String,
     pub expect: String,
+    /// The gate or tripwire that must catch this worse case: `"gate:<id>"` or `"tripwire:<id>"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caught_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -359,6 +374,14 @@ pub struct MeasurementPlan {
     pub forbidden_answers: BTreeMap<String, String>,
 }
 
+impl MeasurementPlan {
+    /// Reads a plan without checking it.
+    pub fn parse(plan_toml: &str) -> Result<Self> {
+        toml::from_str(plan_toml)
+            .map_err(|e| HxCoreError::Epistemic(format!("plan_invalid: toml parse error: {e}")))
+    }
+}
+
 /// Program-computed cost derived strictly from the `[[stage]]` list and `[anchors]`
 /// (never believing the leg's own `[cost]` totals — Spec 11 §4.3, M5-T03).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -397,8 +420,7 @@ const ALLOWED_STAGE_NEEDS: &[&str] = &[
 ///
 /// Computes costs from the stage list directly (never trusting the leg's `[cost]` table).
 pub fn validate_measurement_plan(charter: &Charter, plan_toml: &str) -> Result<ValidatedPlan> {
-    let plan: MeasurementPlan = toml::from_str(plan_toml)
-        .map_err(|e| HxCoreError::Epistemic(format!("plan_invalid: toml parse error: {e}")))?;
+    let plan = MeasurementPlan::parse(plan_toml)?;
 
     if plan.plan.goal.trim().is_empty() || plan.plan.summary.trim().is_empty() {
         return Err(HxCoreError::Epistemic(
@@ -579,9 +601,15 @@ pub fn validate_measurement_plan(charter: &Charter, plan_toml: &str) -> Result<V
     }
     if plan.tripwire.len() < charter.limit.len() {
         return Err(HxCoreError::Epistemic(format!(
-            "plan_invalid: tripwire: charter defines {} limit(s) but plan defines only {} tripwire(s)",
+            "plan_invalid: tripwire: charter defines {} limit(s) but plan defines only {} tripwire(s); each of these needs one: {}",
             charter.limit.len(),
-            plan.tripwire.len()
+            plan.tripwire.len(),
+            charter
+                .limit
+                .iter()
+                .map(|l| l.text.trim())
+                .collect::<Vec<_>>()
+                .join("; ")
         )));
     }
 
@@ -767,6 +795,100 @@ pub fn validate_measurement_plan(charter: &Charter, plan_toml: &str) -> Result<V
         computed_cost,
         unresolved_forbidden_blind_spots,
     })
+}
+
+/// [`validate_measurement_plan`], and that each limit of the charter is measured by a program
+/// (`11-goals-and-judges.md` §4.3, D56). Called where a plan is recorded or adopted; a plan that
+/// was adopted before these checks is read without them.
+pub fn validate_new_measurement_plan(charter: &Charter, plan_toml: &str) -> Result<ValidatedPlan> {
+    let validated = validate_measurement_plan(charter, plan_toml)?;
+    let plan = &validated.plan;
+    let invalid = |message: String| HxCoreError::Epistemic(format!("plan_invalid: {message}"));
+
+    for tw in &plan.tripwire {
+        let stage = plan.stage.iter().find(|st| st.id == tw.stage);
+        if let Some(st) = stage.filter(|st| st.stage_type != StageType::Tripwire) {
+            return Err(invalid(format!(
+                "tripwire '{}': stage '{}' is a {}; a limit needs a stage of type tripwire, which gives a number",
+                tw.id,
+                st.id,
+                st.stage_type.as_str()
+            )));
+        }
+        if let Some(text) = tw.limit.as_deref().map(str::trim) {
+            if !charter.limit.iter().any(|l| l.text.trim() == text) {
+                return Err(invalid(format!(
+                    "tripwire '{}': the charter has no limit '{text}'",
+                    tw.id
+                )));
+            }
+        }
+    }
+    // Under kind `program` a program must give the number, on every entry.
+    let any = |_: &PlanStage| true;
+    let unmeasured = match plan.plan.kind {
+        JudgeKind::Program => unread_limits(charter, Some(plan)),
+        _ => limits_without(charter, Some(plan), any),
+    };
+    if let Some(text) = unmeasured.first() {
+        return Err(invalid(format!(
+            "limit '{text}' has no tripwire that measures it"
+        )));
+    }
+
+    for p in &plan.planted {
+        let Some(catcher) = p.caught_by.as_deref() else {
+            continue;
+        };
+        let known = match catcher.split_once(':') {
+            Some(("gate", id)) => plan
+                .stage
+                .iter()
+                .any(|st| st.id == id && st.stage_type == StageType::Gate),
+            Some(("tripwire", id)) => plan.tripwire.iter().any(|tw| tw.id == id),
+            _ => false,
+        };
+        if !known || p.expect != "worse" {
+            return Err(invalid(format!(
+                "planted '{}': caught_by '{catcher}' must name a gate or a tripwire of the plan, on a case expected 'worse'",
+                p.id
+            )));
+        }
+    }
+    Ok(validated)
+}
+
+/// The limits of the charter that no program of the plan measures. `hx judge lock` refuses to
+/// lock over them, whatever the kind (`11-goals-and-judges.md` §4.3).
+pub fn unread_limits<'a>(charter: &'a Charter, plan: Option<&MeasurementPlan>) -> Vec<&'a str> {
+    limits_without(charter, plan, |st| {
+        st.stage_type == StageType::Tripwire
+            && st.part == StagePart::Working
+            && st.cmd.as_deref().is_some_and(|c| !c.trim().is_empty())
+    })
+}
+
+fn limits_without<'a>(
+    charter: &'a Charter,
+    plan: Option<&MeasurementPlan>,
+    reads: impl Fn(&PlanStage) -> bool,
+) -> Vec<&'a str> {
+    let mut left: Vec<&str> = charter.limit.iter().map(|l| l.text.trim()).collect();
+    for plan in plan.into_iter() {
+        for tw in &plan.tripwire {
+            let stage = plan.stage.iter().find(|st| st.id == tw.stage);
+            // With one limit there is nothing to choose; with several the wire must say which.
+            let limit = match tw.limit.as_deref().map(str::trim) {
+                None if charter.limit.len() == 1 => charter.limit[0].text.trim(),
+                None => continue,
+                Some(text) => text,
+            };
+            if stage.is_some_and(&reads) {
+                left.retain(|text| *text != limit);
+            }
+        }
+    }
+    left
 }
 
 /// Computes plan costs strictly from the `[[stage]]` list and `[anchors]`.
@@ -976,13 +1098,29 @@ pub struct JudgeLock {
 }
 
 impl JudgeLock {
-    /// Computes the canonical SHA-256 lock hash (`lock_hash`).
-    pub fn lock_hash(&self) -> Result<String> {
+    /// The text whose SHA-256 is the lock hash. Stored as a blob, it is found by that hash.
+    pub fn canonical_json(&self) -> Result<String> {
         let mut normalized = self.clone();
         normalized.files.sort_by(|a, b| a.path.cmp(&b.path));
-        let val = serde_json::to_value(&normalized)?;
-        let canonical = to_canonical_json(&val)?;
-        Ok(sha256_hex(canonical.as_bytes()))
+        to_canonical_json(&serde_json::to_value(&normalized)?)
+    }
+
+    /// Computes the canonical SHA-256 lock hash (`lock_hash`).
+    pub fn lock_hash(&self) -> Result<String> {
+        Ok(sha256_hex(self.canonical_json()?.as_bytes()))
+    }
+
+    /// The lock object with this hash, or `None` if the ledger does not hold it under its hash
+    /// (a judge locked before locks were stored that way).
+    pub fn load(ledger: &Ledger, lock_hash: &str) -> Option<Self> {
+        serde_json::from_slice(&ledger.read_blob(lock_hash).ok()?).ok()
+    }
+
+    /// Whether this lock covers the `pack.toml` with this hash (`11-goals-and-judges.md` §7.2).
+    pub fn covers_pack_toml(&self, sha256: &str) -> bool {
+        self.files
+            .iter()
+            .any(|f| f.path == "pack.toml" && f.sha256 == sha256)
     }
 
     /// Validates lock preconditions (`11-goals-and-judges.md` §6.3, §7.1, §7.2, M5-T09, M5-T12):

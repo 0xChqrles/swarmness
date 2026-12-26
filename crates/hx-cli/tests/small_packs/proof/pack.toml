@@ -1,0 +1,45 @@
+editable = ["proof/steps.txt"]
+
+[pack]
+name = "proof"
+unit = "answer"
+source = "tree"
+contract = "CONTRACT.md"
+rules = "RULES.md"
+
+[build]
+cmd = "./build"
+needs = "none"
+timeout_s = 60
+
+[check]
+cmd = "./check"
+needs = "none"
+timeout_s = 60
+
+[run]
+cmd = "./run"
+needs = "evaluator"
+timeout_s = 60
+
+[official]
+cmd = "./official"
+max_in_flight = 1
+
+[protocol]
+version = 1
+rounds = 2
+lead_in = 0
+start_age_s = 0
+age_tolerance_s = 1
+clock = "virtual"
+
+[verdict]
+smallest_gain = 1
+planned_job_error = 0                # the checker gives one proof one answer
+
+[export]
+allow = ["proof/steps.txt"]
+
+[judge]
+kind = "program"

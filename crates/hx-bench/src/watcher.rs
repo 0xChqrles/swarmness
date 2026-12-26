@@ -8,7 +8,7 @@ use crate::alerts::{AlertCode, AlertDispatcher, AlertSink};
 use crate::bench::{BenchService, OfficialItem, OfficialReadOutput};
 use crate::common::{atomic_write_json, BenchError, Result};
 use chrono::{DateTime, Utc};
-use hx_core::Ledger;
+use hx_core::{goal_for_new_question, Ledger};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -870,6 +870,9 @@ pub fn file_lift_question_if_admitted(
     });
     if let Some(base_id) = current_base {
         ev["base"] = json!(base_id);
+    }
+    if let Some(goal) = goal_for_new_question(ledger, None)? {
+        ev["goal"] = json!(goal);
     }
     ledger.append("question.created", "watcher", ev)?;
     Ok(Some(qid))

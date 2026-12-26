@@ -834,12 +834,12 @@ impl Adapter for AgyAdapter {
     fn events(&self, handle: &SessionHandle) -> Result<ParsedStream> {
         let cfg = self.config_snapshot();
         let stdout_raw = if handle.raw_stdout.exists() {
-            fs::read_to_string(&handle.raw_stdout)?
+            String::from_utf8_lossy(&fs::read(&handle.raw_stdout)?).into_owned()
         } else {
             String::new()
         };
         let stderr_raw = if handle.raw_stderr.exists() {
-            fs::read_to_string(&handle.raw_stderr)?
+            String::from_utf8_lossy(&fs::read(&handle.raw_stderr)?).into_owned()
         } else {
             String::new()
         };
@@ -1485,6 +1485,7 @@ pub fn parse_agy_stream(
                                 .or_else(|| v.get("message").and_then(Value::as_str))
                         }) {
                             if !txt.is_empty() {
+                                parsed.last_error = Some(txt.to_string());
                                 classify_agy_error_text_into(
                                     txt,
                                     clock.now(),
@@ -1520,6 +1521,7 @@ pub fn parse_agy_stream(
                     .or_else(|| val.get("message").and_then(Value::as_str))
                     .unwrap_or("");
                 if !err_txt.is_empty() {
+                    parsed.last_error = Some(err_txt.to_string());
                     classify_agy_error_text_into(
                         err_txt,
                         clock.now(),
@@ -1554,6 +1556,7 @@ pub fn parse_agy_stream(
                             .or_else(|| val.get("message"))
                             .and_then(Value::as_str)
                         {
+                            parsed.last_error = Some(msg.to_string());
                             classify_agy_error_text_into(
                                 msg,
                                 clock.now(),

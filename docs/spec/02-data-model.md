@@ -225,7 +225,7 @@ Rules:
 {"type":"calibration.recorded","by":"bench","data":{"id":"x9","lineage":"main","evaluator_id":"eval-1","local_mean":1501.9,"official_mean":1500.1,"offset":1.8,"error":0.4,"trees":["u3","u5"],"series":["s8","s9"]}}
 ```
 
-- `job.changed` with state `refused` has `reason` `build`, `exactness` or `path`. With state `void`, `reason` is one of the faults of D21: `foreign_process`, `temperature_gate`, `fallback_path`, `missing_trial`, `unequal_process_age`.
+- `job.changed` with state `refused` has `reason` `build`, `exactness` or `path`. With state `void`, `reason` is one of the faults of D21: `foreign_process`, `temperature_gate`, `fallback_path`, `missing_trial`, `unequal_process_age`. A job whose series may not go on ends as `refused` or, once it was ready, as `void`, with `goal_closed`, `no_charter`, `no_judge` or `lock_mismatch` ([11](11-goals-and-judges.md#72-the-lock)). A job that is `ready` or `running` again keeps no fault.
 - A path refusal happens before queueing: the job is created with state `refused` and is never `queued` (M0-T06).
 - `outcome` is `accepted`, `worse`, `stopped`, `level`, `unresolved` or `rider`; `continue` records a look that did not decide and is not a verdict.
 - Trials are appended when the job is collected, all of them, whatever the job's end. `interrupted: true` marks a run cut short. Only trials of a job in state `done` reach the judge.
@@ -596,6 +596,7 @@ CREATE TABLE request (
 );
 CREATE TABLE state (                  -- from M0: attest:<provider>:<subject>, doctor:<item>:<tool>,
                                       -- freeze:<evaluator>, bar; from M1: lease, pause, drain, stop, provider:<name>
+                                      -- from M5: series_goal:<series>, verdict_goal:<verdict> (section 12.4)
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL,                -- JSON
   since TEXT NOT NULL
@@ -892,7 +893,7 @@ Markdown, rendered by a program from the ledger. Its content is in [05-work-life
 | `commit` | yes | a commit hash returned to this leg, or PROPOSED: `"last"`, the snapshot taken by this `done`. The runner replaces `last` by the hash. A leg that changed nothing gets its base commit |
 | `evidence` | yes, may be empty unless `answer` is `decisive` | ids of records that exist and are visible to the leg |
 | `cards` | yes, 0 to 3 | origin `guessed` or `derived`; each becomes a `card` claim under embargo |
-| `account` | PROPOSED, only for kind `account` | rows of the table must / does / excess / owner: `{"what":"...","must":100,"does":118,"excess":18,"unit":"...","owner":"alpha","evidence":["t410"]}` |
+| `account` | PROPOSED, only for kind `account`; a `decisive` one needs at least one row, unless the question belongs to a goal and names no pool | rows of the table must / does / excess / owner: `{"what":"...","must":100,"does":118,"excess":18,"unit":"...","owner":"alpha","evidence":["t410"]}` |
 | `surprises` | yes, may be empty | list of short texts |
 | `unfinished` | yes, may be empty | text for the successor |
 
@@ -1012,8 +1013,8 @@ A judge issue is a claim (`c`). The shapes of the charter, the plan, the lock an
 | Type | Required | Optional | By |
 |---|---|---|---|
 | `charter.recorded` | `id`, `charter` (blob), `state` | `class` | owner |
-| `charter.changed` | `id`, and at least one optional field | `state` (`active`, `done`, `ended`, `stopped`), `done_rule`, `charter` (blob), `reason` | owner |
-| `plan.recorded` | `id`, `goal`, `kind`, `plan` (blob), `leg`, `valid` | `costs` | runner |
+| `charter.changed` | `id`, and at least one optional field | `state` (`active`, `done`, `ended`, `stopped`), `done_rule`, `charter` (blob), `reason`, `evidence` (metric, value, origin, rung and record id that met the done rule; a closing written before this field has none) | owner |
+| `plan.recorded` | `id`, `goal`, `kind`, `plan` (blob), `valid` | `leg`, `costs` | runner; owner for a plan that the owner records with `hx judge plan`, which has no `leg` |
 | `judge.changed` | `id`, `goal`, `state` | `plan`, `version`, `kind`, `lock` (blob), `lock_hash`, `report` (blob), `supersedes`, `reason` | owner for `proposed`, `locked`, `rejected`, `superseded`; runner for `building`, and for `rejected` after a question failed twice; bench for `tested` |
 | `judge.tested` | `judge`, `report` (blob), `failed` (test ids) | `not_run` (test ids), `attacker` (family, model, tool version, allowance) | bench |
 | `exploit.changed` | `id`, `judge`, `state` (`open`, `guarded`, `declared`) | `series`, `commit`, `mechanism`, `by` | bench; owner for `declared` |
@@ -1037,7 +1038,7 @@ No event holds an account's name; an action's `outside_id` is the id the other s
 
 | Type | Gains |
 |---|---|
-| `verdict.recorded` | `rung` (`outcome`, `leading`, `local`); optional `tripwire`, `audit_author`, `author_overlap`, `single_family`. Its `plan` gains `reduce` and `se_floor`, and `tripwires` where the judge has any ([04](04-measuring-service.md#172-what-the-rule-gains)); an event without them is read as `arms`, 0 and none |
+| `verdict.recorded` | `rung` (`outcome`, `leading`, `local`); optional `goal`, `tripwire`, `audit_author`, `author_overlap`, `single_family`. Its `plan` gains `reduce` and `se_floor`, and `tripwires` where the judge has any ([04](04-measuring-service.md#172-what-the-rule-gains)); an event without them is read as `arms`, 0 and none |
 | `trial.recorded` | optional `pair`, `half`, `grades` (blob), `slot`, `action`. For a trial of kind `pairwise` or `blocks`, `process_age_s`, `setup_s` and `path` are `null` |
 | `leg.started` | `purpose` (`work`, `grade`; absent: `work`) and optional `job`. `question` is absent for a grading session |
 | `question.created` | `kind` gains `measure-design`, `judge-build`, `break`; optional `goal`, `judge` |
@@ -1047,7 +1048,9 @@ No event holds an account's name; an action's `outside_id` is the id the other s
 | `freeze.changed` | `reason` gains `agreement`, `drift`, `divergence`, `issue`, `model_changed`; optional `judge` |
 | `base.changed` | optional `owner_confirmed`, `audit` (`pass`) |
 | `attest.recorded` | `subject` gains `action_terms` |
-| `series.opened` | `use` gains `exploit` |
+| `series.opened` | `use` gains `exploit`; optional `goal`: the goal it is measured for |
+
+**The goal of a result.** Two judges made from one pack can have the same lock hash, so a lock does not name a goal. `series.opened` and `verdict.recorded` therefore carry an optional `goal`. The ledger refuses one that it does not know, and a verdict whose goal is not that of its series. A reader takes the verdict's own `goal`, else the series', else the question's, else the goal of the judge that the lock names. When that lock serves judges of different goals, the result belongs to none of them. Events without the field replay unchanged. PROPOSED: the view keeps both in `state` (`series_goal:<id>`, `verdict_goal:<id>`) and not in columns, so that a view made before the field existed can still be read without a rebuild.
 
 **Origins by writer.** On a claim or a reading, the ledger refuses `measured` and `graded` from any part but the bench, `observed` from any but the watcher, and `owner` from anything but the owner's command, as section 5.6 refuses `measured` today. Every verdict is written by the bench; the ledger derives its origin from the lock of its judge ([11](11-goals-and-judges.md#8-origins-d50)) and refuses a verdict that carries another, so a graded verdict cannot be stored as `measured`. Two records that say the same are two records: neither repetition nor agreement in a panel raises an origin (D8, D50).
 
@@ -1141,18 +1144,24 @@ CREATE TABLE observation (
 
 `alone` holds each item's grade against the criteria, given before the pair is compared. `left_first` and `right_first` are the choices (`left`, `right`, `tie`) in the two orders of showing; when they differ, the pair scores 0.5. A sheet names no arm, no author and no other vote. A second `grade` for the same sheet is refused.
 
-New reasons for section 8.8:
+New reasons for section 8.8. `hx measure` gives the same words to the owner:
 
 | `status` | `reason` | Meaning |
 |---|---|---|
-| `refused` | `no_judge` | the goal has no locked judge, and this verb needs one. No job runs and no verdict is written |
+| `refused` | `no_charter` | the ledger has goals and this work belongs to none of them, or several are open and none is named |
+| | `no_judge` | the goal has no locked judge, and this work needs one. No job runs and no verdict is written. A judge that was locked before packs were tied to it gives this reason too: it has to be tested and locked again |
+| | `goal_closed` | the goal has ended; nothing more is measured for it |
+| | `evaluator_busy` | a check needs the evaluator, and another program uses it; ask again later |
 | | `lock_mismatch` | the judge's files on disk do not give its lock hash |
-| | `gate:<id>` | a gate of the judge refused the entry |
+| | `gate:<stage>` | a gate of the judge failed on this entry, or one of its programs gave no answer; no timed run was made |
 | | `plan_invalid` | the plan lacks a part; `detail` names it |
+| | `not_supported` | `--kind exploit` from a `break` leg: exploit requests are not measured yet, and nothing was run ([05](05-work-lifecycle.md#10-questions-about-the-judge)) |
 | | `not_break_leg`, `marked_exploit` | `--kind exploit` from another kind of leg; a commit once sent as an exploit |
 | | `sheet_done` | the sheet has already been graded |
 
 ### 12.7 `result.json`
+
+The `evidence` of a result may name the goal that the leg works for, when the leg may see that goal: an account of what is known rests on what the owner asked. The evidence of a note may not: a note that names only its goal stays `guessed`.
 
 Two optional fields: `plan`, the path of the plan a `measure-design` leg hands in; and `issue`, the id of a claim of kind `issue`. A leg that ends with `answer: "blocked"` and a valid `issue` has ended normally: the end is not a failure of the question ([05-work-lifecycle.md](05-work-lifecycle.md#10-questions-about-the-judge)).
 
@@ -1202,3 +1211,52 @@ Amended by D59 to D64 (strategic partner and owner loop). This section adds the 
 | | `strategist_cap` | `file` mode reached its 24-hour or open-queue cap (D61) |
 | | `leg_running` | `hx leg debrief` was called on a leg that is still running (D63) |
 | | `uncited_number` | a strategist notebook contained a number without a ledger record ID (D60) |
+
+## 14. Records of a goal with a keeper and workers
+
+Added on 2026-12-26 for a goal that is started with `hx` alone. One model, the keeper, stays with the goal and opens tasks; workers do them. The owner asked for a personal first version made of basic primitives, so these records say only what was said, what was asked for, what was kept, who ran and what the keeper measures with. They hold no question, leg, claim, price, job, trial or verdict: hx keeps what an instrument prints and does not read it ([03](03-pack-interface.md#13-the-versions-and-the-instrument-of-a-goal-that-is-started-with-hx)). The charter stays the record of the sections above, and is only ever `active`, then `ended`. All of it is PROPOSED.
+
+There is one home, and so one ledger, per goal. Its charter always has the id `g1`.
+
+### 14.1 Identifiers
+
+| Form | Record | Form | Record |
+|---|---|---|---|
+| `t3` | task | `n4` | message |
+| `t3.2` | the second version kept of task `t3` | `w7` | session |
+| `t0` | the first version: the project as it was at the start. No task made it | `o3` | a change of the instrument: one put in use, or dropped |
+| `p1` | a change of the page | | |
+
+These ids count for themselves. Trials, anchor sets and observations use `t`, `n` and `o` too and stay what they are: the ledger's counter would call the fifth task `t157`. An id has one spelling only (`t3.2`, never `t03.2`), because it becomes the name of a folder and of a git tag.
+
+### 14.2 New events
+
+| Type | Required | Optional | By |
+|---|---|---|---|
+| `message.said` | `id`, `who` (`owner`, `keeper`), `text` | `result` (a version that was given to the owner), and with it `branch` or `folder`: where it is | owner for `who: owner`, else runner |
+| `task.changed` | `id`, `state` (`open`, `running`, `ended`, `stopped`), `text`, `from` (a version) | `model`, `no_instrument`, `said` (the worker's last words, at most 4096 bytes), `why` | runner |
+| `version.kept` | `id`, `task`, `commit`, `left_out` (paths), `measures` | `from` (absent for `t0`) | runner |
+| `session.changed` | `id`, `role` (`keeper`, `worker`), `account`, `tool_version`, `state` (`started`, `ended`) | `task`, `model`, `why` (what woke the keeper), `end` (`ended`, `limit`, `throttle`, `signed_out`, `failed`, `silent`, `stopped`, `lost`), `words` (the tool's own error), `wake_at`, `next_keeper` (who the keeper is from its next session on, in its own words: `claude-2/NAME`) | runner |
+| `instrument.set` | `id`, `state` (`in_use`, `dropped`), `text` (the keeper's: what it measures, or why there is none) | | runner |
+| `page.set` | `id`, `state` (`online`, `dropped`) | | runner |
+
+Each entry of `measures` has `instrument`. `result` is the last 4 KB of what it printed, `asked_at` the time of the first "not yet", `end` a word or a sentence (`measured`, `failed, exit code 3`, `stopped: too slow`, `the instrument changed`), and `at` the time of the end. Without `end` it runs or waits.
+
+```json
+{"type":"message.said","by":"runner","data":{"id":"n4","who":"keeper","text":"The export works.","result":"t3.2","branch":"hx/csv-export"}}
+{"type":"task.changed","by":"runner","data":{"id":"t3","state":"open","text":"Write the export.","from":"t0","model":"claude"}}
+{"type":"version.kept","by":"runner","data":{"id":"t3.2","task":"t3","from":"t0","commit":"4a4a","left_out":["node_modules/"],"measures":[{"instrument":"o3","result":"41 of 44 checks pass","end":"measured","at":"2026-12-26T14:20:00Z"}]}}
+{"type":"session.changed","by":"runner","data":{"id":"w7","role":"worker","task":"t3","account":"claude-1","tool_version":"<version>","state":"ended","end":"limit","words":"<the tool's words>"}}
+{"type":"instrument.set","by":"runner","data":{"id":"o3","state":"in_use","text":"Counts the checks that pass."}}
+```
+
+- Every event carries all its required fields, so each can be read alone. An optional field that is absent keeps its value; `null` clears it.
+- An event with `at`, `started_at` or `ended_at` among its own fields is refused: the ledger stamps them.
+- An account is named by hx's own id (`claude-1`), never by the name it has at the vendor.
+- A text stays in the event even above the 4 kB of section 5.1: it is the owner's or the keeper's own words, and the window reads them all.
+
+### 14.3 The view
+
+No new table. A record is one row of `state` with the key `keeper:<type>:<id>`, for example `keeper:task.changed:t3`: the fields of each event laid over the row that is there, plus `at`, the time of the last event. A session has `started_at`, from its first event, and `ended_at` too.
+
+**No version is the best one.** hx does not know what a result means, so it compares none. The history of the instrument is the list of its events; the files of each are in `instruments/<id>/`.

@@ -1,0 +1,9 @@
+#!/usr/bin/env python3
+"""./size <artifact-dir>: the lines of the tool, below zero because higher is better."""
+
+import json
+import pathlib
+import sys
+
+lines = (pathlib.Path(sys.argv[1]) / "tool/totals.py").read_text().splitlines()
+print(json.dumps({"v": 1, "value": -len(lines)}))

@@ -7,7 +7,7 @@ use crate::bench::{
 };
 use crate::common::{atomic_write_json, BenchError, BuildUse, RefusalReason, Result, ScratchDir};
 use crate::eval_agent::EvalAgent;
-use hx_core::Ledger;
+use hx_core::{goal_for_new_question, goal_for_work, has_goals, Ledger, WorkGoal};
 use hx_judge::{Outcome, PanelTreeInput};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
@@ -445,6 +445,7 @@ impl StackManager {
                     &req.public_item_id,
                     &req.champion_base_id,
                     &conflict_reason,
+                    Some(&req.lift_question_id),
                 )?;
                 return Ok(LiftPortOutcome::ConflictFiledBuild {
                     build_question_id: build_qid,
@@ -484,6 +485,7 @@ impl StackManager {
                     &req.public_item_id,
                     &req.champion_base_id,
                     &why,
+                    Some(&req.lift_question_id),
                 )?;
                 Ok(LiftPortOutcome::ConflictFiledBuild {
                     build_question_id: build_qid,
@@ -648,6 +650,33 @@ impl StackManager {
     ///    and marks its pieces `confirmed`.
     #[allow(clippy::too_many_arguments)]
     pub fn confirm_stack(
+        &self,
+        bench: &mut BenchService,
+        eval_agent: &EvalAgent,
+        base_id: &str,
+        base_commit: &str,
+        base_artifact: &str,
+        lineage: &str,
+        evaluator_id: &str,
+        pieces: &[PieceEntry],
+    ) -> Result<StackConfirmReport> {
+        let goal = goal_of_pieces(bench.ledger(), pieces)?;
+        measured_for(bench, goal, |bench| {
+            self.confirm_stack_for_goal(
+                bench,
+                eval_agent,
+                base_id,
+                base_commit,
+                base_artifact,
+                lineage,
+                evaluator_id,
+                pieces,
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn confirm_stack_for_goal(
         &self,
         bench: &mut BenchService,
         eval_agent: &EvalAgent,
@@ -1029,6 +1058,24 @@ impl StackManager {
         eval_agent: &EvalAgent,
         spec: NewPublicBaseSpec,
     ) -> Result<BaseChangeReport> {
+        // Settled before anything is written: a stack of two goals would stop half way.
+        let pieces = Self::load_active_pieces(bench.ledger())?;
+        let goal = match goal_of_pieces(bench.ledger(), &pieces)? {
+            Some(goal) => Some(goal),
+            None => goal_for_new_question(bench.ledger(), None)?,
+        };
+        measured_for(bench, goal, |bench| {
+            self.absorb_base_change_for_goal(bench, eval_agent, spec, pieces)
+        })
+    }
+
+    fn absorb_base_change_for_goal(
+        &self,
+        bench: &mut BenchService,
+        eval_agent: &EvalAgent,
+        spec: NewPublicBaseSpec,
+        active_pieces: Vec<PieceEntry>,
+    ) -> Result<BaseChangeReport> {
         let prev_base = bench.ledger().latest_base()?;
         let previous_base_id = prev_base.as_ref().map(|b| b.0.clone());
         let previous_lineage = prev_base.as_ref().map(|b| b.3.clone());
@@ -1055,9 +1102,6 @@ impl StackManager {
         } else {
             None
         };
-
-        // Load currently active stack pieces BEFORE changing base.
-        let active_pieces = Self::load_active_pieces(bench.ledger())?;
 
         // Record the new public base artifact & `base.changed`.
         let new_pub_art =
@@ -1157,6 +1201,7 @@ impl StackManager {
                             &piece.id,
                             &new_public_base_id,
                             &why,
+                            piece.question.as_deref(),
                         )?;
                         ported_outcomes.push(BasePortPieceOutcome {
                             piece_id: piece.id.clone(),
@@ -1174,6 +1219,7 @@ impl StackManager {
                         &piece.id,
                         &new_public_base_id,
                         &conflict_msg,
+                        piece.question.as_deref(),
                     )?;
                     ported_outcomes.push(BasePortPieceOutcome {
                         piece_id: piece.id.clone(),
@@ -1284,10 +1330,12 @@ impl StackManager {
         }
 
         // Step 6: Queue one `account` question on the new base's stored trials BEFORE any `build` leg (Rule 2).
+        let goal = bench.goal().map(str::to_string);
         let account_question_id = file_base_change_account_question(
             bench.ledger_mut(),
             &new_champion_base_id,
             &standing_counter_jobs,
+            goal.as_deref(),
         )?;
 
         Ok(BaseChangeReport {
@@ -1448,11 +1496,53 @@ pub(crate) fn sync_bench_state(
 ) -> Result<()> {
     let home_dir = bench.home_dir().to_path_buf();
     let pack_dir = bench.core_pack().dir.clone();
+    let goal = bench.goal().map(str::to_string);
     let mut state = bench.state().clone();
     mutate(&mut state);
     atomic_write_json(&home_dir.join("bench_state.json"), &state)?;
     *bench = BenchService::open(&home_dir, &pack_dir, repo_dir)?;
+    bench.set_goal(goal);
     Ok(())
+}
+
+/// The one goal that a stack of `pieces` is measured for (`11-goals-and-judges.md` §3). Pieces of
+/// two goals make no stack: its verdict could count for neither.
+fn goal_of_pieces(ledger: &Ledger, pieces: &[PieceEntry]) -> Result<Option<String>> {
+    if !has_goals(ledger)? {
+        return Ok(None);
+    }
+    let mut goals: BTreeSet<Option<String>> = BTreeSet::new();
+    for piece in pieces {
+        goals.insert(match goal_for_work(ledger, piece.question.as_deref())? {
+            WorkGoal::One(goal) => Some(goal),
+            WorkGoal::None | WorkGoal::Several(_) => None,
+        });
+    }
+    if goals.len() > 1 {
+        let names: Vec<String> = goals
+            .into_iter()
+            .map(|g| g.unwrap_or_else(|| "none".to_string()))
+            .collect();
+        return Err(BenchError::Refused(format!(
+            "the pieces belong to different goals ({}); a stack holds the pieces of one goal",
+            names.join(", ")
+        )));
+    }
+    Ok(goals.into_iter().next().flatten())
+}
+
+/// Runs `work` with the requests that carry no question counted for `goal`, and puts the goal of
+/// the bench back on every way out.
+fn measured_for<T>(
+    bench: &mut BenchService,
+    goal: Option<String>,
+    work: impl FnOnce(&mut BenchService) -> Result<T>,
+) -> Result<T> {
+    let before = bench.goal().map(str::to_string);
+    bench.set_goal(goal);
+    let done = work(bench);
+    bench.set_goal(before);
+    done
 }
 
 /// Mark every non-stale price claim on older bases as `stale = true` (`claim.changed`, D11).
@@ -1493,40 +1583,28 @@ pub fn mark_all_prices_stale(ledger: &mut Ledger, new_base_id: &str) -> Result<V
     Ok(price_ids)
 }
 
+/// Whether the price `c` that question `q` cites is stale: marked so, or measured on another base
+/// than the question's, as the compiler of briefs reads it (D11). A ceiling that ends after a base
+/// change gives such a price.
+pub(crate) const PRICE_IS_STALE: &str = "(c.stale = 1 OR COALESCE(c.base <> COALESCE(q.base, \
+    (SELECT id FROM base ORDER BY since DESC, id DESC LIMIT 1)), 0))";
+
 /// Verify whether a build question's cited price is fresh (not stale).
 /// Returns `Err(price_id)` if the question cites a stale price (`05-work-lifecycle.md` §7.3, M2-T06c).
 pub fn verify_question_price_not_stale(
     ledger: &Ledger,
     question_id: &str,
 ) -> Result<std::result::Result<(), String>> {
-    let price_id: Option<String> = ledger
+    let sql = format!(
+        "SELECT c.id FROM question q JOIN claim c ON c.id = q.price \
+         WHERE q.id = ?1 AND {PRICE_IS_STALE}"
+    );
+    let stale: Option<String> = ledger
         .connection()
-        .query_row(
-            "SELECT price FROM question WHERE id = ?1",
-            [question_id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?
-        .flatten();
-
-    let Some(pid) = price_id else {
-        return Ok(Ok(()));
-    };
-
-    let stale: Option<i64> = ledger
-        .connection()
-        .query_row("SELECT stale FROM claim WHERE id = ?1", [&pid], |r| {
-            r.get(0)
-        })
+        .query_row(&sql, [question_id], |r| r.get(0))
         .optional()
         .map_err(|e| BenchError::Core(hx_core::HxCoreError::Sql(e)))?;
-
-    if stale == Some(1) {
-        Ok(Err(pid))
-    } else {
-        Ok(Ok(()))
-    }
+    Ok(stale.map_or(Ok(()), Err))
 }
 
 fn file_port_conflict_build_question(
@@ -1535,6 +1613,7 @@ fn file_port_conflict_build_question(
     source_id: &str,
     base_id: &str,
     reason: &str,
+    parent: Option<&str>,
 ) -> Result<String> {
     let pool = format!("port:{switch}:{base_id}");
     if let Some(existing) = ledger
@@ -1551,6 +1630,7 @@ fn file_port_conflict_build_question(
     }
 
     let qid = ledger.next_id("q")?;
+    let goal = goal_for_new_question(ledger, parent)?;
     let statement = format!(
         "Re-implement switch {switch} from {source_id} onto base {base_id} after automatic port conflict ({reason})"
     );
@@ -1568,6 +1648,7 @@ fn file_port_conflict_build_question(
             "state": "open",
             "base": base_id,
             "sources": [source_id],
+            "goal": goal,
         }),
     )?;
     Ok(qid)
@@ -1577,6 +1658,7 @@ fn file_base_change_account_question(
     ledger: &mut Ledger,
     new_base_id: &str,
     standing_counter_jobs: &[String],
+    goal: Option<&str>,
 ) -> Result<String> {
     let pool = format!("base_account:{new_base_id}");
     if let Some(existing) = ledger
@@ -1612,6 +1694,7 @@ fn file_base_change_account_question(
             "state": "open",
             "base": new_base_id,
             "sources": sources,
+            "goal": goal,
         }),
     )?;
     Ok(qid)
@@ -1844,4 +1927,19 @@ fn run_git(repo: &Path, args: &[&str]) -> Result<String> {
         )));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reopened_bench_keeps_its_goal() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pack = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/toy");
+        let mut bench = BenchService::open(tmp.path(), pack, tmp.path()).unwrap();
+        bench.set_goal(Some("g1".to_string()));
+        sync_bench_state(&mut bench, tmp.path(), |_| {}).unwrap();
+        assert_eq!(bench.goal(), Some("g1"));
+    }
 }

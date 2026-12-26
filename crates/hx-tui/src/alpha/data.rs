@@ -1,0 +1,185 @@
+//! What the window shows, read from the records of a goal. Nothing here writes.
+
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use hx_adapters::accounts::{self, tool_path, Account, VENDORS};
+use hx_adapters::ProviderKind;
+use hx_bench::goal::find_goal;
+use hx_bench::host_faults::{DiskSpaceProbe, SystemDiskSpaceProbe};
+use hx_bench::keeper_loop::DISK_LEFT;
+use hx_bench::morning::{is_supervisor_running, open_verified_ledger};
+use hx_bench::versions::what_it_starts_from;
+use hx_core::keeper::{
+    self, GoalFile, Instrument, InstrumentState, Message, Session, Task, Version, GOAL,
+};
+use hx_core::{load_charter, Ledger};
+
+/// The most that is shown of the files of an instrument, and of what changed in them.
+const PAPERS_MAX_BYTES: u64 = 256 * 1024;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct View {
+    pub accounts: Vec<Account>,
+    /// The tools that are installed and whose own sign-in is no account yet.
+    pub here: Vec<ProviderKind>,
+    pub home: Option<PathBuf>,
+    pub goal: Option<String>,
+    pub messages: Vec<Message>,
+    pub tasks: Vec<Task>,
+    pub versions: Vec<Version>,
+    pub sessions: Vec<Session>,
+    /// The history, the newest last.
+    pub instruments: Vec<Instrument>,
+    /// Where the page is, while one is online.
+    pub port: Option<u16>,
+    /// Why it does not answer there.
+    pub page_trouble: Option<String>,
+    pub stopped: bool,
+    pub running: bool,
+    pub trouble: Option<String>,
+}
+
+/// The accounts, and the open goal of `project` if there is one.
+pub fn read(root: &Path, project: &Path) -> io::Result<View> {
+    let mut view = match find_goal(root, project).map_err(io::Error::other)? {
+        Some(home) => read_goal(&home)?,
+        None => View::default(),
+    };
+    view.accounts = accounts::load(root).map_err(io::Error::other)?;
+    let is_taken = |vendor| {
+        let mut all = view.accounts.iter();
+        all.any(|a| a.vendor == vendor && a.already_here)
+    };
+    view.here = VENDORS.to_vec();
+    view.here
+        .retain(|vendor| !is_taken(*vendor) && tool_path(*vendor).is_some());
+    Ok(view)
+}
+
+/// One goal, without the accounts.
+pub fn read_goal(home: &Path) -> io::Result<View> {
+    let opened = open_verified_ledger(home).map_err(io::Error::other)?;
+    let mut view = records(&opened.ledger).map_err(io::Error::other)?;
+    let file: GoalFile = serde_json::from_slice(&fs::read(home.join("goal.json"))?)?;
+    let page = keeper::page_online(&opened.ledger).map_err(io::Error::other)?;
+    view.port = file.port.filter(|_| page.is_some());
+    view.stopped = home.join("STOP").exists();
+    view.running = is_supervisor_running(home);
+    let trouble = |file: &str| {
+        let said = fs::read_to_string(home.join(file)).unwrap_or_default();
+        Some(said.trim().to_string()).filter(|t| !t.is_empty())
+    };
+    let disk = SystemDiskSpaceProbe.usage(home);
+    let is_full = disk.is_ok_and(|disk| disk.available_bytes < DISK_LEFT);
+    let full = "Less than 1 GB is free. I go on when there is room.".to_string();
+    // What broke is over once an engine runs again.
+    view.trouble = trouble("log/trouble")
+        .filter(|_| !view.running)
+        .or(is_full.then_some(full));
+    view.page_trouble = trouble("page/trouble");
+    view.home = Some(home.to_path_buf());
+    Ok(view)
+}
+
+fn records(l: &Ledger) -> hx_core::Result<View> {
+    let (_, charter, _, _) = load_charter(l, GOAL)?;
+    Ok(View {
+        goal: Some(charter.goal.statement),
+        messages: keeper::messages(l)?,
+        tasks: keeper::tasks(l)?,
+        versions: keeper::versions(l)?,
+        sessions: keeper::sessions(l)?,
+        instruments: keeper::instruments(l)?,
+        ..View::default()
+    })
+}
+
+/// What changed in an instrument since the one before, and its files as text.
+pub fn papers(home: &Path, all: &[Instrument], id: &str) -> io::Result<String> {
+    let in_use = |o: &&Instrument| o.state == InstrumentState::InUse;
+    let before = all.iter().take_while(|o| o.id != id).filter(in_use).last();
+    let Some(it) = all.iter().find(|o| o.id == id) else {
+        return Err(io::Error::other(format!("there is no {id}")));
+    };
+    let mut text = it.text.trim().to_string();
+    if it.state == InstrumentState::Dropped {
+        return Ok(text);
+    }
+    let folder = home.join("instruments");
+    if let Some(before) = before {
+        let mut diff = Command::new("/usr/bin/diff");
+        // A link may lead anywhere, so it is shown and not followed.
+        diff.current_dir(&folder)
+            .args(["-ru", "--no-dereference", &before.id, id]);
+        let diff = diff.output()?.stdout;
+        let diff = &diff[..diff.len().min(PAPERS_MAX_BYTES as usize)];
+        let changed = match String::from_utf8_lossy(diff).trim_end() {
+            "" => "Nothing.".to_string(),
+            changed => changed.to_string(),
+        };
+        let number = number(before);
+        text += &format!("\n\nWhat changed since instrument {number}\n\n{changed}");
+    }
+    let mut left = PAPERS_MAX_BYTES;
+    add_files(&folder.join(id), Path::new(""), &mut left, &mut text)?;
+    Ok(text)
+}
+
+/// `o3` is instrument 3.
+pub(super) fn number(o: &Instrument) -> &str {
+    o.id.trim_start_matches('o')
+}
+
+fn add_files(dir: &Path, below: &Path, left: &mut u64, text: &mut String) -> io::Result<()> {
+    let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<io::Result<_>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = below.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            add_files(&entry.path(), &name, left, text)?;
+            continue;
+        }
+        let content = if kind.is_symlink() {
+            format!("-> {}", fs::read_link(entry.path())?.display())
+        } else {
+            file_text(&entry.path(), left)
+        };
+        *text += &format!("\n\n{}\n\n{content}", name.display());
+    }
+    Ok(())
+}
+
+fn file_text(file: &Path, left: &mut u64) -> String {
+    let mut bytes = Vec::new();
+    let read = fs::File::open(file).and_then(|f| f.take(*left).read_to_end(&mut bytes));
+    *left -= bytes.len() as u64;
+    match (std::str::from_utf8(&bytes), read) {
+        (_, Err(_)) => "It cannot be read.".to_string(),
+        (Ok(_), _) if *left == 0 => "It is too long to show.".to_string(),
+        (Ok(content), _) => content.trim_end().to_string(),
+        (Err(_), _) => "It is not a text.".to_string(),
+    }
+}
+
+/// Where the work would start, in words, as `start_goal` would start it.
+pub fn start_line(project: &Path) -> String {
+    let name = project.file_name().unwrap_or_default().to_string_lossy();
+    let Ok(start) = what_it_starts_from(project) else {
+        return format!("In {name}.");
+    };
+    let Some(commit) = start.started_from else {
+        return format!("In {name}. No commit here, so I start from the files as they are.");
+    };
+    let from = format!("In {name}, from the last commit ({commit:.7}).");
+    let left_out = start.not_in_it;
+    if left_out.is_empty() {
+        return from;
+    }
+    let more = if left_out.len() > 3 { ", ..." } else { "" };
+    let some = left_out[..left_out.len().min(3)].join(", ");
+    format!("{from} Not in it: {some}{more}.")
+}

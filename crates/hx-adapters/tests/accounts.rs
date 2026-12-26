@@ -1,0 +1,956 @@
+//! The owner's accounts (contract of the alpha, sections 5.2 and 6). No vendor tool and no
+//! sign-in: three scripts stand in for the tools, and `hx-stub` for their sessions.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, OnceLock};
+
+use chrono::{DateTime, TimeDelta, Utc};
+use hx_adapters::accounts::{
+    after, connect, how_it_ended, load, note_limits, pick, use_present, Account, Closed, Limits,
+    Pick, RealTools, Tools, Want,
+};
+use hx_adapters::adapter::run_command_with_timeout;
+use hx_adapters::claude::parse_claude_usage;
+use hx_adapters::codex::{CodexAdapter, CodexAdapterConfig};
+use hx_adapters::wall::SANDBOX_EXEC;
+use hx_adapters::{
+    is_forbidden_api_key_var, parse_agy_stream, parse_claude_stream, parse_codex_stream, Adapter,
+    ProviderKind, QuotaProbeRow, TestClock, PAID_USAGE,
+};
+use hx_core::keeper::SessionEnd;
+use serde_json::json;
+use tempfile::TempDir;
+
+fn at(minutes: i64) -> DateTime<Utc> {
+    "2027-01-10T12:00:00Z".parse::<DateTime<Utc>>().unwrap() + TimeDelta::minutes(minutes)
+}
+
+fn account(id: &str, used: Option<f64>) -> Account {
+    let vendor = match id.split('-').next().unwrap() {
+        "claude" => ProviderKind::Claude,
+        "codex" => ProviderKind::Codex,
+        _ => ProviderKind::Agy,
+    };
+    Account {
+        id: id.to_string(),
+        vendor,
+        signed_in: true,
+        signed_in_at: None,
+        already_here: false,
+        limits: Limits {
+            used,
+            ..Default::default()
+        },
+    }
+}
+
+fn closed(mut a: Account, model: &str, until: DateTime<Utc>) -> Account {
+    let why = "limit reached".to_string();
+    a.limits
+        .closed
+        .insert(model.to_string(), Closed { until, why });
+    a
+}
+
+fn want(words: &str) -> Option<Want> {
+    Some(Want::read(words).unwrap())
+}
+
+// --- the choice ----------------------------------------------------------------------------
+
+fn choose(all: &[Account], running: &[(&str, usize)], want: Option<Want>) -> Pick {
+    let running = running.iter().map(|(id, n)| (id.to_string(), *n)).collect();
+    pick(all, &running, want.as_ref(), at(0))
+}
+
+fn waits(until: Option<DateTime<Utc>>, why: &str) -> Pick {
+    let why = why.to_string();
+    Pick::Wait { until, why }
+}
+
+fn used(id: &str) -> Pick {
+    Pick::Use(id.to_string())
+}
+
+#[test]
+fn the_account_with_the_fewest_sessions_is_taken_and_then_the_least_used() {
+    let three = [
+        account("claude-1", Some(0.6)),
+        account("claude-2", Some(0.2)),
+        account("codex-1", Some(0.4)),
+    ];
+    assert_eq!(choose(&three, &[], None), used("claude-2"));
+    let one_each = [("claude-1", 1), ("claude-2", 1), ("codex-1", 1)];
+    assert_eq!(choose(&three, &one_each[1..], None), used("claude-1"));
+    assert_eq!(choose(&three, &one_each, None), used("claude-2"));
+    // There is no number of sessions that is too many.
+    assert_eq!(
+        choose(&three[..1], &[("claude-1", 40)], None),
+        used("claude-1")
+    );
+
+    assert_eq!(
+        choose(&[], &[], None),
+        Pick::Never("no account is connected".to_string())
+    );
+
+    // An unknown part, and one from before a reset, count as nothing used.
+    let mut reset = account("claude-1", Some(0.9));
+    reset.limits.resets_at = Some(at(-1));
+    let pair = [account("codex-1", Some(0.1)), reset];
+    assert_eq!(choose(&pair, &[], None), used("claude-1"));
+    let pair = [account("codex-1", Some(0.1)), account("codex-2", None)];
+    assert_eq!(choose(&pair, &[], None), used("codex-2"));
+
+    // Equal parts: the one that has rested longest.
+    let mut pair = [account("claude-1", None), account("claude-2", None)];
+    pair[0].limits.last_start = Some(at(-5));
+    pair[1].limits.last_start = Some(at(-9));
+    assert_eq!(choose(&pair, &[], None), used("claude-2"));
+    pair[0].limits.last_start = None;
+    assert_eq!(choose(&pair, &[], None), used("claude-1"));
+}
+
+#[test]
+fn a_vendor_or_one_account_can_be_named() {
+    let three = [
+        account("claude-1", Some(0.6)),
+        account("claude-2", Some(0.2)),
+        account("codex-1", Some(0.1)),
+    ];
+    assert_eq!(choose(&three, &[], want("codex")), used("codex-1"));
+    assert_eq!(choose(&three, &[], want("claude")), used("claude-2"));
+    let busy = [("claude-1", 3)];
+    assert_eq!(
+        choose(&three, &busy, want("claude-1/big")),
+        used("claude-1")
+    );
+    let never = |why: &str| Pick::Never(why.to_string());
+    assert_eq!(
+        choose(&three, &[], want("agy")),
+        never("no account of agy is connected")
+    );
+    assert_eq!(
+        choose(&three, &[], want("claude-3")),
+        never("there is no account claude-3")
+    );
+    for odd in [
+        "",
+        "other",
+        "other-1",
+        "claude-",
+        "claude-01",
+        "claude-+1",
+        "claude/",
+        "claude/-x",
+        "/x",
+    ] {
+        assert_eq!(Want::read(odd), None, "{odd:?}");
+    }
+}
+
+#[test]
+fn a_closed_account_waits_until_it_opens() {
+    // A limit closes the model as it was named, and no other.
+    let one = [closed(account("claude-1", None), "big", at(90))];
+    assert_eq!(
+        choose(&one, &[], want("claude/big")),
+        waits(Some(at(90)), "limit reached")
+    );
+    assert_eq!(choose(&one, &[], want("claude/small")), used("claude-1"));
+    assert_eq!(choose(&one, &[], None), used("claude-1"));
+    let over = [closed(account("claude-1", None), "big", at(0))];
+    assert_eq!(choose(&over, &[], want("claude/big")), used("claude-1"));
+
+    // All closed: the first one to open says when.
+    let both = [
+        closed(account("claude-1", None), "", at(90)),
+        closed(account("codex-1", None), "", at(30)),
+    ];
+    assert_eq!(
+        choose(&both, &[], None),
+        waits(Some(at(30)), "limit reached")
+    );
+
+    let mut out = [account("claude-1", None), account("codex-1", Some(0.9))];
+    out[0].signed_in = false;
+    assert_eq!(choose(&out, &[], None), used("codex-1"));
+    assert_eq!(
+        choose(&out, &[], want("claude")),
+        waits(None, "claude-1 is signed out")
+    );
+}
+
+#[test]
+fn an_account_that_would_cost_more_is_not_used() {
+    let paid = |mut a: Account, minutes| {
+        note_limits(&mut a, &[row(PAID_USAGE, None, None)], at(minutes));
+        a
+    };
+    let one = [paid(account("claude-1", None), -4)];
+    assert!(one[0].limits.is_paid && !one[0].is_unread(at(0)));
+    assert_eq!(
+        choose(&one, &[], None),
+        waits(Some(at(6)), "paid extra usage is on")
+    );
+    // Ten minutes later the tool is asked again, and only its answer opens the account.
+    let mut old = [paid(account("claude-1", None), -10)];
+    assert!(old[0].is_unread(at(0)));
+    assert_eq!(choose(&old, &[], None), used("claude-1"));
+    note_limits(&mut old[0], &[row("week", Some(0.5), None)], at(0));
+    assert!(!old[0].limits.is_paid);
+    assert_eq!(old[0].limits.used, Some(0.5));
+}
+
+#[test]
+fn claude_says_how_full_the_plan_is() {
+    let report = |is_enabled: bool| {
+        let limits = json!([
+            {"kind": "session", "group": "session", "percent": 25,
+             "resets_at": "2027-01-10T14:00:00.5+00:00", "scope": null},
+            {"kind": "weekly_scoped", "group": "weekly", "percent": 90,
+             "resets_at": "2027-01-12T14:00:00Z", "scope": {"model": {"display_name": "Big"}}},
+        ]);
+        let limits = json!({"limits": limits, "extra_usage": {"is_enabled": is_enabled}});
+        let lines = [
+            json!({"type": "system", "subtype": "init"}),
+            json!({"type": "result", "usage_report": {"rate_limits": limits}}),
+        ];
+        lines.map(|line| line.to_string()).join("\n")
+    };
+    let rows = parse_claude_usage(&report(false), at(0)).unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "a limit for one model is not that of the account"
+    );
+    assert_eq!(rows[0].used_fraction, Some(0.25));
+    assert_eq!(
+        rows[0].resets_at,
+        Some(at(120) + TimeDelta::milliseconds(500))
+    );
+    let rows = parse_claude_usage(&report(true), at(0)).unwrap();
+    assert_eq!(rows[1].window, PAID_USAGE);
+    assert!(parse_claude_usage("no report\n", at(0)).is_err());
+}
+
+// --- after a session -----------------------------------------------------------------------
+
+fn row(window: &str, used: Option<f64>, resets_at: Option<DateTime<Utc>>) -> QuotaProbeRow {
+    QuotaProbeRow {
+        provider: "claude".to_string(),
+        window: window.to_string(),
+        used_fraction: used,
+        resets_at,
+        window_duration_secs: None,
+        source: "test".to_string(),
+        observed_at: at(0),
+    }
+}
+
+#[test]
+fn an_end_closes_the_account_for_the_model_that_was_named() {
+    use SessionEnd::*;
+    let full = [row("week", Some(1.0), Some(at(300)))];
+    for (end, resets_at, seen, until) in [
+        (Limit, Some(at(60)), &[][..], Some(at(60))),
+        (Limit, None, &[], Some(at(10))),
+        // A time that has passed would let it start again at once.
+        (Limit, Some(at(-5)), &[], Some(at(10))),
+        // The reading of the tool is exact, the time in its words is not.
+        (Limit, Some(at(60)), &full, Some(at(300))),
+        (Throttle, Some(at(60)), &[], Some(at(10))),
+        (Failed, None, &full, Some(at(10))),
+        (Ended, None, &[], None),
+        (Silent, None, &[], None),
+        (Stopped, None, &[], None),
+        (Lost, None, &[], None),
+        (SignedOut, None, &[], None),
+    ] {
+        let mut a = account("claude-1", None);
+        after(&mut a, "big", at(-9), end, resets_at, seen, at(0));
+        assert_eq!(
+            a.limits.closed.get("big").map(|c| c.until),
+            until,
+            "{end:?}"
+        );
+        assert!(!a.limits.closed.contains_key(""));
+        assert_eq!(a.signed_in, end != SignedOut);
+    }
+
+    // Sessions beside each other: one that ends well, or later with less to say, opens nothing.
+    let mut a = closed(account("claude-1", None), "big", at(90));
+    a = closed(a, "old", at(-5));
+    after(&mut a, "big", at(-9), Ended, None, &[], at(0));
+    after(&mut a, "big", at(-9), Throttle, None, &[], at(0));
+    assert_eq!(a.limits.closed.keys().collect::<Vec<_>>(), ["big"]);
+    assert_eq!(a.limits.closed["big"].until, at(90));
+
+    // A session from before the last sign-in says nothing about it.
+    a.signed_in_at = Some(at(-5));
+    after(&mut a, "big", at(-9), SignedOut, None, &[], at(0));
+    assert!(a.signed_in);
+    after(&mut a, "big", at(-4), SignedOut, None, &[], at(0));
+    assert!(!a.signed_in);
+    // Only a finished sign-in makes it usable again.
+    after(&mut a, "big", at(-9), Ended, None, &[], at(0));
+    assert!(!a.signed_in);
+}
+
+#[test]
+fn the_used_part_is_that_of_the_fullest_window() {
+    let mut a = account("claude-1", Some(0.3));
+    after(&mut a, "", at(-9), SessionEnd::Ended, None, &[], at(0));
+    assert_eq!(a.limits.used, Some(0.3), "no reading, no change");
+
+    let seen = [
+        row("week", Some(0.5), Some(at(900))),
+        row("five_hour", Some(0.9), Some(at(60))),
+        row("five_hour", Some(0.2), Some(at(300))),
+        row("week", Some(0.6), Some(at(900))),
+        row("week", None, Some(at(900))),
+        row("old", Some(1.0), Some(at(-1))),
+    ];
+    after(&mut a, "", at(-9), SessionEnd::Ended, None, &seen, at(0));
+    assert_eq!(
+        (a.limits.used, a.limits.resets_at),
+        (Some(0.6), Some(at(900)))
+    );
+}
+
+// --- how a session ended ---------------------------------------------------------------------
+
+type End = (SessionEnd, Option<DateTime<Utc>>, Option<String>);
+
+fn ended(vendor: ProviderKind, lines: &[serde_json::Value], stderr: &str, exit: i32) -> End {
+    let clock = TestClock::from_rfc3339("2027-01-10T12:00:00Z").unwrap();
+    let parse = match vendor {
+        ProviderKind::Claude => parse_claude_stream,
+        ProviderKind::Codex => parse_codex_stream,
+        ProviderKind::Agy => parse_agy_stream,
+    };
+    let stdout: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    let parsed = parse(&stdout, stderr, Some(exit), None, &clock);
+    how_it_ended(&parsed, stderr, Some(exit), None)
+}
+
+fn claude_text(text: &str) -> serde_json::Value {
+    json!({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
+}
+
+fn claude_limit(resets_at: DateTime<Utc>) -> serde_json::Value {
+    json!({"type": "system", "subtype": "api_retry", "error": "rate_limit",
+           "usage_limit": {"resets_at": resets_at.timestamp(), "rate_limit_type": "five_hour"}})
+}
+
+fn words(text: &str) -> Option<String> {
+    Some(text.to_string())
+}
+
+#[test]
+fn a_refused_tool_does_not_hide_a_limit() {
+    let end = ended(
+        ProviderKind::Claude,
+        &[
+            claude_text("I start."),
+            claude_limit(at(120)),
+            json!({"type": "result", "subtype": "success", "is_error": true,
+                   "result": "You've hit your session limit · resets in 1h",
+                   "permission_denials": [{"tool_name": "Bash", "reason": "no"}]}),
+        ],
+        "",
+        0,
+    );
+    let said = words("You've hit your session limit · resets in 1h");
+    assert_eq!(end, (SessionEnd::Limit, Some(at(120)), said));
+}
+
+#[test]
+fn a_limit_that_the_session_waited_out_is_not_its_end() {
+    let end = ended(
+        ProviderKind::Claude,
+        &[
+            claude_limit(at(3)),
+            claude_text("Done."),
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "Done."}),
+        ],
+        "",
+        0,
+    );
+    assert_eq!(end, (SessionEnd::Ended, None, None));
+}
+
+#[test]
+fn each_way_a_claude_session_ends() {
+    let claude = |lines: &[_], stderr: &str, exit| ended(ProviderKind::Claude, lines, stderr, exit);
+    let text = claude_text("Hello.");
+    let good = json!({"type": "result", "subtype": "success", "is_error": false});
+    let bad = |said: &str| json!({"type": "result", "is_error": true, "result": said});
+
+    assert_eq!(
+        claude(
+            &[text.clone(), bad("Login expired · Please run /login")],
+            "",
+            1
+        ),
+        (
+            SessionEnd::SignedOut,
+            None,
+            words("Login expired · Please run /login")
+        )
+    );
+    // The text of the tool's own message about a limit is not the model going on.
+    let own = json!({"type": "assistant", "error": "rate_limit",
+                     "message": {"content": [{"type": "text", "text": "Limit reached"}]}});
+    assert_eq!(
+        claude(&[text.clone(), own], "", 1),
+        (SessionEnd::Throttle, None, words("rate_limit"))
+    );
+    assert_eq!(
+        claude(
+            &[
+                text.clone(),
+                bad("You've hit your weekly limit · resets in 2h")
+            ],
+            "",
+            1
+        ),
+        (
+            SessionEnd::Limit,
+            Some(at(120)),
+            words("You've hit your weekly limit · resets in 2h")
+        )
+    );
+    assert_eq!(
+        claude(&[bad("There is no model called bigg.")], "a line\n", 1),
+        (
+            SessionEnd::Failed,
+            None,
+            words("There is no model called bigg.")
+        )
+    );
+    assert_eq!(
+        claude(&[claude_text("Hello.")], "first\nlast line\n\n", 1),
+        (SessionEnd::Failed, None, words("last line"))
+    );
+    assert_eq!(claude(&[], "", 1), (SessionEnd::Failed, None, None));
+    // An exit code of 0 alone is no good end.
+    assert_eq!(
+        claude(&[text.clone(), bad("Broken")], "", 0),
+        (SessionEnd::Failed, None, words("Broken"))
+    );
+    // Complaints on stderr that the session got over.
+    assert_eq!(
+        claude(
+            &[text, good],
+            "HTTP 429, trying again\nauthentication failed for a server\n",
+            0
+        ),
+        (SessionEnd::Ended, None, None)
+    );
+
+    let parsed = Default::default();
+    assert_eq!(
+        how_it_ended(&parsed, "", None, Some(9)).0,
+        SessionEnd::Failed
+    );
+    assert_eq!(
+        how_it_ended(&parsed, "", Some(0), None).0,
+        SessionEnd::Ended
+    );
+}
+
+#[test]
+fn each_way_a_codex_session_ends() {
+    let codex = |lines: &[_], stderr: &str, exit| ended(ProviderKind::Codex, lines, stderr, exit);
+    let text = json!({"type": "item.completed", "item": {"type": "agent_message", "text": "Hi"}});
+    let done = json!({"type": "turn.completed"});
+    let failed = |said: &str| json!({"type": "turn.failed", "error": {"message": said}});
+    let lost = json!({"type": "error", "message": "stream lost, trying again 1/5"});
+
+    // A lost connection that the tool got over.
+    assert_eq!(
+        codex(&[text.clone(), lost.clone(), text.clone(), done], "", 0),
+        (SessionEnd::Ended, None, None)
+    );
+    assert_eq!(
+        codex(&[text.clone(), lost], "", 1),
+        (
+            SessionEnd::Failed,
+            None,
+            words("stream lost, trying again 1/5")
+        )
+    );
+    assert_eq!(
+        codex(&[failed("The model 'x' is not supported.")], "", 1),
+        (
+            SessionEnd::Failed,
+            None,
+            words("The model 'x' is not supported.")
+        )
+    );
+    let limit = "You've hit your usage limit. Try again in 2h30m.";
+    assert_eq!(
+        codex(&[text.clone(), failed(limit)], "", 1),
+        (SessionEnd::Limit, Some(at(150)), words(limit))
+    );
+    // The tool renews an old token by itself: this is no lost sign-in.
+    let old = "ERROR: 401 Unauthorized: Provided authentication token has expired";
+    assert_eq!(
+        codex(std::slice::from_ref(&text), old, 1),
+        (SessionEnd::Failed, None, words(old))
+    );
+    let throttle = "exceeded retry limit, last status: 429 Too Many Requests";
+    assert_eq!(
+        codex(&[text, failed(throttle)], "", 1),
+        (SessionEnd::Throttle, None, words(throttle))
+    );
+}
+
+#[test]
+fn each_way_an_agy_session_ends() {
+    let agy = |lines: &[_], stderr: &str, exit| ended(ProviderKind::Agy, lines, stderr, exit);
+    let text = json!({"type": "assistant", "text": "Hi"});
+    let good = json!({"type": "result", "status": "SUCCESS"});
+    let bad = |said: &str| json!({"type": "result", "status": "ERROR", "error": said});
+    let limit = "Individual quota reached. Resets in 81h51m32s.";
+    let reset = Some(at(81 * 60 + 51) + TimeDelta::seconds(32));
+
+    assert_eq!(
+        agy(&[text.clone(), good.clone()], "tool call denied\n", 0),
+        (SessionEnd::Ended, None, None)
+    );
+    assert_eq!(
+        agy(&[text.clone(), bad(limit)], "", 1),
+        (SessionEnd::Limit, reset, words(limit))
+    );
+    // Said only on stderr, and with a good exit code: a used-up plan is still believed.
+    assert_eq!(
+        agy(&[text.clone(), good], limit, 0),
+        (SessionEnd::Limit, reset, words(limit))
+    );
+    assert_eq!(
+        agy(&[text, bad("RESOURCE_EXHAUSTED (code 429)")], "", 1),
+        (
+            SessionEnd::Throttle,
+            None,
+            words("RESOURCE_EXHAUSTED (code 429)")
+        )
+    );
+}
+
+// --- an account that several goals use ------------------------------------------------------------
+
+#[test]
+fn what_one_goal_notes_another_does_not_undo() {
+    let root = TempDir::new().unwrap();
+    let root = root.path();
+    fs::create_dir(root.join("accounts")).unwrap();
+    let known = serde_json::to_vec(&account("claude-1", None)).unwrap();
+    fs::write(root.join("accounts/claude-1.json"), known).unwrap();
+    // Each goal reads and writes by itself, all at the same time.
+    std::thread::scope(|s| {
+        for goal in 0..8 {
+            s.spawn(move || {
+                let tools = RealTools { root: root.into() };
+                for n in 0..20 {
+                    let model = format!("m{goal}-{n}");
+                    let close = &mut |a: &mut Account| *a = closed(a.clone(), &model, at(90));
+                    tools.change("claude-1", close).unwrap();
+                }
+            });
+        }
+    });
+    let known = load(root).unwrap().remove(0);
+    assert_eq!(known.limits.closed.len(), 8 * 20);
+    let tools = RealTools { root: root.into() };
+    assert!(tools.change("claude-2", &mut |_| {}).is_err());
+}
+
+// --- Codex --------------------------------------------------------------------------------------
+
+#[test]
+fn codex_drops_its_own_sandbox_only_inside_the_wall() {
+    let mut cfg = CodexAdapterConfig::default();
+    let bypass = "--dangerously-bypass-approvals-and-sandbox".to_string();
+    let both = |cfg: &CodexAdapterConfig| {
+        [
+            CodexAdapter::build_start_args(cfg, "do it", ""),
+            CodexAdapter::build_resume_args(cfg, "s1", "go on"),
+        ]
+    };
+    for args in both(&cfg) {
+        let args = args.unwrap();
+        assert!(args.contains(&"workspace-write".to_string()) && !args.contains(&bypass));
+    }
+    cfg.closed_by_hx = true;
+    for args in both(&cfg) {
+        assert!(args.is_err());
+    }
+    cfg.binary_path = PathBuf::from(SANDBOX_EXEC);
+    for args in both(&cfg) {
+        let args = args.unwrap();
+        assert!(!args.contains(&"--sandbox".to_string()) && args.contains(&bypass));
+        assert!(args.contains(&"--skip-git-repo-check".to_string()));
+    }
+}
+
+fn hx_stub() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_hx-stub"))
+}
+
+fn scenario(vendor: ProviderKind, lines: &[serde_json::Value]) -> String {
+    let steps: Vec<_> = lines
+        .iter()
+        .map(|line| json!({"stdout": line.to_string()}))
+        .chain([json!({"write": {"path": "made.txt", "content": "made"}})])
+        .collect();
+    json!({"v": 1, "imitates": vendor, "tool_version": "1.2.3", "origin": "invented",
+           "quota": [{"window": "week", "used_fraction": 0.25}], "steps": steps})
+    .to_string()
+}
+
+#[test]
+fn the_stub_refuses_a_request_before_the_handshake() {
+    let tmp = TempDir::new().unwrap();
+    let file = tmp.path().join("scenario.json");
+    fs::write(&file, scenario(ProviderKind::Codex, &[])).unwrap();
+    let mut server = Command::new(hx_stub())
+        .arg("--scenario")
+        .arg(&file)
+        .arg("app-server")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let read = |id| json!({"id": id, "method": "account/rateLimits/read"});
+    let mut stdin = server.stdin.take().unwrap();
+    for message in [
+        read(1),
+        json!({"id": 2, "method": "initialize", "params": {}}),
+        read(3),
+        json!({"method": "initialized"}),
+        read(4),
+    ] {
+        writeln!(stdin, "{message}").unwrap();
+    }
+    drop(stdin);
+    let out = String::from_utf8(server.wait_with_output().unwrap().stdout).unwrap();
+    let answers: Vec<serde_json::Value> = out
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let refused: Vec<bool> = answers.iter().map(|a| a.get("error").is_some()).collect();
+    assert_eq!(refused, [true, false, true, false], "{out}");
+}
+
+#[test]
+fn the_codex_server_may_finish_what_it_does_before_it_is_stopped() {
+    let tmp = TempDir::new().unwrap();
+    let (tool, saved) = (tmp.path().join("codex"), tmp.path().join("saved"));
+    script(
+        &tool,
+        &format!(
+            "read -r a; echo '{{\"id\":0,\"result\":{{}}}}'; read -r b; read -r c\n\
+             echo '{{\"id\":1,\"result\":{{\"usedPercent\":40}}}}'\n\
+             while read -r more; do :; done; sleep 0.3; echo \"$a$b$c\" > '{}'",
+            saved.display()
+        ),
+    );
+    let adapter = CodexAdapter::new(CodexAdapterConfig {
+        binary_path: tool,
+        clock: Arc::new(TestClock::new(at(0))),
+        ..Default::default()
+    });
+    assert_eq!(adapter.probe_quota().unwrap()[0].used_fraction, Some(0.4));
+    let asked = fs::read_to_string(saved).expect("it was given the time to save");
+    let order = [
+        "\"initialize\"",
+        "\"initialized\"",
+        "account/rateLimits/read",
+    ];
+    let places = order.map(|word| asked.find(word).unwrap());
+    assert!(places.is_sorted(), "{asked}");
+}
+
+#[test]
+fn codex_says_that_credits_would_be_spent() {
+    let tmp = TempDir::new().unwrap();
+    let tool = tmp.path().join("codex");
+    script(
+        &tool,
+        "while read -r line; do case \"$line\" in\n\
+         *'\"initialize\"'*) echo '{\"id\":0,\"result\":{}}' ;;\n\
+         *rateLimits*) echo '{\"id\":1,\"result\":{\"rateLimits\":{\"primary\":{\"usedPercent\":40},\
+         \"credits\":{\"hasCredits\":true}}}}' ;;\n\
+         esac; done",
+    );
+    let windows = |closed_by_hx| {
+        let adapter = CodexAdapter::new(CodexAdapterConfig {
+            binary_path: tool.clone(),
+            clock: Arc::new(TestClock::new(at(0))),
+            closed_by_hx,
+            ..Default::default()
+        });
+        let rows = adapter.probe_quota().unwrap();
+        rows.into_iter().map(|row| row.window).collect::<Vec<_>>()
+    };
+    assert_eq!(windows(false), ["week"], "the pacer of other goals");
+    assert_eq!(windows(true), ["week", PAID_USAGE]);
+}
+
+#[test]
+fn a_question_to_a_tool_has_a_time_limit_whatever_it_leaves_running() {
+    let start = std::time::Instant::now();
+    let mut tool = Command::new("/bin/sh");
+    tool.args(["-c", "sleep 20 & echo 1.2.3"]);
+    let limit = std::time::Duration::from_secs(5);
+    let answer = run_command_with_timeout(&mut tool, limit, limit).unwrap();
+    assert_eq!(answer.stdout, b"1.2.3\n");
+    assert!(start.elapsed() < limit * 2, "{:?}", start.elapsed());
+}
+
+// --- connecting, and a session of each tool inside the wall --------------------------------------
+
+fn script(file: &Path, body: &str) {
+    fs::write(file, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// `HX_TOOL_DIR` with three scripts. They answer the version, login and status commands; anything
+/// else is a session: it tries to read a record, then plays `scenario.json` of its account.
+fn tools() -> &'static Path {
+    static TOOLS: OnceLock<TempDir> = OnceLock::new();
+    TOOLS
+        .get_or_init(|| {
+            let folder = TempDir::new().unwrap();
+            for (tool, own, status) in [
+                ("claude", "$CLAUDE_CONFIG_DIR", "auth status --json"),
+                ("codex", "$CODEX_HOME", "login status"),
+                ("agy", "$HOME", "login --status"),
+            ] {
+                // Without an account variable it is the sign-in of this Mac, kept beside the tool.
+                let body = format!(
+                    r#"own="{own}"
+if test -z "$own" || test "$own" = "$OWNER_HOME"; then own="${{0%/*}}/{tool}-here"; fi
+case "$*" in
+  *--version*) echo "1.2.3 (stub)" ;;
+  login|"auth login") env > "$own/login"; echo yes > "$own/signed-in" ;;
+  "{status}") test -f "$own/signed-in" ;;
+  *) cat "$own/../../record" > "$own/leak" 2>&1
+     env > "$own/session"
+     exec '{stub}' --scenario "$own/scenario.json" "$@" ;;
+esac"#,
+                    stub = hx_stub().display()
+                );
+                script(&folder.path().join(tool), &body);
+            }
+            std::env::set_var("HX_TOOL_DIR", folder.path());
+            std::env::set_var("OWNER_HOME", std::env::var_os("HOME").unwrap());
+            folder
+        })
+        .path()
+}
+
+fn sign_in(root: &Path, vendor: ProviderKind, id: Option<&str>) -> Account {
+    let mut connecting = connect(root, vendor, id).unwrap();
+    assert!(connecting.login.status().unwrap().success());
+    connecting.finish().unwrap()
+}
+
+#[test]
+fn an_account_is_connected_by_the_tools_own_login() {
+    tools();
+    let root = TempDir::new().unwrap();
+    let root = root.path();
+    assert_eq!(load(root).unwrap(), []);
+
+    // The window was closed before the sign-in was over: nothing is connected, and the same
+    // number is used again.
+    let unfinished = connect(root, ProviderKind::Claude, None).unwrap();
+    let said = unfinished.finish().unwrap_err().to_string();
+    assert_eq!(said, "The sign-in did not finish. Enter tries again.");
+    assert_eq!(load(root).unwrap(), []);
+
+    sign_in(root, ProviderKind::Codex, None);
+    let first = sign_in(root, ProviderKind::Claude, None);
+    assert_eq!((first.id.as_str(), first.signed_in), ("claude-1", true));
+    sign_in(root, ProviderKind::Claude, None);
+    let ids: Vec<String> = load(root).unwrap().into_iter().map(|a| a.id).collect();
+    assert_eq!(ids, ["claude-1", "claude-2", "codex-1"]);
+
+    let config = fs::read_to_string(root.join("accounts/codex-1/config.toml")).unwrap();
+    assert_eq!(config, "cli_auth_credentials_store = \"file\"\n");
+    // Signed out by a session, then signed in again by the owner; a limit stays a limit.
+    let tools = RealTools { root: root.into() };
+    let sign_out = &mut |a: &mut Account| {
+        *a = closed(a.clone(), "", at(90));
+        a.signed_in = false;
+    };
+    let out = tools.change(&first.id, sign_out).unwrap();
+    assert_eq!(tools.accounts().unwrap()[0], out);
+    let again = sign_in(root, ProviderKind::Claude, Some("claude-1"));
+    assert!(again.signed_in && again.signed_in_at > first.signed_in_at);
+    assert_eq!(again.limits, out.limits);
+    assert!(connect(root, ProviderKind::Codex, Some("claude-1")).is_err());
+}
+
+#[test]
+fn the_sign_in_of_this_mac_is_taken_as_it_is() {
+    let here = tools().join("claude-here");
+    let root = TempDir::new().unwrap();
+    let root = root.path();
+    let none = use_present(root, ProviderKind::Claude).unwrap_err();
+    assert_eq!(
+        none.to_string(),
+        "Claude is not signed in on this Mac yet. Choose Add Claude."
+    );
+    assert_eq!(load(root).unwrap(), []);
+
+    fs::create_dir(&here).unwrap();
+    fs::write(here.join("signed-in"), "yes").unwrap();
+    let account = use_present(root, ProviderKind::Claude).unwrap();
+    assert!(account.already_here && account.signed_in);
+    assert_eq!(account.id, "claude-1");
+    assert_eq!(use_present(root, ProviderKind::Claude).unwrap(), account);
+
+    // To sign in again uses the same place: no folder of hx is named to the tool.
+    let again = sign_in(root, ProviderKind::Claude, Some("claude-1"));
+    assert!(again.already_here);
+    let env = fs::read_to_string(here.join("login")).unwrap();
+    assert!(!env.contains("CLAUDE_CONFIG_DIR"), "{env}");
+    assert!(!root.join("accounts/claude-1/login").exists());
+
+    let own = sign_in(root, ProviderKind::Claude, None);
+    assert_eq!((own.id.as_str(), own.already_here), ("claude-2", false));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_session_of_each_tool_runs_inside_the_wall() {
+    use hx_adapters::wall::Wall;
+    use hx_adapters::LegStartSpec;
+    use std::time::{Duration, Instant};
+
+    let tool_dir = tools();
+    let tmp = TempDir::new().unwrap();
+    let top = tmp.path().canonicalize().unwrap();
+    let (root, project) = (top.join("root"), top.join("project"));
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&project).unwrap();
+    fs::write(root.join("record"), "secret").unwrap();
+    let real = RealTools { root: root.clone() };
+
+    // An API key would be billed, so no login gets one, and no session starts next to one.
+    std::env::set_var("SOME_API_KEY", "x");
+    sign_in(&root, ProviderKind::Claude, None);
+    let env = fs::read_to_string(root.join("accounts/claude-1/login")).unwrap();
+    assert!(!env.contains("API_KEY"), "{env}");
+    for (name, _) in std::env::vars().filter(|(name, _)| is_forbidden_api_key_var(name)) {
+        std::env::remove_var(name);
+    }
+
+    for (vendor, lines) in [
+        (
+            ProviderKind::Claude,
+            vec![
+                json!({"type": "rate_limit_event", "rate_limit_info":
+                    {"status": "allowed", "utilization": 0.25, "rateLimitType": "five_hour"}}),
+                claude_text("Made."),
+                json!({"type": "result", "subtype": "success", "is_error": false}),
+            ],
+        ),
+        (
+            ProviderKind::Codex,
+            vec![
+                json!({"type": "item.completed", "item": {"type": "agent_message", "text": "Made."}}),
+                json!({"type": "turn.completed"}),
+            ],
+        ),
+        (
+            ProviderKind::Agy,
+            vec![
+                json!({"type": "assistant", "text": "Made."}),
+                json!({"type": "result", "status": "SUCCESS"}),
+            ],
+        ),
+    ] {
+        let id = format!("{vendor}-1");
+        let account = sign_in(&root, vendor, Some(&id));
+        let own = root.join("accounts").join(&account.id);
+        fs::write(own.join("scenario.json"), scenario(vendor, &lines)).unwrap();
+        let session = root.join("goals/shop/1/sessions").join(&account.id);
+        let folder = root.join("work/shop/1").join(&account.id);
+        fs::create_dir_all(&session).unwrap();
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(session.join("prompt.md"), "Make it.").unwrap();
+        let wall = session.join("wall.sb");
+        Wall {
+            root: root.clone(),
+            project: project.clone(),
+            open: vec![own.clone(), folder.clone()],
+            readable: vec![],
+            own_programs: vec![],
+        }
+        .write(&wall)
+        .unwrap();
+
+        let adapter = real.adapter(&account, &wall).unwrap();
+        let mut handle = adapter
+            .start(&LegStartSpec {
+                leg: "w1".to_string(),
+                question: String::new(),
+                tool: vendor.to_string(),
+                model: String::new(),
+                clone: folder.clone(),
+                brief: session.join("prompt.md"),
+                raw_dir: session.join("raw"),
+                ceilings: Default::default(),
+                pack_env: BTreeMap::new(),
+            })
+            .unwrap();
+        let start = Instant::now();
+        while !adapter.try_wait(&mut handle).unwrap() {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // One byte that is no text must not hide what the session said.
+        fs::write(&handle.raw_stderr, b"caf\xe9\n").unwrap();
+        let mut seen = adapter.events(&handle).unwrap();
+        let end = how_it_ended(&seen, "", handle.exit_code, handle.signal);
+        assert_eq!(end, (SessionEnd::Ended, None, None), "{vendor}: {seen:?}");
+        assert_eq!(handle.tool_version, "1.2.3");
+        assert_eq!(fs::read_to_string(folder.join("made.txt")).unwrap(), "made");
+        let leak = fs::read_to_string(own.join("leak")).unwrap();
+        assert!(leak.contains("not permitted"), "{vendor}: {leak}");
+
+        seen.quota_samples.extend(adapter.probe_quota().unwrap());
+        let note = &mut |a: &mut Account| {
+            let began = handle.started_at;
+            after(a, "", began, end.0, end.1, &seen.quota_samples, Utc::now());
+        };
+        let account = real.change(&account.id, note).unwrap();
+        assert_eq!(account.limits.used, Some(0.25), "{vendor}");
+
+        let env = fs::read_to_string(own.join("session")).unwrap();
+        let home = std::env::var("HOME").unwrap();
+        let real_home = env.lines().any(|line| line == format!("HOME={home}"));
+        assert_eq!(real_home, vendor != ProviderKind::Agy);
+        assert!(env.contains(&own.display().to_string()));
+    }
+    let ids: Vec<String> = load(&root).unwrap().into_iter().map(|a| a.id).collect();
+    assert_eq!(ids, ["claude-1", "codex-1", "agy-1"]);
+
+    fs::remove_file(tool_dir.join("agy")).unwrap();
+    let missing = connect(&root, ProviderKind::Agy, None);
+    assert_eq!(
+        missing.err().unwrap().to_string(),
+        "Antigravity's tool is not installed. Install it, then try again."
+    );
+}

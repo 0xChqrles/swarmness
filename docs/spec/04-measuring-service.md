@@ -437,7 +437,7 @@ Every job, trial, series and verdict carries the protocol version.
 - Old trials stay stored and can be queried. They never share a series, a null history or a verdict with new ones.
 - Changing the protocol, the judge or a pack needs the owner. A change to the judge also needs a replay of all past verdicts.
 
-Amended by D47 (any-goal judges). A new version of a judge is a new protocol version in every respect of this section: a new null history, every open series closed without a verdict, the champion judged again. A change of a grader's model or tool version is such a change ([section 17.4](#174-versions)).
+Amended by D47 (any-goal judges). A new version of a judge is a new protocol version in every respect of this section: a new null history, which holds only the null jobs of series under that judge's lock, every open series closed without a verdict, the champion judged again. A change of a grader's model or tool version is such a change ([section 17.4](#174-versions)).
 
 ## 13. The calibration panel (D23)
 
@@ -604,7 +604,7 @@ A judge's life is `proposed > building > tested > locked > superseded`, or `reje
 
 The identity of a judge is its lock hash, `judge_lock`, on every series and verdict. A series never mixes two lock hashes. For kind `program` the lock covers the verdict rule's program, the `[protocol]` and `[verdict]` tables and the pack's `check` and `run`. PROPOSED: the rule's program is hashed as its source files, so that any change to the rule shows on the verdicts that follow it.
 
-The null history stays keyed by evaluator and protocol version. For a judge that legs built, the protocol version is the judge's version, and every new lock raises it. A lock hash that changes without a new protocol version (a changed `check`, a rebuilt rule) marks the verdicts and resets nothing.
+With a goal, a series and its verdicts carry the lock hash of the goal's judge; without one, the hash that the bench computes from the pack. The null history is keyed by evaluator and protocol version, and for a series tied to a judge by the lock hash too: only null jobs of series with the same lock count, so every new lock starts its own. Without a goal, a lock hash that changes without a new protocol version (a changed `check`, a rebuilt rule) marks the verdicts and resets nothing.
 
 ### 17.5 Relations
 
@@ -617,3 +617,7 @@ Beside the drift of the null history (section 8.10), acceptances under one judge
 ### 17.7 What M0 builds of this (D57)
 
 `pack.toml` accepts `[judge] kind = "program"` and refuses any other kind. The bench computes the lock hash of section 17.4 at `pack.loaded`. Every `series.opened` and `verdict.recorded` carries `judge_lock`, and every `verdict.recorded` carries `origin: "measured"`. Nothing else of this section is built before M5.
+
+## 18. A goal that is started with `hx`
+
+Added on 2026-12-26. Nothing in this file holds for such a goal, and no rule or test in it changes. There the measuring is a program of the keeper, and hx keeps what it prints ([03](03-pack-interface.md#132-the-instrument)): no base and copy, no jobs, no error bar, no verdict. The owner, asked how often to measure: "it's not a rule, it depend on what judge the keeper will build". A keeper that needs repeated runs or a control writes them into its instrument.

@@ -14,6 +14,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+mod program_judge;
+use program_judge::{copy_tree, write_exe};
+
 use chrono::{Duration, Utc};
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -111,6 +114,7 @@ cost = {{ seconds = 1 }}
 id = "facts"
 type = "tripwire"
 part = "working"
+cmd = "./facts"
 needs = "none"
 cost = {{ seconds = 1 }}
 
@@ -143,7 +147,7 @@ expect = "better"
 
 [[planted]]
 id = "shuffled"
-made_by = "judge/plant_shuffle"
+made_by = "planters/plant_shuffle"
 expect = "worse"
 
 [[exploit]]
@@ -312,8 +316,9 @@ fn hx_goal_lifecycle_from_pack_show_amend_and_close_guards() {
     let amend_json: Value = serde_json::from_slice(&amend_out.stdout).unwrap();
     assert_eq!(amend_json["supersedes_judge"], true);
 
-    // 6. `hx goal close g1 --state done` succeeds with valid `owner` + `outcome` evidence >= 0.6!
-    let ok_done = run_hx(&[
+    // 6. A typed value above the target is not evidence: without a record in the ledger the goal is
+    //    not done, and it can still end.
+    let typed_only = run_hx(&[
         "--home",
         home_s,
         "--json",
@@ -331,14 +336,25 @@ fn hx_goal_lifecycle_from_pack_show_amend_and_close_guards() {
         "--rung",
         "outcome",
     ]);
+    assert_eq!(typed_only.status.code(), Some(1));
+    let refused: Value = serde_json::from_slice(&typed_only.stderr).unwrap();
+    assert!(
+        refused["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("no program computes this share yet")),
+        "{refused}"
+    );
+    let ended = run_hx(&[
+        "--home", home_s, "--json", "goal", "close", "g1", "--state", "ended",
+    ]);
     assert_eq!(
-        ok_done.status.code(),
+        ended.status.code(),
         Some(0),
         "stderr={}",
-        String::from_utf8_lossy(&ok_done.stderr)
+        String::from_utf8_lossy(&ended.stderr)
     );
-    let done_json: Value = serde_json::from_slice(&ok_done.stdout).unwrap();
-    assert_eq!(done_json["state"], "done");
+    let ended_json: Value = serde_json::from_slice(&ended.stdout).unwrap();
+    assert_eq!(ended_json["state"], "ended");
 
     // 7. Invalid `--state` -> exit 2 (BadArgs).
     let bad_arg = run_hx(&[
@@ -352,7 +368,13 @@ fn hx_judge_and_hx_rate_end_to_end_cli() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     let home_s = home.to_str().unwrap();
-    let taste_dir = toy_taste_pack_dir();
+    // A copy of the pack with a program for the charter's limit.
+    let taste_dir = tmp.path().join("pack");
+    copy_tree(&toy_taste_pack_dir(), &taste_dir);
+    write_exe(
+        &taste_dir.join("facts"),
+        "#!/bin/sh\necho '{\"v\":1,\"value\":0}'\n",
+    );
     let taste_s = taste_dir.to_string_lossy().into_owned();
 
     let charter_path = tmp.path().join("charter.toml");

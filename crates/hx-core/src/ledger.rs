@@ -21,6 +21,12 @@ use crate::error::{HxCoreError, Result};
 /// Current SQLite view schema version stored in `meta.schema`.
 pub const SCHEMA_VERSION: &str = "3";
 
+/// Keys of the `state` table that hold the optional `goal` of `series.opened` and
+/// `verdict.recorded`, followed by the record's id. They are not columns, so that a view made
+/// before the field existed stays readable without a rebuild ([`Ledger::open_read_only`]).
+pub(crate) const SERIES_GOAL_KEY: &str = "series_goal:";
+pub(crate) const VERDICT_GOAL_KEY: &str = "verdict_goal:";
+
 /// Supported event envelope version.
 pub const EVENT_FORMAT_VERSION: u32 = 1;
 
@@ -105,6 +111,13 @@ pub const KNOWN_EVENT_TYPES: &[&str] = &[
     "strategist.noted",
     "proposal.changed",
     "debrief.recorded",
+    // §14 A goal with a keeper and workers
+    "message.said",
+    "task.changed",
+    "version.kept",
+    "session.changed",
+    "instrument.set",
+    "page.set",
 ];
 
 /// Full 17-table SQLite schema (`docs/spec/02-data-model.md` §7 + §12.1 M0 D57 fields).
@@ -1058,13 +1071,99 @@ impl Ledger {
     /// Supports both three-arm (`Arms`) jobs (`c_j = mean(copy) - mean(base)`) and
     /// M5 pairwise (`Halves`) jobs (`c_j = mean_pairs((half_a - half_b) / 2)`).
     pub fn null_history(&self, evaluator_id: &str, protocol_version: i64) -> Result<Vec<f64>> {
+        self.null_history_where(evaluator_id, protocol_version, None)
+    }
+
+    /// The state of a goal, or `None` if the ledger does not hold it.
+    pub fn goal_state(&self, goal: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT state FROM goal WHERE id = ?1", [goal], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// The locked judge of a goal: its id, kind and lock hash. An old ledger may hold several
+    /// locked versions; the last one counts.
+    pub fn locked_judge_of(&self, goal: &str) -> Result<Option<(String, String, String)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, kind, COALESCE(lock_hash, '') FROM judge \
+                 WHERE goal = ?1 AND state = 'locked' ORDER BY version DESC LIMIT 1",
+                [goal],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
+    }
+
+    /// The commit that an earlier judge of `goal` accepted last, while its locked judge has given
+    /// no verdict on it (`11-goals-and-judges.md` §7.5, point 3).
+    pub fn best_not_judged_again(&self, goal: &str) -> Result<Option<String>> {
+        let Some((_, _, lock)) = self.locked_judge_of(goal)? else {
+            return Ok(None);
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT s.id, s.artifact, a.commit_hash FROM verdict v \
+             JOIN series s ON v.series = s.id JOIN artifact a ON a.hash = s.artifact \
+             WHERE v.outcome = 'accepted' ORDER BY v.at DESC, v.rowid DESC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let (series, artifact, commit): (String, String, String) =
+                (r.get(0)?, r.get(1)?, r.get(2)?);
+            if crate::charter::goal_for_series(&self.conn, &series)?.as_deref() != Some(goal) {
+                continue;
+            }
+            let judged: bool = self.conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM verdict v JOIN series s ON v.series = s.id \
+                 WHERE v.judge_lock = ?1 AND s.artifact = ?2 AND v.outcome <> 'continue')",
+                params![lock, artifact],
+                |r| r.get(0),
+            )?;
+            return Ok((!judged).then_some(commit));
+        }
+        Ok(None)
+    }
+
+    /// The pieces of a goal that were confirmed since the last base that the owner confirmed: under
+    /// a new judge they are provisional again (`11-goals-and-judges.md` §7.5, point 4).
+    pub fn confirmed_pieces_since_owner_base(&self, goal: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.id FROM piece p JOIN question q ON p.question = q.id \
+             WHERE p.state = 'confirmed' AND q.goal = ?1 AND p.changed_at > COALESCE( \
+                 (SELECT max(since) FROM base WHERE owner_confirmed = 1), '') ORDER BY p.id",
+        )?;
+        let rows = stmt.query_map([goal], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// The null history of one judge: only the jobs of series under this lock
+    /// (`11-goals-and-judges.md` §7.5, `04-measuring-service.md` §12).
+    pub fn null_history_under_lock(
+        &self,
+        evaluator_id: &str,
+        protocol_version: i64,
+        judge_lock: &str,
+    ) -> Result<Vec<f64>> {
+        self.null_history_where(evaluator_id, protocol_version, Some(judge_lock))
+    }
+
+    fn null_history_where(
+        &self,
+        evaluator_id: &str,
+        protocol_version: i64,
+        judge_lock: Option<&str>,
+    ) -> Result<Vec<f64>> {
         let mut stmt = self.conn.prepare(
             "SELECT id FROM job \
              WHERE evaluator_id = ?1 AND protocol_version = ?2 AND state = 'done' \
+               AND (?3 IS NULL OR series IN (SELECT id FROM series WHERE judge_lock = ?3)) \
              ORDER BY created_at ASC, id ASC",
         )?;
         let job_ids: Vec<String> = stmt
-            .query_map(params![evaluator_id, protocol_version], |r| r.get(0))?
+            .query_map(params![evaluator_id, protocol_version, judge_lock], |r| {
+                r.get(0)
+            })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         let mut diffs = Vec::new();
@@ -2028,6 +2127,29 @@ fn lookup_judge_kind_for_lock(conn: &Connection, lock_hash: &str) -> Result<Stri
     Ok("program".to_string())
 }
 
+/// The optional `goal` of `series.opened` and `verdict.recorded`: a goal of this ledger.
+fn check_goal_field<'a>(
+    conn: &Connection,
+    event_type: &str,
+    data: &'a Value,
+) -> Result<Option<&'a str>> {
+    if data.get("goal").is_none_or(Value::is_null) {
+        return Ok(None);
+    }
+    let goal = req_str(data, "goal", event_type)?;
+    let known: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM goal WHERE id = ?1)",
+        [goal],
+        |r| r.get(0),
+    )?;
+    if known == 0 {
+        return Err(HxCoreError::Epistemic(format!(
+            "no_charter: {event_type} names unknown goal '{goal}'"
+        )));
+    }
+    Ok(Some(goal))
+}
+
 /// Enforces epistemic rules, D57/M5 constraints, and required event fields in Rust.
 fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Value) -> Result<()> {
     match event_type {
@@ -2340,6 +2462,7 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
             }
         }
         "series.opened" => {
+            check_goal_field(conn, event_type, data)?;
             let lock = req_str(data, "judge_lock", event_type)?;
             if lock.trim().is_empty() {
                 return Err(HxCoreError::Epistemic(
@@ -2396,6 +2519,14 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
                 }
             }
             let series_id = req_str(data, "series", event_type)?;
+            if let Some(goal) = check_goal_field(conn, event_type, data)? {
+                let series_goal = crate::charter::goal_for_series(conn, series_id)?;
+                if let Some(s_goal) = series_goal.filter(|s_goal| s_goal != goal) {
+                    return Err(HxCoreError::Epistemic(format!(
+                        "verdict goal '{goal}' refused: series '{series_id}' is for goal '{s_goal}'"
+                    )));
+                }
+            }
             let series_lock: Option<String> = conn
                 .query_row(
                     "SELECT judge_lock FROM series WHERE id = ?1",
@@ -2893,6 +3024,10 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
                 "claim origin cannot be changed or upgraded (D8)".to_string(),
             ));
         }
+        "message.said" | "task.changed" | "version.kept" | "session.changed" | "instrument.set"
+        | "page.set" => {
+            crate::keeper::validate_keeper_event(event_type, by, data)?;
+        }
         _ => {}
     }
 
@@ -3330,6 +3465,9 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
                     ts,
                 ],
             )?;
+            if let Some(goal) = opt_str(d, "goal") {
+                upsert_state(conn, &format!("{SERIES_GOAL_KEY}{id}"), &json!(goal), ts)?;
+            }
         }
         "job.created" => {
             let id = req_str(d, "id", t)?;
@@ -3393,7 +3531,8 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
                  arms = COALESCE(?3, arms), \
                  run_order = COALESCE(?4, run_order), \
                  priority = COALESCE(?5, priority), \
-                 fault = COALESCE(?6, fault), \
+                 fault = CASE WHEN ?2 IN ('ready', 'running') THEN NULL \
+                              ELSE COALESCE(?6, fault) END, \
                  wait_s = COALESCE(?7, wait_s), \
                  held_s = COALESCE(?8, held_s), \
                  foreign_seen = COALESCE(?9, foreign_seen), \
@@ -3540,6 +3679,9 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
                     ts,
                 ],
             )?;
+            if let Some(goal) = opt_str(d, "goal") {
+                upsert_state(conn, &format!("{VERDICT_GOAL_KEY}{id}"), &json!(goal), ts)?;
+            }
         }
         "claim.added" => {
             let id = req_str(d, "id", t)?;
@@ -4148,6 +4290,17 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
                     ended_at
                 ],
             )?;
+        }
+        "message.said" | "task.changed" | "version.kept" | "session.changed" | "instrument.set"
+        | "page.set" => {
+            let key = crate::keeper::row_key(t, req_str(d, "id", t)?);
+            let row: Option<String> = conn
+                .query_row("SELECT value FROM state WHERE key = ?1", [&key], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let row = row.map(|raw| serde_json::from_str(&raw)).transpose()?;
+            upsert_state(conn, &key, &crate::keeper::lay_over(row, t, d, ts), ts)?;
         }
         // Audit-only / state-tracked events without dedicated M0 tables:
         "clock.jumped"

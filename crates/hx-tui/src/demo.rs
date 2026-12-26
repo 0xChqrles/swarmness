@@ -1,12 +1,14 @@
-//! Interactive `--demo` mode: seeds a clean temporary `$HX_HOME` with a rich,
-//! realistic, fully valid `Ledger` so every keystroke runs against real ledger state.
-//!
-//! Zero local paths, zero secrets, zero real vendor calls!
+//! The demo: a real ledger with invented records in a temporary home, and stand-ins for the
+//! models that would answer. No vendor tool is called.
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 use chrono::{Duration, Utc};
+use hx_bench::debrief::{
+    DebriefLaunchContext, DebriefProviderRunner, DebriefSessionOutput, DebriefTurn,
+};
 use hx_bench::doctor::{AttestSubject, Provider, DOCTOR_ITEMS};
 use hx_bench::strategist_runner::{
     StrategistSessionContext, StrategistSessionResponse, StrategistSessionRunner,
@@ -22,41 +24,57 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use crate::actions::TuiResult;
+use crate::text::plain;
 
-/// Holds the temporary `$HX_HOME` directory for `--demo` mode (cleaned up automatically on drop).
+/// The temporary home of the demo, deleted on drop.
 pub struct DemoWorkspace {
     _dir: TempDir,
     pub home: std::path::PathBuf,
 }
 
 impl DemoWorkspace {
-    pub fn create() -> TuiResult<Self> {
+    /// Seeded on the spot, and gone with the value.
+    pub fn fresh() -> TuiResult<Self> {
         let dir = TempDir::new()?;
+        seed_demo_ledger(dir.path())?;
+        crate::demo_history::backdate(dir.path())?;
         let home = dir.path().to_path_buf();
-        seed_demo_ledger(&home)?;
+        Ok(Self { _dir: dir, home })
+    }
+
+    /// The same, seeded once per process and copied after that: tests open it hundreds of times.
+    pub fn create() -> TuiResult<Self> {
+        static TEMPLATE: Mutex<Option<DemoWorkspace>> = Mutex::new(None);
+        let mut template = TEMPLATE.lock().unwrap_or_else(PoisonError::into_inner);
+        if template.is_none() {
+            *template = Some(Self::fresh()?);
+        }
+        let dir = TempDir::new()?;
+        if let Some(source) = template.as_ref() {
+            copy_tree(&source.home, dir.path())?;
+        }
+        let home = dir.path().to_path_buf();
         Ok(Self { _dir: dir, home })
     }
 }
 
-/// Seeds a rich, realistic, fully valid `Ledger` in `home` for interactive `--demo` mode.
-///
-/// Includes:
-/// - Active goal charter `g1` with strategist enabled in `propose` mode
-/// - Champion base `b1` (calibrated) + 4-piece stack (`p1..p4`) with gain trajectory
-/// - Chance `P_now = 0.78` vs `pass_mark = 1480.0` + staged release
-/// - 3-family quota windows (Claude, Codex, Agy — 5h & weekly)
-/// - 5 work legs:
-///   - `l1` (`closed`, Claude, accepted +0.42)
-///   - `l2` (`closed`, GPT, UNSTEERED exploratory surprise leg +0.68!)
-///   - `l3` (`closed`, Gemini, accepted +0.31)
-///   - `l4` (`running`, Claude, active live job — triggers `LEG_RUNNING` guard in Debrief!)
-///   - `l5` (`closed`, GPT, EMBARGOED — strictly hidden from Feed!)
-/// - 3 waiting strategist proposals (`pr1`, `pr2`, `pr3`)
-/// - 1 pending manual action approval (`a1`)
-/// - 3 blind A/B rating pairs in `anchor_set` `n1` (stripped of lineage/model metadata in UI!)
-/// - Full `D-01..D-25` doctor records + owner attestations
-/// - Initial strategist notebook & welcome digest with real record-ID citations
-pub fn seed_demo_ledger(home: &Path) -> TuiResult<()> {
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Seeds an invented ledger with something of everything that a screen can show: legs at work,
+/// ended and sealed, a surprise, and one of each thing that waits for the owner.
+fn seed_demo_ledger(home: &Path) -> TuiResult<()> {
     let mut ledger = Ledger::open(home)?;
     let now = Utc::now();
 
@@ -209,7 +227,7 @@ provider = "claude"
 
     let stack_defs = [
         ("p1", "confirmed", "sw_tile_pack", 0.42, 0.06, "b1"),
-        ("p2", "confirmed", "sw_unsteered_prefetch", 0.68, 0.08, "b1"),
+        ("p2", "confirmed", "sw_prefetch", 0.68, 0.08, "b1"),
         ("p3", "provisional", "sw_simd_shuffle", 0.31, 0.07, "b1"),
         ("p4", "rider", "sw_arena_reuse", 0.14, 0.05, "b1"),
     ];
@@ -235,8 +253,34 @@ provider = "claude"
     }
 
     // 5. Staged release with `chance = 0.78`.
-    let report_hash = ledger.store_blob(b"{\"clean\":true,\"canaries\":0}")?;
     let tree_hash = sha256_hex(b"demo-release-tree-r1");
+    let files = [
+        "NOTES.md",
+        "src/reduce.rs",
+        "src/prefetch.rs",
+        "tests/seeds.rs",
+    ]
+    .map(|path| json!({ "path": path, "sha256": sha256_hex(path.as_bytes()) }));
+    let report = json!({
+        "tree": tree_hash,
+        "parent": sha256_hex(b"demo-public-tree"),
+        "files": files,
+        "left_out": 3,
+        "notes": ledger.store_blob(b"Reads the next block early.")?,
+        "diff_hash": ledger.store_blob(b"--- a/src/reduce.rs\n+++ b/src/reduce.rs\n")?,
+        "credits": [],
+        "scan": {
+            "canaries_searched": 2,
+            "claims_searched": 14,
+            "prices_searched": 6,
+            "record_ids_searched": 40,
+            "deployment_patterns_searched": 3,
+            "matches": 0,
+        },
+        "rules_reading": { "reader": "owner", "diff_hash": "", "ranges_by_file": {} },
+        "becomes_open": [],
+    });
+    let report_hash = ledger.store_blob(report.to_string().as_bytes())?;
     ledger.append(
         "release.changed",
         "release",
@@ -262,8 +306,8 @@ provider = "claude"
         (
             "q2",
             "build",
-            "Unsteered lane: explore branchless prefetch layout on hot ring",
-            Some("unsteered_ring"),
+            "Fetch the next block early, without a branch",
+            Some("hot_ring"),
             true,
             "closed",
         ),
@@ -328,7 +372,7 @@ provider = "claude"
         json!({
             "id": "c1",
             "kind": "price",
-            "statement": "Measured ceiling of memory copy overhead in scratchpad path",
+            "statement": "Copying memory through the scratchpad",
             "origin": "measured",
             "base": "b1",
             "class": "private",
@@ -345,7 +389,7 @@ provider = "claude"
         json!({
             "id": "c2",
             "kind": "price",
-            "statement": "Measured ceiling of boundary lane shuffle latency",
+            "statement": "Shuffling lanes at the boundary",
             "origin": "measured",
             "base": "b1",
             "class": "private",
@@ -388,13 +432,13 @@ provider = "claude"
             "gpt-5.3-codex",
             "closed",
             "a1b2c3d4e5f61002",
-            "# Brief for l2 (UNSTEERED LANE)\n\nExploratory lane protected from strategist steering (D62).",
+            "# Brief for l2\n\nThe free lane: no hint from the strategist, any idea will do.",
             Some(json!({
                 "answer": "improved",
-                "summary": "Unsteered discovery: branchless prefetch ring cut L2 misses by 38% (+0.68 verified).",
+                "summary": "Fetching early without a branch cut cache misses by 38%.",
                 "evidence": ["v2"],
                 "cards": [{"statement": "L2 ring stalls drop sharply with stride-2 prefetch"}],
-                "surprises": ["Unsteered prefetch layout outperformed tiled ceiling by +0.26 without extra registers"],
+                "surprises": ["It beat the best that tiling could give, and used no extra register"],
                 "unfinished": ""
             })),
             Some(("s2", "v2", "accepted", 0.68, 0.08, 5)),
@@ -593,7 +637,7 @@ provider = "claude"
         json!({
             "id": "c4",
             "kind": "card",
-            "statement": "Stride-2 branchless prefetch eliminates L2 ring stalls on base b1 [v2]",
+            "statement": "Fetching two blocks ahead removes the cache stalls [v2]",
             "origin": "derived",
             "leg": "l2",
             "base": "b1",
@@ -694,18 +738,14 @@ provider = "claude"
     let mut pr1 = ProposalRequest::ask(
         &goal_id,
         "combine",
-        "Combine cache_tiling (p1) with unsteered branchless prefetch (p2) on base b1",
+        "Try the tiling and the early fetch together",
     );
     pr1.pool = Some("combine_p1_p2".to_string());
     pr1.sources = vec!["v1".to_string(), "v2".to_string()];
     pr1.card_allowance = Some(3);
     stage_or_file_proposal(&mut ledger, &pr1)?;
 
-    let mut pr2 = ProposalRequest::ask(
-        &goal_id,
-        "build",
-        "Eliminate scratchpad copy overhead priced at +0.94 in c1",
-    );
+    let mut pr2 = ProposalRequest::ask(&goal_id, "build", "Remove the copy through the scratchpad");
     pr2.pool = Some("scratch_align".to_string());
     pr2.price = Some("c1".to_string());
     pr2.sources = vec!["c1".to_string()];
@@ -714,7 +754,7 @@ provider = "claude"
 
     let mut pr3 = ProposalRequest::target_action(&goal_id, ProposalAction::Pin, "q4");
     pr3.sources = vec!["c1".to_string()];
-    pr3.statement = Some("Prioritize scratchpad alignment while c1 ceiling is fresh".to_string());
+    pr3.statement = Some("Its size was measured recently".to_string());
     stage_or_file_proposal(&mut ledger, &pr3)?;
 
     // 9. 1 Pending Manual Action Approval (`a1`).
@@ -826,18 +866,18 @@ provider = "claude"
     // 12. Initial Strategist Notebook & Welcome Digest (strictly citing real ledger IDs!).
     let nb_text = "\
 # Strategist Notebook (g1)
-- Confirmed champion base b1 calibrated via [x1] with 14 points [x1].
-- Unsteered lane leg [l2] delivered +0.68 [v2] via branchless prefetch [c4].
-- Cache tiling verified at +0.42 [v1]; SIMD shuffle verified at +0.31 [v3].
-- Largest open measured ceiling is scratchpad copy at +0.94 [c1].
+- We build on b1, confirmed by the owner. The instrument was checked on 14 points [x1].
+- Fetching early gave +0.68 [v2]. Nobody had asked for it: it came from [l2], see [c4].
+- Cache tiling gave +0.42 [v1], the lane shuffle +0.31 [v3].
+- The most there is still to win: +0.94, in the copy through the scratchpad [c1].
 ";
     let digest_body = "\
-Welcome to Mission Control. Verified gains stacked on b1:
+Three gains hold on b1, each measured apart:
 - Cache tiling: +0.42 [v1]
-- Unsteered branchless prefetch: +0.68 [v2]
+- Early fetch: +0.68 [v2]
 - SIMD lane shuffle: +0.31 [v3]
-Notice the unsteered lane surprise on [l2]: branchless prefetch beat the tiled ceiling and unlocks a clean combine with [v1].
-Three proposals ([pr1], [pr2], [pr3]) are staged in Decisions awaiting your confirmation — zero execution has been auto-filed.";
+The biggest one was a surprise [l2]: fetching early gave more than tiling ever could, and may go well with [v1].
+Three proposals wait for your word: [pr1], [pr2] and [pr3]. Nothing was filed without you.";
     let run_id = ledger.next_id("sr")?;
     ledger.append(
         "strategist.woke",
@@ -880,7 +920,7 @@ Three proposals ([pr1], [pr2], [pr3]) are staged in Decisions awaiting your conf
 ///
 /// NEVER calls a real live vendor model! Reads the real filtered `StrategistLedgerSnapshot`,
 /// cites real ledger record IDs in both reply and notebook (passing strict M6-T04 citation
-/// validation), and optionally stages a live method-free proposal when the owner asks to
+/// validation), and optionally stages a proposal when the owner asks to
 /// propose or explore a direction.
 #[derive(Debug, Default)]
 pub struct DemoStrategistRunner;
@@ -890,62 +930,51 @@ impl StrategistSessionRunner for DemoStrategistRunner {
         &self,
         ctx: &StrategistSessionContext,
     ) -> hx_bench::common::Result<StrategistSessionResponse> {
-        let prompt = ctx
-            .owner_prompt
-            .as_deref()
-            .unwrap_or("Give me a strategic update.");
+        let prompt = ctx.owner_prompt.as_deref().unwrap_or("Where do we stand?");
         let lower = prompt.to_ascii_lowercase();
 
         let mut reply_lines = Vec::new();
         let mut nb_lines = vec![format!("# Strategist Notebook ({})", ctx.goal_id)];
 
         if let Some(base) = ctx.snapshot.bases.last() {
-            reply_lines.push(format!(
-                "Base {} (lineage {}) is the current confirmed ground truth.",
-                base.id, base.lineage
-            ));
-            nb_lines.push(format!("- Current base {} on {}.", base.id, base.lineage));
+            reply_lines.push(format!("We build on version {}.", base.id));
+            nb_lines.push(format!("- We build on version {}.", base.id));
         }
 
         if let Some(v) = ctx.snapshot.verdicts.last() {
+            let found = match v.outcome.as_str() {
+                "accepted" => format!("a real gain of {:+.2}", v.mean),
+                "worse" => format!("a real loss of {:.2}", v.mean.abs()),
+                _ => "no gain that we could tell".to_string(),
+            };
+            reply_lines.push(format!("The last result is {found} [{}].", v.id));
+            nb_lines.push(format!("- Last result: {found} [{}].", v.id));
+        }
+
+        let outcomes = &ctx.snapshot.leg_outcomes;
+        let surprise = outcomes
+            .iter()
+            .find(|l| l.unsteered && !l.surprises.is_empty());
+        if let Some(leg) = surprise {
             reply_lines.push(format!(
-                "Latest verified verdict is {}: {} (mean {:+.2} ± {:.2}) [{}].",
-                v.id, v.outcome, v.mean, v.se, v.id
-            ));
-            nb_lines.push(format!(
-                "- Latest verdict {} ({}) mean={} [{}].",
-                v.id, v.outcome, v.mean, v.id
+                "One leg that worked without my hints found a surprise [{}].",
+                leg.leg_id
             ));
         }
 
-        if let Some(unsteered) = ctx
-            .snapshot
-            .leg_outcomes
-            .iter()
-            .find(|l| l.unsteered && !l.surprises.is_empty())
-        {
-            reply_lines.push(format!(
-                "Unsteered leg [{}] surfaced a high-signal surprise on its branchless prefetch layout.",
-                unsteered.leg_id
-            ));
-        }
-
-        // Top measured price claim if present.
-        let top_price = ctx
-            .snapshot
-            .claims
-            .iter()
-            .find(|c| c.kind == "price" && !c.stale);
-        if let Some(price) = top_price {
-            if let Some(val) = price.value {
-                reply_lines.push(format!(
-                    "Largest fresh measured ceiling is {} at {:+.2} [{}].",
-                    price.pool.as_deref().unwrap_or("pool"),
-                    val,
-                    price.id
-                ));
-                nb_lines.push(format!("- Open measured ceiling {} [{}].", val, price.id));
-            }
+        let prices = ctx.snapshot.claims.iter();
+        let most = prices
+            .filter(|c| c.kind == "price" && !c.stale)
+            .filter_map(|c| Some((c.value?, c)))
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((value, price)) = most {
+            let line = format!(
+                "The largest pool is {}, at most {value:+.2} [{}].",
+                plain(price.pool.as_deref().unwrap_or("not named")),
+                price.id
+            );
+            nb_lines.push(format!("- {line}"));
+            reply_lines.push(line);
         }
 
         // Stage a live routing proposal when owner gives a routing instruction, or a method-free
@@ -1021,7 +1050,7 @@ impl StrategistSessionRunner for DemoStrategistRunner {
             }
             proposals.push(req);
             reply_lines.push(format!(
-                "Staged routing proposal ({question_kind} -> {target_label} [{}]) in Decisions -> Proposals for your confirmation (unsteered lane exempt per D62).",
+                "I propose to send {question_kind} questions to {target_label} ({}). It waits for your word, and the free lane is left out.",
                 fallback.as_str()
             ));
         } else if lower.contains("propose") || lower.contains("stage") || lower.contains("queue") {
@@ -1038,7 +1067,7 @@ impl StrategistSessionRunner for DemoStrategistRunner {
             req.card_allowance = Some(3);
             proposals.push(req);
             reply_lines.push(
-                "Staged a new method-free accounting proposal in Decisions -> Proposals for your approval."
+                "I propose to measure what is left of the tail latency. It waits for your word."
                     .to_string(),
             );
         } else {
@@ -1051,10 +1080,7 @@ impl StrategistSessionRunner for DemoStrategistRunner {
                 .collect();
             if !staged_ids.is_empty() {
                 let tags: Vec<String> = staged_ids.iter().map(|id| format!("[{id}]")).collect();
-                reply_lines.push(format!(
-                    "Waiting proposals ready for your review: {}.",
-                    tags.join(", ")
-                ));
+                reply_lines.push(format!("These wait for your word: {}.", tags.join(", ")));
             }
         }
 
@@ -1075,8 +1101,47 @@ impl StrategistSessionRunner for DemoStrategistRunner {
     }
 }
 
-/// Advances the live demo simulation by one subtle telemetry tick when the owner presses `[Space]`
-/// in `--demo` mode: nudges quota pacing, refreshes heartbeat, and updates `P_now` smoothly!
+/// Answers a debrief in the demo with what the leg handed in, and says that it is a stand-in.
+pub struct DemoDebriefRunner {
+    reply: String,
+}
+
+impl DemoDebriefRunner {
+    pub fn for_leg(home: &Path, leg: &str) -> Self {
+        let wrote = crate::data::load_leg_detail(home, leg)
+            .ok()
+            .and_then(|d| d.result)
+            .map(|r| r.summary)
+            .filter(|s| !s.is_empty());
+        let reply = match wrote {
+            Some(summary) => {
+                format!("I am a stand-in, not {leg}. What it handed in says: {summary}")
+            }
+            None => format!("I am a stand-in, not {leg}. It handed nothing in."),
+        };
+        Self { reply }
+    }
+}
+
+impl DebriefProviderRunner for DemoDebriefRunner {
+    fn supports_resume(&self, _provider: &str) -> bool {
+        true
+    }
+
+    fn run_debrief_session(
+        &self,
+        _ctx: &DebriefLaunchContext,
+        owner_turns: &[DebriefTurn],
+    ) -> hx_bench::common::Result<DebriefSessionOutput> {
+        Ok(DebriefSessionOutput {
+            responses: vec![self.reply.clone(); owner_turns.len()],
+            quota_delta: Some(0.001),
+            duration_minutes: owner_turns.iter().map(|t| t.duration_minutes).sum(),
+        })
+    }
+}
+
+/// Moves the demo on: the plans are used a little more, and the story takes its next step.
 pub fn simulate_demo_tick(home: &Path, tick_count: u64) -> TuiResult<String> {
     let _lock = SupervisorLock::acquire(home)?;
     let mut ledger = Ledger::open(home)?;
@@ -1129,9 +1194,129 @@ pub fn simulate_demo_tick(home: &Path, tick_count: u64) -> TuiResult<String> {
         }),
     )?;
 
-    Ok(format!(
-        "Simulated live telemetry tick #{} (P_now -> {:.1}%)",
-        tick_count + 1,
-        new_chance * 100.0
-    ))
+    Ok(play_beat(&mut ledger, tick_count)?.to_string())
+}
+
+/// What happens next in the demo: a leg ends and is sealed, the judge rules, a free leg starts,
+/// and finds something nobody asked for.
+fn play_beat(ledger: &mut Ledger, beat: u64) -> TuiResult<&'static str> {
+    Ok(match beat {
+        0 => {
+            end_leg(
+                ledger,
+                4,
+                "Copies between stages are gone once the pad starts on a cache line.",
+                &[],
+            )?;
+            "l4 has ended. Its result is sealed until the judge has ruled"
+        }
+        1 => {
+            rule(ledger, 4, 0.58, 0.07)?;
+            "The judge has ruled on l4"
+        }
+        2 => {
+            ledger.append(
+                "question.created",
+                "supervisor",
+                json!({
+                    "id": "q40", "kind": "build", "statement": "Anything that shortens the first call",
+                    "pool": "warm_start", "class": "private", "origin": "standing", "unsteered": true,
+                    "card_allowance": 3, "goal": "g1", "base": "b1",
+                }),
+            )?;
+            let brief = ledger.store_blob(
+                b"# Brief for l40\n\nThe free lane: no hint from the strategist, any idea will do.\n",
+            )?;
+            ledger.append(
+                "leg.started",
+                "runner",
+                json!({
+                    "id": "l40", "question": "q40", "purpose": "work", "family": "gemini",
+                    "provider": "agy", "model": "gemini-2.5-pro", "tool_version": "demo-1.0",
+                    "base": "b1", "commit": "a1b2c3d4e5f60001", "brief": brief, "session": "sess-l40",
+                }),
+            )?;
+            ledger.append(
+                "leg.changed",
+                "runner",
+                json!({"id": "l40", "state": "running", "commit": "a1b2c3d4e5f61040"}),
+            )?;
+            "l40 starts in the free lane, on warm start"
+        }
+        3 => {
+            let surprise = "The first call was slow because of page faults, not of the cold cache.";
+            end_leg(
+                ledger,
+                40,
+                "Touching the pages in advance is enough.",
+                &[surprise],
+            )?;
+            "l40 has ended. Its result is sealed until the judge has ruled"
+        }
+        4 => {
+            rule(ledger, 40, 0.71, 0.08)?;
+            "The judge has ruled on l40, and nobody had steered it there"
+        }
+        _ => "Quiet: the plans are used a little more",
+    })
+}
+
+fn end_leg(ledger: &mut Ledger, n: u32, summary: &str, surprises: &[&str]) -> TuiResult<()> {
+    let commit = format!("a1b2c3d4e5f61{n:03}");
+    let built = sha256_hex(format!("art-l{n}").as_bytes());
+    let result = ledger.store_blob(
+        json!({
+            "answer": "improved", "summary": summary, "evidence": [], "cards": [],
+            "surprises": surprises, "unfinished": "",
+        })
+        .to_string()
+        .as_bytes(),
+    )?;
+    ledger.append(
+        "artifact.built",
+        "bench",
+        json!({
+            "hash": built, "commit": commit, "use": "candidate", "exact": true,
+            "toolchain": "rustc 1.100.1", "flags": "-O3",
+        }),
+    )?;
+    ledger.append(
+        "series.opened",
+        "bench",
+        json!({
+            "id": format!("s{n}"), "use": "candidate", "question": format!("q{n}"),
+            "leg": format!("l{n}"), "base": "b1",
+            "base_artifact": sha256_hex(b"demo-base-artifact-v1"), "artifact": built,
+            "evaluator_id": "eval-1", "protocol_version": 1,
+            "judge_lock": sha256_hex(b"demo-judge-lock-v1"),
+        }),
+    )?;
+    ledger.append(
+        "leg.ended",
+        "runner",
+        json!({
+            "id": format!("l{n}"), "state": "closed", "end_class": "OK", "commit": commit,
+            "result": result, "agent_seconds": 4980.0,
+        }),
+    )?;
+    Ok(())
+}
+
+fn rule(ledger: &mut Ledger, n: u32, mean: f64, se: f64) -> TuiResult<()> {
+    ledger.append(
+        "verdict.recorded",
+        "bench",
+        json!({
+            "id": format!("v{n}"), "series": format!("s{n}"), "outcome": "accepted",
+            "mean": mean, "se": se, "jobs_used": 4, "jobs": ["j1", "j2", "j3", "j4"],
+            "plan": {"min_effect": 0.15, "alpha": 0.05}, "protocol_version": 1,
+            "judge_lock": sha256_hex(b"demo-judge-lock-v1"), "origin": "measured", "rung": "local",
+        }),
+    )?;
+    ledger.append(
+        "question.changed",
+        "supervisor",
+        json!({"id": format!("q{n}"), "state": "closed"}),
+    )?;
+    Ok(())
 }
