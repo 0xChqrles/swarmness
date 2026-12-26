@@ -5,12 +5,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use hx_adapters::AdapterError;
-use hx_core::keeper::{GoalFile, GOAL, START};
+use hx_core::keeper::{sessions, GoalFile, SessionState, GOAL, START};
 use hx_core::{is_open, record_charter, sha256_hex, CharterState, Ledger};
 use serde_json::json;
 
 use crate::common::{atomic_write_json, Result};
-use crate::records::open_verified_ledger;
+use crate::records::{is_engine_running, open_verified_ledger};
 use crate::versions::{make_whole, project_of, short_name, Versions};
 
 /// The home of the newest goal of `project` that is open, a folder as [`project_of`] gives it. A
@@ -40,6 +40,23 @@ pub fn start_goal(root: &Path, project: &Path, words: &str) -> Result<PathBuf> {
         made => made?,
     }
     Ok(home)
+}
+
+/// Whether an agent is at work with this account, in any goal that runs now. Where that cannot be
+/// read one may be.
+pub fn is_at_work(root: &Path, account: &str) -> bool {
+    let inside = |folder: PathBuf| {
+        let all = fs::read_dir(folder).into_iter().flatten().flatten();
+        all.map(|entry| entry.path())
+    };
+    let mut homes = inside(root.join("goals")).flat_map(inside);
+    homes.any(|home| is_engine_running(&home) && works_with(&home, account).unwrap_or(true))
+}
+
+fn works_with(home: &Path, account: &str) -> Result<bool> {
+    let all = sessions(&open_verified_ledger(home)?.ledger)?;
+    let mut live = all.iter().filter(|s| s.state == SessionState::Started);
+    Ok(live.any(|s| s.account == account))
 }
 
 /// Writes a home. It is renamed afterwards, so no file in it may hold its path.

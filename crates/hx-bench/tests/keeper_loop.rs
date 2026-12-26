@@ -32,7 +32,7 @@ use hx_bench::ask::{parse, Reply, Request};
 use hx_bench::common::Result as BenchResult;
 use hx_bench::control::{apply_owner_decision, send_owner_command, OwnerCommand, OwnerDecision};
 use hx_bench::engine::{self, Engine};
-use hx_bench::goal::start_goal;
+use hx_bench::goal::{is_at_work, start_goal};
 use hx_bench::keeper_loop::{run_goal, wake_reason, KeeperConfig, DISK_LEFT};
 use hx_core::keeper::*;
 use hx_core::{load_charter, record_charter, CharterState, Ledger};
@@ -140,6 +140,8 @@ struct FakeTools {
     effort: Mutex<Option<String>>,
     /// While a test holds it, no tool says which models it has.
     is_slow: Mutex<()>,
+    /// The owner takes this account away while a session of it is being started.
+    taken_at_start: Mutex<Option<String>>,
     clock: Arc<TestClock>,
 }
 
@@ -161,6 +163,9 @@ impl Tools for FakeTools {
 
     fn adapter(&self, a: &Account, effort: Option<&str>) -> Result<Box<dyn Adapter>, AdapterError> {
         *self.effort.lock().unwrap() = effort.map(str::to_string);
+        if self.taken_at_start.lock().unwrap().as_ref() == Some(&a.id) {
+            self.change(&a.id, &mut |a| a.selected = false)?;
+        }
         let row = |window: &str, used_fraction| QuotaProbeRow {
             provider: a.vendor.to_string(),
             window: window.to_string(),
@@ -272,6 +277,7 @@ impl Rig {
             already_here: false,
             selected: true,
             stop: false,
+            removal: None,
             limits: Limits::default(),
         };
         let tools = Arc::new(FakeTools {
@@ -280,6 +286,7 @@ impl Rig {
             choice: Mutex::default(),
             effort: Mutex::default(),
             is_slow: Mutex::default(),
+            taken_at_start: Mutex::default(),
             accounts: Mutex::new(accounts.iter().map(account).collect()),
             clock: clock.clone(),
         });
@@ -1783,6 +1790,43 @@ fn an_account_can_be_taken_away_during_work() {
         assert_eq!(on(&r, "claude-1"), 0);
         assert!(on(&r, "codex-1") >= 2);
     }
+}
+
+/// Before an account is signed out nothing may be at work with it, in no goal.
+#[test]
+fn who_is_at_work_with_an_account_is_known_in_every_goal() {
+    let mut r = Rig::new(&["claude-1"]);
+    let mut other = r.beside("bakery");
+    let root = r.top().join("root");
+    assert!(!is_at_work(&root, "claude-1"));
+    r.tick();
+    other.tick();
+    assert!(is_at_work(&root, "claude-1") && !is_at_work(&root, "claude-2"));
+    r.tools.accounts.lock().unwrap()[0].stop = true;
+    r.tools.accounts.lock().unwrap()[0].selected = false;
+    r.tick();
+    assert!(
+        is_at_work(&root, "claude-1"),
+        "the other goal has not ended it"
+    );
+    other.tick();
+    assert!(!is_at_work(&root, "claude-1"));
+    // One that cannot be read may have somebody.
+    fs::write(other.home.join("ledger/events.jsonl"), "torn\n").unwrap();
+    assert!(is_at_work(&root, "claude-1"));
+    other.sup = None;
+    assert!(!is_at_work(&root, "claude-1"), "nothing runs there");
+}
+
+#[test]
+fn nothing_starts_on_an_account_that_is_taken_away_meanwhile() {
+    let mut r = Rig::new(&["claude-1", "codex-1"]);
+    let taken = Some("claude-1".to_string());
+    *r.tools.taken_at_start.lock().unwrap() = taken;
+    r.tick();
+    r.tick();
+    let all: Vec<String> = r.sessions().into_iter().map(|s| s.account).collect();
+    assert_eq!(all, ["codex-1"], "and that is no failure");
 }
 
 #[test]

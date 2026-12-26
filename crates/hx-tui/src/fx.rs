@@ -1,6 +1,7 @@
 //! Effects applied to a finished frame. They move ink that is already there and never add a fact.
 
 use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier};
 
 use crate::text::{is_clean, width};
@@ -38,8 +39,10 @@ impl Depth {
 }
 
 /// Pushes everything toward the background, so what is drawn next stands in front.
-pub fn dim(buf: &mut Buffer, amount: f64) {
-    for cell in &mut buf.content {
+pub fn dim(buf: &mut Buffer, area: Rect, amount: f64) {
+    let area = area.intersection(buf.area);
+    for (x, y) in area.positions().map(|at| (at.x, at.y)) {
+        let cell = &mut buf[(x, y)];
         cell.fg = mix(rgb_or(cell.fg, theme::INK), theme::BG, amount);
         cell.bg = mix(rgb_or(cell.bg, theme::BG), theme::BG, amount);
         cell.modifier.remove(Modifier::BOLD);
@@ -143,8 +146,6 @@ fn basic(c: Color) -> Color {
 
 #[cfg(test)]
 mod tests {
-    use ratatui::layout::Rect;
-
     use super::*;
 
     #[test]
@@ -179,7 +180,8 @@ mod tests {
     #[test]
     fn dimming_keeps_inside_any_area() {
         for (w, h) in [(0, 0), (1, 1), (9, 4)] {
-            dim(&mut Buffer::empty(Rect::new(0, 0, w, h)), 0.6);
+            let area = Rect::new(0, 0, w, h);
+            dim(&mut Buffer::empty(area), Rect::new(0, 0, 5, 5), 0.6);
         }
     }
 }

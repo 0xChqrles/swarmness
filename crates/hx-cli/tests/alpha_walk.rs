@@ -484,55 +484,47 @@ fn walk(place: &Place, name: &str, add: &[&str]) -> Window {
     w
 }
 
-/// Selects the account that this Mac has anyway, adds others, and goes on.
+/// Turns on the account that this Mac has anyway, adds others, and goes on.
 fn connect(place: &Place, add: &[&str]) -> Window {
     let mut w = Window::open(place);
     // The tool has said how much of it is used.
     w.sees(&[
         "Which accounts may I use?",
-        "[ ] Claude 1",
-        "Claude 1 not selected on this Mac",
-        "20 %",
+        "this Mac's own sign-in",
+        "space turn on now",
+        "20 % used",
     ]);
     w.types(" ");
-    w.sees(&["[x] Claude 1", "enter next"]);
+    w.sees(&["Claude 1 on", "enter go on", "space turn off now"]);
     for account in add {
-        choose_add(&mut w, account);
-        w.types("\r");
-        w.sees(&["hx does not see your password.", "asks you to sign in."]);
-        // Its row is there, and not only the news.
-        let name = format!("{account} {}", if *account == "Claude" { 2 } else { 1 });
-        w.sees(&[
-            &format!("{name} is connected."),
-            &format!("{name} connected"),
-        ]);
-        // It is the chosen one, and selected. Its box may stand on the line above its name.
-        w.sees(&[&format!("{name} connected"), "space deselect"]);
+        let number = if *account == "Claude" { 2 } else { 1 };
+        adds(&mut w, account, number);
     }
     w.types("\r");
     w.sees(&["What do you want?"]);
     w
 }
 
+/// Adds an account of this vendor: it is on, and the chosen one.
+fn adds(w: &mut Window, vendor: &str, number: usize) {
+    w.types("a");
+    w.sees(&["Add an account", "opens its sign-in"]);
+    let down = match vendor {
+        "Claude" => 0,
+        "ChatGPT" => 1,
+        _ => 2,
+    };
+    w.types(&"\x1b[B".repeat(down));
+    w.types("\r");
+    w.sees(&["hx does not see your password.", "asks you to sign in."]);
+    w.sees(&[&format!("{vendor} {number} is connected.")]);
+    w.sees(&["space turn off now"]);
+}
+
 fn say_goal(w: &mut Window, name: &str) {
     let goal = fs::read_to_string(story(name).join("goal.txt")).unwrap();
     w.types(goal.trim());
     w.types("\r");
-}
-
-/// Goes to what can be added. It comes after every account, and which one is chosen is only a colour:
-/// it is told by what is said about it.
-fn choose_add(w: &mut Window, account: &str) {
-    let a = if account.starts_with('A') { "an" } else { "a" };
-    w.types(&"\x1b[C".repeat(9));
-    w.sees(&["Add an Antigravity account"]);
-    let back = match account {
-        "Claude" => 2,
-        "ChatGPT" => 1,
-        _ => 0,
-    };
-    w.types(&"\x1b[D".repeat(back));
-    w.sees(&[&format!("Add {a} {account} account")]);
 }
 
 fn ends_it(place: &Place, mut w: Window) {
@@ -664,6 +656,29 @@ fn a_proof_in_an_empty_folder_arrives_as_a_folder() {
     let steps = "Steps there: step-1.txt step-2.txt";
     assert_eq!(place.results("t2.1"), [("o1".into(), steps.into())]);
     ends_it(&place, w);
+}
+
+/// Its own tool signs it out, and its number is not given again.
+#[test]
+fn an_account_is_removed() {
+    let place = Place::new("text");
+    let mut w = connect(&place, &[]);
+    w.chooses("Accounts");
+    w.sees(&["space turn off now"]);
+    adds(&mut w, "Claude", 2);
+    let accounts = place.root().join("accounts");
+    assert!(accounts.join("claude-2/signed-in").exists());
+    w.types("x");
+    w.sees(&["Remove Claude 2?", "Keep it", "Remove it"]);
+    w.types("\x1b[C\r");
+    w.sees(&["Claude 2 is removed."]);
+    w.sees_no_more("Claude 2 ");
+    assert!(!accounts.join("claude-2").exists());
+    adds(&mut w, "Claude", 3);
+    w.types("\x1b");
+    w.sees(&["What do you want?"]);
+    w.chooses("Leave");
+    assert!(w.hx.wait().unwrap().success());
 }
 
 #[test]

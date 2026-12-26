@@ -757,7 +757,7 @@ impl KeeperLoop {
         record(records, "session.changed", &session)
     }
 
-    /// `None` when the account would cost more than its plan.
+    /// `None` when the account would cost more than its plan, or was taken away.
     fn launch(
         &self,
         records: &Records,
@@ -812,6 +812,10 @@ impl KeeperLoop {
         };
         ask::prepare(&folder, &self.config.ask_program)?;
         fs::write(dir.join("prompt.md"), prompt)?;
+        // The owner may have taken it away meanwhile: nothing starts on it then.
+        if !tools.accounts()?.iter().any(|a| a.id == account.id) {
+            return Ok(None);
+        }
         let mut handle = adapter.start(&LegStartSpec {
             leg: session.id.clone(),
             model: session.model.clone().unwrap_or_default(),
@@ -1255,7 +1259,7 @@ pub(crate) fn refused(words: &str) -> BenchError {
 /// Removes what is at `path`. A link is removed and never followed: an agent may have made it.
 pub(crate) fn remove(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(found) if found.is_dir() => remove_tree_force(path),
+        Ok(found) if found.is_dir() => Ok(remove_tree_force(path)?),
         Ok(_) => Ok(fs::remove_file(path)?),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),

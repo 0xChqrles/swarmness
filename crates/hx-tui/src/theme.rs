@@ -30,8 +30,6 @@ pub const GHOST: Color = Color::Rgb(72, 72, 76);
 pub const FAINT: Color = Color::Rgb(118, 118, 122);
 /// Secondary text.
 pub const MUTE: Color = Color::Rgb(164, 164, 166);
-/// The name of an account that is not chosen.
-pub const NAME: Color = Color::Rgb(206, 206, 208);
 /// Primary text.
 pub const INK: Color = Color::Rgb(238, 238, 234);
 /// A real gain.
@@ -52,6 +50,27 @@ const HEAT: [(f64, Color); 8] = [
     (0.89, Color::Rgb(255, 66, 92)),
     (1.00, Color::Rgb(255, 48, 52)),
 ];
+
+/// The page of the accounts: the ground of a tile, of the chosen one, and of a key.
+pub const TILE: Color = Color::Rgb(16, 16, 20);
+pub const RAISED: Color = Color::Rgb(35, 35, 44);
+pub const KEY: Color = Color::Rgb(66, 66, 75);
+/// Its words, from the name of an account down: they stand on a lighter ground than others.
+pub const NAME: Color = Color::Rgb(222, 222, 226);
+pub const SOFT: Color = Color::Rgb(188, 188, 196);
+pub const QUIET: Color = Color::Rgb(152, 152, 162);
+/// An account that is off.
+pub const GREY: Color = Color::Rgb(136, 136, 144);
+/// A dot that is not lit, and the edge of the free tile.
+pub const UNLIT: Color = Color::Rgb(60, 60, 68);
+pub const EDGE: Color = Color::Rgb(74, 74, 82);
+/// The switch, and its knob.
+pub const ON: Color = Color::Rgb(42, 68, 176);
+pub const OFF: Color = Color::Rgb(58, 58, 66);
+pub const KNOB: Color = Color::Rgb(244, 244, 248);
+/// What keeps an account from being used, and an answer that takes something away.
+pub const WARN: Color = Color::Rgb(255, 120, 96);
+pub const SURE: Color = Color::Rgb(255, 150, 140);
 
 /// The accounts of each vendor.
 pub const CLAUDE: Color = Color::Rgb(222, 128, 94);

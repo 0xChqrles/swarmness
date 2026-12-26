@@ -5,11 +5,11 @@
 
 pub mod chat;
 pub mod data;
-mod dots;
 mod prose;
 pub mod screens;
+mod tiles;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::mem::take;
 use std::path::{Path, PathBuf};
@@ -29,7 +29,7 @@ use hx_adapters::accounts::{
 use hx_adapters::ProviderKind;
 use hx_bench::common::{plain, BenchError};
 use hx_bench::control::{send_owner_command, OwnerCommand, OwnerDecision};
-use hx_bench::goal::start_goal;
+use hx_bench::goal::{is_at_work, start_goal};
 use hx_bench::services::address;
 use hx_core::keeper::{TaskState, Who, GOAL};
 use ratatui::layout::{Position, Rect};
@@ -39,7 +39,7 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use self::chat::{Shown, Streams};
 use self::data::View;
-use self::screens::{account_name, on_accounts, screen_of, standing, Offers, Screen};
+use self::screens::{account_name, screen_of, standing, who_with, Offers, Screen};
 use crate::composer::Composer;
 use crate::fx::Depth;
 use crate::kit::{Cursor, Scroll};
@@ -83,11 +83,14 @@ pub enum Do {
         vendor: ProviderKind,
         account: Option<String>,
     },
-    /// Whether hx may use these accounts. With `stop`, what runs on those that are taken out ends.
+    /// Whether hx may use this account. With `stop`, what runs on one that is turned off ends.
     Select {
-        boxes: BTreeMap<String, bool>,
+        account: String,
+        is_on: bool,
         stop: bool,
     },
+    /// Signs this account out and forgets it.
+    Remove(String),
     /// Asks the tools which models they have.
     AskModels,
     /// Who the keeper is, as [`Want::read`] reads it. `None`: any account.
@@ -115,8 +118,8 @@ enum Front {
     Nothing,
     /// The panel of Tab while there is no goal, and what is chosen in it.
     Menu(Item),
-    /// Agents are at work on accounts that are to be taken out: what becomes of them.
-    Leaving(Leaving),
+    /// Something about an account that is not done without an answer.
+    Asking(Question),
     /// Who the keeper is: the chosen row, and what is set so far.
     Keeper(KeeperRow, Option<Want>),
     /// What the owner has said, and the id of the chosen entry: they can go back there. `None`: they
@@ -173,15 +176,18 @@ enum At {
     Sure(bool),
     Tab(Tab),
     Task(String),
-    /// A row of the accounts, by its id.
-    Account(String),
-    /// The box of an account.
-    Box(String),
-    /// What a key does, where the foot of the accounts says it.
+    /// An account by its id, or [`ADD`].
+    Tile(String),
+    /// What turns an account on and off.
+    Switch(String),
+    /// One of [`VENDORS`], to add an account of.
+    Vendor(usize),
+    /// One of the answers to a [`Question`].
+    Answer(usize),
+    /// What a key does, where the accounts say it.
     Key(KeyCode),
     /// An entry of the settings, or of the panel that stands in front.
     Item(Item),
-    Leaving(Leaving),
     Page(u16),
     /// Text that can be marked and copied.
     Text,
@@ -250,23 +256,32 @@ impl Item {
     }
 }
 
+/// The tile after the last account.
+const ADD: &str = "add";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Leaving {
-    Finish,
-    Stop,
-    Back,
+enum Asks {
+    Remove,
+    /// Agents are at work with it: what becomes of them.
+    TurnOff,
 }
 
-const LEAVING: [Leaving; 3] = [Leaving::Finish, Leaving::Stop, Leaving::Back];
-
-impl Leaving {
-    fn words(self) -> &'static str {
+impl Asks {
+    fn answers(self) -> usize {
         match self {
-            Self::Finish => "Let them finish",
-            Self::Stop => "Stop them now, in every project",
-            Self::Back => "Go back",
+            Self::Remove => 2,
+            Self::TurnOff => 3,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Question {
+    asks: Asks,
+    /// The id of the account.
+    of: String,
+    /// The answer that is chosen.
+    at: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,28 +292,6 @@ enum KeeperRow {
 }
 
 const KEEPER_ROWS: [KeeperRow; 3] = [KeeperRow::Account, KeeperRow::Model, KeeperRow::Effort];
-
-/// A row of the accounts: one that is there, or one to add.
-enum AccountRow {
-    There(Account),
-    Add(ProviderKind),
-}
-
-impl AccountRow {
-    fn id(&self) -> String {
-        match self {
-            Self::There(account) => account.id.clone(),
-            Self::Add(vendor) => format!("add {vendor}"),
-        }
-    }
-
-    fn there(&self) -> Option<&Account> {
-        match self {
-            Self::There(account) => Some(account),
-            Self::Add(_) => None,
-        }
-    }
-}
 
 /// Who brought the accounts to the front. Only an owner who opened them has a place to go back to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -360,11 +353,15 @@ pub struct App {
     front: Front,
     /// The accounts stay in front until the owner goes on: there may be more than one to add.
     at_accounts: Option<By>,
-    /// The boxes that the owner changed. They count when the owner goes on.
-    boxes: BTreeMap<String, bool>,
     /// The sign-ins of this Mac are being looked for.
     looks: bool,
+    /// The tile that is chosen, and the vendor in the free one.
     chosen: Cursor,
+    vendor: usize,
+    /// How many tiles stand beside each other on the last frame.
+    across: usize,
+    /// The accounts that are on their way out. It can take minutes, and all else goes on.
+    removing: BTreeSet<String>,
     /// An account that was just connected: the next view has it.
     go_to: Option<String>,
     /// What each tool answered. `None`: nothing of use.
@@ -393,7 +390,8 @@ pub struct App {
     mark: Option<((usize, u16), (usize, u16))>,
     /// Where the work would start.
     start: String,
-    busy: Option<&'static str>,
+    /// What is under way.
+    busy: Option<String>,
     note: Option<String>,
     note_ends: Option<DateTime<Utc>>,
     /// Why there is nothing to show.
@@ -420,9 +418,11 @@ impl App {
             new_line: "ctrl+j",
             front: Front::Nothing,
             at_accounts: None,
-            boxes: BTreeMap::new(),
             looks: false,
             chosen: Cursor::default(),
+            vendor: 0,
+            across: 1,
+            removing: BTreeSet::new(),
             go_to: None,
             models: BTreeMap::new(),
             asked: BTreeMap::new(),
@@ -476,9 +476,13 @@ impl App {
         if is_part && !self.has_parts() {
             self.front = Front::Nothing;
         }
-        // Those that were asked about have ended meanwhile.
-        if matches!(self.front, Front::Leaving(_)) && !self.somebody_leaves() {
-            self.front = Front::Nothing;
+        // What was asked about has ended meanwhile.
+        if let Front::Asking(Question { asks, of, .. }) = &self.front {
+            let is_there = self.account(of).is_some();
+            let is_at_work = who_with(&self.view, of).is_some();
+            if !is_there || *asks == Asks::TurnOff && !is_at_work {
+                self.front = Front::Nothing;
+            }
         }
         let is_new = |a: &&Account| Some(&a.id) == self.go_to.as_ref();
         if self.all_accounts().any(|a| is_new(&a)) {
@@ -547,15 +551,8 @@ impl App {
     pub fn connected(&mut self, account: &Account) {
         // It may be somebody else now.
         self.asked.remove(&account.id);
-        self.boxes.remove(&account.id);
         self.go_to = Some(account.id.clone());
         self.say(format!("{} is connected.", account_name(&account.id)), true);
-    }
-
-    /// Back to the goal, with the boxes as they are on record.
-    pub fn leave_accounts(&mut self) {
-        self.at_accounts = None;
-        self.boxes.clear();
     }
 
     pub fn say(&mut self, words: String, is_good: bool) {
@@ -565,11 +562,39 @@ impl App {
 
     /// A decision is on its way.
     pub fn begin(&mut self, act: &Do) {
+        if let Do::Remove(id) = act {
+            self.removing.insert(id.clone());
+            return;
+        }
         self.busy = Some(match act {
-            Do::Start(_) => "Copying the project",
-            Do::Stop | Do::Interrupt => "Stopping",
-            _ => "One moment",
+            Do::Start(_) => "Copying the project".to_string(),
+            Do::Stop | Do::Interrupt => "Stopping".to_string(),
+            _ => "One moment".to_string(),
         });
+    }
+
+    /// The switch shows at once what is on record since a moment.
+    pub fn turn(&mut self, id: &str, is_on: bool) {
+        let v = &mut self.view;
+        let (from, to) = match is_on {
+            true => (&mut v.others, &mut v.accounts),
+            false => (&mut v.accounts, &mut v.others),
+        };
+        if let Some(at) = from.iter().position(|a| a.id == id) {
+            let mut account = from.remove(at);
+            account.selected = is_on;
+            to.push(account);
+            to.sort_by_key(|a| accounts::place(&a.id));
+        }
+    }
+
+    /// An account is gone, or it is not and this is why.
+    pub fn removed(&mut self, id: &str, failed: Option<String>) {
+        self.removing.remove(id);
+        match failed {
+            Some(why) => self.say(why, false),
+            None => self.say(format!("{} is removed.", account_name(id)), true),
+        }
     }
 
     /// It is carried out, or it failed. What was typed for it then stands before what was typed
@@ -628,7 +653,7 @@ impl App {
 
     /// Whether the window has parts: the goal is on its way.
     fn has_parts(&self) -> bool {
-        self.view.goal.is_some() && self.has_view && self.at_accounts != Some(By::Hx)
+        self.view.goal.is_some() && self.has_view
     }
 
     fn tab(&self) -> Tab {
@@ -642,11 +667,7 @@ impl App {
     }
 
     fn open(&mut self, tab: Tab) {
-        // Boxes that are not saved are still there when the owner comes back.
-        if self.at_accounts.take().is_some() && tab != Tab::Accounts && !self.new_boxes().is_empty()
-        {
-            self.say("The accounts are not saved yet.".to_string(), true);
-        }
+        self.at_accounts = None;
         if let Front::Keeper(_, want) = &self.front {
             if *want != self.view.keeper.as_deref().and_then(Want::read) {
                 self.say("The keeper was not changed.".to_string(), true);
@@ -659,7 +680,7 @@ impl App {
             Tab::Instruments => Front::History(0),
             Tab::Accounts => {
                 self.at_accounts = Some(By::Owner);
-                self.chosen = Cursor::default();
+                self.choose_tile(None);
                 Front::Nothing
             }
             Tab::Settings => Front::Settings(self.settings()[0]),
@@ -788,8 +809,24 @@ impl App {
                         self.task.select(id);
                         self.tail = Tail::default();
                     }
-                    At::Account(id) => return self.press_account(id, false),
-                    At::Box(id) => return self.press_account(id, true),
+                    At::Tile(id) => {
+                        (self.note, self.note_ends) = (None, None);
+                        self.choose_tile(Some(id));
+                    }
+                    At::Switch(id) => {
+                        self.choose_tile(Some(id));
+                        return self.press_key(KeyCode::Char(' '));
+                    }
+                    At::Vendor(vendor) => {
+                        self.vendor = vendor;
+                        return self.press_key(KeyCode::Enter);
+                    }
+                    At::Answer(at) => {
+                        if let Front::Asking(question) = &mut self.front {
+                            question.at = at;
+                        }
+                        return self.press_key(KeyCode::Enter);
+                    }
                     At::Key(code) => return self.press_key(code),
                     At::Item(item) if matches!(self.front, Front::Menu(_)) => {
                         if self.front == Front::Menu(item) {
@@ -797,10 +834,6 @@ impl App {
                         }
                         self.front = Front::Menu(item);
                     }
-                    At::Leaving(item) if self.front == Front::Leaving(item) => {
-                        return self.press_key(KeyCode::Enter);
-                    }
-                    At::Leaving(item) => self.front = Front::Leaving(item),
                     At::Item(item) if self.front == Front::Settings(item) => {
                         if self.busy.is_some() {
                             return None;
@@ -849,25 +882,6 @@ impl App {
         self.key(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
-    /// As in the settings: a first press chooses a row, and a second one does what it is for. A box
-    /// needs only one.
-    fn press_account(&mut self, id: String, is_box: bool) -> Option<Do> {
-        let rows = self.account_rows();
-        let at = rows.iter().position(|row| row.id() == id)?;
-        let does = match rows[at] {
-            AccountRow::There(_) => KeyCode::Char(' '),
-            AccountRow::Add(_) => KeyCode::Enter,
-        };
-        let was_chosen = at == self.chosen.index();
-        (self.note, self.note_ends) = (None, None);
-        self.chosen.select(id);
-        if is_box || was_chosen {
-            return self.press_key(does);
-        }
-        self.scroll = Scroll::default();
-        None
-    }
-
     fn marked_words(&mut self) -> Option<String> {
         let (from, to) = self.marked()?;
         let width = usize::from(self.seen.0.width);
@@ -897,6 +911,12 @@ impl App {
             {
                 self.tail.by(up)
             }
+            Front::Nothing if self.scroll.max == 0 => {
+                let code = if up > 0 { KeyCode::Up } else { KeyCode::Down };
+                self.step_tile(code);
+            }
+            // What is said about an account has a line or two of room.
+            Front::Nothing => self.scroll.by(-up.signum()),
             _ => self.scroll.by(-up),
         }
     }
@@ -972,15 +992,31 @@ impl App {
         self.view.accounts.iter().chain(&self.view.others)
     }
 
-    fn account_rows(&self) -> Vec<AccountRow> {
-        let mut there: Vec<Account> = self.all_accounts().cloned().collect();
-        there.sort_by_key(|a| accounts::place(&a.id));
-        let there = there.into_iter().map(AccountRow::There);
-        there.chain(VENDORS.map(AccountRow::Add)).collect()
+    fn accounts_in_order(&self) -> Vec<Account> {
+        let mut all: Vec<Account> = self.all_accounts().cloned().collect();
+        all.sort_by_key(|a| accounts::place(&a.id));
+        all
     }
 
-    fn is_selected(&self, a: &Account) -> bool {
-        self.boxes.get(&a.id).copied().unwrap_or(a.selected)
+    fn account(&self, id: &str) -> Option<&Account> {
+        self.all_accounts().find(|a| a.id == id)
+    }
+
+    /// The ids of the tiles.
+    fn tiles(&self) -> Vec<String> {
+        let ids = self.accounts_in_order().into_iter().map(|a| a.id);
+        ids.chain([ADD.to_string()]).collect()
+    }
+
+    /// `None`: the first one.
+    fn choose_tile(&mut self, id: Option<String>) {
+        if id.as_deref() != self.chosen.id() || id.is_none() {
+            (self.vendor, self.scroll) = (0, Scroll::default());
+        }
+        match id {
+            Some(id) => self.chosen.select(id),
+            None => self.chosen = Cursor::default(),
+        }
     }
 
     /// Whom the keeper can be, without a model. One that is set is there, whatever became of it.
@@ -1020,7 +1056,7 @@ impl App {
     }
 
     /// The next entry of a row of the keeper, or the one before.
-    fn turn(&self, row: KeeperRow, set: Option<Want>, by: isize) -> Option<Want> {
+    fn turn_keeper(&self, row: KeeperRow, set: Option<Want>, by: isize) -> Option<Want> {
         if row == KeeperRow::Account {
             let who = turned(&self.whos(set.as_ref()), &set.as_ref().map(only_who), by)?;
             // The same tool has the same models.
@@ -1103,7 +1139,7 @@ impl App {
             return Some(Do::Leave);
         }
         self.mark = None;
-        if self.has_parts() && !matches!(self.front, Front::Leaving(_)) {
+        if self.has_parts() && !matches!(self.front, Front::Asking(_)) {
             match key.code {
                 KeyCode::Tab => self.turn_tab(1),
                 KeyCode::BackTab => self.turn_tab(-1),
@@ -1132,8 +1168,13 @@ impl App {
             }
             _ => false,
         };
-        let decides =
-            is_enter || is_esc || key.code == KeyCode::Tab || self.front != Front::Nothing;
+        let is_switch =
+            self.screen() == Some(Screen::Accounts) && matches!(key.code, KeyCode::Char(' ' | 'x'));
+        let decides = is_enter
+            || is_esc
+            || is_switch
+            || key.code == KeyCode::Tab
+            || self.front != Front::Nothing;
         if self.busy.is_some() && decides && !looks_back {
             return None;
         }
@@ -1157,7 +1198,7 @@ impl App {
             }
             Front::Settings(chosen) => self.settings_key(key.code, chosen),
             Front::Menu(chosen) => self.menu_key(key.code, chosen),
-            Front::Leaving(chosen) => self.leaving_key(key.code, chosen),
+            Front::Asking(question) => self.question_key(key.code, question),
             Front::Keeper(row, want) => self.keeper_key(key.code, row, want),
             Front::Back(chosen) => self.back_key(key.code, chosen),
             Front::Sure(of, goes) => self.sure_key(key.code, of, goes),
@@ -1327,8 +1368,7 @@ impl App {
             Item::Page => self.view.port.map(Do::OpenPage),
             Item::Accounts => {
                 self.at_accounts = Some(By::Owner);
-                self.boxes.clear();
-                self.chosen = Cursor::default();
+                self.choose_tile(None);
                 None
             }
             Item::Keeper => {
@@ -1345,11 +1385,8 @@ impl App {
     }
 
     fn screen_key(&mut self, key: KeyEvent) -> Option<Do> {
-        let is_ready = screen_of(&self.view) != Screen::Accounts;
         match (self.screen(), key.code) {
-            (_, KeyCode::Esc) if is_ready && self.at_accounts == Some(By::Owner) => {
-                self.leave_accounts();
-            }
+            (_, KeyCode::Esc) if self.way_back().0 == "esc" => self.at_accounts = None,
             (_, KeyCode::Esc) => {}
             (_, KeyCode::Tab) => self.front = Front::Menu(Item::Back),
             (None, _) => {}
@@ -1422,87 +1459,137 @@ impl App {
     }
 
     fn accounts_key(&mut self, code: KeyCode) -> Option<Do> {
-        let rows = self.account_rows();
-        let ids: Vec<String> = rows.iter().map(AccountRow::id).collect();
-        self.chosen.follow(&ids);
-        let row = &rows[self.chosen.index()];
-        match (code, row) {
-            // They stand beside each other, or under each other: every arrow leads through them.
-            (KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right, _) => {
-                let is_back = matches!(code, KeyCode::Up | KeyCode::Left);
-                self.chosen.step(&ids, if is_back { -1 } else { 1 });
-                self.scroll = Scroll::default();
+        self.chosen.follow(&self.tiles());
+        let id = self.chosen.id().unwrap_or_default().to_string();
+        let Some(account) = self.account(&id).cloned() else {
+            return self.vendor_key(code);
+        };
+        // Of one that is on its way out nothing else can be changed.
+        let is_leaving = account.removal.is_some() || self.removing.contains(&id);
+        match code {
+            KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right => self.step_tile(code),
+            KeyCode::Char('a') => self.choose_tile(Some(ADD.to_string())),
+            KeyCode::Char('x') if account.already_here => {
+                let name = account_name(&id);
+                let words =
+                    format!("{name} is this Mac's own sign-in. It can be turned off, not removed.");
+                self.say(words, false);
             }
-            (KeyCode::Char(' '), AccountRow::There(a)) => {
-                self.boxes.insert(a.id.clone(), !self.is_selected(a));
-            }
-            (KeyCode::Enter, AccountRow::Add(vendor)) => {
-                return Some(Do::SignIn {
-                    vendor: *vendor,
-                    account: None,
+            KeyCode::Char('x') if self.removing.contains(&id) => {}
+            KeyCode::Char('x') if is_leaving => return Some(Do::Remove(id)),
+            KeyCode::Char('x') => self.ask(Asks::Remove, id),
+            KeyCode::Char(' ') if !is_leaving => {
+                if account.selected && who_with(&self.view, &id).is_some() {
+                    self.ask(Asks::TurnOff, id);
+                    return None;
+                }
+                return Some(Do::Select {
+                    account: id,
+                    is_on: !account.selected,
+                    stop: false,
                 });
             }
-            (KeyCode::Enter, AccountRow::There(a)) if self.is_selected(a) && !a.signed_in => {
+            KeyCode::Enter if !is_leaving && !account.signed_in => {
                 return Some(Do::SignIn {
-                    vendor: a.vendor,
-                    account: Some(a.id.clone()),
+                    vendor: account.vendor,
+                    account: Some(id),
                 });
             }
-            (KeyCode::Enter, AccountRow::There(_)) => return self.accounts_done(),
+            // On to the goal. Once there is one, the other parts are always at hand.
+            KeyCode::Enter if self.has_parts() => {}
+            KeyCode::Enter if self.can_go_on() => self.at_accounts = None,
+            KeyCode::Enter => {
+                let words = "Turn on an account that is signed in first, with the space bar.";
+                self.say(words.to_string(), false);
+            }
+            KeyCode::PageUp => self.scroll.by(-1),
+            KeyCode::PageDown => self.scroll.by(1),
             _ => self.scroll_key(code),
         }
         None
     }
 
-    /// An account that can be used is selected.
-    fn can_go_on(&self) -> bool {
-        let mut all = self.all_accounts();
-        all.any(|a| a.signed_in && self.is_selected(a))
-    }
-
-    fn accounts_done(&mut self) -> Option<Do> {
-        if !self.can_go_on() {
-            let words = "Select an account first, with the space bar.";
-            self.say(words.to_string(), false);
-            return None;
-        }
-        let boxes = self.new_boxes();
-        if boxes.is_empty() {
-            self.leave_accounts();
-            return None;
-        }
-        if self.somebody_leaves() {
-            self.front = Front::Leaving(Leaving::Finish);
-            return None;
-        }
-        Some(Do::Select { boxes, stop: false })
-    }
-
-    fn somebody_leaves(&self) -> bool {
-        on_accounts(&self.view, &self.new_boxes()).next().is_some()
-    }
-
-    /// The boxes that are not as on record.
-    fn new_boxes(&self) -> BTreeMap<String, bool> {
-        let is_new = |a: &&Account| self.is_selected(a) != a.selected;
-        let new = self.all_accounts().filter(is_new);
-        new.map(|a| (a.id.clone(), !a.selected)).collect()
-    }
-
-    fn leaving_key(&mut self, code: KeyCode, chosen: Leaving) -> Option<Do> {
-        let at = chosen as usize;
+    /// The free tile: which vendor, and its sign-in.
+    fn vendor_key(&mut self, code: KeyCode) -> Option<Do> {
+        let is_alone = self.tiles().len() == 1;
         match code {
-            KeyCode::Up => self.front = Front::Leaving(LEAVING[at.saturating_sub(1)]),
-            KeyCode::Down => self.front = Front::Leaving(LEAVING[(at + 1).min(2)]),
-            KeyCode::Esc => self.front = Front::Nothing,
+            KeyCode::Up | KeyCode::Left if self.vendor > 0 && (is_alone || code == KeyCode::Up) => {
+                self.vendor -= 1;
+            }
+            KeyCode::Down | KeyCode::Right if is_alone || code == KeyCode::Down => {
+                self.vendor = (self.vendor + 1).min(VENDORS.len() - 1);
+            }
+            KeyCode::Up | KeyCode::Left => self.step_tile(code),
+            KeyCode::Enter => {
+                return Some(Do::SignIn {
+                    vendor: VENDORS[self.vendor],
+                    account: None,
+                });
+            }
+            _ => self.scroll_key(code),
+        }
+        None
+    }
+
+    /// To the tile that stands there. In the last row, which may be shorter, it is the nearest one.
+    fn step_tile(&mut self, code: KeyCode) {
+        let ids = self.tiles();
+        self.chosen.follow(&ids);
+        let (at, last, across) = (self.chosen.index(), ids.len() - 1, self.across);
+        let to = match code {
+            KeyCode::Left => at.saturating_sub(1),
+            KeyCode::Right => at + 1,
+            KeyCode::Up => at.checked_sub(across).unwrap_or(at),
+            _ if at / across < last / across => at + across,
+            _ => at,
+        };
+        self.choose_tile(ids.get(to.min(last)).cloned());
+    }
+
+    fn ask(&mut self, asks: Asks, of: String) {
+        self.front = Front::Asking(Question { asks, of, at: 0 });
+    }
+
+    /// The key that leaves the accounts, and what it does.
+    fn way_back(&self) -> (&'static str, &'static str) {
+        let has_place = self.at_accounts == Some(By::Owner) || self.has_parts();
+        let can_go_back = has_place && screen_of(&self.view) != Screen::Accounts;
+        match can_go_back {
+            true => ("esc", "back"),
+            false => ("tab", "menu"),
+        }
+    }
+
+    /// An account that can be used is on.
+    fn can_go_on(&self) -> bool {
+        self.view.accounts.iter().any(|a| a.signed_in)
+    }
+
+    fn question_key(&mut self, code: KeyCode, question: Question) -> Option<Do> {
+        let Question { asks, of, at } = question;
+        let last = asks.answers() - 1;
+        let at = match code {
+            KeyCode::Up | KeyCode::Left => at.saturating_sub(1),
+            KeyCode::Down | KeyCode::Right => (at + 1).min(last),
+            KeyCode::Esc => {
+                self.front = Front::Nothing;
+                return None;
+            }
             KeyCode::Enter => {
                 self.front = Front::Nothing;
-                let boxes = self.new_boxes();
-                let stop = chosen == Leaving::Stop;
-                return (chosen != Leaving::Back).then_some(Do::Select { boxes, stop });
+                return match (asks, at) {
+                    (Asks::Remove, 1) => Some(Do::Remove(of)),
+                    (Asks::TurnOff, 0 | 1) => Some(Do::Select {
+                        account: of,
+                        is_on: false,
+                        stop: at == 1,
+                    }),
+                    _ => None,
+                };
             }
-            _ => {}
-        }
+            _ => return None,
+        };
+        self.front = Front::Asking(Question { asks, of, at });
         None
     }
 
@@ -1515,8 +1602,8 @@ impl App {
         self.front = match code {
             KeyCode::Up => Front::Keeper(KEEPER_ROWS[at.saturating_sub(1)], want),
             KeyCode::Down => Front::Keeper(KEEPER_ROWS[(at + 1).min(2)], want),
-            KeyCode::Left => Front::Keeper(row, self.turn(row, want, -1)),
-            KeyCode::Right => Front::Keeper(row, self.turn(row, want, 1)),
+            KeyCode::Left => Front::Keeper(row, self.turn_keeper(row, want, -1)),
+            KeyCode::Right => Front::Keeper(row, self.turn_keeper(row, want, 1)),
             KeyCode::Esc => back,
             KeyCode::Enter => {
                 self.front = back;
@@ -1600,6 +1687,8 @@ enum News {
     Address(String, Option<String>),
     /// How a decision went, with the records as they are after it.
     Did(Result<Outcome, String>, io::Result<View>),
+    /// The same for an account that was to be removed.
+    Removed(String, Result<(), String>, io::Result<View>),
 }
 
 /// What to show after a decision was carried out.
@@ -1608,8 +1697,6 @@ enum Outcome {
     /// The next screen says it.
     Seen,
     Sent,
-    /// The accounts are as the owner wants them.
-    Selected,
     Papers(String),
 }
 
@@ -1704,6 +1791,15 @@ pub fn run_window(w: Window) -> io::Result<()> {
                 });
             }
             Some(Do::AskModels) => outside.ask_models(&mut app),
+            // It is one small file: the next key finds it done.
+            Some(Do::Select {
+                account,
+                is_on,
+                stop,
+            }) => match accounts::select(&outside.w.root, &account, is_on, stop) {
+                Ok(()) => app.turn(&account, is_on),
+                Err(e) => app.say(whole_line(&e), false),
+            },
             Some(act) => outside.start(&mut app, act),
         }
     }
@@ -1810,10 +1906,13 @@ impl Outside {
                     match outcome {
                         Ok(Outcome::Seen) | Err(_) => {}
                         Ok(Outcome::Sent) => app.say("Sent.".to_string(), true),
-                        Ok(Outcome::Selected) => app.leave_accounts(),
                         Ok(Outcome::Papers(words)) => app.show_papers(words),
                     }
                     self.started = None;
+                    self.take_in(app, view);
+                }
+                News::Removed(id, outcome, view) => {
+                    app.removed(&id, outcome.err());
                     self.take_in(app, view);
                 }
             }
@@ -1890,6 +1989,11 @@ impl Outside {
         let (tell, view) = (self.tell.clone(), app.view.clone());
         let (root, project) = (self.w.root.clone(), self.w.project.clone());
         std::thread::spawn(move || {
+            if let Do::Remove(id) = act {
+                let outcome = remove(&root, &id);
+                let _ = tell.send(News::Removed(id, outcome, data::read(&root, &project)));
+                return;
+            }
             let outcome = carry_out(&root, &project, &view, act);
             let _ = tell.send(News::Did(outcome, data::read(&root, &project)));
         });
@@ -1951,6 +2055,13 @@ fn sign_in(
     Ok(done.map_err(|e| whole_line(&e)))
 }
 
+fn remove(root: &Path, id: &str) -> Result<(), String> {
+    accounts::remove(root, id, || is_at_work(root, id)).map_err(|e| {
+        let (name, why) = (account_name(id), last_line(&e));
+        format!("{name} is not removed yet: {why}. It is not used any more. Press x to try again.")
+    })
+}
+
 fn carry_out(root: &Path, project: &Path, view: &View, act: Do) -> Result<Outcome, String> {
     if let Do::Start(words) = act {
         let made = start_goal(root, project, &words);
@@ -1958,10 +2069,6 @@ fn carry_out(root: &Path, project: &Path, view: &View, act: Do) -> Result<Outcom
             let why = last_line(&plain(e));
             format!("I could not copy the project: {why}. Nothing was changed.")
         });
-    }
-    if let Do::Select { boxes, stop } = act {
-        let done = accounts::select(root, &boxes, stop);
-        return done.map(|()| Outcome::Selected).map_err(|e| whole_line(&e));
     }
     if let Do::Keeper(who) = act {
         let done = choose_keeper(
@@ -2003,6 +2110,7 @@ fn carry_out(root: &Path, project: &Path, view: &View, act: Do) -> Result<Outcom
         Do::Leave
         | Do::SignIn { .. }
         | Do::Select { .. }
+        | Do::Remove(_)
         | Do::AskModels
         | Do::Copy(_)
         | Do::OpenPage(_)
@@ -2037,44 +2145,6 @@ mod tests {
             "The disk is full"
         );
         assert_eq!(last_line(&""), "");
-    }
-
-    /// Without colours the chosen account stands out by its name alone, and not as a white column.
-    #[test]
-    fn the_accounts_can_be_told_apart_without_colours() {
-        use ratatui::backend::TestBackend;
-        use ratatui::style::Modifier;
-        use ratatui::Terminal;
-
-        let account = |id: &str| Account {
-            id: id.to_string(),
-            vendor: ProviderKind::Claude,
-            signed_in: true,
-            signed_in_at: None,
-            already_here: false,
-            selected: true,
-            stop: false,
-            limits: accounts::Limits {
-                used: Some(0.5),
-                ..Default::default()
-            },
-        };
-        let mut app = App::new(Utc::now());
-        app.show(View {
-            accounts: vec![account("claude-1"), account("claude-2")],
-            ..View::default()
-        });
-        app.at_accounts = Some(By::Owner);
-        app.depth = Depth::None;
-        for (w, h) in [(160, 44), (80, 24), (60, 20)] {
-            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-            term.draw(|f| app.draw(f)).unwrap();
-            let cells = &term.backend().buffer().content;
-            let turned = |c: &&ratatui::buffer::Cell| c.modifier.contains(Modifier::REVERSED);
-            let turned: String = cells.iter().filter(turned).map(|c| c.symbol()).collect();
-            assert!(turned.trim().starts_with("[x] Claude 1"), "{turned}");
-            assert!(!turned.contains("Claude 2") && turned.len() <= usize::from(w));
-        }
     }
 
     /// Also without a supervisor: then the window writes under its lock.

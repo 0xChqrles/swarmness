@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use chrono::{DateTime, Utc};
-use hx_adapters::accounts::{self, can_start, Account};
+use hx_adapters::accounts::{self, can_start, Account, Want};
 use hx_bench::ask::clock;
 use hx_bench::engine::{Disk, RealDisk};
 use hx_bench::goal::find_goal;
@@ -25,7 +25,7 @@ const PAPERS_MAX_BYTES: u64 = 256 * 1024;
 pub struct View {
     /// Those that hx may use.
     pub accounts: Vec<Account>,
-    /// Those that the owner has not selected.
+    /// Those that the owner has turned off, and those that are on their way out.
     pub others: Vec<Account>,
     /// Who the next keeper is asked to be, as [`accounts::Want::read`] reads it.
     pub keeper: Option<String>,
@@ -57,10 +57,15 @@ pub fn read(root: &Path, project: &Path) -> io::Result<View> {
         None => View::default(),
     };
     let all = accounts::load(root).map_err(io::Error::other)?;
-    (view.accounts, view.others) = all.into_iter().partition(|a| a.selected);
+    let is_there = |who: &String| {
+        let named = Want::read(who).and_then(|want| want.account);
+        named.is_none_or(|id| all.iter().any(|a| a.id == id))
+    };
     let choice = accounts::keeper_choice(root).map_err(io::Error::other)?;
     let last = view.sessions.iter().rev().find(|s| s.role == Role::Keeper);
-    view.keeper = who_is_next(last, choice.as_ref());
+    // Instead of one that was removed any other one serves.
+    view.keeper = who_is_next(last, choice.as_ref()).filter(is_there);
+    (view.accounts, view.others) = all.into_iter().partition(|a| a.selected);
     Ok(view)
 }
 

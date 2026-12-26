@@ -9,7 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use hx_adapters::accounts::{Account, Closed, Limits, Model, Window, FIVE_HOURS, WEEK};
+use hx_adapters::accounts::{Account, Closed, Limits, Model, Removal, Window, FIVE_HOURS, WEEK};
 use hx_adapters::ProviderKind;
 use hx_core::keeper::{Instrument, SessionEnd, SessionState, TaskState, GOAL};
 use hx_core::{record_charter, Ledger};
@@ -155,6 +155,7 @@ pub fn account(id: &str, used: Option<f64>) -> Account {
         already_here: false,
         selected: true,
         stop: false,
+        removal: None,
         limits,
     }
 }
@@ -198,13 +199,28 @@ pub fn eight() -> Vec<Account> {
     ]
 }
 
+pub fn off(a: Account) -> Account {
+    Account {
+        selected: false,
+        ..a
+    }
+}
+
+/// So many of the eight, where the fourth one is off.
+pub fn some_off(n: usize) -> (Vec<Account>, Vec<Account>) {
+    let mut all = eight();
+    all.truncate(n);
+    let (off_ones, on) = all.into_iter().partition(|a| a.id == "codex-2");
+    (on, Vec::into_iter(off_ones).map(off).collect())
+}
+
 /// As an hx from before noted it: one limit, and not which.
 pub fn unnamed(mut a: Account) -> Account {
     a.limits.windows.clear();
     a
 }
 
-/// The sign-in that a tool had on this Mac before hx, not selected yet.
+/// The sign-in that a tool had on this Mac before hx, not turned on yet.
 pub fn here(id: &str) -> Account {
     Account {
         already_here: true,
@@ -383,9 +399,6 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     a.show_looking(true);
     all.push(("accounts-looking", a));
     all.push(("accounts-first", app(first.clone())));
-    let mut a = app(first);
-    press(&mut a, &[KeyCode::Char(' ')]);
-    all.push(("accounts-selected", a));
     let mut a = app(no_goal(vec![account("claude-1", Some(0.61)), out.clone()]));
     press(
         &mut a,
@@ -453,7 +466,7 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     all.push(("settings", a));
     let mut a = app(h.view());
     press(&mut a, &[KeyCode::Tab; 3]);
-    press(&mut a, &[KeyCode::Char(' '), KeyCode::Enter]);
+    press(&mut a, &[KeyCode::Char(' ')]);
     all.push(("leaving", a));
     // Every state that an account can be in, during work.
     let until = Utc::now() + TimeDelta::minutes(130);
@@ -468,6 +481,9 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     view.accounts[3].id = "codex-2".to_string();
     view.others = vec![paid(account("agy-1", None)), here("agy-2")];
     view.others[0].selected = false;
+    let mut going = off(account("agy-3", None));
+    (going.signed_in, going.removal) = (false, Some(Removal::Begun));
+    view.others.push(going);
     let addresses = ["me@home.example", "me@work.example"].into_iter().cycle();
     let of = |view: &View, keys: &[KeyCode]| {
         let mut a = app(view.clone());
@@ -484,10 +500,27 @@ pub fn scenes() -> Vec<(&'static str, App)> {
         ("accounts-unnamed", 2),
         ("accounts-out", 3),
         ("accounts-paid", 4),
+        ("accounts-here", 5),
+        ("accounts-going", 6),
         ("accounts-add", 7),
     ] {
-        all.push((name, of(&view, &vec![KeyCode::Down; down])));
+        all.push((name, of(&view, &vec![KeyCode::Right; down])));
     }
+    // One that a tool is being asked about, and where another one is added.
+    let mut odd = view.clone();
+    let mut out_on = account("claude-2", None);
+    out_on.signed_in = false;
+    odd.accounts = vec![unnamed(account("claude-1", Some(0.78))), out_on];
+    odd.others = vec![off(paid(account("codex-1", None))), here("agy-1")];
+    let mut a = app(odd);
+    press(&mut a, &[KeyCode::Tab; 3]);
+    let asked = a.to_ask();
+    let said = asked.iter().zip(addresses.clone());
+    for (account, address) in said.filter(|(a, _)| a.id != "agy-1") {
+        a.show_address(&account.id, Some(address.to_string()));
+    }
+    press(&mut a, &[KeyCode::Char('a')]);
+    all.push(("accounts-adding", a));
     let mut a = app(view.clone());
     a.to_ask();
     all.push(("work-odd", a));
@@ -497,11 +530,14 @@ pub fn scenes() -> Vec<(&'static str, App)> {
         ("accounts-many", "work-many", 5),
         ("accounts-eight", "work-eight", 8),
     ] {
-        view.accounts = eight();
-        view.accounts.truncate(n);
+        (view.accounts, view.others) = some_off(n);
         all.push((page, of(&view, &[])));
         all.push((beside, app(view.clone())));
     }
+    (view.accounts, view.others) = some_off(5);
+    let keys = [KeyCode::Right, KeyCode::Char('x')];
+    all.push(("accounts-remove", of(&view, &keys)));
+    all.push(("accounts-turn-off", of(&view, &[KeyCode::Char(' ')])));
     h.session("w4", None, "claude-1");
     h.stream("w4", &steps());
     all.push(("folded", app(h.view())));
