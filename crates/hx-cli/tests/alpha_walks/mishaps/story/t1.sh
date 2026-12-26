@@ -7,7 +7,7 @@ if [ ! -f begun ]; then
   exit 1
 fi
 # The second one works until the keeper has put another instrument in use.
-until ../ask look instrument | grep -q o2; do sleep 0.2; done
+until ../ask look o2 > /dev/null; do sleep 0.2; done
 echo 5 > n
-../ask measure >&2
+../ask run --version . number >&2
 echo "It is 5."

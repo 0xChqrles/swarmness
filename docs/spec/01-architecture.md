@@ -241,15 +241,17 @@ One leg is one headless session of one tool, in one clone, on one question. The 
 
 ### 4.5 The processes of `hx`
 
-A goal that is started with `hx` ([09](09-owner-controls.md#14-the-window-of-hx)) needs no service manager and no second user. Three processes of the owner run it (2026-12-26):
+A goal that is started with `hx` ([09](09-owner-controls.md#14-the-window-of-hx)) needs no second user, and macOS only to start it again after a login. These processes of the owner run it (2026-12-26):
 
 | Process | What it does | Ends |
 |---|---|---|
 | `hx` | the window. It starts the parent when a goal is open and no supervisor runs | when the owner leaves |
 | `hx _goal <home>` | the parent, in a session of its own: closing the terminal does not end it. It starts the engine again 10 s after one that broke | when the engine ends well |
-| `hx _engine <home>` | the supervisor of this goal, with its keeper ([12](12-strategist-and-owner-loop.md)). It keeps the Mac awake (`caffeinate -i -w`) while an agent or the instrument is at work, a measure is open, a task is open that an account can take now or later, or the keeper waits for a time or an account; a page alone does not | when the goal is stopped or closed, nothing runs and no page is online |
+| `hx _engine <home>` | the supervisor of this goal, with its keeper ([12](12-strategist-and-owner-loop.md)). It keeps the Mac awake (`caffeinate -i -w`) while an agent, a call or a service runs, a task is open that an account can take now or later, or the keeper waits for a time or an account; the service `page` alone does not | when the goal is stopped or closed and nothing of it runs |
+| `hx _login` | starts the parent of every goal that is open and not stopped. Where one runs already, the second ends by itself | at once |
 
 - **The folder of hx** is `$HX_ROOT`, or `~/.hx`; only the owner can read it. `goals/<project>/<n>/` is the home of one goal (its ledger, `log/`, `STOP`), `work/<project>/<n>/` holds the folders of its agents, `accounts/` the sign-ins, `tmp/` is the temporary folder of these processes. Nothing is made there when `hx` cannot open: not on a Mac, no terminal, a program missing beside it.
+- **After a login** the work goes on by itself. When the window opens on an open goal, or starts the parent of one, it writes `~/Library/LaunchAgents/dev.swarmness.hx.plist`, if that is missing or differs. macOS then starts `hx _login` at each login, with the `PATH` and `LANG` that the window had: there are none at login, and the vendors' tools are found by them. `AbandonProcessGroup` is set, else macOS would end the parents together with `_login`, and `ProcessType` is `Interactive`, else it would limit the CPU and the disk of what they start: an instrument that measures a time would measure that. hx does not call `launchctl`, so the file counts from the next login. A file that cannot be written stops nothing. With `$HX_ROOT` set there is no such file.
 - **`hx-ask-goal`** must stand in the same folder as `hx`.
 - **No API key** goes to these processes: the window drops every such variable from their environment (D30).
 - **One parent for each goal** (PROPOSED): it holds `log/parent.lock`. The window asks for one every 30 s while no supervisor runs, and an engine that fails at its start would otherwise gather parents.
@@ -396,7 +398,7 @@ Order for `hx stop`, all within 30 seconds:
 
 If the evaluator cannot be reached in step 4, the stop does not wait. The job is reconciled by id at the next start.
 
-A signal ends the supervisor itself: it finishes its round, appends `supervisor.stopped` with reason `signal`, writes no `STOP` file and exits 0. For a goal with a keeper it ends every session, the instrument and the page first, and so does an engine that ends with an error.
+A signal ends the supervisor itself: it finishes its round, appends `supervisor.stopped` with reason `signal`, writes no `STOP` file and exits 0. For a goal with a keeper it ends every session, call and service first, and so does an engine that ends with an error. No `stop` of an instrument runs then.
 
 After a kill or a power loss there is no shut-down. Start-up steps 2, 5 and 6 are the recovery, and there is no other.
 

@@ -6,16 +6,16 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use hx_adapters::accounts::{pick, shown, Account, Pick, Want, FAILED_LAST, VENDORS};
 use hx_bench::ask::clock;
-use hx_bench::page::address;
+use hx_bench::services::address;
 use hx_core::keeper::{
-    Instrument, InstrumentState, Measure, Message, Role, Session, SessionEnd, SessionState, Task,
-    TaskState, Version, Who,
+    in_use, Call, Instrument, InstrumentState, Message, Role, Session, SessionEnd, SessionState,
+    Task, TaskState, Who, ENDED, FAILED,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 
-use super::data::{number, View};
+use super::data::View;
 use super::{place_of, App, Front, Item};
 use crate::fx;
 use crate::kit::{
@@ -107,7 +107,7 @@ pub(super) fn standing(v: &View, now: DateTime<Utc>) -> Standing {
     }
     match given(v) {
         Some(place) => plain(format!("It is {place}."), ""),
-        None => plain("Nothing is running.".to_string(), "Tell me how to go on."),
+        None => plain("No agent is at work.".to_string(), "Tell me how to go on."),
     }
 }
 
@@ -196,9 +196,8 @@ fn at_work(v: &View) -> Option<String> {
 
 /// What goes on by itself while no agent runs. `None` when nothing is left to do.
 fn what_comes(v: &View, now: DateTime<Utc>) -> Option<String> {
-    let is_measured = |v: &Version| v.measures.iter().any(|m| m.end.is_none());
-    if v.running && v.versions.iter().any(is_measured) {
-        return Some("A version is being measured.".to_string());
+    if v.running && v.calls.iter().any(|c| c.end.is_none()) {
+        return Some("An instrument is at work.".to_string());
     }
     if v.running && is_all_done(v, now) {
         return None;
@@ -217,15 +216,17 @@ fn last_word(v: &View, who: Who) -> Option<&Message> {
     v.messages.iter().rev().find(|m| m.who == who)
 }
 
-/// `Last result, t3.2: 41 of 44 checks pass`, word for word: hx does not know what it means.
+/// `Last result, t3.2: 41 of 44 checks pass`, word for word: hx does not know what it means. A call
+/// that was given no version is not shown.
 fn last_result(v: &View) -> Option<String> {
-    let measures = v
-        .versions
-        .iter()
-        .flat_map(|v| v.measures.iter().map(move |m| (v, m)));
-    let ended = measures.filter(|(_, m): &(&Version, &Measure)| m.ended_by_itself());
-    let (version, measure) = ended.max_by_key(|(_, m)| m.at)?;
-    Some(format!("Last result, {}: {}", version.id, measure.line()))
+    let by_itself = |c: &&Call| {
+        let end = c.end.as_deref();
+        end.is_some_and(|end| end == ENDED || end.starts_with(FAILED))
+    };
+    let of_versions = v.calls.iter().filter(|c| c.version.is_some());
+    let last = of_versions.filter(by_itself).max_by_key(|c| c.ended_at)?;
+    let version = last.version.as_deref()?;
+    Some(format!("Last result, {version}: {}", last.result()))
 }
 
 fn first_line(text: &str) -> &str {
@@ -253,17 +254,29 @@ fn given(v: &View) -> Option<String> {
 
 fn instrument_line(v: &View, now: DateTime<Utc>) -> String {
     let first = |o: &Instrument| short(first_line(&o.text));
-    match v.instruments.last() {
-        Some(o) if o.state == InstrumentState::InUse => {
-            format!(
-                "Instrument {}, since {}: {}.",
-                number(o),
-                clock(o.at, now),
-                first(o)
-            )
+    match in_use(&v.instruments)[..] {
+        [] => {
+            let why = v.instruments.last().map(|o| format!(" {}.", first(o)));
+            let why = why.unwrap_or_default();
+            format!("No instrument: the keeper decides by itself.{why}")
         }
-        Some(o) => format!("No instrument: the keeper decides by itself. {}.", first(o)),
-        None => "No instrument: the keeper decides by itself.".to_string(),
+        [o] => {
+            let since = clock(o.at, now);
+            format!("Instrument {}, since {since}: {}.", o.name, first(o))
+        }
+        ref all => {
+            let names: Vec<&str> = all.iter().map(|o| o.name.as_str()).collect();
+            format!("Instruments: {}.", names.join(", "))
+        }
+    }
+}
+
+/// One entry of the history, without its name.
+fn what_was_set(o: &Instrument) -> String {
+    let first = first_line(&o.text);
+    match o.state {
+        InstrumentState::InUse => first.to_string(),
+        InstrumentState::Dropped => format!("Not in use any more: {first}"),
     }
 }
 
@@ -537,32 +550,38 @@ fn work(app: &mut App, buf: &mut Buffer, page: Rect, instrument: Option<&str>) {
 /// how many lines it takes to see the keeper's newest words whole.
 fn all_said(v: &View, now: DateTime<Utc>, area: Rect) -> (Text, u16) {
     let messages = v.messages.iter().map(|m| match m.who {
-        Who::Keeper => (m.at, KEEPER.to_string(), m.text.clone()),
-        Who::Owner => (m.at, "You".to_string(), m.text.clone()),
+        Who::Keeper => (m.at, KEEPER.to_string(), Some(&m.text)),
+        Who::Owner => (m.at, "You".to_string(), Some(&m.text)),
     });
-    // One line of an instrument, so that it hides no question. The panel has the whole text.
+    // One line in all, so that several hide no question. The panel has the whole text.
     let instruments = v.instruments.iter().map(|o| {
-        let who = match o.state {
-            InstrumentState::InUse => format!("Instrument {}", number(o)),
-            InstrumentState::Dropped => "No instrument".to_string(),
-        };
-        (o.at, who, cut(first_line(&o.text), area.width as usize))
+        let since = clock(o.at, now);
+        let words = format!("Instrument {}, {since}: {}", o.name, what_was_set(o));
+        (o.at, cut(&words, area.width as usize), None)
     });
     let mut all: Vec<_> = messages.chain(instruments).collect();
     all.sort_by_key(|(at, ..)| Reverse(*at));
 
     let mut text = Text::new(area);
     let mut newest = 0;
-    for (at, who, words) in all {
-        // What may ask something of the owner stands out.
-        let is_keeper = who == KEEPER;
-        let tone = if is_keeper { theme::INK } else { theme::MUTE };
-        text.say(&format!("{who}, {}", clock(at, now)), ink(theme::FAINT));
-        text.say(words.trim(), ink(tone));
-        if is_keeper && newest == 0 {
-            newest = text.height();
+    let mut all = all.into_iter().peekable();
+    while let Some((at, who, words)) = all.next() {
+        if let Some(words) = words {
+            // What may ask something of the owner stands out.
+            let is_keeper = who == KEEPER;
+            let tone = if is_keeper { theme::INK } else { theme::MUTE };
+            text.say(&format!("{who}, {}", clock(at, now)), ink(theme::FAINT));
+            text.say(words.trim(), ink(tone));
+            if is_keeper && newest == 0 {
+                newest = text.height();
+            }
+        } else {
+            text.say(&who, ink(theme::FAINT));
         }
-        text.say("", ink(tone));
+        let is_next_to_another = all.peek().is_some_and(|(.., next)| next.is_none());
+        if words.is_some() || !is_next_to_another {
+            text.say("", ink(theme::MUTE));
+        }
     }
     text.say("The goal", ink(theme::FAINT));
     let goal = v.goal.as_deref().unwrap_or_default();
@@ -694,7 +713,8 @@ fn beside(area: Rect) -> Rect {
 
 fn history(app: &App, buf: &mut Buffer, page: Rect, chosen: usize) {
     let room = footer(app, buf, page, &[("⏎", "look"), ("esc", "back")]);
-    line(buf, room, 0, "Instrument", bold(theme::INK));
+    let title = app.instruments_word();
+    line(buf, room, 0, title, bold(theme::INK));
     let list = level(room, 1 + air(room), room.height);
     let skip = (chosen as u16 + 1).saturating_sub(list.height);
     for (i, o) in app.view.instruments.iter().rev().enumerate() {
@@ -711,12 +731,8 @@ fn history(app: &App, buf: &mut Buffer, page: Rect, chosen: usize) {
         } else {
             ink(theme::MUTE)
         };
-        let first = first_line(&o.text);
-        let words = match o.state {
-            InstrumentState::InUse => first.to_string(),
-            InstrumentState::Dropped => format!("No instrument: {first}"),
-        };
-        let words = format!("{}  {}  {words}", number(o), clock(o.at, app.now));
+        let since = clock(o.at, app.now);
+        let words = format!("{}  {since}  {}", o.name, what_was_set(o));
         line(buf, inset(at, 1), 0, &words, style);
     }
 }
@@ -751,6 +767,6 @@ fn menu(app: &App, buf: &mut Buffer, area: Rect, chosen: Item) {
         } else {
             ink(theme::MUTE)
         };
-        line(buf, inset(at, 1), 0, item.words(), style);
+        line(buf, inset(at, 1), 0, item.words(app), style);
     }
 }

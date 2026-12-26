@@ -625,7 +625,7 @@ Everywhere: `1` to `6` or Tab change screens, `d` goes to Decide, `?` lists the 
 
 `hx` without an argument opens one window on one goal in the current project (2026-12-26). The owner asked for a personal alpha made of basic primitives, with calm screens that show one thing at a time: so this window does not extend `hx tui`, which stays as section 13 describes it. It shares its colours, its parts and its text field.
 
-**What it may do.** The owner says something, stops and goes on, connects accounts, starts something new, or leaves. There is nothing to approve: the owner said "I'm not approving anything, the keeper is me basically, I trust him, and if I want to be more involved I ask him to delegate me more decisions". What is said and the end of a goal go to the supervisor, or under its lock when none runs, as an event with `by: owner` (`Say` and `End` of `owner_decisions.rs`). The window starts the supervisor of an open goal when none runs, unless the goal is stopped and has no page online. Closing the window changes nothing.
+**What it may do.** The owner says something, stops and goes on, connects accounts, starts something new, or leaves. There is nothing to approve: the owner said "I'm not approving anything, the keeper is me basically, I trust him, and if I want to be more involved I ask him to delegate me more decisions". What is said and the end of a goal go to the supervisor, or under its lock when none runs, as an event with `by: owner` (`Say` and `End` of `owner_decisions.rs`). The window starts the supervisor of an open goal when none runs, unless the goal is stopped. Closing the window changes nothing. After a login the work goes on without it ([01](01-architecture.md#45-the-processes-of-hx)).
 
 ### 14.1 Rules
 
@@ -637,7 +637,9 @@ Everywhere: `1` to `6` or Tab change screens, `d` goes to Decide, `?` lists the 
 - **Colour** marks what is blocked, nothing else. The words say the same.
 - The mouse stays with the terminal, so a path on the screen can be selected.
 
-Esc opens one panel: `Go back`, `Stop` or `Go on`, `Instrument` (once there was one), `Page` (while one is online; it opens it in the browser), `Accounts`, `End this, start something new` (it cannot be undone, so its words say it), `Leave, work goes on`. What is chosen stays chosen when an entry appears; when it is gone, `Go back` is.
+Esc opens one panel: `Go back`, `Stop` or `Go on`, `Instrument` (once there was one; `Instruments` with more), `Page` (it opens it in the browser), `Accounts`, `End this, start something new` (it cannot be undone, so its words say it), `Leave, work goes on`. What is chosen stays chosen when an entry appears; when it is gone, `Go back` is.
+
+**Stop** ends every agent and every call at once. Then each instrument in use may run its `stop`, for at most 2 minutes, and its service ends ([03](03-pack-interface.md#135-services)). So the page is offline while the goal is stopped, and back at the same link when the owner goes on.
 
 ### 14.2 Screens
 
@@ -646,13 +648,13 @@ Esc opens one panel: `Go back`, `Stop` or `Go on`, `Instrument` (once there was 
 | Accounts | none is connected, or from the panel | "Which accounts may I use?", then "Switch off paid extra usage in this account's settings first: hx cannot do that for you.", the accounts with their state, a row such as "Claude, as you use it now" for each installed tool whose own sign-in is not taken yet, one row to add for each vendor, and what agents can do: "Agents work under your own user, with full access to this Mac and the network. Nothing asks you first." Enter opens the sign-in; on "as you use it now" it takes the sign-in that is there, and on an account that is connected it goes on. The list stays until the owner goes on |
 | Goal | no open goal | "What do you want?", the field, and where the work starts, with what is not in it. While something is typed the keys name `ctrl+j` for a new line: Shift and Enter is plain Enter in many terminals |
 | Talk | until the first task | the sentence of 14.3, and what was said |
-| Work | else | the same, with the last result under the sentence, whole ("Last result, t3.2: 41 of 44 checks pass"), the tasks at work (`●`) and waiting (`○`) with their first line, and one faint line on the instrument |
+| Work | else | the same, with the last result under the sentence, whole ("Last result, t3.2: 41 of 44 checks pass": the last call that had a version and ended by itself; other calls are not shown), the tasks at work (`●`) and waiting (`○`) with their first line, and one faint line on the instruments |
 
-**What was said** is one text that scrolls, the newest first, each part under a faint line with its time: "The keeper, 06:50", "You, 23:45", "Instrument 2, 04:19" or "No instrument, 04:19" with the first line of the keeper's text, and "The goal" as the last one. In a small window the tasks give way until the keeper's newest words are in sight; an instrument has one line there for the same reason, and the panel has the whole of its text.
+**What was said** is one text that scrolls, the newest first, each part under a faint line with its time: "The keeper, 06:50", "You, 23:45", and "The goal" as the last one. An instrument has one line in all, "Instrument bench, 04:19: counts the checks that pass." or "Instrument bench, 04:19: Not in use any more: ...", so that several of them do not push a question of the keeper out of sight; the panel has the whole of its text. In a small window the tasks give way too, down to two lines, for the keeper's newest words.
 
-The line on the instrument is "Instrument 3, since 14:20: counts the checks that pass." with the first line of that text, or "No instrument: the keeper decides by itself." with the reason when it dropped one. While a page is online, "Page: http://localhost:4711" stands under it, on Talk and on Work, or the line in `page/trouble`: a page is optional, so its trouble hides nothing of the work.
+The line on the instruments is "Instrument bench, since 14:20: counts the checks that pass." with the first line of that text, "Instruments: bench, queue, watch." for more than one, or "No instrument: the keeper decides by itself." with the reason when it dropped the last one. When an instrument `page` with a `serve` is in use and the goal is not stopped, "Page: http://localhost:4711" stands under it, on Talk and on Work, or the line in `services/page/trouble`: a page is optional, so its trouble hides nothing of the work.
 
-**The history of the instrument**, from the panel: the newest first, each with its number, its time and the keeper's text, dropped ones too. Enter on one shows what changed since the one before, as `diff -ru` says it, and then its files as text. A link is shown as `-> ` and where it leads, and is not followed: it may lead out of the instrument. It only reads. The owner: "I just have to be aware of that, but I'm not accepting or refusing at harness level, but at the agent level".
+**The history of the instruments**, from the panel: every set, the newest first, each with its name, its time and the text that came with it, those of dropped ones too. Enter on one shows what changed since the set before of the same name, as `diff -ru` says it, and then its files as text. A link is shown as `-> ` and where it leads, and is not followed: it may lead out of the instrument. It only reads. The owner: "I just have to be aware of that, but I'm not accepting or refusing at harness level, but at the agent level".
 
 ### 14.3 The sentence
 
@@ -669,9 +671,9 @@ The first row that applies, on Talk and on Work.
 | the same, and the first to open rests after a session that failed | "The last session of Claude 1 failed: connection reset. I try again at 14:20." with the words of the tool: it is not used up (PROPOSED) |
 | every open task names an account that only the owner can make usable | the sentence above on that account being signed out or billing extra usage, or "Claude 2 is not connected. Tell me how to go on." when it is gone |
 | nothing is left, and a version was given | "It is on branch hx/csv-export.", or "It is in the folder shop-csv-export. ..." |
-| nothing is left | "Nothing is running. Tell me how to go on." |
+| nothing is left | "No agent is at work. Tell me how to go on." A service may still run |
 | else | what comes by itself |
 
-PROPOSED: three sentences for the last row: "A version is being measured.", "I go on at 07:10." (the keeper's time, or the next limit that ends) and "I go on in a moment."
+PROPOSED: three sentences for the last row: "An instrument is at work." (while a call runs), "I go on at 07:10." (the keeper's time, or the next limit that ends) and "I go on in a moment."
 
 `cargo run -p hx-tui --example alpha -- 80x24` prints all of them on made-up records.

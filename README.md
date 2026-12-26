@@ -12,7 +12,7 @@ swarmness is a harness that lets a handful of coding agents from three model fam
 
 ## Status
 
-**A first version for one person, on a Mac.** `hx` opens one window: connect the accounts you have, say what you want in the current project, and leave. One agent, the keeper, talks with you, gives the work to others, builds whatever it needs to measure it, and hands over the result as a new branch, or as a folder beside a project without git.
+**A first version for one person, on a Mac.** `hx` opens one window: connect the accounts you have, say what you want in the current project, and leave. One agent, the keeper, talks with you, gives the work to others, builds the instruments it needs (something that measures, a queue, a watch, a page for you), and hands over the result as a new branch, or as a folder beside a project without git.
 
 The measuring service of the specifications, for hard problems with a scarce evaluator, is written in Rust in the same repository and has its own commands (`hx --help`). It has not run on a real problem unattended.
 
@@ -35,6 +35,7 @@ Both programs must end up in the same folder. Then, in the folder of a project, 
 - Switch off paid extra usage in the settings of each account first: hx cannot do that for you.
 - To take an account out, stop the work in every project and delete its file and its folder in `~/.hx/accounts`, for example `claude-2.json` and `claude-2`.
 - The work goes on without the window. The Mac does not go to sleep by itself while something is at work or planned. `Stop` in the panel of Esc ends both.
+- The work also goes on when you log in again. For that, hx writes one file when you open it on an open goal: `~/Library/LaunchAgents/dev.swarmness.hx.plist`. It starts the goals that are open and not stopped, and nothing else. Delete the file when you remove hx; while you use hx, it comes back the next time you open a goal. With `$HX_ROOT` set, hx writes no such file.
 
 ## How to build on it
 

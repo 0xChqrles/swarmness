@@ -33,7 +33,8 @@ impl Home {
             versions(l).unwrap(),
             sessions(l).unwrap(),
             instruments(l).unwrap(),
-            page_online(l).unwrap(),
+            calls(l).unwrap(),
+            wakes(l).unwrap(),
         )
     }
 }
@@ -55,8 +56,7 @@ fn task(more: Value) -> Value {
 }
 
 fn version(more: Value) -> Value {
-    let base = json!({"id": "t1.1", "task": "t1", "from": "t0", "commit": "c1",
-        "left_out": [], "measures": []});
+    let base = json!({"id": "t1.1", "task": "t1", "from": "t0", "commit": "c1", "left_out": []});
     with(base, more)
 }
 
@@ -67,20 +67,22 @@ fn session(more: Value) -> Value {
 }
 
 fn instrument(more: Value) -> Value {
-    let base = json!({"id": "o1", "state": "in_use", "text": "Counts the checks that pass."});
+    let base = json!({"id": "o1", "name": "bench", "state": "in_use", "text": "Counts the checks that pass."});
     with(base, more)
 }
 
-fn page(more: Value) -> Value {
-    with(json!({"id": "p1", "state": "online"}), more)
+fn call(more: Value) -> Value {
+    let base = json!({"id": "c1", "instrument": "bench", "set": "o1", "args": ""});
+    with(base, more)
+}
+
+fn wake(more: Value) -> Value {
+    let base = json!({"id": "k1", "instrument": "queue", "text": "A slot is free."});
+    with(base, more)
 }
 
 #[test]
 fn each_event_is_accepted_from_its_writer_only() {
-    let measured = json!([{"instrument": "o1", "result": "It reads well.", "end": "measured",
-        "at": "2027-01-10T21:14:03.120Z"},
-        {"instrument": "o2", "result": "not yet", "asked_at": "2027-01-10T21:14:03Z"},
-        {"instrument": "o2"}]);
     let cases = [
         ("message.said", "owner", message(json!({"who": "owner"}))),
         (
@@ -110,7 +112,7 @@ fn each_event_is_accepted_from_its_writer_only() {
         (
             "version.kept",
             "runner",
-            version(json!({"left_out": ["a"], "measures": measured})),
+            version(json!({"left_out": ["a"]})),
         ),
         ("session.changed", "runner", session(json!({}))),
         (
@@ -127,8 +129,17 @@ fn each_event_is_accepted_from_its_writer_only() {
             "runner",
             instrument(json!({"state": "dropped", "text": "It was wrong."})),
         ),
-        ("page.set", "runner", page(json!({}))),
-        ("page.set", "runner", page(json!({"state": "dropped"}))),
+        ("call.changed", "runner", call(json!({}))),
+        (
+            "call.changed",
+            "runner",
+            call(
+                json!({"task": "t1", "version": "t0", "args": "é".repeat(200),
+                "line": "6", "end": "ended"}),
+            ),
+        ),
+        ("keeper.woken", "runner", wake(json!({}))),
+        ("keeper.woken", "runner", wake(json!({"call": "c12"}))),
     ];
     for (event, writer, data) in cases {
         for by in [
@@ -154,15 +165,20 @@ fn a_field_that_is_missing_or_wrong_is_refused() {
         (
             "version.kept",
             version(json!({})),
-            "id task commit left_out measures",
+            "id task commit left_out",
         ),
         (
             "session.changed",
             session(json!({})),
             "id role account tool_version state",
         ),
-        ("instrument.set", instrument(json!({})), "id state text"),
-        ("page.set", page(json!({})), "id state"),
+        (
+            "instrument.set",
+            instrument(json!({})),
+            "id name state text",
+        ),
+        ("call.changed", call(json!({})), "id instrument set args"),
+        ("keeper.woken", wake(json!({})), "id instrument text"),
     ];
     let mut cases = Vec::new();
     for (event, data, required) in whole {
@@ -207,10 +223,6 @@ fn a_field_that_is_missing_or_wrong_is_refused() {
                 json!({"id": "t2.1"}),
                 json!({"from": "c1"}),
                 json!({"left_out": "a"}),
-                json!({"measures": [{"instrument": "k1"}]}),
-                json!({"measures": [{"result": "5"}]}),
-                json!({"measures": [{"instrument": "o1", "result": 5}]}),
-                json!({"measures": [{"instrument": "o1", "result": "5".repeat(4097)}]}),
             ],
         ),
         (
@@ -233,12 +245,37 @@ fn a_field_that_is_missing_or_wrong_is_refused() {
                 json!({"id": "k1"}),
                 json!({"state": "locked"}),
                 json!({"text": 6}),
+                json!({"name": ""}),
+                json!({"name": "a/b"}),
+                json!({"name": ".."}),
+                json!({"name": "--drop"}),
+                json!({"name": "o3"}),
             ],
         ),
         (
-            "page.set",
-            page,
-            vec![json!({"id": "o1"}), json!({"state": "up"})],
+            "call.changed",
+            call,
+            vec![
+                json!({"id": "k1"}),
+                json!({"instrument": "../bench"}),
+                json!({"set": "bench"}),
+                json!({"task": "t1.1"}),
+                json!({"version": "t1"}),
+                json!({"args": "a".repeat(201)}),
+                json!({"line": "a".repeat(201)}),
+                json!({"started_at": "2027-01-10T21:14:03Z"}),
+                json!({"ended_at": "2027-01-10T21:14:03Z"}),
+            ],
+        ),
+        (
+            "keeper.woken",
+            wake,
+            vec![
+                json!({"id": "c1"}),
+                json!({"instrument": "a b"}),
+                json!({"call": "w1"}),
+                json!({"text": "a".repeat(201)}),
+            ],
         ),
     ] {
         cases.extend(wrong.into_iter().map(|w| (event, make(w))));
@@ -333,21 +370,52 @@ fn a_session_that_lives_can_be_recorded_again() {
 }
 
 #[test]
-fn a_long_line_of_a_result_is_cut() {
-    let line = |end: Option<&str>| {
-        let result = Some(format!("first\n{}\n", "é".repeat(5000)));
-        let (instrument, end) = ("o1".to_string(), end.map(String::from));
-        let measure = Measure {
-            instrument,
-            result,
-            end,
-            asked_at: Some(chrono::Utc::now()),
-            at: None,
-        };
-        measure.line()
+fn a_call_has_its_times_and_one_line_for_its_result() {
+    let mut h = Home::new();
+    h.add("call.changed", "runner", call(json!({"version": "t1.2"})));
+    let runs = calls(&h.l).unwrap().remove(0);
+    assert_eq!((runs.ended_at, runs.is_news()), (None, false));
+    assert_eq!(
+        (runs.what(), runs.result()),
+        ("bench of t1.2".into(), "is running".into())
+    );
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    let mut end = |end: &str, line: Option<&str>| {
+        let more = json!({"end": end, "line": line});
+        h.add("call.changed", "runner", call(more));
+        calls(&h.l).unwrap().remove(0)
     };
-    assert_eq!(line(Some(MEASURED)), "é".repeat(200));
-    assert_eq!(line(None), format!("not yet: {}", "é".repeat(200)));
+    let ended = end(ENDED, Some("6 of 7"));
+    assert_eq!(ended.started_at, runs.started_at);
+    assert!(ended.ended_at.unwrap() > runs.started_at);
+    assert_eq!(ended.version, runs.version);
+    for (how, line, result, is_news) in [
+        (ENDED, Some("6 of 7"), "6 of 7", true),
+        (ENDED, None, "it printed nothing", true),
+        (
+            "failed, exit code 3",
+            Some("no key"),
+            "failed, exit code 3: no key",
+            true,
+        ),
+        (
+            "cut off: hx was stopped",
+            None,
+            "cut off: hx was stopped",
+            true,
+        ),
+        ("stopped: too slow", None, "stopped: too slow", false),
+    ] {
+        let c = end(how, line);
+        assert_eq!((c.result().as_str(), c.is_news()), (result, is_news));
+    }
+}
+
+#[test]
+fn one_line_is_the_last_one_with_words_and_it_is_cut() {
+    assert_eq!(one_line("first\n  6 of 7 \n\n").as_deref(), Some("6 of 7"));
+    assert_eq!(one_line(&"é".repeat(5000)), Some("é".repeat(200)));
+    assert_eq!(one_line(" \n\n"), None);
 }
 
 #[test]
@@ -358,7 +426,8 @@ fn ids_count_from_these_records_only_and_lists_follow_the_number() {
         ("n", "n1"),
         ("w", "w1"),
         ("o", "o1"),
-        ("p", "p1"),
+        ("c", "c1"),
+        ("k", "k1"),
     ] {
         assert_eq!(next_id(&h.l, prefix).unwrap(), first);
     }
@@ -409,32 +478,25 @@ fn ids_count_from_these_records_only_and_lists_follow_the_number() {
 }
 
 #[test]
-fn the_last_entry_says_what_is_in_use() {
+fn the_newest_set_of_a_name_says_what_is_in_use() {
     let mut h = Home::new();
-    assert_eq!(instrument_in_use(&h.l).unwrap(), None);
-    assert_eq!(page_online(&h.l).unwrap(), None);
-    let set = |h: &mut Home, id: &str, state: &str| {
-        h.add(
-            "instrument.set",
-            "runner",
-            instrument(json!({"id": id, "state": state})),
-        );
+    let in_use = |h: &Home| -> Vec<String> {
+        let sets = instruments_in_use(&h.l).unwrap();
+        sets.into_iter().map(|o| o.id).collect()
     };
-    set(&mut h, "o1", "in_use");
-    set(&mut h, "o2", "in_use");
-    assert_eq!(instrument_in_use(&h.l).unwrap().unwrap().id, "o2");
-    set(&mut h, "o3", "dropped");
-    assert_eq!(instrument_in_use(&h.l).unwrap(), None);
-    assert_eq!(instruments(&h.l).unwrap().len(), 3, "all are history");
-
-    h.add("page.set", "runner", page(json!({})));
-    assert_eq!(page_online(&h.l).unwrap().unwrap().id, "p1");
-    h.add(
-        "page.set",
-        "runner",
-        page(json!({"id": "p2", "state": "dropped"})),
-    );
-    assert_eq!(page_online(&h.l).unwrap(), None);
+    assert!(in_use(&h).is_empty());
+    for (id, name, state) in [
+        ("o1", "queue", "in_use"),
+        ("o2", "bench", "in_use"),
+        ("o3", "bench", "in_use"),
+        ("o4", "watch", "in_use"),
+        ("o5", "watch", "dropped"),
+    ] {
+        let set = json!({"id": id, "name": name, "state": state});
+        h.add("instrument.set", "runner", instrument(set));
+    }
+    assert_eq!(in_use(&h), ["o3", "o1"], "in the order of their names");
+    assert_eq!(instruments(&h.l).unwrap().len(), 5, "all are history");
 }
 
 #[test]
@@ -458,13 +520,11 @@ fn a_ledger_built_again_from_its_events_gives_the_same_records() {
         "runner",
         task(json!({"state": "ended", "said": "Done."})),
     );
-    h.add(
-        "version.kept",
-        "runner",
-        version(json!({"measures": [{"instrument": "o1", "result": "6", "end": "measured"}]})),
-    );
+    h.add("version.kept", "runner", version(json!({})));
     h.add("instrument.set", "runner", instrument(json!({})));
-    h.add("page.set", "runner", page(json!({})));
+    h.add("call.changed", "runner", call(json!({})));
+    h.add("call.changed", "runner", call(json!({"end": "ended"})));
+    h.add("keeper.woken", "runner", wake(json!({})));
     let all = h.all();
 
     let view = h.l.view_path().to_path_buf();

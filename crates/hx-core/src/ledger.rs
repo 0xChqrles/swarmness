@@ -117,7 +117,8 @@ pub const KNOWN_EVENT_TYPES: &[&str] = &[
     "version.kept",
     "session.changed",
     "instrument.set",
-    "page.set",
+    "call.changed",
+    "keeper.woken",
 ];
 
 /// Full 17-table SQLite schema (`docs/spec/02-data-model.md` §7 + §12.1 M0 D57 fields).
@@ -3025,7 +3026,7 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
             ));
         }
         "message.said" | "task.changed" | "version.kept" | "session.changed" | "instrument.set"
-        | "page.set" => {
+        | "call.changed" | "keeper.woken" => {
             crate::keeper::validate_keeper_event(event_type, by, data)?;
         }
         _ => {}
@@ -4292,7 +4293,7 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
             )?;
         }
         "message.said" | "task.changed" | "version.kept" | "session.changed" | "instrument.set"
-        | "page.set" => {
+        | "call.changed" | "keeper.woken" => {
             let key = crate::keeper::row_key(t, req_str(d, "id", t)?);
             let row: Option<String> = conn
                 .query_row("SELECT value FROM state WHERE key = ?1", [&key], |r| {

@@ -1,32 +1,35 @@
 //! `./ask`: what the keeper and the workers may ask of hx
 //! (`docs/spec/12-strategist-and-owner-loop.md` §15.3).
 //!
-//! A session writes a file into its `outbox/` and waits for one in its `inbox/`. It needs no
-//! secret and no network, and the supervisor alone writes the ledger.
+//! A session, or a program of an instrument, writes a file into its `outbox/` and
+//! waits for one in its `inbox/`. It needs no secret and no network, and the supervisor alone writes
+//! the ledger.
 
 use std::fs;
-use std::io::Write;
-use std::path::Path;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Local, Utc};
 use hx_adapters::accounts::{pick, Account, Pick, Want};
 use hx_core::keeper::{
-    instruments, messages, next_id, sessions, tasks, versions, Instrument, InstrumentState,
-    Measure, Message, Role, SessionState, Task, TaskState, Version, Who, GOAL, START,
+    calls, in_use, instruments, messages, next_id, sessions, tasks, versions, wakes, Call,
+    Instrument, InstrumentState, Message, Role, SessionState, Task, TaskState, Version, Who,
+    FAILED, GOAL,
 };
 use hx_core::{load_charter, Ledger};
 use serde::{Deserialize, Serialize};
 
 use crate::bench::BenchService;
+use crate::calls::{by_end, call_desk, call_dir, find_call, Waiting};
 use crate::common::{
     atomic_write_bytes, open_dir_nofollow, openat_regular_file_nofollow, plain,
     read_open_file_bounded, truncate_str_chars, Result,
 };
-use crate::instrument::instrument_dir;
+use crate::instrument::{data_dir, instrument_dir, last_bytes};
 use crate::keeper_loop::{
-    find_task, find_version, fresh_dir, last_of_owner, record, refused, write_program, KeeperLoop,
-    Over,
+    find_task, find_version, fresh_dir, last_of_owner, record, refused, what_they_said,
+    write_program, KeeperLoop, Over,
 };
 use crate::supervisor::withdraw;
 use crate::versions::HandedOver;
@@ -35,13 +38,11 @@ use crate::worker_zone::write_inbox_file;
 const MAX_REQUEST_BYTES: usize = 256 * 1024;
 /// How long a session waits for its answer.
 const ANSWER_WAIT: StdDuration = StdDuration::from_secs(60);
-/// How long it still waits when hx has already taken the request.
-const TAKEN_WAIT: StdDuration = StdDuration::from_secs(5);
 /// The most of a text that one line of `look` shows.
 const LINE_BYTES: usize = 100;
-/// Names another request box than the one beside the script: that of the page.
-pub(crate) const BOX: &str = "HX_BOX";
-const TIMES: &str = "say a time such as 30m, 12h or 3d";
+/// How many ended calls `look` shows, and how many `look NAME`.
+const ENDED_CALLS: usize = 20;
+const CALLS_OF_ONE: usize = 50;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "verb", rename_all = "snake_case", deny_unknown_fields)]
@@ -61,17 +62,12 @@ pub enum Ask {
         why: String,
     },
     Instrument {
+        name: String,
         text: String,
         #[serde(default)]
         drop: bool,
     },
-    Page {
-        #[serde(default)]
-        drop: bool,
-    },
-    Measure {
-        id: Option<String>,
-    },
+    Run(Run),
     Say {
         text: String,
     },
@@ -82,9 +78,29 @@ pub enum Ask {
     Wait {
         minutes: u64,
     },
+    /// Answered when that call has ended.
+    WaitFor {
+        id: String,
+    },
     Keeper {
         who: String,
     },
+    /// Only a program of an instrument says this.
+    Wake {
+        text: String,
+    },
+}
+
+/// One call of an instrument.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Run {
+    pub name: String,
+    /// The version that it gets a copy of; `.` is the folder of the worker who asks.
+    pub version: Option<String>,
+    /// What its program reads. The client fills it in from its own standard input.
+    pub stdin: Option<String>,
+    pub args: Vec<String>,
 }
 
 /// `outbox/<id>.json`
@@ -123,14 +139,14 @@ const USAGE: [(&str, &str); 10] = [
     ("stop", "ask stop ID \"why\""),
     (
         "instrument",
-        "ask instrument \"what it measures\", or ask instrument --drop \"why\"",
+        "ask instrument NAME \"what it is\", or ask instrument NAME --drop \"why\"",
     ),
-    ("page", "ask page, or ask page --drop"),
-    ("measure", "ask measure [ID]"),
+    ("run", "ask run [--version ID] [--stdin] NAME [ARG...]"),
     ("say", "ask say \"...\""),
     ("give", "ask give ID \"...\""),
-    ("wait", "ask wait 12h"),
+    ("wait", "ask wait c7, or ask wait 30m, 12h or 3d"),
     ("keeper", "ask keeper ACCOUNT[/NAME]"),
+    ("wake", "ask wake \"...\""),
 ];
 
 /// The error is the usage of that verb.
@@ -139,10 +155,32 @@ pub fn parse(args: &[String]) -> std::result::Result<Ask, String> {
     let Some((_, usage)) = USAGE.iter().find(|(name, _)| *name == verb) else {
         return Err(USAGE.map(|(_, usage)| usage).join("\n"));
     };
-    parse_verb(verb, &args[1..]).ok_or_else(|| match verb {
-        "wait" => format!("{TIMES}: {usage}"),
-        _ => usage.to_string(),
-    })
+    let ask = match verb {
+        "run" => parse_run(&args[1..]),
+        _ => parse_verb(verb, &args[1..]),
+    };
+    ask.ok_or_else(|| usage.to_string())
+}
+
+/// What stands after the name belongs to the program, whatever it looks like.
+fn parse_run(args: &[String]) -> Option<Ask> {
+    let (mut version, mut stdin) = (None, None);
+    let mut args = args.iter();
+    let name = loop {
+        match args.next()?.as_str() {
+            "--version" => version = Some(id_of(args.next()?)),
+            "--stdin" => stdin = Some(String::new()),
+            word if word.is_empty() || word.starts_with('-') => return None,
+            word => break word.to_string(),
+        }
+    };
+    let args = args.cloned().collect();
+    Some(Ask::Run(Run {
+        name,
+        version,
+        stdin,
+        args,
+    }))
 }
 
 fn parse_verb(verb: &str, args: &[String]) -> Option<Ask> {
@@ -158,7 +196,7 @@ fn parse_verb(verb: &str, args: &[String]) -> Option<Ask> {
                 no_instrument = true;
                 continue;
             }
-            ("instrument" | "page", "--drop") => {
+            ("instrument", "--drop") => {
                 drop = true;
                 continue;
             }
@@ -181,7 +219,6 @@ fn parse_verb(verb: &str, args: &[String]) -> Option<Ask> {
     let id = first.as_deref().map(id_of);
     let ask = match verb {
         "look" => Ask::Look { id },
-        "measure" => Ask::Measure { id },
         "task" => Ask::Task {
             text: first?,
             from: from.as_deref().map(id_of),
@@ -192,15 +229,19 @@ fn parse_verb(verb: &str, args: &[String]) -> Option<Ask> {
             id: id?,
             why: words.next()?,
         },
-        "instrument" => Ask::Instrument { text: first?, drop },
-        "page" if first.is_none() => Ask::Page { drop },
-        "page" => return None,
+        "instrument" => Ask::Instrument {
+            name: first?,
+            text: words.next()?,
+            drop,
+        },
         "say" => Ask::Say { text: first? },
         "keeper" => Ask::Keeper { who: first? },
         "give" => Ask::Give {
             id: id?,
             text: words.next()?,
         },
+        "wake" => Ask::Wake { text: first? },
+        _ if first.as_deref().is_some_and(is_call) => Ask::WaitFor { id: id? },
         _ => Ask::Wait {
             minutes: minutes(&first?)?,
         },
@@ -211,6 +252,11 @@ fn parse_verb(verb: &str, args: &[String]) -> Option<Ask> {
 /// An ID, also when it is written as the tag of a version, `hx/t3.1`.
 fn id_of(word: &str) -> String {
     word.strip_prefix("hx/").unwrap_or(word).to_string()
+}
+
+fn is_call(word: &str) -> bool {
+    let number = word.strip_prefix('c').unwrap_or_default();
+    !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn minutes(time: &str) -> Option<u64> {
@@ -225,17 +271,27 @@ fn minutes(time: &str) -> Option<u64> {
     count.checked_mul(minutes).filter(|m| *m > 0)
 }
 
-/// Sends a request from `folder` and prints the reply: 0 yes, 1 no, 3 no answer in 60 s.
+/// Sends a request from `folder` and prints the reply: 0 yes, 1 no, 3 no answer. hx has 60 s to take
+/// a request. One that it has taken is waited for.
 pub fn client(folder: &Path, args: &[String]) -> i32 {
-    client_within(folder, args, ANSWER_WAIT, TAKEN_WAIT)
+    client_within(folder, args, ANSWER_WAIT)
 }
 
-fn client_within(folder: &Path, args: &[String], wait: StdDuration, taken: StdDuration) -> i32 {
-    let ask = match parse(args) {
+fn client_within(folder: &Path, args: &[String], wait: StdDuration) -> i32 {
+    let mut ask = match parse(args) {
         Ok(ask) => ask,
         Err(usage) => return say(&usage, 1),
     };
-    match exchange(folder, ask, wait, taken) {
+    if let Ask::Run(Run {
+        stdin: Some(input), ..
+    }) = &mut ask
+    {
+        if let Err(e) = std::io::stdin().read_to_string(input) {
+            let words = format!("{e}: write it into a file and name the file");
+            return say(&words, 1);
+        }
+    }
+    match exchange(folder, ask, wait) {
         Ok(Some(reply)) => say(&reply.text, i32::from(!reply.ok)),
         Ok(None) => say("no answer yet: hx may be stopped. Try once more.", 3),
         Err(e) => say(&plain(e), 1),
@@ -244,20 +300,21 @@ fn client_within(folder: &Path, args: &[String], wait: StdDuration, taken: StdDu
 
 /// Prints without a panic when nobody reads it.
 fn say(text: &str, code: i32) -> i32 {
-    let _ = writeln!(std::io::stdout(), "{text}");
+    if !text.is_empty() {
+        let _ = writeln!(std::io::stdout(), "{text}");
+    }
     code
 }
 
-fn exchange(
-    folder: &Path,
-    ask: Ask,
-    wait: StdDuration,
-    taken: StdDuration,
-) -> Result<Option<Reply>> {
+fn exchange(folder: &Path, ask: Ask, wait: StdDuration) -> Result<Option<Reply>> {
     let millis = Utc::now().timestamp_millis();
     let id = format!("{millis}-{}", std::process::id());
     let name = format!("{id}.json");
-    let request = serde_json::to_vec(&Request { id, ask })?;
+    let request = Request {
+        id: id.clone(),
+        ask,
+    };
+    let request = serde_json::to_vec(&request)?;
     if request.len() > MAX_REQUEST_BYTES {
         return Err(refused(
             "that is too long: write it into a file and name the file",
@@ -273,7 +330,19 @@ fn exchange(
     if withdraw(&outbox) {
         return Ok(None);
     }
-    Ok(await_reply(&inbox, taken))
+    // hx leaves this for as long as it holds the request. One that has broken off does not.
+    let held = taken_file(folder, &id);
+    while held.exists() {
+        if let Some(reply) = await_reply(&inbox, StdDuration::from_secs(1)) {
+            return Ok(Some(reply));
+        }
+    }
+    // The answer comes before that file goes.
+    Ok(await_reply(&inbox, StdDuration::ZERO))
+}
+
+fn taken_file(folder: &Path, id: &str) -> PathBuf {
+    folder.join("outbox").join(format!("{id}.json.taken"))
 }
 
 fn await_reply(inbox: &Path, wait: StdDuration) -> Option<Reply> {
@@ -296,7 +365,7 @@ pub(crate) fn fresh_box(folder: &Path) -> Result<()> {
     fresh_dir(&folder.join("inbox"))
 }
 
-/// Makes the request box of a session, and its `ask`.
+/// Makes the request box of a session or a program, and its `ask`.
 pub(crate) fn prepare(folder: &Path, program: &Path) -> Result<()> {
     fresh_box(folder)?;
     let program = program.to_string_lossy();
@@ -308,12 +377,14 @@ pub(crate) fn prepare(folder: &Path, program: &Path) -> Result<()> {
     }
     let script = format!(
         "#!/bin/sh\nhere=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n\
-         exec \"{program}\" \"${{{BOX}:-$here}}\" \"$@\"\n"
+         exec \"{program}\" \"$here\" \"$@\"\n"
     );
     write_program(&folder.join("ask"), &script)
 }
 
-/// Takes the requests out of a box, oldest first. One that cannot be read is deleted.
+/// Takes the requests out of a box, oldest first. One that cannot be read is deleted. The file of
+/// any other stays until [`send_reply`]: so its client knows that hx holds it, and asks no second
+/// time for what is done already.
 pub(crate) fn take_requests(folder: &Path) -> Vec<Request> {
     let outbox = folder.join("outbox");
     let Ok(dir) = open_dir_nofollow(&outbox) else {
@@ -334,89 +405,131 @@ pub(crate) fn take_requests(folder: &Path) -> Vec<Request> {
         }
         let raw = openat_regular_file_nofollow(&dir, &taken)
             .and_then(|file| read_open_file_bounded(file, MAX_REQUEST_BYTES));
-        let _ = fs::remove_file(outbox.join(&taken));
         let request = raw
             .ok()
             .and_then(|raw| serde_json::from_slice::<Request>(&raw).ok());
         let is_id =
             |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit() || b == b'-');
-        requests.extend(request.filter(|r| is_id(&r.id) && name == format!("{}.json", r.id)));
+        let request = request.filter(|r| is_id(&r.id) && name == format!("{}.json", r.id));
+        if request.is_none() {
+            let _ = fs::remove_file(outbox.join(&taken));
+        }
+        requests.extend(request);
     }
     requests
 }
 
 pub(crate) fn send_reply(folder: &Path, reply: &Reply) -> Result<()> {
     let name = format!("{}.json", reply.id);
-    write_inbox_file(&folder.join("inbox"), &name, &serde_json::to_vec(reply)?)?;
-    Ok(())
+    let sent = write_inbox_file(&folder.join("inbox"), &name, &serde_json::to_vec(reply)?);
+    let _ = fs::remove_file(taken_file(folder, &reply.id));
+    sent.map(|_| ())
 }
 
 impl KeeperLoop {
-    /// Answers one request. Only a ledger that cannot be written is an error.
+    /// What one request is answered. `None`: later.
     pub(crate) fn answer(
         &mut self,
         bench: &mut BenchService,
         session: &str,
-        request: Request,
+        request: &str,
+        ask: Ask,
         now: DateTime<Utc>,
-    ) -> Result<Reply> {
-        let asking = self.live.get(session).map(|l| l.session.clone());
-        let asking = asking.ok_or_else(|| refused("this session has ended"))?;
-        // The keeper gave the task out without the instrument: then there is none for this worker.
-        let has_all = match &asking.task {
+    ) -> Result<Option<String>> {
+        let asking = self.live.get(session).map(|l| l.session.task.clone());
+        let task = asking.ok_or_else(|| refused("this session has ended"))?;
+        let task = task.as_deref();
+        // The keeper gave the task out without the instruments: then there is none for this worker.
+        let has_all = match task {
             Some(task) => !find_task(bench.ledger(), task)?.no_instrument,
             None => true,
         };
-        let done = match (&asking.task, request.ask) {
-            (_, Ask::Look { id }) => self.look(bench, id.as_deref(), has_all, now),
-            (Some(task), Ask::Measure { id: None }) if has_all => self.measure_folder(bench, task),
-            (Some(_), _) if has_all => {
-                Err(refused("that is for the keeper; you have measure and look"))
-            }
-            (Some(_), _) => Err(refused("that is for the keeper; you have look")),
-            (None, Ask::Measure { id }) => self.measure_named(bench, id),
-            (
-                None,
-                Ask::Task {
-                    text,
-                    from,
-                    model,
-                    no_instrument,
-                },
-            ) => self.open_task(bench, text, from, model, no_instrument, now),
-            (None, Ask::Stop { id, why }) if id.contains('.') || id == START => {
-                self.stop_measure(bench, &id, &why)
-            }
-            (None, Ask::Stop { id, why }) => self.stop(bench, &id, why, now),
-            (None, Ask::Instrument { text, drop: false }) => self.use_instrument(bench, text),
-            (None, Ask::Instrument { text, drop: true }) => self.drop_instrument(bench, text),
-            (None, Ask::Page { drop: false }) => self.put_page_online(bench),
-            (None, Ask::Page { drop: true }) => self.drop_page(bench),
-            (None, Ask::Say { text }) => tell_owner(bench, text),
-            (None, Ask::Give { id, text }) => self.give(bench, &id, text),
-            (None, Ask::Wait { minutes }) => self.wait(session, minutes, now),
-            (None, Ask::Keeper { who }) => self.name_keeper(bench, session, who, now),
+        let is_for_all = match &ask {
+            Ask::Look { .. } | Ask::Wake { .. } => true,
+            Ask::Instrument { .. } | Ask::Run(_) | Ask::WaitFor { .. } => has_all,
+            Ask::Stop { id, .. } => has_all && is_call(id),
+            _ => false,
         };
-        let mut reply = Reply::new(request.id, done);
-        if asking.role == Role::Keeper {
-            reply.text += &self.new_words(bench.ledger())?;
+        if task.is_some() && !is_for_all {
+            return Err(refused(match has_all {
+                true => {
+                    "that is for the keeper; you have look, run, wait c7, stop c7 and instrument"
+                }
+                false => "that is for the keeper; you have look",
+            }));
         }
-        Ok(reply)
+        let done = match ask {
+            Ask::Look { id } => self.look(bench, id.as_deref(), has_all, now),
+            Ask::Task {
+                text,
+                from,
+                model,
+                no_instrument,
+            } => self.open_task(bench, text, from, model, no_instrument, now),
+            Ask::Stop { id, why } if is_call(&id) => self.stop_call(bench, &id, &why, now),
+            Ask::Stop { id, why } => self.stop(bench, &id, why, now),
+            Ask::Instrument { name, text, drop } => match drop {
+                true => self.drop_instrument(bench, name, text),
+                false => self.use_instrument(bench, name, text),
+            },
+            Ask::Run(run) => self.run(bench, task, run, now),
+            Ask::Say { text } => tell_owner(bench, text),
+            Ask::Give { id, text } => self.give(bench, &id, text),
+            Ask::Wait { minutes } => self.wait(session, minutes, now),
+            Ask::WaitFor { id } => {
+                if find_call(bench.ledger(), &id)?.end.is_none() {
+                    self.waits.push(Waiting {
+                        session: session.to_string(),
+                        request: request.to_string(),
+                        call: id,
+                    });
+                    return Ok(None);
+                }
+                self.look(bench, Some(&id), has_all, now)
+            }
+            Ask::Keeper { who } => self.name_keeper(bench, session, who, now),
+            Ask::Wake { .. } => Err(refused("wake is for the programs of an instrument")),
+        };
+        done.map(Some)
+    }
+
+    /// Sends an answer to a session. Only a ledger that cannot be read is an error. When it is late
+    /// its client may be gone: then the next answer brings the owner's words once more.
+    pub(crate) fn reply(
+        &mut self,
+        bench: &BenchService,
+        session: &str,
+        request: String,
+        done: Result<String>,
+        is_late: bool,
+    ) -> Result<()> {
+        let Some(live) = self.live.get(session) else {
+            return Ok(());
+        };
+        let (folder, role) = (live.folder.clone(), live.session.role);
+        let mut reply = Reply::new(request, done);
+        if role == Role::Keeper {
+            let all = messages(bench.ledger())?;
+            reply.text += &self.new_words(&all);
+            if !is_late {
+                self.told = last_of_owner(&all);
+            }
+        }
+        // A session that broke its own inbox does not hear the answer.
+        let _ = send_reply(&folder, &reply);
+        Ok(())
     }
 
     /// What the owner wrote since the keeper was last told, so that a long session hears it too.
-    fn new_words(&mut self, l: &Ledger) -> Result<String> {
-        let all = messages(l)?;
+    fn new_words(&self, all: &[Message]) -> String {
         let from = match &self.told {
             Some(told) => all.iter().position(|m| m.id == *told).map_or(0, |i| i + 1),
             None => 0,
         };
         let by_owner = |m: &&Message| m.who == Who::Owner;
         let new = all[from..].iter().filter(by_owner);
-        let words = new.map(|m| format!("\nThe owner wrote: \"{}\"", m.text));
-        let words = words.collect();
-        self.told = last_of_owner(&all);
-        Ok(words)
+        new.map(|m| format!("\nThe owner wrote: \"{}\"", m.text))
+            .collect()
     }
 
     fn open_task(
@@ -524,32 +637,11 @@ impl KeeperLoop {
         Ok(said)
     }
 
-    fn measure_named(&mut self, bench: &mut BenchService, id: Option<String>) -> Result<String> {
-        let id = id.ok_or_else(|| refused("ask measure ID"))?;
-        let Version { id, task, .. } = named_version(bench.ledger(), &id)?;
-        let mut said = self.measure(bench, &id)?;
-        let is_it = |t: &Task| t.id == task && t.state == TaskState::Running;
-        if tasks(bench.ledger())?.iter().any(is_it) {
-            said += &format!(
-                "; you are not started for the result before {task} ends: \
-                 ./ask wait 10m if you need it sooner"
-            );
-        }
-        Ok(said)
-    }
-
-    /// The present state of a worker's folder, as a version of its own.
-    fn measure_folder(&mut self, bench: &mut BenchService, task: &str) -> Result<String> {
-        self.can_measure(bench)?;
-        let id = self.keep(bench, task, None)?.id;
-        self.measure(bench, &id)
-    }
-
     fn wait(&mut self, session: &str, minutes: u64, now: DateTime<Utc>) -> Result<String> {
         let wait = i64::try_from(minutes).ok().and_then(Duration::try_minutes);
         let at = wait.and_then(|wait| now.checked_add_signed(wait));
         let (Some(at), Some(live)) = (at, self.live.get_mut(session)) else {
-            return Err(refused(TIMES));
+            return Err(refused("that time is too long"));
         };
         // Written with the end of the session: before that nothing is waited for.
         live.session.wake_at = Some(at);
@@ -602,25 +694,43 @@ impl KeeperLoop {
         now: DateTime<Utc>,
     ) -> Result<String> {
         let l = bench.ledger();
-        match id {
-            None => self.overview(l, has_all, now),
-            Some("page") => self.look_at_page(bench),
-            Some("instrument") if has_all => history(l, now),
-            Some(id) if has_all && id.starts_with('o') => look_at_instrument(bench, id, now),
-            Some(id) => look_at(l, id, has_all),
+        let Some(id) = id else {
+            return self.overview(bench, has_all, now);
+        };
+        if has_all && is_call(id) {
+            return look_at_call(bench, &find_call(l, id)?, now);
+        }
+        let mut sets = instruments(l)?;
+        sets.retain(|o| has_all && (o.name == id || o.id == id));
+        match sets.last() {
+            Some(set) if set.id == id => Ok(look_at_set(bench, set, now)),
+            Some(_) => self.look_at_instrument(bench, &sets, now),
+            None => look_at(l, id, has_all),
         }
     }
 
-    fn overview(&self, l: &Ledger, has_all: bool, now: DateTime<Utc>) -> Result<String> {
+    fn overview(&self, bench: &BenchService, has_all: bool, now: DateTime<Utc>) -> Result<String> {
+        let l = bench.ledger();
         let accounts = self.config.tools.accounts()?;
         let mut out = String::from("accounts\n");
         for account in &accounts {
             out += &account_lines(account, now);
         }
         if has_all {
-            out += &match instruments(l)?.last() {
-                None => "no instrument is in use\n".to_string(),
-                Some(o) => format!("instrument\n{}", instrument_line(o, now)),
+            let all = instruments(l)?;
+            let lines = in_use(&all).into_iter().map(|set| {
+                let state = self.service_state(bench, set);
+                let state = state.map(|s| format!(", {s}")).unwrap_or_default();
+                let (name, id) = (&set.name, &set.id);
+                let since = clock(set.at, now);
+                format!(
+                    "  {name}  {id}, since {since}{state}: {}\n",
+                    line(&set.text)
+                )
+            });
+            out += &match lines.collect::<String>() {
+                none if none.is_empty() => "no instrument is in use\n".to_string(),
+                lines => format!("instruments\n{lines}"),
             };
         }
 
@@ -641,7 +751,7 @@ impl KeeperLoop {
                     over += &format!("  {id}  stopped: {}\n", line(why));
                 }
                 (TaskState::Running, Some(s)) => {
-                    let minutes = (now - s.started_at).num_minutes().max(0);
+                    let minutes = minutes_since(s.started_at, now);
                     let from = &task.from;
                     let account = &s.account;
                     running += &format!("  {id}  from {from}, {account}, {minutes} min: {text}\n");
@@ -653,33 +763,56 @@ impl KeeperLoop {
                 }
             }
         }
-        let (mut waiting, mut measured) = (String::new(), String::new());
-        for version in versions(l)?.iter().filter(|_| has_all) {
-            let (id, last) = (&version.id, version.measures.last());
-            let Some(m) = last else {
-                continue;
-            };
-            let line = m.line();
-            if m.end.is_some() {
-                measured += &format!("  {id}  {line}\n");
-            } else if self.call.as_ref().is_some_and(|c| c.version == *id) {
-                running += &format!("  {id}  the instrument\n");
-            } else if m.asked_at.is_some() {
-                waiting += &format!("  {id}  {line}\n");
-            } else {
-                waiting += &format!("  {id}  is measured when its turn comes\n");
+        let mut ended = String::new();
+        if has_all {
+            let calls = calls(l)?;
+            for c in calls.iter().filter(|c| c.end.is_none()) {
+                let minutes = minutes_since(c.started_at, now);
+                running += &format!("  {}  {}, by {}, {minutes} min\n", c.id, c.what(), whose(c));
             }
+            ended = call_lines(&by_end(calls), ENDED_CALLS);
         }
         for (name, lines) in [
             ("running", running),
             ("open", open),
-            ("waiting", waiting),
-            ("measured", measured),
+            ("calls ended", ended),
             ("ended", over),
         ] {
             if !lines.is_empty() {
                 out += &format!("{name}\n{lines}");
             }
+        }
+        Ok(out.trim_end().to_string())
+    }
+
+    /// `history` has the sets of one name.
+    fn look_at_instrument(
+        &self,
+        bench: &BenchService,
+        history: &[Instrument],
+        now: DateTime<Utc>,
+    ) -> Result<String> {
+        let mut out = String::new();
+        let mut name = "";
+        if let Some(set) = history.last() {
+            name = &set.name;
+            out = look_at_set(bench, set, now);
+            let data = data_dir(&self.config, name);
+            out += &format!("\nits data: {}\n", data.display());
+            if set.state == InstrumentState::InUse {
+                let service = self.look_at_service(bench, set)?;
+                out += &service.map(|s| format!("{s}\n")).unwrap_or_default();
+            }
+        }
+        out += "history\n";
+        for set in history.iter().rev() {
+            let (state, since) = (state_of(set), clock(set.at, now));
+            out += &format!("  {}  {state} {since}: {}\n", set.id, line(&set.text));
+        }
+        let mut its = calls(bench.ledger())?;
+        its.retain(|c| c.instrument == name);
+        if !its.is_empty() {
+            out += &format!("calls\n{}", call_lines(&its, CALLS_OF_ONE));
         }
         Ok(out.trim_end().to_string())
     }
@@ -715,7 +848,7 @@ fn tell_owner(bench: &mut BenchService, text: String) -> Result<String> {
 }
 
 /// `t5.1`, or `t5` for the last version of that task.
-fn named_version(l: &Ledger, id: &str) -> Result<Version> {
+pub(crate) fn named_version(l: &Ledger, id: &str) -> Result<Version> {
     match last_version(l, id)? {
         Some(last) => Ok(last),
         None => find_version(l, id),
@@ -731,6 +864,7 @@ fn look_at(l: &Ledger, id: &str, has_all: bool) -> Result<String> {
     let of_task = |v: &Version| v.task == id || v.id == id;
     let mut mine = versions(l)?;
     mine.retain(of_task);
+    let calls = calls(l)?;
     let mut out = String::new();
     if let Some(task) = tasks(l)?.into_iter().find(|t| t.id == id) {
         let state = match task.state {
@@ -755,58 +889,76 @@ fn look_at(l: &Ledger, id: &str, has_all: bool) -> Result<String> {
         if !version.left_out.is_empty() {
             out += &format!("  left out: {}\n", version.left_out.join(", "));
         }
-        for m in version.measures.iter().filter(|_| has_all) {
-            out += &format!("  by {}, {}\n", m.instrument, measure_words(m));
+        let had_it = |c: &&Call| has_all && c.version.as_ref() == Some(&version.id);
+        for c in calls.iter().filter(had_it) {
+            out += &format!("  {}  {}: {}\n", c.id, c.instrument, c.result());
         }
     }
     Ok(out.trim_end().to_string())
 }
 
-/// Every instrument and every time without one, the newest first.
-fn history(l: &Ledger, now: DateTime<Utc>) -> Result<String> {
-    let all = instruments(l)?;
-    let lines: String = all.iter().rev().map(|o| instrument_line(o, now)).collect();
-    if lines.is_empty() {
-        return Ok("there was no instrument yet".to_string());
+fn state_of(set: &Instrument) -> &'static str {
+    match set.state {
+        InstrumentState::InUse => "put in use",
+        InstrumentState::Dropped => "taken out of use",
     }
-    Ok(lines.trim_end().to_string())
 }
 
-fn instrument_line(o: &Instrument, now: DateTime<Utc>) -> String {
-    let state = match o.state {
-        InstrumentState::InUse => "",
-        InstrumentState::Dropped => "none in use: ",
-    };
-    format!(
-        "  {}  since {}: {state}{}\n",
-        o.id,
-        clock(o.at, now),
-        line(&o.text)
-    )
-}
-
-fn look_at_instrument(bench: &BenchService, id: &str, now: DateTime<Utc>) -> Result<String> {
-    let found = instruments(bench.ledger())?
-        .into_iter()
-        .find(|o| o.id == id);
-    let o = found.ok_or_else(|| refused(&format!("there is no {id}")))?;
-    let mut out = format!("{id}, since {}\n{}", clock(o.at, now), o.text);
-    if o.state == InstrumentState::InUse {
+fn look_at_set(bench: &BenchService, set: &Instrument, now: DateTime<Utc>) -> String {
+    let (id, name) = (&set.id, &set.name);
+    let mut out = format!("{name}, {id}, {} {}", state_of(set), clock(set.at, now));
+    out += &format!("\n{}", set.text);
+    if set.state == InstrumentState::InUse {
         out += &format!("\nits files: {}", instrument_dir(bench, id).display());
     }
-    Ok(out)
+    out
 }
 
-/// All that a record holds of it.
-fn measure_words(m: &Measure) -> String {
-    let end = m.end.as_deref().unwrap_or(match m.asked_at {
-        Some(_) => "not yet",
-        None => "is being measured",
-    });
-    match &m.result {
-        Some(result) => format!("{end}:\n{result}"),
-        None => end.to_string(),
+fn look_at_call(bench: &BenchService, c: &Call, now: DateTime<Utc>) -> Result<String> {
+    let mut out = format!("{}, {}, {}, by {}\n", c.id, c.what(), c.set, whose(c));
+    if !c.args.is_empty() {
+        out += &format!("given: {}\n", c.args);
     }
+    let started = clock(c.started_at, now);
+    out += &match (&c.end, c.ended_at) {
+        (Some(end), Some(at)) => format!("started {started}, until {}: {end}\n", clock(at, now)),
+        _ => format!("started {started}, is running\n"),
+    };
+    out += &format!("its folder: {}\n", call_dir(bench, &c.id).display());
+    let mut spoke = wakes(bench.ledger())?;
+    spoke.retain(|k| k.call.as_ref() == Some(&c.id));
+    for line in what_they_said(&spoke) {
+        out += &format!("{line}\n");
+    }
+    let desk = call_desk(bench, &c.id);
+    let has_failed = c.end.as_ref().is_some_and(|end| end.starts_with(FAILED));
+    for (file, title) in [("out", "it printed:"), ("err", "its errors:")] {
+        let printed = last_bytes(&desk.join(file));
+        if !printed.is_empty() && (file == "out" || has_failed) {
+            out += &format!("{title}\n{printed}\n");
+        }
+    }
+    Ok(out.trim_end().to_string())
+}
+
+/// The last ones, the newest first, and how many there were before.
+fn call_lines(calls: &[Call], most: usize) -> String {
+    let last = calls.iter().rev().take(most);
+    let mut lines: String = last
+        .map(|c| format!("  {}  {}: {}\n", c.id, c.what(), line(&c.result())))
+        .collect();
+    if calls.len() > most {
+        lines += &format!("  and {} before\n", calls.len() - most);
+    }
+    lines
+}
+
+fn whose(call: &Call) -> &str {
+    call.task.as_deref().unwrap_or("the keeper")
+}
+
+fn minutes_since(then: DateTime<Utc>, now: DateTime<Utc>) -> i64 {
+    (now - then).num_minutes().max(0)
 }
 
 /// One line for the account, and one for each model that is closed on it.
@@ -868,28 +1020,37 @@ mod tests {
 
     const SHORT: StdDuration = StdDuration::from_millis(60);
 
-    /// Without an answer the request is taken back; one that hx has taken may still be answered.
+    /// Without an answer the request is taken back.
     #[test]
     fn without_an_answer_the_request_is_taken_back() {
         let tmp = tempfile::TempDir::new().unwrap();
         let line = ["look".to_string()];
-        assert_eq!(client_within(tmp.path(), &line, SHORT, SHORT), 3);
+        assert_eq!(client_within(tmp.path(), &line, SHORT), 3);
         assert_eq!(take_requests(tmp.path()), []);
+    }
 
-        let folder = tmp.path().to_path_buf();
-        let hx = std::thread::spawn(move || loop {
-            if let [request] = &take_requests(&folder)[..] {
-                std::thread::sleep(SHORT * 3);
-                let reply = Reply {
-                    id: request.id.clone(),
-                    ok: true,
-                    text: "late".to_string(),
-                };
-                return send_reply(&folder, &reply).unwrap();
-            }
-        });
-        let long = StdDuration::from_secs(20);
-        assert_eq!(client_within(tmp.path(), &line, SHORT, long), 0);
-        hx.join().unwrap();
+    /// Whatever hx has taken is waited for, or it would be asked for twice. When hx has lost it the
+    /// wait ends.
+    #[test]
+    fn a_client_waits_for_as_long_as_hx_holds_its_request() {
+        for (line, is_answered) in [("run bench", true), ("wait c7", true), ("wait c7", false)] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let folder = tmp.path().to_path_buf();
+            let hx = std::thread::spawn(move || loop {
+                if let [request] = &take_requests(&folder)[..] {
+                    std::thread::sleep(SHORT * 10);
+                    if !is_answered {
+                        return fresh_box(&folder).unwrap();
+                    }
+                    let reply = Reply::new(request.id.clone(), Ok("late".to_string()));
+                    return send_reply(&folder, &reply).unwrap();
+                }
+            });
+            let line: Vec<String> = line.split(' ').map(String::from).collect();
+            let code = if is_answered { 0 } else { 3 };
+            assert_eq!(client_within(tmp.path(), &line, SHORT), code);
+            hx.join().unwrap();
+            assert_eq!(fs::read_dir(tmp.path().join("outbox")).unwrap().count(), 0);
+        }
     }
 }

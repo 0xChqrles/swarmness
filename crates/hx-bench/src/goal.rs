@@ -50,7 +50,7 @@ fn fill(home: &Path, project: &Path, words: &str) -> Result<()> {
     let kept = Versions::open(home).start(project)?;
     let goal = GoalFile {
         project: project.to_path_buf(),
-        port: None,
+        ports: Default::default(),
     };
     atomic_write_json(&home.join("goal.json"), &goal)?;
 
@@ -62,7 +62,7 @@ fn fill(home: &Path, project: &Path, words: &str) -> Result<()> {
     ledger.append("charter.changed", "owner", active)?;
 
     let version = json!({"id": START, "task": START, "commit": kept.commit,
-        "left_out": kept.left_out, "measures": []});
+        "left_out": kept.left_out});
     ledger.append("version.kept", "runner", version)?;
     write_empty_pack(&home.join("pack"))
 }

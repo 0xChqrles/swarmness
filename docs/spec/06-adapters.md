@@ -557,11 +557,11 @@ The owner asked for a personal alpha made of basic primitives: one person, one M
 | Decision | What changes | Why |
 |---|---|---|
 | D2 | the agents run under the owner's own macOS user, not a worker user, and with full access (11.1) | the owner's choice (2026-12-26). A second user needs new sign-ins and new tool installs, for a tool that one person uses on their own Mac |
-| D54, D58 | the network is open to agents, to the instrument and to measured code | what an agent may reach outside is words from the owner to the keeper. hx has no feature for it and must not be in the way |
+| D54, D58 | the network is open to agents, and to the programs of instruments and what they start | what an agent may reach outside is words from the owner to the keeper. hx has no feature for it and must not be in the way |
 
 ### 11.1 Full access
 
-"No protection please, yolo mode by default, full disk access for everybody" (the owner, 2026-12-26). hx puts nothing around an agent, the instrument or the page, and each tool runs with its own checks off. They can read and change whatever the owner's user can: the project, hx's records, the other accounts, the rest of the Mac. The network is open. The screen where accounts are connected says so.
+"No protection please, yolo mode by default, full disk access for everybody" (the owner, 2026-12-26). hx puts nothing around an agent or a program of an instrument, and each tool runs with its own checks off. They can read and change whatever the owner's user can: the project, hx's records, the other accounts, the rest of the Mac. The network is open. The screen where accounts are connected says so.
 
 - What keeps the owner's project as it is, is the way of working and no lock: each task has its own copy, and hx itself writes to the project only when the keeper gives a version ([03](03-pack-interface.md#131-versions)).
 - There is no setting for it. An owner who wants an agent to stay away from something says it to the keeper.

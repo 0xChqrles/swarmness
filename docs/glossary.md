@@ -47,13 +47,16 @@ This file defines, in one line each, the terms of art used by the [founding issu
 | Term | Meaning |
 |---|---|
 | window | what `hx` without an argument opens: one goal in the current project ([09](spec/09-owner-controls.md#14-the-window-of-hx)) |
-| keeper | the one lasting agent of a goal: it talks with the owner, gives out tasks, builds the instrument and hands over the result. Each of its sessions is new and starts from its notes |
+| keeper | the one lasting agent of a goal: it talks with the owner, gives out tasks, builds instruments and hands over the result. Each of its sessions is new and starts from its notes |
 | worker | an agent on one task, in a copy of a version |
 | task | a piece of work that the keeper gives out, `t1`; it starts from a version |
 | version | the files of a task as hx kept them, `t1.2`; `t0` is the start: the last commit of the project, or its files where there is no git |
-| instrument | what the keeper built to measure versions, `o1`. It is a folder with anything in it and rules on nothing |
+| instrument | a folder with a name that the keeper or a worker built to help with the work: programs, a text, anything. It rules on nothing ([03](spec/03-pack-interface.md#132-instruments)) |
+| set | one time that an instrument was put in use, or dropped, `o1`. hx keeps its files as they were then |
+| call | one start of the program `run` of an instrument, `c1` |
+| service | the program `serve` of an instrument in use, which hx keeps running |
 | given | said of a version that the keeper handed over: a new branch, or a folder beside the project |
-| page | an optional web page on this Mac that the keeper builds for the owner |
+| page | an optional web page on this Mac that the keeper builds for the owner: the service of the instrument named `page` |
 | account | one sign-in of a vendor's tool that hx may use; another meaning than the kind of question below |
 | parent, engine | the two processes behind the window ([01](spec/01-architecture.md#45-the-processes-of-hx)) |
 

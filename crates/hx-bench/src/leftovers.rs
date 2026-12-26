@@ -12,13 +12,13 @@ use hx_adapters::adapter::run_command_with_timeout;
 use crate::keeper_loop::STOP_GRACE;
 
 /// Ends each program of this user that works inside `folder` and has no terminal: one with a
-/// terminal is the owner's, who looks around there. The group `spared` is left alone.
-pub(crate) fn end_leftovers(folder: &Path, spared: Option<u32>) {
+/// terminal is the owner's, who looks around there. `is_spared` takes a process group and its folder.
+pub(crate) fn end_leftovers(folder: &Path, is_spared: impl Fn(u32, &Path) -> bool) {
     let Ok(folder) = fs::canonicalize(folder) else {
         return;
     };
     let mut inside = working_folders();
-    inside.retain(|p| p.folder.starts_with(&folder) && Some(p.group) != spared);
+    inside.retain(|p| p.folder.starts_with(&folder) && !is_spared(p.group, &p.folder));
     let ids: Vec<i32> = inside.iter().map(|p| p.id).collect();
     let left = without_terminal(&ids);
     left.iter().for_each(|id| signal(*id, libc::SIGTERM));

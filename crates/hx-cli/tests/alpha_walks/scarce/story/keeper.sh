@@ -1,19 +1,34 @@
+# Each start is for something that an instrument did: $1 says what.
+make() {
+  mkdir -p "$1"
+  cat > "$1/$2"
+  chmod +x "$1/$2"
+}
+{
 if [ ! -s notes.md ]; then
-  mkdir -p results page
-  # The machine is started by hand: the instrument waits until the result of this version is in
-  # results/, under its ID.
-  cat > instrument/run <<RUN
+  # The owner switches the machine on by hand: a call takes as long as that takes.
+  make instruments/bench run <<'RUN'
 #!/bin/sh
-result=$PWD/results/\$2
-echo asked >> "\$TMPDIR/asked"
-if [ -f "\$result" ]; then
-  echo "\$(cat "\$result"), after \$(wc -l < "\$TMPDIR/asked" | tr -d ' ') questions"
-else
-  echo "waiting for the big machine"
-  exit 75
-fi
+until [ -f "$HOME/machine-is-on" ]; do sleep 0.2; done
+sleep 1
+echo "$(cat answer) steps in 12.5 s"
 RUN
-  cat > page/serve <<'SERVE'
+  make instruments/queue run <<'RUN'
+#!/bin/sh
+mkdir -p "$HX_DATA/jobs"
+touch "$HX_DATA/jobs/$1"
+echo "$1 is in the queue"
+RUN
+  # One at a time gets its turn.
+  make instruments/queue serve <<'SERVE'
+#!/bin/sh
+while sleep 0.2; do
+  for job in jobs/*; do
+    [ -f "$job" ] && rm "$job" && ask wake "it is the turn of ${job#jobs/}"
+  done
+done
+SERVE
+  make instruments/page serve <<'SERVE'
 #!/usr/bin/perl
 use IO::Socket::INET;
 my $all = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $ENV{PORT},
@@ -24,16 +39,24 @@ while (my $one = $all->accept) {
     close $one;
 }
 SERVE
-  chmod +x instrument/run page/serve
-  ./ask instrument "The time on the big machine, as I read it there."
-  ./ask page
+  make instruments/page stop <<'STOP'
+#!/bin/sh
+sleep 1
+echo "the page is closed" >> closed
+STOP
+  mkdir -p instruments/page/data/results
+  ./ask instrument bench "The time on the big machine."
+  ./ask instrument queue "Who may use the big machine next."
+  ./ask instrument page "The versions with a result."
   ./ask task "Write a smaller number into answer, and measure it."
-  echo "The big machine is mine to start." > notes.md
-elif [ ! -f results/t1.1 ] && ./ask look | grep -q "t1.1  not yet: waiting for the big machine"; then
-  echo "12.5 s" > results/t1.1
-  ./ask measure t1.1
-elif ./ask look t1.1 | grep -q "12.5 s" && ! grep -q given notes.md; then
-  ./ask give t1.1 "It takes 12.5 s on the big machine now."
-  echo given >> notes.md
-fi >&2
+  echo "The big machine is the owner's to switch on." > notes.md
+fi
+case $1 in *"(bench, t1.1) was cut off: "*) ./ask run --version t1.1 bench ;; esac
+case $1 in *"(bench, t1.1) ended: 42 steps"*) ./ask run queue t1.1 ;; esac
+case $1 in *"queue says: it is the turn of t1.1"*)
+  touch instruments/page/data/results/t1.1
+  ./ask instrument queue --drop "Nothing waits any more."
+  ./ask give t1.1 "It takes 12.5 s on the big machine now." ;;
+esac
+} >&2
 echo "Done for now."

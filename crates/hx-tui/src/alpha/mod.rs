@@ -21,7 +21,7 @@ use hx_adapters::ProviderKind;
 use hx_bench::common::{plain, BenchError};
 use hx_bench::goal::start_goal;
 use hx_bench::owner_decisions::OwnerDecision;
-use hx_bench::page::address;
+use hx_bench::services::address;
 use hx_bench::supervisor::{send_owner_command, OwnerCommand};
 use ratatui::Frame;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -87,7 +87,7 @@ enum Front {
     Nothing,
     /// The panel of Esc, and what is chosen in it: its rows come and go.
     Menu(Item),
-    /// The instruments, the newest first, and the chosen one.
+    /// The history of the instruments, the newest first, and the chosen entry.
     History(usize),
     /// The files of the chosen one.
     Papers(String, usize),
@@ -98,7 +98,7 @@ enum Item {
     Back,
     Stop,
     GoOn,
-    Instrument,
+    Instruments,
     Page,
     Accounts,
     SomethingNew,
@@ -107,12 +107,12 @@ enum Item {
 }
 
 impl Item {
-    fn words(self) -> &'static str {
+    fn words(self, app: &App) -> &'static str {
         match self {
             Self::Back => "Go back",
             Self::Stop => "Stop",
             Self::GoOn => "Go on",
-            Self::Instrument => "Instrument",
+            Self::Instruments => app.instruments_word(),
             Self::Page => "Page",
             Self::Accounts => "Accounts",
             Self::SomethingNew => "End this, start something new",
@@ -280,7 +280,7 @@ impl App {
             let stopped = self.view.stopped;
             items.push(if stopped { Item::GoOn } else { Item::Stop });
             if !self.view.instruments.is_empty() {
-                items.push(Item::Instrument);
+                items.push(Item::Instruments);
             }
             if self.view.port.is_some() {
                 items.push(Item::Page);
@@ -297,6 +297,14 @@ impl App {
             Item::Leave
         });
         items
+    }
+
+    fn instruments_word(&self) -> &'static str {
+        let mut history = self.view.instruments.windows(2);
+        match history.any(|two| two[0].name != two[1].name) {
+            true => "Instruments",
+            false => "Instrument",
+        }
     }
 
     fn account_rows(&self) -> Vec<AccountRow> {
@@ -409,7 +417,7 @@ impl App {
             Item::Back => None,
             Item::Stop => Some(Do::Stop),
             Item::GoOn => Some(Do::GoOn),
-            Item::Instrument => {
+            Item::Instruments => {
                 self.front = Front::History(0);
                 None
             }
@@ -643,9 +651,7 @@ impl Outside {
     fn keep_running(&mut self, app: &mut App, view: &View) {
         let Some(home) = &view.home else { return };
         let is_early = self.started.is_some_and(|t| t.elapsed() < START_AGAIN);
-        // A page stays online when the agents are stopped.
-        let has_work = !view.stopped || view.port.is_some();
-        if !has_work || view.running || is_early {
+        if view.stopped || view.running || is_early {
             return;
         }
         self.started = Some(Instant::now());

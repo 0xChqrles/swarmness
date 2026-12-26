@@ -12,9 +12,10 @@ use std::process::Command;
 
 use chrono::{Local, TimeDelta, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use example::{account, app, closed, cut_off, measured, paid, press, scenes, Home};
+use example::{account, app, closed, cut_off, paid, press, scenes, Home};
 use hx_adapters::accounts::FAILED_LAST;
 use hx_adapters::ProviderKind;
+use hx_bench::ask::clock;
 use hx_tui::alpha::data::{papers, read_goal, start_line, View};
 use hx_tui::alpha::screens::{screen_of, sentence, Screen};
 use hx_tui::alpha::{App, Do};
@@ -55,18 +56,23 @@ fn enter(app: &mut App) -> Option<Do> {
     app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
 }
 
+/// The rows of the open panel, without the words of the screen behind it.
+fn panel_rows(app: &mut App) -> Vec<String> {
+    let menu = rows(app, (80, 24));
+    let place = |r: &String| r.find("Go back").map(|at| r[..at].chars().count());
+    let left = menu.iter().find_map(place).unwrap();
+    let inside = |r: String| r.chars().skip(left).take(34).collect::<String>();
+    let rows = menu.into_iter().map(inside);
+    let rows = rows.skip_while(|r| !r.starts_with("Go back"));
+    let rows = rows.map(|r| r.trim_end().to_string());
+    rows.take_while(|r| !r.is_empty()).collect()
+}
+
 /// Chooses a row of the panel by its words.
 fn choose(app: &mut App, item: &str) -> Option<Do> {
     press(app, &[KeyCode::Esc]);
-    let menu = rows(app, (80, 24));
-    // The words of the screen behind it stand beside its rows.
-    let place = |r: &String| r.find("Go back").map(|at| r[..at].chars().count());
-    let left = menu.iter().find_map(place).unwrap();
-    let rows = menu
-        .iter()
-        .map(|r| r.chars().skip(left).collect::<String>());
-    let mut rows = rows.skip_while(|r| !r.starts_with("Go back"));
-    let at = rows.position(|r| r.starts_with(item));
+    let menu = panel_rows(app);
+    let at = menu.iter().position(|r| r.starts_with(item));
     let at = at.unwrap_or_else(|| panic!("no {item} in {menu:#?}"));
     press(app, &vec![KeyCode::Down; at]);
     app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
@@ -103,7 +109,7 @@ fn one_screen_for_each_state() {
         .iter_mut()
         .for_each(|a| a.signed_in = false);
     assert_eq!(screen_of(&signed_out), Screen::Talk, "the goal stays");
-    h.instrument("o1", "in_use", "Counts.");
+    h.instrument("o1", "bench", "in_use", "Counts.");
     assert_eq!(screen_of(&h.view()), Screen::Talk, "until the first task");
 
     let mut h = at_rest();
@@ -118,7 +124,7 @@ fn the_first_row_that_applies_is_said() {
     let now = Utc::now();
     let mut h = Home::new("Do it");
     h.task("t1", "running", "Begin.");
-    h.version("t1.1", json!([measured("o1", "41 of 44.")]));
+    h.call("c1", None, None, "");
     h.message("n1", "keeper", "I would take this one.", Some("t1.1"));
     h.session("w1", Some("t1"), "claude-1");
     let mut v = h.view();
@@ -157,6 +163,7 @@ fn the_first_row_that_applies_is_said() {
     assert!(sentence(&v, now).contains(&format!("until {day}.")));
 
     // While one account is open the work goes on, whatever is wrong with the others.
+    v.calls.clear();
     v.accounts = vec![out, paid(account("codex-1", None)), account("agy-1", None)];
     assert_eq!(sentence(&v, now), "I go on in a moment.");
 }
@@ -222,7 +229,7 @@ fn a_tool_that_fails_is_said_to_fail() {
 fn the_rest_of_the_sentences() {
     let now = Utc::now();
     let mut h = at_rest();
-    let nothing = "Nothing is running. Tell me how to go on.";
+    let nothing = "No agent is at work. Tell me how to go on.";
     assert_eq!(sentence(&h.view(), now), nothing);
     let mut down = h.view();
     down.running = false;
@@ -249,24 +256,25 @@ fn the_last_result_stands_alone() {
     h.task("t1", "running", "Begin.");
     h.session("w3", Some("t1"), "codex-1");
     assert_eq!(line_after(&h, "1 worker is on it."), "");
-    h.version("t1.1", json!([measured("o1", "It reads well.\n")]));
+    h.call("c1", Some("t1.1"), Some("ended"), "It reads well.");
     let last = "Last result, t1.1: It reads well.";
     assert_eq!(line_after(&h, "1 worker is on it."), last);
     // A long one is whole.
     let long = "recall 0.912 (was 0.874), precision 0.88 (was 0.91): better on the first, worse \
         on the second";
-    h.version("t1.2", json!([measured("o1", long)]));
+    h.call("c2", Some("t1.2"), Some("ended"), long);
     let said = words(&mut app(h.view()));
     assert!(
         said.contains(&format!("Last result, t1.2: {long}")),
         "{said}"
     );
-    // One that the keeper ended is no result; one that failed is.
-    let mut stopped = measured("o1", "half");
-    stopped["end"] = json!("stopped: too slow");
-    let mut failed = measured("o1", "no such file");
-    failed["end"] = json!("failed, exit code 3");
-    h.version("t2.1", json!([failed, stopped]));
+    // One that somebody ended is no result; one that failed is. One without a version is not shown.
+    let failed = Some("failed, exit code 3");
+    h.call("c3", Some("t2.1"), failed, "no such file");
+    h.call("c4", Some("t2.1"), Some("stopped: too slow"), "half");
+    h.call("c5", Some("t2.1"), Some("cut off: hx was stopped"), "half");
+    h.call("c6", None, Some("ended"), "queued");
+    h.call("c7", Some("t2.1"), None, "");
     let last = "Last result, t2.1: failed, exit code 3: no such file";
     assert_eq!(line_after(&h, "1 worker is on it."), last);
 }
@@ -291,8 +299,8 @@ fn a_given_version_is_said_when_nothing_runs() {
 fn what_goes_on_without_an_agent_is_said_too() {
     let now = Utc::now();
     let mut h = at_rest();
-    h.version("t0", json!([{"instrument": "o1"}]));
-    assert_eq!(sentence(&h.view(), now), "A version is being measured.");
+    h.call("c1", None, None, "");
+    assert_eq!(sentence(&h.view(), now), "An instrument is at work.");
 
     let mut h = at_rest();
     h.task("t1", "open", "Begin.");
@@ -366,19 +374,29 @@ fn each_screen_says_what_the_specification_says() {
         ),
         (
             "dropped",
-            "No instrument: the keeper decides by itself. It counted one list twice. \
-             Page: http://localhost:4711",
+            "No instrument: the keeper decides by itself. It counted one list twice.",
+        ),
+        ("dropped", "Not in use any more: It counted one list twice."),
+        ("page", ": Shows the checks. Page: http://localhost:4711"),
+        (
+            "two",
+            "Instruments: bench, page. Page: http://localhost:4711",
         ),
         (
             "page-trouble",
             "Another program uses the address of the page",
         ),
+        ("history", "Instruments bench "),
         (
             "history",
-            "Counts the checks that pass, the empty list once. 2 ",
+            "Counts the checks that pass, the empty list once. page ",
         ),
-        ("history", "No instrument: It counted one list twice. 1 "),
-        ("papers", "What changed since instrument 1"),
+        ("history", "Shows the checks. bench "),
+        (
+            "history",
+            "Not in use any more: It counted one list twice. bench ",
+        ),
+        ("papers", "What changed since "),
         ("given", "It is on branch hx/csv-export."),
         ("paid", "Paid extra usage is on for Claude 1."),
         ("stopped", "Stopped. Enter goes on."),
@@ -389,12 +407,18 @@ fn each_screen_says_what_the_specification_says() {
     }
     // The keeper's question is whole on a small screen, under what it did afterwards.
     let question = &said["question"];
-    let after = question.split_once("Instrument 1, ").unwrap().1;
+    let after = question.split_once("Instrument bench, ").unwrap().1;
     assert!(after.contains("I take plain numbers."), "{question}");
+    // Several after the question take one line each.
+    let many = &said["many"];
+    let lines = many.matches("Instrument ").count();
+    assert!(lines == 6 && many.contains("The keeper, "), "{many}");
     assert!(!said["page-trouble"].contains("Page:"));
-    let since = "Instrument 1, since ";
+    let since = "Instrument bench, since ";
     assert!(said["work"].contains(since), "{}", said["work"]);
-    assert!(!said["work"].contains("Page:"), "none is online");
+    for scene in ["work", "stopped"] {
+        assert!(!said[scene].contains("Page:"), "none is online");
+    }
     assert!(
         !said["work"].contains("More."),
         "only the first line of a task"
@@ -408,8 +432,8 @@ fn the_long_and_the_odd_stay_on_the_screen() {
     h.session("w1", None, "claude-1");
     h.message("n1", "keeper", &odd, None);
     let mut odd_talk = app(h.view());
-    h.instrument("o1", "in_use", &odd);
-    h.page();
+    h.instrument("o1", "bench", "in_use", &odd);
+    h.page("o2");
     let lines: Vec<String> = (0..200).map(|i| format!("line {i}")).collect();
     h.message("n2", "keeper", &lines.join("\n"), None);
     let mut talk = app(h.view());
@@ -467,7 +491,7 @@ fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
 #[test]
 fn looking_writes_nothing() {
     let mut h = at_rest();
-    h.instrument("o1", "in_use", "Six checks.");
+    h.instrument("o1", "bench", "in_use", "Six checks.");
     h.message("n1", "keeper", "Look at it.", Some("t0"));
     let before = files(h.dir.path());
     let mut app = app(h.view());
@@ -492,8 +516,8 @@ fn looking_writes_nothing() {
 fn the_records_are_read_as_they_are() {
     let mut h = Home::new("Write \"it\"\nin two lines");
     h.message("n1", "keeper", "Here.", Some("t0"));
-    h.instrument("o1", "in_use", "Six.");
-    h.instrument("o2", "dropped", "Wrong.");
+    h.instrument("o1", "bench", "in_use", "Six.");
+    h.instrument("o2", "bench", "dropped", "Wrong.");
     let dir = h.dir.path().to_path_buf();
     let v = read_goal(&dir).unwrap();
     assert_eq!(v.goal.as_deref(), Some("Write \"it\"\nin two lines"));
@@ -517,25 +541,38 @@ fn the_records_are_read_as_they_are() {
     drop(engine);
 
     // A page that does not answer is no trouble of the goal.
-    h.page();
-    std::fs::create_dir_all(dir.join("page")).unwrap();
-    std::fs::write(dir.join("page/trouble"), "Another program uses it.").unwrap();
+    h.page("o3");
+    std::fs::create_dir_all(dir.join("services/page")).unwrap();
+    std::fs::write(
+        dir.join("services/page/trouble"),
+        "Another program uses it.",
+    )
+    .unwrap();
+    assert_eq!(read_goal(&dir).unwrap().port, None, "it goes with Stop");
+    std::fs::remove_file(dir.join("STOP")).unwrap();
     let v = read_goal(&dir).unwrap();
     assert_eq!(v.port, Some(4711));
     assert_eq!(v.trouble.as_deref(), Some("Something broke: x."));
     assert_eq!(v.page_trouble.as_deref(), Some("Another program uses it."));
+    // One that is only a text has no address.
+    h.instrument("o4", "page", "in_use", "Later.");
+    assert_eq!(read_goal(&dir).unwrap().port, None);
 }
 
 #[test]
 fn the_history_shows_the_files_and_what_changed() {
     let mut h = at_rest();
-    h.instrument("o1", "in_use", "Counts.");
+    h.instrument("o1", "bench", "in_use", "Counts.");
     h.files(
         "o1",
         &[("run", "#!/bin/sh\necho 4\n"), ("checks/a", "one\n")],
     );
-    h.instrument("o2", "dropped", "It was wrong.");
-    h.instrument("o3", "in_use", "Counts again.");
+    h.instrument("o2", "bench", "dropped", "It was wrong.");
+    h.instrument("o3", "bench", "in_use", "Counts again.");
+    h.instrument("o4", "queue", "in_use", "One at a time.");
+    h.files("o4", &[("serve", "#!/bin/sh\n")]);
+    h.instrument("o5", "bench", "in_use", "Counts the same.");
+    h.files("o5", &[("run", "#!/bin/sh\necho 5\n")]);
     h.files(
         "o3",
         &[("run", "#!/bin/sh\necho 5\n"), ("checks/a", "one\n")],
@@ -558,7 +595,9 @@ fn the_history_shows_the_files_and_what_changed() {
         third.contains("\n\npicture\n\nIt is not a text."),
         "{third}"
     );
-    let (_, rest) = third.split_once("What changed since instrument 1").unwrap();
+    let (_, rest) = third.split_once("What changed since ").unwrap();
+    let since = clock(all[0].at, Utc::now());
+    assert!(rest.starts_with(&format!("{since}\n\n")), "{rest}");
     let (changed, _) = rest
         .split_once("\n\nchecks/a\n\n")
         .expect("the files come after it");
@@ -569,10 +608,14 @@ fn the_history_shows_the_files_and_what_changed() {
     assert!(third.contains(&leads), "{third}");
     assert!(!third.contains("words") && !third.contains("far away"));
 
+    // Each is held against the one before of its own name.
+    assert!(!read("o4").contains("What changed"));
+    assert!(read("o5").contains("Only in o3: checks"));
+
     // Enter on a row reads it, and Esc leads back to the row.
     let mut a = app(h.view());
-    assert_eq!(choose(&mut a, "Instrument"), None);
-    press(&mut a, &[KeyCode::Down]);
+    assert_eq!(choose(&mut a, "Instruments"), None);
+    press(&mut a, &[KeyCode::Down; 3]);
     assert_eq!(enter(&mut a), Some(Do::Read("o2".into())));
     a.show_papers("It was wrong.".to_string());
     assert!(words(&mut a).starts_with("It was wrong."));
@@ -695,19 +738,22 @@ fn the_panel_has_what_can_be_done_now() {
     let panel = |view: View| {
         let mut a = app(view);
         press(&mut a, &[KeyCode::Esc]);
-        let mut said = words(&mut a);
-        said.drain(..said.find("Go back").unwrap());
-        said
+        panel_rows(&mut a).join(" ")
     };
     let h = at_rest();
     let fresh = panel(h.view());
     let all = "Go back Stop Accounts End this, start something new Leave, work goes on";
     assert!(fresh.starts_with(all), "{fresh}");
     let mut full = at_rest();
-    full.instrument("o1", "in_use", "Counts.");
-    full.page();
-    let all = "Go back Stop Instrument Page Accounts End this, start something new Leave";
-    assert!(panel(full.view()).starts_with(all));
+    full.instrument("o1", "page", "in_use", "Counts.");
+    let all = "Go back Stop Instrument Accounts End this, start something new Leave";
+    let shown = panel(full.view());
+    assert!(shown.starts_with(all), "{shown}");
+    full.instrument("o2", "bench", "in_use", "Counts.");
+    full.page("o3");
+    let all = "Go back Stop Instruments Page Accounts End this, start something new Leave";
+    let shown = panel(full.view());
+    assert!(shown.starts_with(all), "{shown}");
     assert_eq!(
         choose(&mut app(full.view()), "Page"),
         Some(Do::OpenPage(4711))
@@ -735,6 +781,15 @@ fn the_panel_has_what_can_be_done_now() {
     stopped.stopped = true;
     a.show(stopped);
     assert_eq!(enter(&mut a), None, "not Go on in the place of Stop");
+    // The second instrument only changes the word of its row.
+    let mut two = at_rest();
+    two.instrument("o1", "bench", "in_use", "Counts.");
+    let mut a = app(two.view());
+    press(&mut a, &[KeyCode::Esc, KeyCode::Down, KeyCode::Down]);
+    two.instrument("o2", "queue", "in_use", "One at a time.");
+    a.show(two.view());
+    assert_eq!(enter(&mut a), None);
+    assert!(words(&mut a).starts_with("Instruments queue "));
     let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
     assert_eq!(a.key(ctrl_c), Some(Do::Leave));
 }
@@ -826,15 +881,15 @@ fn what_was_said_can_be_read_again() {
     let mut h = at_rest();
     h.message("n1", "keeper", "Which of the two?", None);
     h.message("n2", "owner", "The first.", None);
-    h.instrument("o1", "in_use", "Counts.\nMore.");
-    h.instrument("o2", "dropped", "It was wrong.");
+    h.instrument("o1", "bench", "in_use", "Counts.\nMore.");
+    h.instrument("o2", "bench", "dropped", "It was wrong.");
     let said = words(&mut app(h.view()));
     let mut from = 0;
     for part in [
         "I go on in a moment.",
-        "No instrument, ",
-        "It was wrong.",
-        "Instrument 1, ",
+        "Instrument bench, ",
+        "Not in use any more: It was wrong.",
+        "Instrument bench, ",
         "Counts.",
         "You, ",
         "The first.",

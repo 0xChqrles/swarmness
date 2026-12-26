@@ -929,22 +929,22 @@ Read in the relevant sections on 2026-12-24 unless marked. Most are preprints, a
 
 The acceptance tests are M5-T01 to M5-T22 in [M5](../milestones/M5.md#acceptance-tests); each names the section it checks.
 
-## 19. A goal that is started with `hx` has an instrument
+## 19. A goal that is started with `hx` has instruments
 
-Added on 2026-12-26. The sections above stay in force for every other goal. A goal that is started with `hx` has none of what they describe: no plan, suite, lock, audit, verdict or done rule. The owner: "Let's not think of the judge as a judge, but an instrument. The keeper build and instrument, the workers report a result, and the keeper do whatever he wants with that result and with his instrument." The instrument is in [03](03-pack-interface.md#132-the-instrument), the events in [02](02-data-model.md#142-new-events).
+Added on 2026-12-26. The sections above stay in force for every other goal. A goal that is started with `hx` has none of what they describe: no plan, suite, lock, audit, verdict or done rule. The owner: "Let's not think of the judge as a judge, but an instrument. The keeper build and instrument, the workers report a result, and the keeper do whatever he wants with that result and with his instrument." Instruments are in [03](03-pack-interface.md#132-instruments), the events in [02](02-data-model.md#142-new-events).
 
 | Decision | Elsewhere | Here | What is lost |
 |---|---|---|---|
-| D8, D57 | every verdict has an origin and names its lock | a measure names the instrument, and keeps what it printed. No lock hash: hx keeps a copy of each instrument that was put in use | a proof, outside this Mac, of what was measured with what |
+| D8, D57 | every verdict has an origin and names its lock | a call names the set of the instrument and the version, and what it printed is kept. No lock hash: hx keeps a copy of each set | a proof, outside this Mac, of what was measured with what |
 | D9 | closures with a scope, and reopens | none. What was tried is in the tasks, the versions and the keeper's notes | a program that reminds the keeper of a closed way |
-| D20 to D23, D45 | one job shape, a null history, fixed looks, a panel, one rule for the verdict | one call of the keeper's program, whose result hx does not read | hx does not say whether a difference is real. Repeated runs and controls are the keeper's to build |
+| D20 to D23, D45 | one job shape, a null history, fixed looks, a panel, one rule for the verdict | calls of the keeper's programs, whose results hx does not read | hx does not say whether a difference is real. Repeated runs and controls are the keeper's to build |
 | D42 | the charter holds what done means, budgets and actions | the charter holds the goal in the owner's words. It is `active`, then `ended` by the owner's `End this, start something new` | limits that a program holds. What is allowed is said in words |
-| D43 | legs propose, a program tests, the owner adopts and locks | the keeper builds the instrument, or has a worker build it, and puts it in use at once | a second opinion on what the goal means |
-| D44, D46 | an anchor from outside, twelve tests, an attack | none | nobody has shown that the instrument tells good from bad |
-| D47 | a working part, and an audit that no leg reads | a worker is told of the instrument and can have its work measured, unless the keeper gave out the task without it | work can fit itself to the instrument |
-| D48 | who wrote the judge does no work under it, and families are kept apart | the keeper builds the instrument and gives out the work, on any account | the same |
-| D49 | a leg files an issue, and the owner rules on it | the worker says it in its last words, and the keeper changes the instrument. Versions are measured again when the keeper asks | the record of an issue |
+| D43 | legs propose, a program tests, the owner adopts and locks | the keeper builds the instruments, or has a worker build them, and they are in use at once | a second opinion on what the goal means |
+| D44, D46 | an anchor from outside, twelve tests, an attack | none | nobody has shown that an instrument tells good from bad |
+| D47 | a working part, and an audit that no leg reads | a worker is told of the instruments and can use them, unless the keeper gave out the task without them | work can fit itself to an instrument |
+| D48 | who wrote the judge does no work under it, and families are kept apart | the keeper builds the instruments and gives out the work, on any account | the same |
+| D49 | a leg files an issue, and the owner rules on it | the worker says it in its last words, and the keeper changes the instrument, or the worker does. Versions are measured again when somebody asks | the record of an issue |
 
-**The reason is the owner's.** They trust the keeper to act for them, and want tools and no rules: what must not happen has no tool, and everything else is the agent's choice, from what the owner says. What takes the place of the lost checks is that the owner sees them: each change of the instrument is shown with the keeper's words and stays in a history, and no result is shown as more than what the instrument printed. This replaces the approval of every version (decision of 2026-12-25).
+**The reason is the owner's.** They trust the keeper to act for them, and want tools and no rules: what must not happen has no tool, and everything else is the agent's choice, from what the owner says. What takes the place of the lost checks is that the owner sees them: each change of an instrument is shown with the words that came with it and stays in a history, and no result is shown as more than what the instrument printed. This replaces the approval of every version (decision of 2026-12-25).
 
 A goal without an instrument is as good a goal. Then nothing is measured, and the keeper decides by looking, or asks the owner.

@@ -1,11 +1,12 @@
 //! The records of a goal that is worked on by one keeper and its workers
 //! (`docs/spec/02-data-model.md` §14): what was said, the tasks, the kept versions of the project,
-//! the sessions, the instruments that were put in use, and the page.
+//! the sessions, the instruments that were put in use, their calls, and what they woke the keeper for.
 //!
 //! Each record is one row of the `state` table, made only from its events ([`row_key`]). A writer
 //! may pass one of the structs below as the data of an event: the times are left out, because the
 //! ledger stamps them, and a field that is `None` is written as `null` and clears the one before.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
@@ -22,18 +23,21 @@ pub const GOAL: &str = "g1";
 /// The first version: the project as it was at the start. No task made it.
 pub const START: &str = "t0";
 
-/// The most that a record holds of a worker's last words, and of what an instrument printed.
+/// The instrument whose service is the page of the owner.
+pub const PAGE: &str = "page";
+
+/// The most that a record holds of a worker's last words.
 pub const SAID_MAX_BYTES: usize = 4096;
-/// The most of a printed line that stands for a measure.
+/// The most that a record holds of what a program printed or was given, and of the words of a wake.
 const LINE_MAX_CHARS: usize = 200;
 
 /// `goal.json` in the home of a goal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalFile {
     pub project: PathBuf,
-    /// Where the page of this goal answers, from the first one on: the owner keeps the link.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub port: Option<u16>,
+    /// The port of each instrument that has had a service: the owner keeps the link of the page.
+    #[serde(default)]
+    pub ports: BTreeMap<String, u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,13 +90,6 @@ pub enum InstrumentState {
     Dropped,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PageState {
-    Online,
-    Dropped,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
     pub id: String,
@@ -115,7 +112,7 @@ pub struct Task {
     /// The version that the work goes on from.
     pub from: String,
     pub model: Option<String>,
-    /// The keeper gave it out without access to the instrument.
+    /// The keeper gave it out without a word on the instruments.
     #[serde(default)]
     pub no_instrument: bool,
     /// The last words of its worker.
@@ -125,44 +122,79 @@ pub struct Task {
     pub at: DateTime<Utc>,
 }
 
-/// One measurement of a version. Without `end` it runs, or it waits to be asked again.
+/// One start of the `run` of an instrument. Without `end` it runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Measure {
+pub struct Call {
+    pub id: String,
+    /// The name of the instrument, and the one of its sets that runs: a later one changes nothing.
     pub instrument: String,
-    /// The end of what the instrument printed. hx shows it and does not read it.
-    pub result: Option<String>,
+    pub set: String,
+    /// The task whose worker called it. `None`: the keeper did.
+    pub task: Option<String>,
+    /// The version that it was given a copy of.
+    pub version: Option<String>,
+    /// What it was given, as [`one_line`].
+    pub args: String,
+    /// The last line that it printed, as [`one_line`]. hx shows it and does not read it.
+    pub line: Option<String>,
     pub end: Option<String>,
-    /// When the instrument first said "not yet".
-    pub asked_at: Option<DateTime<Utc>>,
-    /// When it ended.
-    pub at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing)]
+    pub started_at: DateTime<Utc>,
+    #[serde(skip_serializing)]
+    pub ended_at: Option<DateTime<Utc>>,
 }
 
-/// The `end` of a measure whose result is there. Every other end says what went wrong.
-pub const MEASURED: &str = "measured";
-/// How the `end` begins when the instrument broke on the version.
+/// The `end` of a call whose program ended well.
+pub const ENDED: &str = "ended";
+/// How the `end` begins of a call whose program did not.
 pub const FAILED: &str = "failed";
+/// How it begins when somebody stopped the call: they know.
+pub const STOPPED: &str = "stopped: ";
+/// How it begins when hx went away while the call ran.
+pub const CUT_OFF: &str = "cut off: ";
 
-impl Measure {
-    /// Not by a word of the keeper.
-    pub fn ended_by_itself(&self) -> bool {
+impl Call {
+    /// It has ended, and not because somebody said so.
+    pub fn is_news(&self) -> bool {
         let end = self.end.as_deref();
-        end.is_some_and(|end| end == MEASURED || end.starts_with(FAILED))
+        end.is_some_and(|end| !end.starts_with(STOPPED))
     }
 
-    /// The one line that stands for it: the last one that the instrument printed.
-    pub fn line(&self) -> String {
-        let result = self.result.as_deref().unwrap_or_default();
-        let last = result.lines().rev().find(|l| !l.trim().is_empty());
-        let last = last.map(|l| l.trim().chars().take(LINE_MAX_CHARS).collect::<String>());
-        let end = match (self.end.as_deref(), self.asked_at) {
-            (Some(MEASURED), _) => return last.unwrap_or("it printed nothing".to_string()),
-            (Some(end), _) => end,
-            (None, Some(_)) => "not yet",
-            (None, None) => return "is being measured".to_string(),
-        };
-        last.map_or(end.to_string(), |last| format!("{end}: {last}"))
+    /// `bench of t3.2`
+    pub fn what(&self) -> String {
+        match &self.version {
+            Some(version) => format!("{} of {version}", self.instrument),
+            None => self.instrument.clone(),
+        }
     }
+
+    /// The one line that stands for its result.
+    pub fn result(&self) -> String {
+        let line = self.line.as_deref();
+        match self.end.as_deref() {
+            Some(ENDED) => line.unwrap_or("it printed nothing").to_string(),
+            Some(end) => line.map_or(end.to_string(), |line| format!("{end}: {line}")),
+            None => "is running".to_string(),
+        }
+    }
+}
+
+/// The last line of `text` with something in it, not longer than a record holds.
+pub fn one_line(text: &str) -> Option<String> {
+    let last = text.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
+    Some(last.chars().take(LINE_MAX_CHARS).collect())
+}
+
+/// A program of an instrument asked for the keeper.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wake {
+    pub id: String,
+    pub instrument: String,
+    /// The call that said it. `None`: the service did.
+    pub call: Option<String>,
+    pub text: String,
+    #[serde(skip_serializing)]
+    pub at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,7 +204,6 @@ pub struct Version {
     pub from: Option<String>,
     pub commit: String,
     pub left_out: Vec<String>,
-    pub measures: Vec<Measure>,
     #[serde(skip_serializing)]
     pub at: DateTime<Utc>,
 }
@@ -200,23 +231,26 @@ pub struct Session {
     pub ended_at: Option<DateTime<Utc>>,
 }
 
-/// One entry of the history: the keeper put its instrument in use, or none.
+/// One entry of the history: an instrument was put in use as it was then, or taken out of use.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Instrument {
     pub id: String,
+    pub name: String,
     pub state: InstrumentState,
-    /// What it measures, or why there is none.
+    /// What it is, or why it is out of use.
     pub text: String,
     #[serde(skip_serializing)]
     pub at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Page {
-    pub id: String,
-    pub state: PageState,
-    #[serde(skip_serializing)]
-    pub at: DateTime<Utc>,
+/// Whether an instrument can have this name: it becomes a folder, and `look` takes ids too.
+pub fn is_name(name: &str) -> bool {
+    let letters = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    let is_id = |prefix| number(prefix, name).is_some();
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name.bytes().all(letters)
+        && !["t", "n", "w", "o", "c", "k"].into_iter().any(is_id)
 }
 
 /// Refuses an event with a wrong writer, a missing field or an id of another shape. What passes
@@ -251,13 +285,6 @@ pub fn validate_keeper_event(event: &str, by: &str, data: &Value) -> Result<()> 
             let of_task = number("t", &v.id).map(|(task, _)| format!("t{task}"));
             is_id(event, "task", of_task.as_ref() == Some(&v.task))?;
             is_id(event, "from", v.from.iter().all(|f| is_version(f)))?;
-            for m in &v.measures {
-                is_id(event, "instrument", is_plain("o", &m.instrument))?;
-                if m.result.as_ref().is_some_and(|r| r.len() > SAID_MAX_BYTES) {
-                    let words = format!("'result' is longer than {SAID_MAX_BYTES} bytes");
-                    return Err(refused(event, words));
-                }
-            }
             written_by(event, by, false)
         }
         "session.changed" => {
@@ -269,11 +296,26 @@ pub fn validate_keeper_event(event: &str, by: &str, data: &Value) -> Result<()> 
         "instrument.set" => {
             let o: Instrument = read(event, row)?;
             is_id(event, "id", is_plain("o", &o.id))?;
+            is_id(event, "name", is_name(&o.name))?;
             written_by(event, by, false)
         }
-        "page.set" => {
-            let p: Page = read(event, row)?;
-            is_id(event, "id", is_plain("p", &p.id))?;
+        "call.changed" => {
+            let c: Call = read(event, row)?;
+            is_id(event, "id", is_plain("c", &c.id))?;
+            is_id(event, "instrument", is_name(&c.instrument))?;
+            is_id(event, "set", is_plain("o", &c.set))?;
+            is_id(event, "task", c.task.iter().all(|t| is_plain("t", t)))?;
+            is_id(event, "version", c.version.iter().all(|v| is_version(v)))?;
+            is_short(event, "args", &c.args)?;
+            is_short(event, "line", c.line.as_deref().unwrap_or_default())?;
+            written_by(event, by, false)
+        }
+        "keeper.woken" => {
+            let k: Wake = read(event, row)?;
+            is_id(event, "id", is_plain("k", &k.id))?;
+            is_id(event, "instrument", is_name(&k.instrument))?;
+            is_id(event, "call", k.call.iter().all(|c| is_plain("c", c)))?;
+            is_short(event, "text", &k.text)?;
             written_by(event, by, false)
         }
         _ => Err(refused(event, "not an event of the keeper".to_string())),
@@ -293,8 +335,12 @@ pub(crate) fn lay_over(row: Option<Value>, event: &str, data: &Value, ts: &str) 
     };
     row.extend(data.as_object().cloned().unwrap_or_default());
     row.insert("at".to_string(), ts.into());
-    if event == "session.changed" {
-        let has_ended = row.get("state").and_then(Value::as_str) == Some("ended");
+    if matches!(event, "session.changed" | "call.changed") {
+        let word = |field: &str| row.get(field).and_then(Value::as_str);
+        let has_ended = match event {
+            "session.changed" => word("state") == Some("ended"),
+            _ => word("end").is_some(),
+        };
         if has_ended {
             row.insert("ended_at".to_string(), ts.into());
         }
@@ -304,7 +350,8 @@ pub(crate) fn lay_over(row: Option<Value>, event: &str, data: &Value, ts: &str) 
     Value::Object(row)
 }
 
-/// The next free id of a task (`t`), message (`n`), session (`w`), instrument (`o`) or page (`p`).
+/// The next free id of a task (`t`), message (`n`), session (`w`), set of an instrument (`o`), call
+/// (`c`) or wake (`k`).
 /// [`Ledger::next_id`] would skip: trials and other records count with the same letters.
 pub fn next_id(l: &Ledger, prefix: &str) -> Result<String> {
     let event = match prefix {
@@ -312,7 +359,8 @@ pub fn next_id(l: &Ledger, prefix: &str) -> Result<String> {
         "n" => "message.said",
         "w" => "session.changed",
         "o" => "instrument.set",
-        "p" => "page.set",
+        "c" => "call.changed",
+        "k" => "keeper.woken",
         _ => return Err(refused("next_id", format!("no record has ids '{prefix}'"))),
     };
     let last = numbered_rows(l, event, prefix)?.pop();
@@ -336,20 +384,31 @@ pub fn sessions(l: &Ledger) -> Result<Vec<Session>> {
     records(l, "session.changed", "w")
 }
 
-/// The history of the instrument, with the times when the keeper dropped one.
+/// The history of all instruments, the newest last.
 pub fn instruments(l: &Ledger) -> Result<Vec<Instrument>> {
     records(l, "instrument.set", "o")
 }
 
-pub fn instrument_in_use(l: &Ledger) -> Result<Option<Instrument>> {
-    let last = instruments(l)?.pop();
-    Ok(last.filter(|o| o.state == InstrumentState::InUse))
+/// The newest set of each name, unless it was taken out of use. In the order of their names.
+pub fn instruments_in_use(l: &Ledger) -> Result<Vec<Instrument>> {
+    Ok(in_use(&instruments(l)?).into_iter().cloned().collect())
 }
 
-/// The page that the owner can open now.
-pub fn page_online(l: &Ledger) -> Result<Option<Page>> {
-    let last = records::<Page>(l, "page.set", "p")?.pop();
-    Ok(last.filter(|p| p.state == PageState::Online))
+/// The same from a history that was read already.
+pub fn in_use(history: &[Instrument]) -> Vec<&Instrument> {
+    let newest: BTreeMap<&str, &Instrument> =
+        history.iter().map(|o| (o.name.as_str(), o)).collect();
+    let mut sets: Vec<&Instrument> = newest.into_values().collect();
+    sets.retain(|o| o.state == InstrumentState::InUse);
+    sets
+}
+
+pub fn calls(l: &Ledger) -> Result<Vec<Call>> {
+    records(l, "call.changed", "c")
+}
+
+pub fn wakes(l: &Ledger) -> Result<Vec<Wake>> {
+    records(l, "keeper.woken", "k")
 }
 
 /// The records that `event` writes, in the order of their number.
@@ -408,6 +467,16 @@ fn is_id(event: &str, field: &str, ok: bool) -> Result<()> {
     Err(refused(
         event,
         format!("'{field}' is not an id it can have"),
+    ))
+}
+
+fn is_short(event: &str, field: &str, text: &str) -> Result<()> {
+    if text.chars().count() <= LINE_MAX_CHARS {
+        return Ok(());
+    }
+    Err(refused(
+        event,
+        format!("'{field}' is longer than {LINE_MAX_CHARS} characters"),
     ))
 }
 

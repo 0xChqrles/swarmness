@@ -2363,10 +2363,15 @@ impl<S: AlertSink> Supervisor<S> {
     /// Executes one full pass of the supervisor loop (`01-architecture.md` §4.1):
     /// reconcile -> probe -> collect -> schedule -> dispatch.
     pub fn tick(&mut self) -> Result<TickReport> {
+        let report = self.pass()?;
+        self.tick_services(self.clock.now(), self.host_clock.monotonic_now())?;
+        Ok(report)
+    }
+
+    fn pass(&mut self) -> Result<TickReport> {
         let mut report = TickReport::default();
         let now = self.clock.now();
         let now_mono = self.host_clock.monotonic_now();
-        self.tick_page(now, now_mono)?;
 
         // 0. Check STOP file on disk. Always answer any pending `control/outbox/` commands
         //    (such as `hx stop`, which writes `STOP` before writing `control/outbox/<id>.json`!)

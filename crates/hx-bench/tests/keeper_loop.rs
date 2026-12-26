@@ -2,15 +2,17 @@
 //! `docs/spec/07-quota.md` §13).
 //!
 //! The test plays every agent: a session is a sleeping process, and it ends when the test says how.
-//! Everything else is real: git, the instrument, the page, and the program behind `./ask`.
+//! Everything else is real: git, the programs of the instruments, and the one behind `./ask`.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::process::{Command, Output, Stdio};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Utc};
@@ -185,33 +187,41 @@ impl Tools for FakeTools {
     }
 }
 
-struct PlentyOfDisk;
+#[derive(Default)]
+struct Disk {
+    is_full: AtomicBool,
+}
 
-impl DiskSpaceProbe for PlentyOfDisk {
+impl DiskSpaceProbe for Disk {
     fn usage(&self, _: &Path) -> BenchResult<DiskUsage> {
+        let is_full = self.is_full.load(Ordering::SeqCst);
         Ok(DiskUsage {
             total_bytes: 1_000,
-            available_bytes: 900,
+            available_bytes: if is_full { 1 } else { 900 },
         })
     }
 }
 
 // --- the rig -------------------------------------------------------------------------------------
 
+/// One test after the other: here many engines share one process, and what one of them starts can
+/// inherit the pipe that another is just making. Then that one reads it for ever.
+static ALONE: Mutex<()> = Mutex::new(());
+
 struct Rig {
     tmp: Arc<TempDir>,
+    alone: Rc<MutexGuard<'static, ()>>,
     project: PathBuf,
     home: PathBuf,
     work: PathBuf,
     clock: Arc<TestClock>,
     tools: Arc<FakeTools>,
+    disk: Arc<Disk>,
     sup: Option<Supervisor<MemoryAlertSink>>,
 }
 
 /// It prints the number in the file `n`; the start has 4.
-const NUMBER: &str = "#!/bin/sh\ncat \"$1/n\"\n";
-/// It prints the version that it is called for.
-const NAME: &str = "#!/bin/sh\necho \"this is $2\"\n";
+const NUMBER: &str = "#!/bin/sh\ncat n\n";
 
 fn write(folder: &Path, name: &str, text: &str) {
     let file = folder.join(name);
@@ -227,6 +237,7 @@ fn program(file: &Path, text: &str) {
 
 impl Rig {
     fn new(accounts: &[&str]) -> Self {
+        let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
         let tmp = TempDir::new().unwrap();
         let top = fs::canonicalize(tmp.path()).unwrap();
         let root = top.join("root");
@@ -250,17 +261,18 @@ impl Rig {
             accounts: Mutex::new(accounts.iter().map(account).collect()),
             clock: clock.clone(),
         });
-        Self::goal(Arc::new(tmp), "shop", clock, tools)
+        Self::goal(Arc::new(tmp), Rc::new(alone), "shop", clock, tools)
     }
 
     /// Another goal of the same owner, with the same accounts.
     fn beside(&self, project: &str) -> Self {
         let (clock, tools) = (self.clock.clone(), self.tools.clone());
-        Self::goal(self.tmp.clone(), project, clock, tools)
+        Self::goal(self.tmp.clone(), self.alone.clone(), project, clock, tools)
     }
 
     fn goal(
         tmp: Arc<TempDir>,
+        alone: Rc<MutexGuard<'static, ()>>,
         project: &str,
         clock: Arc<TestClock>,
         tools: Arc<FakeTools>,
@@ -275,11 +287,13 @@ impl Rig {
             .join(home.strip_prefix(root.join("goals")).unwrap());
         let mut rig = Self {
             tmp,
+            alone,
             project,
             home,
             work,
             clock,
             tools,
+            disk: Arc::default(),
             sup: None,
         };
         rig.start();
@@ -303,7 +317,7 @@ impl Rig {
             self.clock.clone(),
             Arc::new(TestHostClockBridge::new(self.clock.clone())),
             Arc::new(FakeNetworkProbe::new(true)),
-            Arc::new(PlentyOfDisk),
+            self.disk.clone(),
             MemoryAlertSink::new(),
         )
         .unwrap();
@@ -326,6 +340,16 @@ impl Rig {
 
     fn tick(&mut self) {
         self.sup().tick().unwrap();
+    }
+
+    /// The owner stops the goal.
+    fn stop(&mut self) {
+        assert!(self.sup().execute_stop().unwrap());
+    }
+
+    /// Runs the goal to its end, or as if the engine was told to end.
+    fn run(&mut self, is_told_to_end: bool) {
+        run_goal(self.sup(), &is_told_to_end.into()).unwrap();
     }
 
     /// Lets time pass as it does for a Mac that is awake.
@@ -375,8 +399,8 @@ impl Rig {
         self.work.join(session.task.as_deref().unwrap_or("keeper"))
     }
 
-    /// One session asks, and hx answers in its next pass.
-    fn ask(&mut self, session: &Session, line: &[&str]) -> (bool, String) {
+    /// One session asks, and hx makes one pass. Gives the place of the answer.
+    fn sends(&mut self, session: &Session, line: &[&str]) -> PathBuf {
         let words: Vec<String> = line.iter().map(|w| w.to_string()).collect();
         let folder = self.folder(session);
         let id = format!("{}-7", Utc::now().timestamp_nanos_opt().unwrap());
@@ -387,10 +411,30 @@ impl Rig {
         let raw = serde_json::to_string(&request).unwrap();
         write(&folder.join("outbox"), &format!("{id}.json"), &raw);
         self.tick();
-        let raw = fs::read(folder.join("inbox").join(format!("{id}.json"))).unwrap();
-        let reply: Reply = serde_json::from_slice(&raw).unwrap();
-        assert_eq!(reply.id, id);
+        folder.join("inbox").join(format!("{id}.json"))
+    }
+
+    fn ask(&mut self, session: &Session, line: &[&str]) -> (bool, String) {
+        let answer = self.sends(session, line);
+        let reply: Reply = serde_json::from_slice(&fs::read(&answer).unwrap()).unwrap();
+        assert_eq!(answer.file_stem().unwrap(), &*reply.id);
         (reply.ok, reply.text)
+    }
+
+    /// The same with the real program behind `./ask`, which gets `input`.
+    fn client(&mut self, session: &Session, line: &[&str], input: &str) -> Output {
+        let mut script = Command::new(self.folder(session).join("ask"));
+        script
+            .args(line)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut asking = script.spawn().unwrap();
+        let mut pipe = asking.stdin.take().unwrap();
+        pipe.write_all(input.as_bytes()).unwrap();
+        drop(pipe);
+        let asking = std::thread::spawn(move || asking.wait_with_output().unwrap());
+        self.until("the client ends", |_| asking.is_finished());
+        asking.join().unwrap()
     }
 
     fn asks(&mut self, session: &Session, line: &[&str]) -> String {
@@ -452,16 +496,83 @@ impl Rig {
         account.limits.closed.insert(model.to_string(), closed);
     }
 
-    // The instrument.
+    // The instruments.
 
-    /// The keeper puts this program in use.
-    fn instrument(&mut self, keeper: &Session, run: &str) -> String {
-        let draft = self.work.join("keeper/instrument");
-        program(&draft.join("run"), run);
-        let said = self.asks(keeper, &["instrument", "It reads the number."]);
+    /// The folder in which an instrument is built.
+    fn draft(&self, name: &str) -> PathBuf {
+        self.work.join("keeper/instruments").join(name)
+    }
+
+    fn data(&self, name: &str) -> PathBuf {
+        self.draft(name).join("data")
+    }
+
+    /// Puts an instrument with these programs in use. Gives the ID of the set.
+    fn instrument(&mut self, who: &Session, name: &str, programs: &[(&str, &str)]) -> String {
+        fs::create_dir_all(self.draft(name)).unwrap();
+        for (file, text) in programs {
+            program(&self.draft(name).join(file), text);
+        }
+        let said = self.asks(who, &["instrument", name, "It helps."]);
+        let (id, rest) = said.split_once(' ').unwrap();
+        let is_served = self.draft(name).join("serve").exists();
+        assert_eq!(
+            rest,
+            match is_served {
+                true => format!(
+                    "is in use; its serve gets the address http://localhost:{}",
+                    self.port(name)
+                ),
+                false => "is in use".to_string(),
+            }
+        );
+        id.to_string()
+    }
+
+    /// Starts a call, and gives its ID.
+    fn runs(&mut self, who: &Session, line: &[&str]) -> String {
+        let said = self.asks(who, &[&["run"], line].concat());
         let id = said.split(' ').next().unwrap().to_string();
-        assert_eq!(said, format!("{id} is in use"));
+        let ask = who.task.as_ref().map_or("./ask", |_| "../ask");
+        assert_eq!(
+            said,
+            format!("{id} is running; {ask} wait {id} waits for its end")
+        );
         id
+    }
+
+    fn call(&self, id: &str) -> Call {
+        let all = calls(self.l()).unwrap();
+        all.into_iter().find(|c| c.id == id).unwrap()
+    }
+
+    /// How this call ends, and the line that stands for its result.
+    fn ended(&mut self, id: &str) -> (String, String) {
+        self.until(&format!("{id} ends"), |r| r.call(id).end.is_some());
+        let call = self.call(id);
+        (call.end.unwrap(), call.line.unwrap_or_default())
+    }
+
+    /// `$HX_CALL`
+    fn call_dir(&self, id: &str) -> PathBuf {
+        self.home.join("calls").join(id)
+    }
+
+    fn call_group(&self, id: &str) -> u32 {
+        group_in(&self.call_dir(id).join(".hx"))
+    }
+
+    fn service_dir(&self, name: &str) -> PathBuf {
+        self.home.join("services").join(name)
+    }
+
+    fn goes_on(&mut self) {
+        fs::remove_file(self.home.join("STOP")).unwrap();
+        self.tick();
+    }
+
+    fn is_over(&self) -> bool {
+        self.sup.as_ref().unwrap().nothing_left_to_do()
     }
 
     fn until(&mut self, what: &str, is_so: impl Fn(&Self) -> bool) {
@@ -476,53 +587,20 @@ impl Rig {
         }
     }
 
-    fn measures(&self, id: &str) -> Vec<Measure> {
-        self.version(id).measures
-    }
-
-    /// How the last measure of this version ended.
-    fn measured(&mut self, id: &str) -> (String, String) {
-        self.until(&format!("{id} is measured"), |r| {
-            r.measures(id).last().is_some_and(|m| m.end.is_some())
-        });
-        let last = self.measures(id).pop().unwrap();
-        (last.end.unwrap(), last.result.unwrap_or_default())
-    }
-
-    /// The first time that the instrument says "not yet" of this version.
-    fn waits(&mut self, id: &str) {
-        self.until(&format!("{id} waits"), |r| {
-            r.measures(id).last().is_some_and(|m| m.asked_at.is_some())
-        });
-    }
-
-    /// The worker of `task` writes `n` and asks for a measure of it.
-    fn asks_measure(&mut self, task: &str, n: &str) -> String {
-        let worker = self.worker(task).expect("a worker runs");
-        write(&self.folder(&worker).join("project"), "n", n);
-        let said = self.asks(&worker, &["measure"]);
-        let id = said.split(' ').next().unwrap().to_string();
-        assert_eq!(
-            said,
-            format!("{id} is being measured; ./ask look {id} shows the result")
-        );
-        id
-    }
-
     fn prompt(&self, session: &Session) -> String {
         let dir = self.home.join("sessions").join(&session.id);
         fs::read_to_string(dir.join("prompt.md")).unwrap()
     }
 
-    fn port(&self) -> u16 {
+    fn port(&self, name: &str) -> u16 {
         let raw = fs::read(self.home.join("goal.json")).unwrap();
         let goal: GoalFile = serde_json::from_slice(&raw).unwrap();
-        goal.port.unwrap()
+        goal.ports[name]
     }
 
-    /// What the page answers to one line, while hx makes its passes.
-    fn page_says(&mut self, line: &str) -> String {
-        let (port, line) = (self.port(), format!("{line}\n"));
+    /// What a service made of [`SERVE`] answers to one line, while hx makes its passes.
+    fn service_says(&mut self, name: &str, line: &str) -> String {
+        let (port, line) = (self.port(name), format!("{line}\n"));
         let asking = std::thread::spawn(move || loop {
             if let Ok(mut page) = TcpStream::connect(("127.0.0.1", port)) {
                 let mut said = String::new();
@@ -533,7 +611,7 @@ impl Rig {
             }
             std::thread::sleep(StdDuration::from_millis(20));
         });
-        self.until("the page answers", |_| asking.is_finished());
+        self.until("the service answers", |_| asking.is_finished());
         asking.join().unwrap()
     }
 }
@@ -541,21 +619,8 @@ impl Rig {
 impl Drop for Rig {
     /// Nothing that a test started outlives it.
     fn drop(&mut self) {
-        let mut folders = vec![self.home.join("page")];
-        for name in ["sessions", "measures"] {
-            let entries = fs::read_dir(self.home.join(name)).into_iter().flatten();
-            folders.extend(entries.flatten().map(|e| e.path()));
-        }
-        let files = folders
-            .iter()
-            .filter_map(|f| fs::read_dir(f).ok())
-            .flatten();
-        for file in files.flatten().map(|f| f.path()) {
-            let raw = fs::read(&file).unwrap_or_default();
-            let leader: Value = serde_json::from_slice(&raw).unwrap_or_default();
-            if let Some(group) = leader["group"].as_u64() {
-                stop_process_group(group as u32, StdDuration::from_millis(200));
-            }
+        if let Some(sup) = &mut self.sup {
+            let _ = run_goal(sup, &true.into());
         }
     }
 }
@@ -655,10 +720,18 @@ impl Records {
         self.add("task.changed", "runner", task);
     }
 
-    fn version(&mut self, measures: Value) {
-        let version = json!({"id": "t1.1", "task": "t1", "from": "t0", "commit": "c",
-            "left_out": [], "measures": measures});
-        self.add("version.kept", "runner", version);
+    /// A call of `bench`, with what is not as usual.
+    fn call(&mut self, id: &str, more: Value) {
+        let mut call = json!({"id": id, "instrument": "bench", "set": "o1", "args": ""});
+        call.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        self.add("call.changed", "runner", call);
+    }
+
+    fn wake(&mut self, id: &str, call: Option<&str>, text: &str) {
+        let wake = json!({"id": id, "instrument": "queue", "call": call, "text": text});
+        self.add("keeper.woken", "runner", wake);
     }
 
     fn owner(&mut self, id: &str, text: &str) {
@@ -671,7 +744,7 @@ impl Records {
     }
 }
 
-const NOTHING: &str = "nothing is running and nothing is planned";
+const NOTHING: &str = "no task or call is open and nothing is planned";
 
 /// The same reason for the keeper that comes after one that was cut off.
 fn again(why: &str) -> String {
@@ -704,21 +777,46 @@ fn each_reason_wakes_the_keeper_until_a_session_has_ended_with_it() {
     };
     assert_eq!(after(&|r| r.task("t1", "ended")), "t1 ended");
     assert_eq!(after(&|r| r.owner("n1", "Go.")), "the owner wrote");
-    let measured = |end: &str, result: &str| {
-        let measure = json!({"instrument": "o1", "end": end, "result": result});
-        after(&move |r| {
-            let mut measure = measure.clone();
-            measure["at"] = json!(Utc::now());
-            r.version(json!([measure]));
-        })
-    };
+    let called = |more: Value| after(&move |r| r.call("c7", more.clone()));
     assert_eq!(
-        measured("measured", "a table\n41 of 44 pass\n"),
-        "t1.1 was measured: 41 of 44 pass"
+        called(json!({"version": "t3.2", "task": "t3", "end": "ended", "line": "41 of 44 pass"})),
+        "c7 (bench, t3.2) ended: 41 of 44 pass"
     );
     assert_eq!(
-        measured("failed, exit code 3", "no such file"),
-        "t1.1 was measured: failed, exit code 3: no such file"
+        called(json!({"end": "failed, exit code 3", "line": "no such file"})),
+        "c7 (bench) failed, exit code 3: no such file"
+    );
+    assert_eq!(
+        called(json!({"end": "cut off: hx was stopped"})),
+        "c7 (bench) was cut off: hx was stopped"
+    );
+    assert_eq!(
+        after(&|r| r.wake("k1", None, "a place is free")),
+        "queue says: a place is free"
+    );
+}
+
+#[test]
+fn many_calls_and_many_wakes_are_told_in_a_few_words() {
+    let mut r = Records::new();
+    r.keeper("w1", "ended", json!({}));
+    for n in 1..=13 {
+        r.wake(&format!("k{n}"), None, &format!("{n} wait"));
+    }
+    r.wake("k14", Some("c1"), "half");
+    // The first one that began ends last.
+    r.call("c1", json!({}));
+    for n in (2..=50).chain([1]) {
+        r.call(&format!("c{n}"), json!({"end": "ended", "line": "ok"}));
+    }
+    let last = (42..=50).chain([1]);
+    let last: Vec<String> = last.map(|n| format!("c{n} (bench) ended: ok")).collect();
+    assert_eq!(
+        r.why().unwrap(),
+        format!(
+            "queue says: 13 wait (and 12 before); c1 (queue) says: half; {}; and 40 more calls",
+            last.join("; ")
+        )
     );
 }
 
@@ -736,14 +834,7 @@ fn the_other_reasons() {
     let why = wake_reason(&r.l, &[], std::slice::from_ref(&quiet), Utc::now()).unwrap();
     assert_eq!(why, Some(quiet));
 
-    // Not yet: said once, and not as a result.
-    let waits = json!([{"instrument": "o1", "result": "40 %", "asked_at": Utc::now()}]);
-    r.version(waits);
-    assert_eq!(
-        r.why().unwrap(),
-        "the instrument says of t1.1: not yet: 40 %"
-    );
-
+    r.wake("k1", None, "Look here.");
     r.owner("n1", "Go.");
     r.add(
         "message.said",
@@ -758,15 +849,43 @@ fn the_other_reasons() {
 }
 
 #[test]
-fn a_worker_that_is_at_work_reads_its_own_results() {
+fn a_worker_that_is_at_work_reads_how_its_own_calls_ended() {
     let mut r = Records::new();
     r.keeper("w1", "ended", json!({}));
     r.task("t1", "running");
-    let done = json!({"instrument": "o1", "end": "measured", "result": "5", "at": Utc::now()});
-    r.version(json!([done]));
+    r.call("c1", json!({"task": "t1"}));
+    r.call("c1", json!({"task": "t1", "end": "ended", "line": "5"}));
     assert_eq!(r.why(), None);
+    // What it says with `wake` is for the keeper, at once.
+    r.wake("k1", Some("c1"), "half");
+    assert_eq!(r.why().unwrap(), "c1 (queue) says: half");
     r.task("t1", "ended");
-    assert_eq!(r.why().unwrap(), "t1 ended; t1.1 was measured: 5");
+    let why = "t1 ended; c1 (queue) says: half; c1 (bench) ended: 5";
+    assert_eq!(r.why().unwrap(), why);
+}
+
+/// What the worker could read itself takes no place from what only the keeper hears.
+#[test]
+fn many_calls_of_a_worker_hide_no_call_of_the_keeper() {
+    let mut r = Records::new();
+    r.keeper("w1", "ended", json!({}));
+    r.task("t1", "running");
+    r.call("c1", json!({"end": "failed, exit code 3"}));
+    for n in 2..=13 {
+        let more = json!({"task": "t1", "end": "ended", "line": "ok"});
+        r.call(&format!("c{n}"), more);
+    }
+    r.call("c14", json!({"task": "t1"}));
+    r.task("t1", "ended");
+    r.call("c14", json!({"task": "t1", "end": "ended", "line": "late"}));
+    let own: Vec<String> = (6..=13)
+        .map(|n| format!("c{n} (bench) ended: ok"))
+        .collect();
+    let why = format!(
+        "t1 ended; {}; c1 (bench) failed, exit code 3; c14 (bench) ended: late; and 4 more calls",
+        own.join("; ")
+    );
+    assert_eq!(r.why().unwrap(), why);
 }
 
 #[test]
@@ -785,9 +904,7 @@ fn what_the_keeper_stopped_does_not_wake_it() {
     let mut r = Records::new();
     r.keeper("w1", "ended", json!({}));
     r.task("t1", "stopped");
-    for end in ["stopped: too slow", "the instrument changed"] {
-        r.version(json!([{"instrument": "o1", "end": end, "at": Utc::now()}]));
-    }
+    r.call("c1", json!({"end": "stopped: too slow"}));
     assert_eq!(r.why().unwrap(), NOTHING);
 }
 
@@ -830,7 +947,7 @@ fn while_something_is_under_way_nothing_is_missing() {
     let cases: [&dyn Fn(&mut Records); 3] = [
         &|r| r.task("t1", "open"),
         &|r| r.task("t1", "running"),
-        &|r| r.version(json!([{"instrument": "o1"}])),
+        &|r| r.call("c1", json!({})),
     ];
     for add in cases {
         let mut r = Records::new();
@@ -838,6 +955,12 @@ fn while_something_is_under_way_nothing_is_missing() {
         add(&mut r);
         assert_eq!(r.why(), None);
     }
+    // A service runs for ever, so it is no plan.
+    let mut r = Records::new();
+    r.keeper("w1", "ended", json!({}));
+    let set = json!({"id": "o1", "name": "page", "state": "in_use", "text": "For the owner."});
+    r.add("instrument.set", "runner", set);
+    assert_eq!(r.why().unwrap(), NOTHING);
 }
 
 // --- the loop --------------------------------------------------------------------------------------
@@ -853,7 +976,7 @@ fn the_keeper_starts_with_the_goal_and_what_it_opens_is_worked_on() {
     for name in [
         "ask",
         "notes.md",
-        "instrument",
+        "instruments",
         "project/n",
         "outbox",
         "inbox",
@@ -866,15 +989,8 @@ fn the_keeper_starts_with_the_goal_and_what_it_opens_is_worked_on() {
     write(&folder, "project/of-the-keeper", "gone at the next start");
 
     // The real program behind `./ask`, while hx makes its passes.
-    let mut script = Command::new(folder.join("ask"));
-    script.args(["task", "Write it.\nAll of it.", "--from", "hx/t0"]);
-    let asking = std::thread::spawn(move || script.output().unwrap());
-    let start = Instant::now();
-    while !asking.is_finished() && start.elapsed() < StdDuration::from_secs(30) {
-        r.tick();
-        std::thread::sleep(StdDuration::from_millis(10));
-    }
-    let said = asking.join().unwrap();
+    let line = ["task", "Write it.\nAll of it.", "--from", "hx/t0"];
+    let said = r.client(&keeper, &line, "");
     assert_eq!(said.stdout, b"t1 is open, from t0\n");
     assert_eq!(said.status.code(), Some(0));
 
@@ -1257,8 +1373,8 @@ fn leaves_behind(folder: &Path, file: &Path) -> u32 {
     let mut perl = Command::new("/usr/bin/perl");
     perl.args(["-e", start]).arg(file).current_dir(folder);
     // It must not hold the output of the tests open.
-    perl.stdout(std::process::Stdio::null());
-    perl.stderr(std::process::Stdio::null());
+    perl.stdout(Stdio::null());
+    perl.stderr(Stdio::null());
     assert!(perl.status().unwrap().success());
     number_in(file)
 }
@@ -1300,8 +1416,8 @@ fn what_a_worker_leaves_running_ends_with_its_task_and_a_terminal_is_not_touched
         .args(["-q", "/dev/null", "/bin/sh", "-c"])
         .arg("cd \"$0\" && echo $$ > \"$1\" && sleep 60")
         .args([&deep, &shell])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
         .spawn()
         .unwrap();
     let owner = number_in(&shell);
@@ -1310,13 +1426,46 @@ fn what_a_worker_leaves_running_ends_with_its_task_and_a_terminal_is_not_touched
     assert_eq!([left, of_another, owner].map(lives), [false, true, true]);
     // A stop ends the rest of this goal, and what the keeper left too.
     let of_keeper = leaves_behind(&r.work.join("keeper"), &r.top().join("keeper"));
-    assert!(r.sup().execute_stop().unwrap());
+    r.stop();
     assert_eq!(
         [of_another, of_keeper, owner].map(lives),
         [false, false, true]
     );
     terminal.kill().unwrap();
     terminal.wait().unwrap();
+}
+
+/// What works in the data of an instrument can belong to its service, so its `stop` comes first.
+#[test]
+fn what_is_left_in_the_data_of_an_instrument_ends_after_its_stop() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.instrument(&keeper, "store", &[("stop", STOP)]);
+    for name in ["store", "draft"] {
+        fs::create_dir_all(r.data(name)).unwrap();
+    }
+    let of_store = leaves_behind(&r.data("store"), &r.top().join("store"));
+    let of_draft = leaves_behind(&r.data("draft"), &r.top().join("draft"));
+    r.stop();
+    let stops = r.data("store").join("stops");
+    r.until("the stop runs", |_| stops.exists());
+    assert!(lives(of_store) && !r.is_over());
+    write(&r.data("store"), "over", "");
+    r.until("it is over", Rig::is_over);
+    assert_eq!([of_store, of_draft].map(lives), [false, false]);
+
+    // Without an instrument in use nothing has to come first.
+    r.goes_on();
+    let keeper = r.keeper().unwrap();
+    r.asks(&keeper, &["instrument", "store", "--drop", "Enough."]);
+    r.until("it is off", |r| {
+        !r.service_dir("store").join("stop/pid.json").exists()
+    });
+    r.tick();
+    let of_draft = leaves_behind(&r.data("draft"), &r.top().join("draft"));
+    r.stop();
+    assert!(!lives(of_draft) && r.is_over());
 }
 
 #[test]
@@ -1359,17 +1508,30 @@ fn a_task_that_is_stopped_before_it_goes_on_leaves_no_folder() {
     assert!(!r.folder(&worker).exists());
 }
 
+/// A program that is at work until the test ends it.
+const LONG: &str = "#!/bin/sh\necho begun >> \"$HX_DATA/begun\"\necho half\nsleep 300\n";
+
 #[test]
-fn whatever_ends_the_engine_ends_the_agents_and_the_page() {
+fn whatever_ends_the_engine_ends_the_agents_the_calls_and_the_services() {
     let mut r = Rig::new(&["claude-1"]);
     r.tick();
     let keeper = r.keeper().unwrap();
-    put_online(&mut r, &keeper, "one");
-    r.page_says("hello");
-    let groups = [pid_of(&r, &keeper), group_in(&r.home.join("page"))];
-    run_goal(r.sup(), &true.into()).unwrap();
+    let stop = "#!/bin/sh\ntouch stopped\n";
+    r.instrument(&keeper, "page", &[("serve", SERVE), ("stop", stop)]);
+    r.instrument(&keeper, "bench", &[("run", LONG)]);
+    r.runs(&keeper, &["bench"]);
+    r.service_says("page", "hello");
+    let groups = [
+        pid_of(&r, &keeper),
+        r.call_group("c1"),
+        group_in(&r.service_dir("page")),
+    ];
+    r.run(true);
     assert!(!groups.iter().any(|g| is_process_group_alive(*g)));
     assert_eq!(r.live(), []);
+    assert_eq!(r.ended("c1").0, "cut off: hx was stopped");
+    // Only the owner, the keeper and the end of the goal end an instrument for good.
+    assert!(!r.data("page").join("stopped").exists());
 }
 
 #[test]
@@ -1378,28 +1540,25 @@ fn a_stop_ends_everything_and_going_on_takes_it_up_again() {
     r.tick();
     let keeper = r.keeper().unwrap();
     r.asks(&keeper, &["task", "Write it."]);
-    r.instrument(
-        &keeper,
-        "#!/bin/sh\necho begun >> \"$TMPDIR/begun\"\nsleep 300\n",
-    );
+    r.instrument(&keeper, "bench", &[("run", LONG)]);
     let worker = r.worker("t1").unwrap();
     write(&r.folder(&worker), "project/half.txt", "half");
-    let id = r.asks_measure("t1", "5\n");
-    let dir = r.home.join("measures").join(format!("{id}-1"));
-    r.until("the instrument runs", |_| dir.join("tmp/begun").exists());
+    r.runs(&worker, &["--version", ".", "bench"]);
+    let begun = r.data("bench").join("begun");
+    r.until("the call runs", |_| begun.exists());
     let mut groups: Vec<u32> = [&keeper, &worker].map(|s| pid_of(&r, s)).to_vec();
-    groups.push(group_in(&dir));
+    groups.push(r.call_group("c1"));
     assert!(groups.iter().all(|g| is_process_group_alive(*g)));
 
-    assert!(r.sup().execute_stop().unwrap());
+    r.stop();
     assert!(!groups.iter().any(|g| is_process_group_alive(*g)));
     assert_eq!(r.live(), []);
     assert_eq!(r.ends("t1"), [(worker.account, SessionEnd::Stopped)]);
     assert_eq!(r.task("t1").state, TaskState::Open);
-    // The measure stays open.
-    assert_eq!(r.measures(&id)[0].end, None);
+    let end = ("cut off: hx was stopped".to_string(), "half".to_string());
+    assert_eq!(r.ended("c1"), end);
     r.tick();
-    assert!(r.sup().nothing_left_to_do());
+    assert!(r.is_over());
     assert_eq!(r.live(), []);
 
     let home = r.home.clone();
@@ -1413,10 +1572,10 @@ fn a_stop_ends_everything_and_going_on_takes_it_up_again() {
     r.start();
     r.tick();
     assert!(r.keeper().is_some() && r.worker("t1").is_some());
-    // It is called again, with what it had.
-    r.until("the instrument runs again", |_| {
-        fs::read_to_string(dir.join("tmp/begun")).unwrap() == "begun\nbegun\n"
-    });
+    // The call is not started again: that could do a thing twice.
+    r.pass(3);
+    assert_eq!(fs::read_to_string(begun).unwrap(), "begun\n");
+    assert_eq!(calls(r.l()).unwrap().len(), 1);
 }
 
 #[test]
@@ -1459,34 +1618,35 @@ fn a_process_with_the_same_number_is_not_ours() {
 // --- requests -------------------------------------------------------------------------------------
 
 #[test]
-fn a_worker_may_look_and_measure_and_nothing_else() {
+fn a_worker_has_the_instruments_and_nothing_else_of_the_keeper() {
     let mut r = Rig::new(&["claude-1", "claude-2"]);
     r.open(&[&["Write it."]]);
     let worker = r.worker("t1").unwrap();
     for line in [
         &["task", "More."][..],
         &["stop", "t1", "why"],
-        &["instrument", "Mine."],
-        &["instrument", "--drop", "Yours."],
-        &["page"],
         &["give", "t0", "Done."],
-        &["measure", "t0"],
         &["say", "Hello."],
         &["wait", "3d"],
         &["keeper", "claude-1"],
     ] {
         let said = r.is_refused(&worker, line);
-        assert_eq!(said, "that is for the keeper; you have measure and look");
+        let has = "you have look, run, wait c7, stop c7 and instrument";
+        assert_eq!(said, format!("that is for the keeper; {has}"));
     }
-    assert_eq!(
-        r.is_refused(&worker, &["measure"]),
-        "there is no instrument in use"
-    );
     assert!(r.asks(&worker, &["look"]).contains("running\n  t1  "));
     assert!(r.asks(&worker, &["look", "t1"]).contains("Write it."));
     // The owner's words are for the keeper.
     r.owner_says("Secret.");
     assert!(!r.asks(&worker, &["look"]).contains("Secret."));
+
+    // It builds an instrument, calls it, ends the call, and takes it out of use.
+    r.instrument(&worker, "bench", &[("run", LONG)]);
+    r.runs(&worker, &["bench"]);
+    let said = r.asks(&worker, &["stop", "c1", "too slow"]);
+    assert_eq!(said, "c1 is stopped");
+    r.asks(&worker, &["instrument", "bench", "--drop", "Not needed."]);
+    assert_eq!(instruments_in_use(r.l()).unwrap(), []);
 }
 
 #[test]
@@ -1511,7 +1671,7 @@ fn the_answers_to_the_keeper() {
         "there is no task t9"
     );
 
-    let refused: [(&[&str], &str); 10] = [
+    let refused: [(&[&str], &str); 14] = [
         (&["task", "More."], "say --from"),
         (&["task", "More.", "--from", "t9"], "there is no version t9"),
         (
@@ -1523,12 +1683,22 @@ fn the_answers_to_the_keeper() {
             "say claude, codex, agy or an account of ./ask look, with /NAME for a model",
         ),
         (
-            &["instrument", "--drop", "x"],
-            "there is no instrument in use",
+            &["instrument", "bench", "--drop", "x"],
+            "there is no instrument bench in use",
         ),
-        (&["measure", "t1"], "there is no instrument in use"),
-        (&["stop", "t1.1", "x"], "t1.1 is not being measured"),
-        (&["page"], "page/serve is missing or cannot be started"),
+        (
+            &["instrument", "c7", "x"],
+            "a name has only letters, digits, - and _, and is not like an ID such as t3 or c7",
+        ),
+        (&["run", "bench"], "there is no instrument bench in use"),
+        (&["stop", "t1.1", "x"], "there is no task t1.1"),
+        (&["stop", "c9", "x"], "there is no call c9"),
+        (&["wait", "c9"], "there is no call c9"),
+        (&["look", "c9"], "there is no call c9"),
+        (
+            &["wake", "Me."],
+            "wake is for the programs of an instrument",
+        ),
         (&["give", "t9", "Done."], "there is no version t9"),
         (&["look", "t9"], "there is no t9"),
     ];
@@ -1585,6 +1755,25 @@ fn an_answer_carries_what_the_owner_wrote_meanwhile() {
     assert_eq!(r.keeper().unwrap().why.as_deref(), Some(NOTHING));
 }
 
+/// A tool ends a command that takes long, and nobody reads what hx answers it later.
+#[test]
+fn what_the_owner_wrote_is_not_lost_in_an_answer_that_comes_late() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let go = r.top().join("go");
+    r.instrument(&keeper, "bench", &[("run", &once(&go, "echo 5"))]);
+    r.runs(&keeper, &["bench"]);
+    let late = r.sends(&keeper, &["wait", "c1"]);
+    r.owner_says("Use blue.");
+    fs::write(&go, "").unwrap();
+    r.ended("c1");
+    let words = "\nThe owner wrote: \"Use blue.\"";
+    assert!(fs::read_to_string(late).unwrap().contains("Use blue."));
+    assert_eq!(r.asks(&keeper, &["say", "Hm."]), format!("said{words}"));
+    assert_eq!(r.asks(&keeper, &["say", "Yes."]), "said");
+}
+
 #[test]
 fn what_the_owner_wrote_to_a_session_that_is_cut_off_is_said_again() {
     let mut r = Rig::new(&["claude-1", "claude-2"]);
@@ -1630,156 +1819,358 @@ fn a_broken_request_is_thrown_away_and_the_next_one_is_answered() {
     );
 }
 
-// --- the instrument -------------------------------------------------------------------------------
+// --- instruments and their calls ------------------------------------------------------------------
 
 const FOUR: [&str; 4] = ["claude-1", "claude-2", "claude-3", "claude-4"];
 
+/// A shell script that first waits for the file `go`.
+fn once(go: &Path, then: &str) -> String {
+    let go = go.display();
+    format!("#!/bin/sh\nwhile [ ! -e '{go}' ]; do sleep 0.02; done\n{then}\n")
+}
+
 #[test]
-fn what_the_program_prints_is_the_result() {
+fn a_goal_needs_no_instrument() {
     let mut r = Rig::new(&FOUR);
     r.tick();
     let keeper = r.keeper().unwrap();
-    let id = r.instrument(&keeper, NUMBER);
+    r.asks(&keeper, &["task", "First."]);
+    let worker = r.worker("t1").unwrap();
+    assert!(!r.prompt(&worker).contains("instrument"));
+    let look = r.asks(&keeper, &["look"]);
+    assert!(look.contains("\nno instrument is in use\n"), "{look}");
+    r.end(&worker, "Done.");
+    r.end(&keeper, "");
+    assert_eq!(r.keeper().unwrap().why.as_deref(), Some("t1 ended"));
+}
+
+#[test]
+fn three_instruments_one_of_them_a_service_and_ten_calls_of_one_at_once() {
+    let mut r = Rig::new(&FOUR);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let go = r.top().join("go");
+    // Each writes a file of the same name in its own folder.
+    let run = once(&go, "cat mine").replacen("\n", "\necho \"$1\" > mine\n", 1);
+    r.instrument(&keeper, "bench", &[("run", &run)]);
+    write(&r.draft("taste"), "README.md", "It must sound like rain.\n");
+    r.instrument(&keeper, "taste", &[]);
+    r.instrument(&keeper, "page", &[("serve", SERVE)]);
     r.asks(&keeper, &["task", "First."]);
     let worker = r.worker("t1").unwrap();
     let prompt = r.prompt(&worker);
-    let files = r.home.join("instruments").join(&id);
-    assert!(prompt.contains(&*files.to_string_lossy()), "{prompt}");
-    assert!(prompt.contains("It reads the number.") && prompt.contains("`../ask measure`"));
+    for (name, set) in [("bench", "o1"), ("taste", "o2"), ("page", "o3")] {
+        let files = r.home.join("instruments").join(set);
+        let line = format!("{name} in `{}`: It helps.\n", files.display());
+        assert!(prompt.contains(&line), "{prompt}");
+    }
     assert!(!prompt.contains("judge"));
 
-    assert_eq!(r.asks_measure("t1", "5\n"), "t1.1");
-    let five = ("measured".to_string(), "5".to_string());
-    assert_eq!(r.measured("t1.1"), five);
-    let look = r.asks(&worker, &["look", "t1"]);
-    assert!(look.ends_with("\n  by o1, measured:\n5"), "{look}");
-    // It has no meaning for hx: there is more than the start now, so the keeper says from where.
-    assert_eq!(r.is_refused(&keeper, &["task", "More."]), "say --from");
-
-    // A text that ends with a sentence. The version is measured again when it is asked for.
-    let sentence = "#!/bin/sh\necho 'The first half drags.'\necho; echo 'The end is good.'\n";
-    r.instrument(&keeper, sentence);
-    r.asks(&keeper, &["measure", "t1"]);
-    let (end, result) = r.measured("t1.1");
-    assert_eq!(end, "measured");
-    assert_eq!(result, "The first half drags.\n\nThe end is good.");
-    assert_eq!(r.measures("t1.1").len(), 2);
+    for n in 1..=10 {
+        let who = if n % 2 == 0 { &keeper } else { &worker };
+        assert_eq!(r.runs(who, &["bench", &n.to_string()]), format!("c{n}"));
+    }
+    assert_eq!(r.service_says("page", "hello"), "it is up");
     let look = r.asks(&keeper, &["look"]);
+    let has = |line: &str| look.lines().any(|l| l.trim().starts_with(line));
+    for line in ["bench  o1, since ", "taste  o2, since ", "page  o3, since "] {
+        assert!(has(line), "{line}: {look}");
+    }
+    assert!(look.contains(", running: It helps."), "{look}");
+    assert!(has("c1  bench, by t1, 0 min") && has("c10  bench, by the keeper, 0 min"));
+    assert!(calls(r.l()).unwrap().iter().all(|c| c.end.is_none()));
+
+    fs::write(&go, "").unwrap();
+    for n in 1..=10 {
+        let end = ("ended".to_string(), n.to_string());
+        assert_eq!(r.ended(&format!("c{n}")), end);
+    }
+    let why = "taste has no run that can start";
+    assert_eq!(r.is_refused(&keeper, &["run", "taste"]), why);
+}
+
+#[test]
+fn a_call_gets_what_it_is_given_as_it_is() {
+    let mut r = Rig::new(&FOUR);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let run = "#!/bin/sh\necho \"$HX_DATA\"\necho \"$HX_CALL\"\npwd\necho \"$HX_VERSION\"\n\
+               cat n\nprintf '<%s>' \"$@\"\necho\ncat\n";
+    r.instrument(&keeper, "bench", &[("run", run)]);
+    let given = ["--fast", "two words", "", "--", "--version", "*", "$HOME\n"];
+    let line = [
+        &["run", "--version", "hx/t0", "--stdin", "bench"],
+        &given[..],
+    ]
+    .concat();
+    let said = r.client(&keeper, &line, "one\n  two\n");
+    let answer = "c1 is running; ./ask wait c1 waits for its end\n";
+    assert_eq!(String::from_utf8_lossy(&said.stdout), answer);
+    assert_eq!(r.ended("c1"), ("ended".to_string(), "two".to_string()));
+
+    let dir = r.call_dir("c1");
+    let printed = fs::read_to_string(dir.join(".hx/out")).unwrap();
+    let copy = dir.join(".hx/version");
+    let places = [&r.data("bench"), &dir, &copy].map(|p| format!("{}\n", p.display()));
+    let given: String = given.iter().map(|word| format!("<{word}>")).collect();
+    assert_eq!(
+        printed,
+        format!("{}t0\n4\n{given}\none\n  two\n", places.concat())
+    );
+    // The folder stays, without the copy.
+    assert!(dir.is_dir() && !copy.exists());
+    assert_eq!(r.call("c1").version.as_deref(), Some("t0"));
+
+    // Without these options: no version, and an input that is empty.
+    let run = "#!/bin/sh\ncat\necho \"${HX_VERSION-none} $(pwd)\"\n";
+    r.instrument(&keeper, "bench", &[("run", run)]);
+    let said = r.client(&keeper, &["run", "bench"], "not for it");
+    assert_eq!(said.status.code(), Some(0));
+    let here = format!("none {}", r.call_dir("c2").display());
+    assert_eq!(r.ended("c2").1, here.chars().take(200).collect::<String>());
+    let printed = fs::read_to_string(r.call_dir("c2").join(".hx/out")).unwrap();
+    assert_eq!(printed, format!("{here}\n"));
+}
+
+#[test]
+fn a_call_has_its_own_copy_of_a_version_which_outlives_the_folder_of_the_worker() {
+    let mut r = Rig::new(&FOUR);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let go = r.top().join("go");
+    let run = once(
+        &go,
+        "cat n; echo changed > n; cat n >&2; tail -1 half; echo of $HX_VERSION",
+    );
+    r.instrument(&keeper, "bench", &[("run", &run)]);
+    r.asks(&keeper, &["task", "First."]);
+    let worker = r.worker("t1").unwrap();
+    let project = r.folder(&worker).join("project");
+    write(&project, "n", "5\n");
+    write(&project, "half", "half\n");
+    assert_eq!(r.runs(&worker, &["--version", ".", "bench"]), "c1");
+    // What it writes afterwards is not in that version.
+    write(&project, "n", "6\n");
+    r.end(&worker, "Done.");
+    assert!(!r.folder(&worker).exists());
+    assert_eq!(r.call("c1").end, None);
+    // A task stands for its last version.
+    r.runs(&keeper, &["--version", "t1", "bench"]);
+    fs::write(&go, "").unwrap();
+    for (id, version, n) in [("c1", "t1.1", "5"), ("c2", "t1.2", "6")] {
+        assert_eq!(r.ended(id).1, format!("of {version}"));
+        let desk = r.call_dir(id).join(".hx");
+        let printed = fs::read_to_string(desk.join("out")).unwrap();
+        assert_eq!(printed, format!("{n}\nhalf\nof {version}\n"));
+        assert!(!desk.join("version").exists());
+        assert_eq!(r.call(id).version.as_deref(), Some(version));
+    }
+    let look = r.asks(&keeper, &["look", "t1"]);
     assert!(
-        look.contains("\nmeasured\n  t1.1  The end is good."),
+        look.ends_with(
+            "version t1.1, from t0\n  c1  bench: of t1.1\n\
+             version t1.2, from t0\n  c2  bench: of t1.2"
+        ),
         "{look}"
     );
-    assert!(!r.home.join("measures/t1.1-1").exists(), "nothing is left");
+    assert_eq!(
+        r.is_refused(&keeper, &["run", "--version", "t9", "bench"]),
+        "there is no version t9"
+    );
+}
 
-    // The next keeper hears of it.
+#[test]
+fn a_long_call_blocks_nobody_and_is_told_once_at_its_end() {
+    let mut r = Rig::new(&FOUR);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let go = r.top().join("go");
+    let run = once(
+        &go,
+        "echo 'The first half drags.'; echo; echo 'The end is good.'",
+    );
+    r.instrument(&keeper, "bench", &[("run", &run)]);
+    r.runs(&keeper, &["bench"]);
+    r.end(&keeper, "");
+    // No time is too long for it, and it is no reason to wake anybody.
+    r.pass(300);
+    assert_eq!(r.live(), []);
+    r.owner_says("How is it?");
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    assert_eq!(keeper.why.as_deref(), Some("the owner wrote"));
+    let look = r.asks(&keeper, &["look", "c1"]);
+    assert!(
+        look.starts_with("c1, bench, o1, by the keeper\nstarted "),
+        "{look}"
+    );
+    assert!(look.contains(", is running\n"), "{look}");
+    r.asks(&keeper, &["task", "Meanwhile."]);
+    assert!(r.worker("t1").is_some());
+    r.end(&keeper, "");
+    assert!(r.keeper().is_none());
+
+    fs::write(&go, "").unwrap();
+    r.until("the keeper hears of it", |r| r.keeper().is_some());
+    let keeper = r.keeper().unwrap();
+    let why = "c1 (bench) ended: The end is good.";
+    assert_eq!(keeper.why.as_deref(), Some(why));
+    let look = r.asks(&keeper, &["look", "c1"]);
+    let printed = ": ended\nits folder: ";
+    assert!(look.contains(printed), "{look}");
+    let printed = "\nit printed:\nThe first half drags.\n\nThe end is good.";
+    assert!(look.ends_with(printed), "{look}");
+    r.end(&keeper, "");
+    r.pass(10);
+    assert!(r.keeper().is_none(), "it is told once");
+}
+
+#[test]
+fn a_worker_that_waits_for_its_call_hears_its_end_and_the_keeper_is_not_woken() {
+    let mut r = Rig::new(&FOUR);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let go = r.top().join("go");
+    let run = once(&go, "echo so far; echo 'no such tool' >&2; exit 3");
+    r.instrument(&keeper, "bench", &[("run", &run)]);
+    r.asks(&keeper, &["task", "First."]);
+    r.end(&keeper, "");
+    let worker = r.worker("t1").unwrap();
+    r.runs(&worker, &["bench"]);
+    let answer = r.sends(&worker, &["wait", "c1"]);
+    // Whoever waits is not silent.
+    r.pass(100);
+    assert!(!answer.exists() && r.keeper().is_none());
+
+    fs::write(&go, "").unwrap();
+    let (end, line) = r.ended("c1");
+    assert_eq!((&*end, &*line), ("failed, exit code 3", "no such tool"));
+    let reply: Reply = serde_json::from_slice(&fs::read(&answer).unwrap()).unwrap();
+    assert!(reply.ok);
+    let printed = "\nit printed:\nso far\nits errors:\nno such tool";
+    assert!(reply.text.ends_with(printed), "{}", reply.text);
+    // One that has ended is answered at once.
+    assert_eq!(r.asks(&worker, &["wait", "c1"]), reply.text);
+    r.pass(10);
+    assert!(r.keeper().is_none());
+}
+
+#[test]
+fn the_keeper_hears_of_a_call_that_outlives_its_worker() {
+    let mut r = Rig::new(&FOUR);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let go = r.top().join("go");
+    // It works in the folder of the worker: also there it is not a leftover.
+    let run = once(&go, "echo late").replacen("\n", "\ncd \"$1\" && touch \"$HX_CALL/on\"\n", 1);
+    r.instrument(&keeper, "bench", &[("run", &run)]);
+    r.asks(&keeper, &["task", "First."]);
+    r.end(&keeper, "");
+    let worker = r.worker("t1").unwrap();
+    let project = r.folder(&worker).join("project");
+    r.runs(&worker, &["bench", project.to_str().unwrap()]);
+    r.until("it runs", |r| r.call_dir("c1").join("on").exists());
     r.end(&worker, "Done.");
+    r.tick();
+    assert_eq!(r.keeper().unwrap().why.as_deref(), Some("t1 ended"));
+    r.end_keeper();
+    assert!(r.keeper().is_none() && r.call("c1").end.is_none());
+    fs::write(&go, "").unwrap();
+    r.until("the keeper hears of it", |r| r.keeper().is_some());
+    let why = "c1 (bench) ended: late";
+    assert_eq!(r.keeper().unwrap().why.as_deref(), Some(why));
+}
+
+#[test]
+fn a_wake_that_is_said_right_before_the_exit_arrives() {
+    let mut r = Rig::new(&FOUR);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    // It ends as soon as its request is there, and nobody waits for the answer.
+    let run = "#!/bin/sh\nask wake \"$1\" &\n\
+               while kill -0 $! && ! ls \"$HX_CALL/.hx/outbox\" | grep -q json; do :; done\nexit 3\n";
+    r.instrument(&keeper, "queue", &[("run", run)]);
+    r.runs(&keeper, &["queue", "a place\n is free"]);
+    assert_eq!(r.ended("c1").0, "failed, exit code 3");
     r.end(&keeper, "");
     let why = r.keeper().unwrap().why.unwrap();
-    assert!(why.contains("t1.1 was measured: The end is good."), "{why}");
+    let both = "c1 (queue) says: a place is free; c1 (queue) failed, exit code 3";
+    assert!(why.starts_with(both), "{why}");
+
+    // A long one is cut, and the program can do nothing else.
+    let keeper = r.keeper().unwrap();
+    let run = "#!/bin/sh\nask wake \"$1\"\nask say Hello.\nask look c2 | head -1\n";
+    r.instrument(&keeper, "queue", &[("run", run)]);
+    r.runs(&keeper, &["queue", &"long ".repeat(100)]);
+    r.ended("c2");
+    let printed = fs::read_to_string(r.call_dir("c2").join(".hx/out")).unwrap();
+    let said = "a program has look and wake\nc2, queue, o2, by the keeper\n";
+    assert_eq!(printed, said);
+    let last = wakes(r.l()).unwrap().pop().unwrap();
+    assert_eq!((last.id.as_str(), last.text.len()), ("k2", 200));
 }
 
 #[test]
-fn not_yet_is_asked_again_and_holds_up_nothing() {
+fn a_look_shows_the_last_calls_and_how_many_there_were_before() {
     let mut r = Rig::new(&FOUR);
     r.tick();
     let keeper = r.keeper().unwrap();
-    // Three calls for a version with 5, one for any other.
-    let slow = "#!/bin/sh\n[ \"$(cat \"$1/n\")\" = 5 ] || { echo quick; exit; }\n\
-                echo call >> \"$TMPDIR/calls\"\n\
-                n=$(($(wc -l < \"$TMPDIR/calls\")))\n\
-                echo \"$n of 3\"\n[ $n = 3 ] || exit 75\n";
-    r.instrument(&keeper, slow);
-    r.asks(&keeper, &["task", "First."]);
-    r.asks(&keeper, &["task", "Second."]);
-    r.end(&keeper, "");
-    r.asks_measure("t1", "5\n");
-    r.waits("t1.1");
-    let keeper = r.keeper().expect("the first time wakes the keeper");
-    let why = "the instrument says of t1.1: not yet: 1 of 3";
-    assert_eq!(keeper.why.as_deref(), Some(why));
-    let look = r.asks(&keeper, &["look"]);
-    assert!(
-        look.contains("\nwaiting\n  t1.1  not yet: 1 of 3"),
-        "{look}"
-    );
-    r.end(&keeper, "");
-
-    // Another one goes through meanwhile.
-    r.asks_measure("t2", "6\n");
-    assert_eq!(r.measured("t2.1").1, "quick");
-    assert_eq!(r.measures("t1.1")[0].end, None);
-    assert!(r.keeper().is_none(), "its worker reads it");
-
-    r.pass(4);
-    assert_eq!(r.measures("t1.1")[0].result.as_deref(), Some("1 of 3"));
-    r.pass(1);
-    r.until("it was asked again", |r| {
-        r.measures("t1.1")[0].result.as_deref() == Some("2 of 3")
-    });
-    assert!(r.keeper().is_none(), "the second time wakes nobody");
-    // The keeper does not wait for the time.
-    r.owner_says("Is it ready?");
-    r.tick();
-    let keeper = r.keeper().unwrap();
-    r.asks(&keeper, &["measure", "t1.1"]);
-    let end = ("measured".to_string(), "3 of 3".to_string());
-    assert_eq!(r.measured("t1.1"), end);
-    assert_eq!(r.measures("t1.1").len(), 1);
+    r.instrument(&keeper, "bench", &[("run", "#!/bin/sh\necho \"$1\"\n")]);
+    for n in 1..=52 {
+        let id = r.runs(&keeper, &["bench", &format!("it is {n}")]);
+        assert_eq!(r.ended(&id).1, format!("it is {n}"));
+    }
+    for (line, last, before) in [
+        (&["look"][..], 33, "\n  and 32 before"),
+        (&["look", "bench"], 3, "\n  and 2 before"),
+    ] {
+        let look = r.asks(&keeper, line);
+        let lines = (last..=52)
+            .rev()
+            .map(|n| format!("\n  c{n}  bench: it is {n}"));
+        let lines: String = lines.collect();
+        assert!(look.ends_with(&format!("{lines}{before}")), "{look}");
+    }
 }
 
 #[test]
-fn after_a_crash_a_measure_goes_on_and_nothing_is_started_twice() {
+fn what_a_call_leaves_running_is_ended() {
     let mut r = Rig::new(&FOUR);
     r.tick();
     let keeper = r.keeper().unwrap();
-    // It starts something once, notes that, and holds its call until `go` is there.
+    let run = "#!/bin/sh\nsleep 300 &\necho $!\n";
+    r.instrument(&keeper, "bench", &[("run", run)]);
+    r.runs(&keeper, &["bench"]);
+    let (end, left) = r.ended("c1");
+    assert_eq!(end, "ended");
+    assert!(!lives(left.parse().unwrap()));
+}
+
+/// Each of these takes a second to end, and nobody is answered meanwhile.
+#[test]
+fn many_calls_that_leave_something_stubborn_end_at_once() {
+    let mut r = Rig::new(&FOUR);
+    r.tick();
+    let keeper = r.keeper().unwrap();
     let go = r.top().join("go");
-    let run = format!(
-        "#!/bin/sh\n[ -e \"$TMPDIR/job\" ] || echo new >> \"$TMPDIR/job\"\n\
-         echo call >> \"$TMPDIR/calls\"\n\
-         while [ ! -e '{}' ]; do sleep 0.05; done\n\
-         [ -e \"$TMPDIR/asked\" ] || {{ touch \"$TMPDIR/asked\"; exit 75; }}\n\
-         cat \"$TMPDIR/job\"\n",
-        go.display()
+    let run = once(
+        &go,
+        "sh -c 'trap \"\" TERM; touch \"$HX_CALL/on\"; while :; do sleep 1; done' &\n\
+         while [ ! -e \"$HX_CALL/on\" ]; do sleep 0.02; done; echo $!",
     );
-    r.instrument(&keeper, &run);
-    r.asks(&keeper, &["task", "First."]);
-    r.asks_measure("t1", "5\n");
-    let dir = r.home.join("measures/t1.1-1");
-    let calls = |dir: &Path| fs::read_to_string(dir.join("tmp/calls")).unwrap_or_default();
-    r.until("it is called", |_| calls(&dir) == "call\n");
-    let group = group_in(&dir);
-    r.start();
-    assert!(!is_process_group_alive(group));
-    r.until("it is called again", |_| calls(&dir) == "call\ncall\n");
+    r.instrument(&keeper, "bench", &[("run", &run)]);
+    for _ in 0..12 {
+        r.runs(&keeper, &["bench"]);
+    }
     fs::write(&go, "").unwrap();
-    r.waits("t1.1");
-    // Also while it waits. A new process knows no time, so it asks at once.
-    r.start();
-    assert_eq!(r.measured("t1.1").1, "new");
-    assert_eq!(r.measures("t1.1").len(), 1);
-}
-
-#[test]
-fn a_result_can_come_from_the_keepers_own_hand() {
-    let mut r = Rig::new(&FOUR);
+    let has_exited = |n: usize| r.call_dir(&format!("c{n}")).join(".hx/out");
+    let left: Vec<u32> = (1..=12).map(|n| number_in(&has_exited(n))).collect();
+    std::thread::sleep(StdDuration::from_millis(300));
+    let begun = Instant::now();
     r.tick();
-    let keeper = r.keeper().unwrap();
-    let folder = r.folder(&keeper);
-    let run = format!(
-        "#!/bin/sh\nf='{}'/results/$(cat \"$1/n\")\n[ -e \"$f\" ] || {{ echo 'in the queue'; exit 75; }}\ncat \"$f\"\n",
-        folder.display()
-    );
-    r.instrument(&keeper, &run);
-    r.asks(&keeper, &["task", "First."]);
-    r.asks_measure("t1", "5\n");
-    r.waits("t1.1");
-    write(&folder, "results/5", "It held for an hour.\n");
-    // The worker reads the result, and the keeper is not started for it: so it is told.
-    let said = r.asks(&keeper, &["measure", "t1.1"]);
-    let until = "; you are not started for the result before t1 ends: ";
-    assert!(said.contains(until), "{said}");
-    assert_eq!(r.measured("t1.1").1, "It held for an hour.");
+    assert!(calls(r.l()).unwrap().iter().all(|c| c.end.is_some()));
+    assert!(begun.elapsed() < StdDuration::from_secs(6));
+    assert!(!left.into_iter().any(lives));
 }
 
 #[test]
@@ -1789,29 +2180,25 @@ fn a_program_that_fails_says_why() {
     let keeper = r.keeper().unwrap();
     r.instrument(
         &keeper,
-        "#!/bin/sh\necho so far\necho 'no such tool' >&2\nexit 3\n",
+        "bench",
+        &[("run", "#!/bin/sh\necho so far\nkill -9 $$\n")],
     );
-    r.asks(&keeper, &["measure", "t0"]);
-    let (end, result) = r.measured("t0");
-    assert_eq!(end, "failed, exit code 3");
-    assert_eq!(result, "so far\nno such tool");
+    r.runs(&keeper, &["bench"]);
+    let end = ("failed, signal 9".to_string(), "so far".to_string());
+    assert_eq!(r.ended("c1"), end);
     // No interpreter.
-    r.instrument(&keeper, "#!/no/such/shell\n");
-    r.asks(&keeper, &["measure", "t0"]);
-    let (end, _) = r.measured("t0");
-    assert!(
-        end.starts_with("failed, it could not be started: "),
-        "{end}"
-    );
-    r.instrument(&keeper, NAME);
-    r.asks(&keeper, &["measure", "hx/t0"]);
-    assert_eq!(r.measured("t0").1, "this is t0");
-    // Only the end of a long text is kept.
+    r.instrument(&keeper, "bench", &[("run", "#!/no/such/shell\n")]);
+    let said = r.is_refused(&keeper, &["run", "bench"]);
+    let why = "failed, it could not be started: ";
+    assert!(said.starts_with(&format!("c2 {why}")), "{said}");
+    assert!(r.ended("c2").0.starts_with(why));
+    // Only the end of a long text is shown.
     let long = "#!/bin/sh\nyes 'a line' | head -c 70000000\necho last\n";
-    r.instrument(&keeper, long);
-    r.asks(&keeper, &["measure", "t0"]);
-    let (_, result) = r.measured("t0");
-    assert!(result.ends_with("a line\nlast") && result.len() <= 4096);
+    r.instrument(&keeper, "bench", &[("run", long)]);
+    r.runs(&keeper, &["bench"]);
+    assert_eq!(r.ended("c3").1, "last");
+    let look = r.asks(&keeper, &["look", "c3"]);
+    assert!(look.ends_with("a line\nlast") && look.len() < 5000);
 }
 
 #[test]
@@ -1819,66 +2206,50 @@ fn an_instrument_can_be_a_text() {
     let mut r = Rig::new(&FOUR);
     r.tick();
     let keeper = r.keeper().unwrap();
-    let draft = r.folder(&keeper).join("instrument");
+    let draft = r.draft("sound");
     write(&draft, "poem.txt", "It must sound like rain.\n");
-    assert_eq!(
-        r.asks(&keeper, &["instrument", "How it should sound."]),
-        "o1 is in use; it has no run, so it measures nothing"
-    );
-    r.asks(&keeper, &["task", "First."]);
-    let worker = r.worker("t1").unwrap();
-    for (who, line) in [(&keeper, &["measure", "t0"][..]), (&worker, &["measure"])] {
-        assert_eq!(r.is_refused(who, line), "there is no run in the instrument");
-    }
-    let prompt = r.prompt(&worker);
-    assert!(prompt.contains("How it should sound.") && !prompt.contains("measure"));
-    let poem = r.home.join("instruments/o1/poem.txt");
-    assert!(poem.is_file());
-
     // A link is a link in the copy too, wherever it leads.
     std::os::unix::fs::symlink("/etc/hosts", draft.join("link")).unwrap();
-    r.asks(&keeper, &["instrument", "With a link."]);
-    let link = r.home.join("instruments/o2/link");
-    assert_eq!(fs::read_link(link).unwrap(), Path::new("/etc/hosts"));
+    let line = ["instrument", "sound", "How it should sound."];
+    assert_eq!(r.asks(&keeper, &line), "o1 is in use");
+    r.asks(&keeper, &["task", "First."]);
+    let worker = r.worker("t1").unwrap();
+    assert!(r.prompt(&worker).contains("How it should sound."));
+    let files = r.home.join("instruments/o1");
+    assert!(files.join("poem.txt").is_file());
+    let link = fs::read_link(files.join("link")).unwrap();
+    assert_eq!(link, Path::new("/etc/hosts"));
+    // A program that nobody may start is said at once.
+    write(&draft, "run", "#!/bin/sh\n");
+    let said = r.asks(&keeper, &line);
+    let but = "o2 is in use, but its run is no program that can start";
+    assert_eq!(said, but);
 }
 
 #[test]
-fn an_instrument_without_an_end_is_the_keepers_to_stop() {
+fn a_call_without_an_end_is_ended_by_a_word() {
     let mut r = Rig::new(&FOUR);
     r.tick();
     let keeper = r.keeper().unwrap();
-    r.instrument(&keeper, "#!/bin/sh\nwhile :; do sleep 1; done\n");
-    r.asks(&keeper, &["measure", "t0"]);
+    r.instrument(&keeper, "bench", &[("run", LONG)]);
+    r.runs(&keeper, &["bench"]);
+    let begun = r.data("bench").join("begun");
+    r.until("it runs", |_| begun.exists());
+    let group = r.call_group("c1");
+    let said = r.asks(&keeper, &["stop", "c1", "it never ends"]);
+    assert_eq!(said, "c1 is stopped");
+    assert!(!is_process_group_alive(group));
+    assert_eq!(r.ended("c1").0, "stopped: it never ends");
+    let again = r.is_refused(&keeper, &["stop", "c1", "again"]);
+    assert_eq!(again, "c1 has already ended");
+    // Whoever stopped it knows.
     r.end(&keeper, "");
-    let dir = r.home.join("measures/t0-1");
-    r.pass(44);
-    assert!(r.keeper().is_none());
-    r.pass(2);
-    let keeper = r.keeper().unwrap();
-    let why = "the instrument has been at work for a long time on t0";
-    assert_eq!(keeper.why.as_deref(), Some(why));
-    r.end(&keeper, "");
-    r.pass(50);
-    assert!(r.keeper().is_none(), "it is told once");
-    let group = group_in(&dir);
-    assert!(is_process_group_alive(group), "and nobody else ends it");
-
-    r.owner_says("Stop it.");
-    r.tick();
-    let keeper = r.keeper().unwrap();
-    // The start has no dot in its name.
-    assert_eq!(
-        r.asks(&keeper, &["stop", "t0", "it never ends"]),
-        "the measure of t0 is stopped"
-    );
-    assert!(!is_process_group_alive(group) && !dir.exists());
-    let end = r.measures("t0").pop().unwrap().end;
-    assert_eq!(end.as_deref(), Some("stopped: it never ends"));
+    assert_eq!(r.keeper().unwrap().why.as_deref(), Some(NOTHING));
 }
 
 /// What hx starts reaches the keeper's folder, the project and the records.
 #[test]
-fn the_instrument_has_full_access() {
+fn an_instrument_has_full_access() {
     let mut r = Rig::new(&FOUR);
     r.tick();
     let keeper = r.keeper().unwrap();
@@ -1889,127 +2260,204 @@ fn the_instrument_has_full_access() {
         r.top().join("shop").display(),
         r.folder(&keeper).display(),
     );
-    r.instrument(&keeper, &run);
-    r.asks(&keeper, &["measure", "t0"]);
-    assert_eq!(r.measured("t0").1, "my notes");
+    r.instrument(&keeper, "bench", &[("run", &run)]);
+    r.runs(&keeper, &["bench"]);
+    assert_eq!(r.ended("c1").1, "my notes");
     assert!(r.top().join("shop/made").is_file());
 }
 
 #[test]
-fn a_worker_without_the_instrument_does_not_hear_of_it() {
+fn a_worker_without_instruments_does_not_hear_of_them() {
     let mut r = Rig::new(&FOUR);
     r.tick();
     let keeper = r.keeper().unwrap();
-    let id = r.instrument(&keeper, NUMBER);
-    r.asks(&keeper, &["measure", "t0"]);
-    r.measured("t0");
+    r.instrument(&keeper, "bench", &[("run", NUMBER)]);
+    r.runs(&keeper, &["--version", "t0", "bench"]);
+    assert_eq!(r.ended("c1").1, "4");
     r.asks(&keeper, &["task", "First.", "--no-instrument"]);
     let worker = r.worker("t1").unwrap();
     assert!(!r.prompt(&worker).contains("instrument"));
-    assert_eq!(
-        r.is_refused(&worker, &["measure"]),
-        "that is for the keeper; you have look"
-    );
-    assert_eq!(
-        r.is_refused(&worker, &["look", &id]),
-        format!("there is no {id}")
-    );
-    assert_eq!(
-        r.is_refused(&worker, &["look", "instrument"]),
-        "there is no instrument"
-    );
+    for line in [
+        &["run", "bench"][..],
+        &["wait", "c1"],
+        &["stop", "c1", "why"],
+        &["instrument", "mine", "Mine."],
+        &["instrument", "bench", "--drop", "why"],
+    ] {
+        let said = r.is_refused(&worker, line);
+        assert_eq!(said, "that is for the keeper; you have look");
+    }
+    for id in ["o1", "c1", "bench"] {
+        let said = r.is_refused(&worker, &["look", id]);
+        assert_eq!(said, format!("there is no {id}"));
+    }
     for line in [&["look"][..], &["look", "t0"]] {
         let look = r.asks(&worker, line);
         assert!(
-            !look.contains("measured") && !look.contains("instrument"),
+            !look.contains("bench") && !look.contains("instrument"),
             "{look}"
         );
     }
 }
 
 #[test]
-fn a_new_instrument_ends_what_the_old_one_had_begun() {
+fn a_call_goes_on_with_the_set_it_began_with() {
     let mut r = Rig::new(&FOUR);
     r.tick();
     let keeper = r.keeper().unwrap();
-    // What it leaves running goes on while it waits, and ends with the measure.
-    let left = r.folder(&keeper).join("left");
-    let waits = "#!/bin/sh\n[ \"$(cat \"$1/n\")\" = 5 ] && while :; do sleep 1; done\n\
-                 sleep 300 &\necho $! ; exit 75\n";
-    r.instrument(&keeper, waits);
-    r.asks(&keeper, &["measure", "t0"]);
-    r.waits("t0");
-    let pid: u32 = r.measures("t0")[0]
-        .result
-        .as_ref()
-        .unwrap()
-        .parse()
-        .unwrap();
-    let lives = || {
-        let ps = Command::new("/bin/ps")
-            .args(["-p", &pid.to_string()])
-            .output();
-        ps.unwrap().status.success()
-    };
-    assert!(lives() && !left.exists());
-    r.asks(&keeper, &["task", "First."]);
-    r.asks_measure("t1", "5\n");
-    let running = r.home.join("measures/t1.1-1");
-    r.until("the other one runs", |_| running.join("pid.json").exists());
-    let group = group_in(&running);
-
-    let id = r.instrument(&keeper, NUMBER);
-    r.tick();
-    for version in ["t0", "t1.1"] {
-        let (end, _) = r.measured(version);
-        assert_eq!(end, "the instrument changed");
+    let go = r.top().join("go");
+    let run = once(&go, "cat \"$(dirname \"$0\")/word\"");
+    write(&r.draft("bench"), "word", "one\n");
+    r.instrument(&keeper, "bench", &[("run", &run)]);
+    r.runs(&keeper, &["bench"]);
+    write(&r.draft("bench"), "word", "two\n");
+    assert_eq!(r.instrument(&keeper, "bench", &[]), "o2");
+    r.runs(&keeper, &["bench"]);
+    let drop = ["instrument", "bench", "--drop", "It counted wrong."];
+    assert_eq!(r.asks(&keeper, &drop), "bench is not in use any more");
+    let why = "there is no instrument bench in use";
+    assert_eq!(r.is_refused(&keeper, &["run", "bench"]), why);
+    r.pass(3);
+    for id in ["c1", "c2"] {
+        assert!(r.call(id).end.is_none() && is_process_group_alive(r.call_group(id)));
     }
-    assert!(!is_process_group_alive(group) && !lives());
-    r.asks(&keeper, &["measure", "t1.1"]);
-    assert_eq!(r.measured("t1.1").1, "5");
-    assert_eq!(r.measures("t1.1")[1].instrument, id);
+    fs::write(&go, "").unwrap();
+    for (id, set, word) in [("c1", "o1", "one"), ("c2", "o2", "two")] {
+        assert_eq!(r.ended(id), ("ended".to_string(), word.to_string()));
+        assert_eq!(r.call(id).set, set);
+    }
+
+    // The history has every set, and the time without one.
+    r.instrument(&keeper, "bench", &[]);
+    let look = r.asks(&keeper, &["look", "bench"]);
+    let lines: Vec<&str> = look.lines().map(str::trim).collect();
+    let from = lines.iter().position(|l| *l == "history").unwrap();
+    for (line, (start, end)) in lines[from + 1..].iter().zip([
+        ("o4  put in use ", ": It helps."),
+        ("o3  taken out of use ", ": It counted wrong."),
+        ("o2  put in use ", ": It helps."),
+        ("o1  put in use ", ": It helps."),
+        ("calls", ""),
+        ("c2  bench: ", "two"),
+        ("c1  bench: ", "one"),
+    ]) {
+        assert!(line.starts_with(start) && line.ends_with(end), "{line}");
+    }
+    assert_eq!(lines.len(), from + 8, "{look}");
+    let files = r.home.join("instruments/o4");
+    assert!(look.contains(&format!("\nits files: {}\n", files.display())));
+    let data = r.data("bench");
+    assert!(look.contains(&format!("\nits data: {}\n", data.display())));
+    let look = r.asks(&keeper, &["look", "o1"]);
+    assert!(look.ends_with("/instruments/o1"), "{look}");
 }
 
 #[test]
-fn the_history_has_every_instrument_and_every_time_without_one() {
+fn after_a_crash_the_services_are_back_and_a_call_is_cut_off_and_told_once() {
     let mut r = Rig::new(&FOUR);
     r.tick();
     let keeper = r.keeper().unwrap();
-    assert_eq!(
-        r.asks(&keeper, &["look", "instrument"]),
-        "there was no instrument yet"
-    );
-    r.instrument(&keeper, NUMBER);
-    assert_eq!(
-        r.asks(
-            &keeper,
-            &["instrument", "--drop", "It counted the wrong thing."]
-        ),
-        "no instrument is in use"
-    );
-    assert_eq!(
-        r.is_refused(&keeper, &["measure", "t0"]),
-        "there is no instrument in use"
-    );
-    let look = r.asks(&keeper, &["look"]);
-    assert!(
-        look.contains(": none in use: It counted the wrong thing."),
-        "{look}"
-    );
-    r.instrument(&keeper, NUMBER);
-    let history = r.asks(&keeper, &["look", "instrument"]);
-    let lines: Vec<&str> = history.lines().map(str::trim).collect();
-    let ends = [
-        ": It reads the number.",
-        ": none in use: It counted the wrong thing.",
-        ": It reads the number.",
-    ];
-    assert_eq!(lines.len(), 3, "{history}");
-    for ((line, id), end) in lines.iter().zip(["o3", "o2", "o1"]).zip(ends) {
-        assert!(line.starts_with(id) && line.ends_with(end), "{line}");
-    }
-    let look = r.asks(&keeper, &["look", "o1"]);
-    assert!(look.ends_with("/instruments/o1"), "{look}");
+    r.instrument(&keeper, "bench", &[("run", LONG)]);
+    r.instrument(&keeper, "page", &[("serve", SERVE)]);
+    r.runs(&keeper, &["--version", "t0", "bench"]);
+    assert_eq!(r.service_says("page", "hello"), "it is up");
+    let begun = r.data("bench").join("begun");
+    r.until("it runs", |_| begun.exists());
+    let groups = [r.call_group("c1"), group_in(&r.service_dir("page"))];
+    let port = r.port("page");
+
+    r.start();
+    assert!(!groups.iter().any(|g| is_process_group_alive(*g)));
+    let end = ("cut off: hx broke off".to_string(), "half".to_string());
+    assert_eq!(r.ended("c1"), end);
+    assert!(!r.call_dir("c1").join(".hx/version").exists());
+    assert_eq!(r.service_says("page", "hello"), "it is up");
+    assert_eq!(r.port("page"), port);
+    // This keeper is the first one: the goal is new to it, and the call is news as well.
+    let why = r.keeper().unwrap().why.unwrap();
+    let cut_off = "c1 (bench, t0) was cut off: hx broke off: half";
+    assert!(why.contains(cut_off), "{why}");
+    r.end_keeper();
+    assert_eq!(r.keeper().unwrap().why.as_deref(), Some(NOTHING));
+    r.pass(3);
+    assert_eq!(fs::read_to_string(&begun).unwrap(), "begun\n");
+    assert_eq!(calls(r.l()).unwrap().len(), 1);
+}
+
+#[test]
+fn what_an_instrument_keeps_in_its_data_is_never_deleted() {
+    let mut r = Rig::new(&FOUR);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let kept = r.data("bench").join("deep/kept");
+    write(&r.data("bench"), "deep/kept", "mine\n");
+    let has_it = |r: &Rig, when: &str| {
+        let kept = fs::read_to_string(&kept).unwrap_or_default();
+        assert_eq!(kept, "mine\n", "after {when}");
+        for set in instruments(r.l()).unwrap() {
+            let copy = r.home.join("instruments").join(set.id);
+            assert!(!copy.join("data").exists(), "after {when}");
+        }
+    };
+    let run = "#!/bin/sh\ncat \"$HX_DATA/deep/kept\"\n";
+    let stop = "#!/bin/sh\necho stop >> stops\n";
+    let programs = [("run", run), ("serve", SERVE), ("stop", stop)];
+    let stops = r.data("bench").join("stops");
+    let count = |n: usize| {
+        let stops = stops.clone();
+        move |_: &Rig| {
+            fs::read_to_string(&stops)
+                .unwrap_or_default()
+                .lines()
+                .count()
+                == n
+        }
+    };
+    r.instrument(&keeper, "bench", &programs);
+    r.runs(&keeper, &["bench"]);
+    assert_eq!(r.ended("c1").1, "mine");
+    has_it(&r, "a call");
+    r.instrument(&keeper, "bench", &programs);
+    r.service_says("bench", "hello");
+    has_it(&r, "a new set");
+    r.asks(&keeper, &["instrument", "bench", "--drop", "why"]);
+    r.until("it is dropped", count(1));
+    r.pass(1);
+    has_it(&r, "a drop");
+    r.instrument(&keeper, "bench", &programs);
+    r.service_says("bench", "hello");
+
+    r.stop();
+    r.until("it is stopped", Rig::is_over);
+    assert!(count(2)(&r));
+    has_it(&r, "a stop");
+    r.goes_on();
+    r.service_says("bench", "hello");
+    has_it(&r, "going on");
+    r.start();
+    r.service_says("bench", "hello");
+    has_it(&r, "a crash");
+    r.owner(OwnerDecision::End).unwrap();
+    r.until("it is over", Rig::is_over);
+    assert!(count(3)(&r));
+    has_it(&r, "the end of the goal");
+}
+
+#[test]
+fn on_a_full_disk_nothing_is_started() {
+    let mut r = Rig::new(&FOUR);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.instrument(&keeper, "bench", &[("run", NUMBER)]);
+    r.disk.is_full.store(true, Ordering::SeqCst);
+    let why = "less than 1 GB is left on the disk: nothing is started";
+    assert_eq!(r.is_refused(&keeper, &["run", "bench"]), why);
+    r.instrument(&keeper, "page", &[("serve", SERVE)]);
+    r.pass(3);
+    assert!(!r.service_dir("page").join("pid.json").exists());
+    assert_eq!(calls(r.l()).unwrap(), []);
+    r.disk.is_full.store(false, Ordering::SeqCst);
+    assert_eq!(r.service_says("page", "hello"), "it is up");
 }
 
 // --- giving and ending ----------------------------------------------------------------------------
@@ -2082,7 +2530,7 @@ fn only_the_owner_ends_a_goal() {
     r.owner(OwnerDecision::End).unwrap();
     assert_eq!(r.l().goal_state(GOAL).unwrap().as_deref(), Some("ended"));
     // Nobody works on, and the supervisor ends by itself.
-    run_goal(r.sup(), &false.into()).unwrap();
+    r.run(false);
     assert_eq!(r.live(), []);
     // The work is kept, and the copies of the project are gone.
     assert!(!r.work.join("t1").exists() && !r.work.join("keeper/project").exists());
@@ -2143,121 +2591,161 @@ fn an_account_with_paid_usage_starts_nothing() {
     assert_eq!(r.worker("t2").unwrap().account, "claude-1");
 }
 
-// --- the page -------------------------------------------------------------------------------------
+// --- services -------------------------------------------------------------------------------------
 
-/// Answers `look` with what `./ask look` says, `write` by trying the records, else with `{}`.
+/// Answers `look` with what `ask look` says, `say` by trying to speak, else with `it is up`.
 const SERVE: &str = r#"#!/usr/bin/perl
 use IO::Socket::INET;
 $| = 1;
 my $all = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $ENV{PORT},
     Listen => 5, ReuseAddr => 1) or die "no port: $!";
-print "page {} is up\n";
+print "it is up\n";
 while (my $one = $all->accept) {
     my $line = <$one>;
-    if ($line =~ /look/) { print $one `./ask look`; }
-    elsif ($line =~ /say/) { print $one `./ask say Hello.`; }
+    if ($line =~ /look/) { print $one `ask look`; }
+    elsif ($line =~ /say/) { print $one `ask say Hello.`; }
     elsif ($line =~ /end/) { print $one "bye"; exit 0; }
-    else { print $one "page {}"; }
+    else { print $one "it is up"; }
     close $one;
 }
 "#;
 
-fn put_online(r: &mut Rig, keeper: &Session, name: &str) -> String {
-    let page = r.folder(keeper).join("page");
-    fs::create_dir_all(&page).unwrap();
-    program(&page.join("serve"), &SERVE.replace("{}", name));
-    r.asks(keeper, &["page"])
-}
-
 #[test]
-fn a_page_stays_at_its_address() {
+fn a_service_stays_at_its_address() {
     let mut r = Rig::new(&["claude-1"]);
     r.tick();
     let keeper = r.keeper().unwrap();
-    let said = put_online(&mut r, &keeper, "one");
-    let port = r.port();
-    assert_eq!(said, format!("the page is online: http://localhost:{port}"));
-    assert_eq!(r.page_says("hello"), "page one");
-    // It looks as the keeper does, and it can do nothing else.
+    r.instrument(&keeper, "page", &[("serve", SERVE)]);
+    r.instrument(&keeper, "queue", &[("serve", SERVE)]);
+    let ports = ["page", "queue"].map(|name| r.port(name));
+    assert_ne!(ports[0], ports[1]);
+    let is_up = |r: &mut Rig| {
+        assert_eq!(["page", "queue"].map(|name| r.port(name)), ports);
+        for name in ["page", "queue"] {
+            assert_eq!(r.service_says(name, "hello"), "it is up");
+        }
+    };
+    is_up(&mut r);
+    // It looks as the keeper does, and it can do nothing else but wake it.
     r.owner_says("Secret.");
-    let look = r.page_says("look");
+    let look = r.service_says("page", "look");
     assert!(
         look.starts_with("accounts\n") && !look.contains("Secret."),
         "{look}"
     );
-    assert_eq!(r.page_says("say"), "the page can only look\n");
+    let said = r.service_says("page", "say");
+    assert_eq!(said, "a program has look and wake\n");
     let look = r.asks(&keeper, &["look", "page"]);
-    assert!(
-        look.starts_with("page/serve is running\npage one is up"),
-        "{look}"
+    let runs = format!(
+        "\nits serve, http://localhost:{}: running\nit is up\n",
+        ports[0]
     );
+    assert!(look.contains(&runs), "{look}");
 
-    assert_eq!(put_online(&mut r, &keeper, "two"), said);
-    assert_eq!(r.page_says("hello"), "page two");
-    // The agents are stopped, and the page is not. The engine does not end either.
-    assert!(r.sup().execute_stop().unwrap());
+    // A new set starts from its own files.
+    let new = SERVE.replace("it is up", "it is new");
+    r.instrument(&keeper, "page", &[("serve", &new)]);
+    assert_eq!(r.service_says("page", "hello"), "it is new");
+    r.instrument(&keeper, "page", &[("serve", SERVE)]);
+    is_up(&mut r);
+    r.asks(&keeper, &["instrument", "page", "--drop", "Later."]);
+    r.instrument(&keeper, "page", &[("serve", SERVE)]);
+    is_up(&mut r);
+
+    // With a stop it goes offline, and it is back when the owner goes on.
+    let groups = |r: &Rig| ["page", "queue"].map(|name| group_in(&r.service_dir(name)));
+    let ran = groups(&r);
+    r.stop();
     r.tick();
-    assert_eq!(r.live(), []);
-    assert_eq!(r.page_says("hello"), "page two");
-    assert!(!r.sup().nothing_left_to_do());
-
+    assert!(r.is_over() && !ran.iter().any(|g| is_process_group_alive(*g)));
+    // The number of one that has ended can be given to somebody else.
+    for name in ["page", "queue"] {
+        assert!(!r.service_dir(name).join("pid.json").exists());
+    }
+    r.goes_on();
+    is_up(&mut r);
     // The engine is killed: the next one takes the address back.
-    let group = group_in(&r.home.join("page"));
+    let ran = groups(&r);
     r.start();
-    assert!(!is_process_group_alive(group));
-    assert_eq!(r.page_says("hello"), "page two");
-    assert_eq!(r.port(), port);
+    assert!(!ran.iter().any(|g| is_process_group_alive(*g)));
+    is_up(&mut r);
 
-    // The owner ends the goal, and the page with it.
-    let group = group_in(&r.home.join("page"));
+    let ran = groups(&r);
     r.owner(OwnerDecision::End).unwrap();
     r.tick();
-    assert!(!is_process_group_alive(group));
-    assert!(r.sup().nothing_left_to_do());
+    assert!(r.is_over() && !ran.iter().any(|g| is_process_group_alive(*g)));
 }
 
 #[test]
-fn a_page_that_ends_is_started_again_after_ten_seconds() {
+fn a_service_that_ends_is_started_again_after_ten_seconds() {
     let mut r = Rig::new(&["claude-1"]);
     r.tick();
     let keeper = r.keeper().unwrap();
-    put_online(&mut r, &keeper, "one");
-    assert_eq!(r.page_says("end"), "bye");
-    let ended = "page/serve has ended; it is started again in 10 seconds\npage one is up";
+    r.instrument(&keeper, "page", &[("serve", SERVE)]);
+    assert_eq!(r.service_says("page", "end"), "bye");
+    let ended = ": has ended\nit is up\n";
     let start = Instant::now();
-    while r.asks(&keeper, &["look", "page"]) != ended {
+    while !r.asks(&keeper, &["look", "page"]).contains(ended) {
         assert!(start.elapsed() < StdDuration::from_secs(30));
     }
-    r.clock.advance_mins(1);
-    assert_eq!(r.page_says("hello"), "page one");
+    r.clock.advance_secs(11);
+    assert_eq!(r.service_says("page", "hello"), "it is up");
 
     // One that ends at once does not come back at once.
-    let serve = r.folder(&keeper).join("page/serve");
-    program(&serve, "#!/bin/sh\necho broken\necho x >> starts\n");
-    r.asks(&keeper, &["page"]);
-    let starts = r.folder(&keeper).join("starts");
-    r.until("it has started", |_| starts.exists());
+    let broken = "#!/bin/sh\necho x >> starts\necho broken >&2\nexit 1\n";
+    r.instrument(&keeper, "page", &[("serve", broken)]);
+    let starts = r.data("page").join("starts");
+    let count = || {
+        fs::read_to_string(&starts)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    r.until("it has started", |_| count() == 1);
     for _ in 0..20 {
         r.tick();
         std::thread::sleep(StdDuration::from_millis(10));
     }
-    assert_eq!(fs::read_to_string(&starts).unwrap(), "x\n");
-    assert!(r.asks(&keeper, &["look", "page"]).ends_with("\nbroken"));
+    assert_eq!(count(), 1);
+    let look = r.asks(&keeper, &["look", "page"]);
+    assert!(look.contains(": has ended\nbroken\n"), "{look}");
+    r.clock.advance_secs(11);
+    r.until("it has started again", |_| count() == 2);
 
-    assert_eq!(
-        r.asks(&keeper, &["page", "--drop"]),
-        "the page is not online any more"
-    );
+    r.asks(&keeper, &["instrument", "page", "--drop", "Enough."]);
     r.pass(2);
-    assert_eq!(fs::read_to_string(&starts).unwrap(), "x\n");
-    assert_eq!(
-        r.is_refused(&keeper, &["page", "--drop"]),
-        "no page is online"
-    );
-    assert_eq!(
-        r.is_refused(&keeper, &["look", "page"]),
-        "no page is online"
-    );
+    assert_eq!(count(), 2);
+}
+
+#[test]
+fn what_a_service_prints_wakes_nobody_and_ask_wake_does() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let serve = "#!/bin/sh\nwhile :; do\necho tick\n\
+                 [ -e call ] && rm call && ask wake \"a place is free\"\nsleep 0.01\ndone\n";
+    r.instrument(&keeper, "queue", &[("serve", serve)]);
+    r.end(&keeper, "");
+    // A service is no plan: the keeper is asked once whether that was all.
+    assert_eq!(r.keeper().unwrap().why.as_deref(), Some(NOTHING));
+    r.end_keeper();
+    let out = r.service_dir("queue").join("out");
+    let printed = || fs::metadata(&out).map_or(0, |m| m.len());
+    r.until("it prints", |_| printed() > 0);
+    let before = printed();
+    r.pass(200);
+    r.until("it prints more", |_| printed() > before);
+    assert_eq!(r.live(), []);
+
+    fs::write(r.data("queue").join("call"), "").unwrap();
+    r.until("the keeper is there", |r| r.keeper().is_some());
+    let why = "queue says: a place is free";
+    assert_eq!(r.keeper().unwrap().why.as_deref(), Some(why));
+    r.end_keeper();
+    assert_eq!(r.keeper().unwrap().why.as_deref(), Some(NOTHING));
+    r.end_keeper();
+    r.pass(5);
+    assert_eq!(r.live(), [], "it is told once");
 }
 
 #[test]
@@ -2265,21 +2753,113 @@ fn a_taken_port_is_said_and_the_address_does_not_move() {
     let mut r = Rig::new(&["claude-1"]);
     r.tick();
     let keeper = r.keeper().unwrap();
-    put_online(&mut r, &keeper, "one");
-    let port = r.port();
-    r.page_says("hello");
-    r.asks(&keeper, &["page", "--drop"]);
+    r.instrument(&keeper, "page", &[("serve", SERVE)]);
+    let port = r.port("page");
+    r.service_says("page", "hello");
+    r.asks(&keeper, &["instrument", "page", "--drop", "why"]);
     let other = TcpListener::bind(("127.0.0.1", port)).unwrap();
-    r.asks(&keeper, &["page"]);
+    r.instrument(&keeper, "page", &[("serve", SERVE)]);
     r.tick();
-    let trouble = r.home.join("page/trouble");
-    assert_eq!(
-        fs::read_to_string(&trouble).unwrap(),
-        format!("Another program uses the address of the page, http://localhost:{port}.")
-    );
+    let trouble = r.service_dir("page").join("trouble");
+    let words = format!("Another program uses the address of the page, http://localhost:{port}.");
+    assert_eq!(fs::read_to_string(&trouble).unwrap(), words);
+    assert!(r.asks(&keeper, &["look", "page"]).contains(&words));
     drop(other);
     r.clock.advance_mins(1);
-    assert_eq!(r.page_says("hello"), "page one");
+    assert_eq!(r.service_says("page", "hello"), "it is up");
     assert!(!trouble.exists());
-    assert_eq!(r.port(), port);
+    assert_eq!(r.port("page"), port);
+}
+
+/// It says that it runs, and ends when `over` is there.
+const STOP: &str = "#!/bin/sh\necho x >> stops\nwhile [ ! -e over ]; do sleep 0.02; done\n";
+
+#[test]
+fn a_stop_runs_every_stop_program_and_waits_for_it() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let serve = "#!/bin/sh\necho x >> starts\nexec sleep 300\n";
+    // One that ends in time, one without a service, and one that hangs.
+    r.instrument(&keeper, "rented", &[("serve", serve), ("stop", STOP)]);
+    r.instrument(&keeper, "alone", &[("stop", STOP)]);
+    r.instrument(&keeper, "stuck", &[("serve", serve), ("stop", STOP)]);
+    r.instrument(&keeper, "bench", &[("run", LONG)]);
+    r.runs(&keeper, &["bench"]);
+    let count = |r: &Rig, name: &str, file: &str| {
+        let text = fs::read_to_string(r.data(name).join(file));
+        text.unwrap_or_default().lines().count()
+    };
+    r.until("both serve", |r| {
+        ["rented", "stuck"]
+            .iter()
+            .all(|n| count(r, n, "starts") == 1)
+    });
+    let serves = ["rented", "stuck"].map(|name| group_in(&r.service_dir(name)));
+
+    let begun = Instant::now();
+    r.stop();
+    r.tick();
+    // The agents and the calls are gone at once. The services go on while their stop runs.
+    assert!(begun.elapsed() < StdDuration::from_secs(20));
+    assert_eq!(r.live(), []);
+    assert_eq!(r.ended("c1").0, "cut off: hx was stopped");
+    let names = ["rented", "alone", "stuck"];
+    r.until("every stop runs", |r| {
+        names.iter().all(|n| count(r, n, "stops") == 1)
+    });
+    assert!(serves.iter().all(|g| is_process_group_alive(*g)) && !r.is_over());
+    write(&r.data("alone"), "over", "");
+    write(&r.data("rented"), "over", "");
+    r.until("two are over", |_| !is_process_group_alive(serves[0]));
+
+    // The owner goes on: the end that has begun comes first.
+    r.pass(1);
+    r.goes_on();
+    r.until("the first one serves again", |r| {
+        count(r, "rented", "starts") == 2
+    });
+    assert!(r.keeper().is_some());
+    assert_eq!(count(&r, "stuck", "starts"), 1);
+    assert!(is_process_group_alive(serves[1]));
+    let stop = group_in(&r.service_dir("stuck").join("stop"));
+    r.pass(2);
+    assert!(![serves[1], stop].iter().any(|g| is_process_group_alive(*g)));
+    r.until("the other one too", |r| count(r, "stuck", "starts") == 2);
+    assert_eq!(names.map(|n| count(&r, n, "stops")), [1, 1, 1]);
+}
+
+#[test]
+fn a_drop_and_the_end_of_the_goal_run_the_stop_and_a_new_set_does_not() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let stop = "#!/bin/sh\necho $PWD >> \"$HX_DATA/stops\"\nask wake 'It is off.'\n";
+    let programs = [("serve", SERVE), ("stop", stop)];
+    let stops = r.data("rented").join("stops");
+    let count = || {
+        fs::read_to_string(&stops)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    r.instrument(&keeper, "rented", &programs);
+    r.service_says("rented", "hello");
+    r.instrument(&keeper, "rented", &programs);
+    r.service_says("rented", "hello");
+    assert_eq!(count(), 0);
+    let group = group_in(&r.service_dir("rented"));
+    r.asks(&keeper, &["instrument", "rented", "--drop", "Too dear."]);
+    r.until("it is off", |_| !is_process_group_alive(group));
+    assert_eq!(count(), 1);
+    let said = wakes(r.l()).unwrap().pop().unwrap();
+    assert_eq!((&*said.instrument, &*said.text), ("rented", "It is off."));
+    r.pass(3);
+    assert_eq!(count(), 1);
+
+    r.instrument(&keeper, "rented", &programs);
+    r.service_says("rented", "hello");
+    r.owner(OwnerDecision::End).unwrap();
+    r.run(false);
+    assert_eq!(count(), 2);
 }

@@ -98,7 +98,7 @@ Each rule is enforced by a program, not by a brief.
 
 - **Rule 5:** one owner, but several accounts per vendor, each with its own folder and sign-in, one of them perhaps the sign-in that the tool has on this Mac anyway ([13](13-account-pools-and-routing.md), section 9). No official text was found that allows or forbids one person two accounts of one vendor. Google forbids pooling entitlements "across multiple users"; here there is one. A vendor could still limit or suspend an account.
 - **Rule 6** stays: a limit closes the account until its reset, and nothing is done to get round it. Other accounts of the owner go on with their own allowance.
-- **Rules 7 and 9:** no limit on how many sessions run at once, no reserve and no lease. The swarm works until the owner stops it, starts something new, or something blocks. What keeps a person answerable is that only the owner starts a goal, sees at every moment what the keeper measures with, and can stop at any time. Nothing waits for an approval: the owner decided on 2026-12-26 that the keeper acts for them.
+- **Rules 7 and 9:** no limit on how many sessions run at once, no reserve and no lease. The swarm works until the owner stops it, starts something new, or something blocks. What keeps a person answerable is that only the owner starts a goal, sees at every moment which instruments are in use, and can stop at any time. Nothing waits for an approval: the owner decided on 2026-12-26 that the keeper acts for them.
 
 Rules 7, 9 and 10 are our reading of prudent use. No vendor has approved them, and none has said that they are enough.
 
