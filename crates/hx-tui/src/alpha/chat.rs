@@ -13,6 +13,7 @@ use hx_adapters::accounts::VENDORS;
 use hx_adapters::activity::{Activity, Changed, Step, StepState, Tokens, What};
 use hx_adapters::ProviderKind;
 use hx_bench::ask::clock;
+use hx_bench::keeper_loop::note_who_answered;
 use hx_core::keeper::{Instrument, Message, Role, Session, SessionEnd, SessionState, Task, Who};
 use hx_core::keeper::{TaskState, GOAL};
 use ratatui::style::{Color, Modifier, Style};
@@ -191,6 +192,8 @@ enum Thing<'a> {
     Goal(&'a str),
     Said(&'a Message),
     Woken(String),
+    /// Another model answered than the one that should have.
+    OtherModel(String),
     Step(&'a Step, &'a str),
     /// Several files that were read one after the other.
     Read(Vec<&'a str>, bool),
@@ -307,13 +310,24 @@ pub(super) fn entries<'a>(v: &'a View, streams: &'a Streams) -> Vec<Entry<'a>> {
             at = at.max(m.at);
             all.push((at, said(m)));
         }
-        if let Some(activity) = activity.filter(|_| is_over && forgotten.is_none()) {
-            let over = Entry {
-                id: format!("{} over", session.id),
-                is_now: false,
-                what: Thing::Over(session, activity.tokens),
-            };
-            all.push((session.ended_at.unwrap_or(at).max(at), over));
+        if let Some(activity) = activity.filter(|_| forgotten.is_none()) {
+            let at = session.ended_at.unwrap_or(at).max(at);
+            if let Some(other) = other_model(streams, session) {
+                let other = Entry {
+                    id: format!("{} {other}", session.id),
+                    is_now: false,
+                    what: Thing::OtherModel(other),
+                };
+                all.push((at, other));
+            }
+            if is_over {
+                let over = Entry {
+                    id: format!("{} over", session.id),
+                    is_now: false,
+                    what: Thing::Over(session, activity.tokens),
+                };
+                all.push((at, over));
+            }
         }
     }
     let is_over = |t: &&Task| matches!(t.state, TaskState::Ended | TaskState::Stopped);
@@ -436,7 +450,11 @@ fn done(work: &[Entry]) -> (Option<(TimeDelta, u64)>, Vec<String>) {
             Thing::Instrument(o) => {
                 instruments.insert(o.name.as_str());
             }
-            Thing::Goal(_) | Thing::Said(_) | Thing::Woken(_) | Thing::Work(..) => {}
+            Thing::Goal(_)
+            | Thing::Said(_)
+            | Thing::Woken(_)
+            | Thing::OtherModel(_)
+            | Thing::Work(..) => {}
         }
     }
     let counts = [
@@ -477,6 +495,17 @@ pub(super) fn entries_of<'a>(v: &'a View, streams: &'a Streams, task: &'a Task) 
         }
     }
     all
+}
+
+/// `big-5 answered in place of big-6.` While a session is at work only its stream says so.
+pub(super) fn other_model(streams: &Streams, session: &Session) -> Option<String> {
+    let mut session = session.clone();
+    if session.answered.is_none() {
+        let seen = &streams.of(&session)?.models;
+        note_who_answered(&mut session, seen);
+    }
+    let (model, of) = session.answered.zip(session.in_place_of)?;
+    Some(clean(&format!("{model} answered in place of {of}.")))
 }
 
 /// What a session does right now, in a few words.
@@ -663,6 +692,7 @@ impl Page<'_> {
                 lines.extend(marked("● ", ink(tone), prose(&m.text, self.width - 2)));
             }
             Thing::Woken(why) => lines.extend(self.note(&format!("Woken: {why}"), faint)),
+            Thing::OtherModel(words) => lines.extend(self.note(words, faint)),
             Thing::Step(step, account) => lines.extend(self.step(step, account, is_running)),
             Thing::Read(paths, failed) => lines.extend(self.read(paths, *failed, is_running)),
             Thing::Over(session, tokens) => lines.extend(self.over(session, *tokens)),
@@ -676,7 +706,8 @@ impl Page<'_> {
         lines
     }
 
-    /// One line for all of it, and under it what goes on or what went wrong at its end.
+    /// One line for all of it, and under it that another model answered, and what goes on or what went
+    /// wrong at its end.
     fn work(&self, work: &[Entry], is_live: bool) -> Vec<Line<'static>> {
         let faint = ink(theme::FAINT);
         let (took, done) = done(work);
@@ -726,15 +757,22 @@ impl Page<'_> {
             }) => trouble(session).map(|w| failed(&w)),
             _ => None,
         };
-        let under = under.into_iter().flat_map(|line| match line.width() {
-            wide if wide > self.width - 4 => {
-                let rows = wrap(&line.to_string(), self.width - 4);
-                rows.into_iter()
-                    .map(|r| Line::styled(r, line.style))
-                    .collect()
-            }
-            _ => vec![line],
+        let other = work.iter().rev().find_map(|e| match &e.what {
+            Thing::OtherModel(words) => Some(Line::styled(words.clone(), faint)),
+            _ => None,
         });
+        let under = other
+            .into_iter()
+            .chain(under)
+            .flat_map(|line| match line.width() {
+                wide if wide > self.width - 4 => {
+                    let rows = wrap(&line.to_string(), self.width - 4);
+                    rows.into_iter()
+                        .map(|r| Line::styled(r, line.style))
+                        .collect()
+                }
+                _ => vec![line],
+            });
         lines.extend(marked("  ⎿ ", faint, under.collect()));
         lines
     }

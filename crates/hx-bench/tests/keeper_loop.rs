@@ -15,11 +15,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Utc};
-use hx_adapters::accounts::{Account, KeeperChoice, Limits, Tools, Window, FIVE_HOURS, WEEK};
+use hx_adapters::accounts::{
+    usual_effort, Account, KeeperChoice, Limits, Model, Tools, Window, FIVE_HOURS, WEEK,
+};
 use hx_adapters::adapter::Adapter;
 use hx_adapters::clock::{Clock, TestClock};
 use hx_adapters::types::{
-    LegStartSpec, LimitWhat, NormalEvent, NormalEventKind, ParsedStream, PreflightOutcome,
+    LegStartSpec, LimitWhat, Models, NormalEvent, NormalEventKind, ParsedStream, PreflightOutcome,
     ProviderKind, QuotaProbeRow, SessionHandle, PAID_USAGE,
 };
 use hx_adapters::{
@@ -45,6 +47,7 @@ struct Played {
     exit_code: i32,
     events: Vec<NormalEventKind>,
     auth_error: Option<String>,
+    models: Models,
 }
 
 struct Player {
@@ -105,6 +108,7 @@ impl Adapter for Player {
                 .map(|(n, kind)| NormalEvent::new(n as u64, at, kind))
                 .collect(),
             auth_error: played.auth_error,
+            models: played.models,
             ..ParsedStream::default()
         })
     }
@@ -131,6 +135,8 @@ struct FakeTools {
     choice: Mutex<Option<KeeperChoice>>,
     /// What the last adapter was made with.
     effort: Mutex<Option<String>>,
+    /// While a test holds it, no tool says which models it has.
+    is_slow: Mutex<()>,
     clock: Arc<TestClock>,
 }
 
@@ -167,6 +173,23 @@ impl Tools for FakeTools {
             limits: is_paid.then_some(row).into_iter().collect(),
             clock: self.clock.clone(),
         }))
+    }
+
+    fn models(&self, a: &Account) -> Result<Vec<Model>, AdapterError> {
+        let _waits = self.is_slow.lock().unwrap();
+        if a.vendor == ProviderKind::Codex {
+            let why = "codex app-server timed out after 30s".to_string();
+            return Err(AdapterError::ProbeFailed(why));
+        }
+        let model = |name: &str, shown: &str, efforts: &[&str]| Model {
+            name: name.to_string(),
+            shown: shown.to_string(),
+            efforts: efforts.iter().map(|e| e.to_string()).collect(),
+        };
+        Ok(vec![
+            model("big", "Big 5", &["low", "high"]),
+            model("old", "old", &[]),
+        ])
     }
 
     fn change(&self, id: &str, how: &mut dyn FnMut(&mut Account)) -> Result<Account, AdapterError> {
@@ -249,6 +272,7 @@ impl Rig {
             paid: Mutex::default(),
             choice: Mutex::default(),
             effort: Mutex::default(),
+            is_slow: Mutex::default(),
             accounts: Mutex::new(accounts.iter().map(account).collect()),
             clock: clock.clone(),
         });
@@ -576,6 +600,12 @@ impl Rig {
         fs::read_to_string(dir.join("prompt.md")).unwrap()
     }
 
+    /// What its tool has printed.
+    fn record(&self, session: &Session) -> PathBuf {
+        let dir = self.home.join("sessions").join(&session.id);
+        dir.join("raw/stdout.jsonl")
+    }
+
     fn port(&self, name: &str) -> u16 {
         let raw = fs::read(self.home.join("goal.json")).unwrap();
         let goal: GoalFile = serde_json::from_slice(&raw).unwrap();
@@ -636,7 +666,7 @@ fn limit(until: DateTime<Utc>) -> Played {
                 raw_text: "you have used it up".to_string(),
             },
         ],
-        auth_error: None,
+        ..Played::default()
     }
 }
 
@@ -968,6 +998,12 @@ fn the_keeper_starts_with_the_goal_and_what_it_opens_is_worked_on() {
     }
     let prompt = fs::read_to_string(r.home.join("sessions/w1/prompt.md")).unwrap();
     assert!(prompt.contains("The goal: Make it better.\n"), "{prompt}");
+    // What it is told about the effort is what happens.
+    for vendor in [ProviderKind::Claude, ProviderKind::Codex] {
+        let effort = usual_effort(vendor).unwrap();
+        let words = format!("Without EFFORT it is `{effort}` for claude and codex");
+        assert!(prompt.contains(&words), "{prompt}");
+    }
     write(&folder, "notes.md", "remember");
     write(&folder, "project/of-the-keeper", "gone at the next start");
 
@@ -984,6 +1020,7 @@ fn the_keeper_starts_with_the_goal_and_what_it_opens_is_worked_on() {
     let prompt = fs::read_to_string(r.home.join("sessions/w2/prompt.md")).unwrap();
     assert!(prompt.contains("Write it.\nAll of it."));
     assert!(!prompt.contains("cut off") && !prompt.contains("Make it better."));
+    assert!(prompt.contains("Nobody can answer you while you work"));
 
     write(&r.folder(&worker), "project/new.txt", "work");
     r.end(&worker, "I wrote it.");
@@ -1041,7 +1078,7 @@ fn a_message_is_said_again_when_the_session_that_had_it_is_cut_off() {
 
 #[test]
 fn after_a_limit_the_task_goes_on_in_its_folder_with_another_account() {
-    let mut r = Rig::new(&["claude-1", "codex-1", "claude-2"]);
+    let mut r = Rig::new(&["claude-1", "codex-1", "claude-2", "codex-2"]);
     r.open(&[&["Write it."]]);
     let worker = r.worker("t1").unwrap();
     let project = r.folder(&worker).join("project");
@@ -1059,11 +1096,28 @@ fn after_a_limit_the_task_goes_on_in_its_folder_with_another_account() {
     // The work is kept, and what git ignores is still there.
     assert_eq!(r.version("t1.1").left_out, ["cache/"]);
     assert!(project.join("cache/big").exists() && project.join("half.txt").exists());
-    let prompt = r.home.join("sessions").join(&next.id).join("prompt.md");
-    let prompt = fs::read_to_string(prompt).unwrap();
-    assert!(prompt.contains("An earlier session on this task was cut off."));
+    let is_told = |r: &Rig, next: &Session, before: &[&Session]| {
+        let prompt = r.home.join("sessions").join(&next.id).join("prompt.md");
+        let prompt = fs::read_to_string(prompt).unwrap();
+        let records = before.iter().map(|s| r.record(s));
+        let records: Vec<_> = records
+            .inspect(|record| assert!(record.is_file()))
+            .map(|record| record.display().to_string())
+            .collect();
+        let words = format!(
+            "An earlier session on this task was cut off. Its work so far is in this folder. What \
+             was done is recorded in {}.\n",
+            records.join(", ")
+        );
+        assert!(prompt.contains(&words), "{prompt}");
+    };
+    is_told(&r, &next, &[&worker]);
+    // The next one meets its limit at once. The one after it hears of both.
+    r.end_as(&next, limit(until));
+    let last = r.worker("t1").unwrap();
+    is_told(&r, &last, &[&worker, &next]);
     // The same files are not a new version.
-    r.end(&next, "Done.");
+    r.end(&last, "Done.");
     assert_eq!(versions(r.l()).unwrap().len(), 2);
 }
 
@@ -1300,7 +1354,197 @@ fn the_owner_chooses_the_keeper() {
     r.clock.set(r.clock.now() + Duration::seconds(5));
     choose(&r, None);
     let any = next(&mut r);
-    assert_eq!((any.1, any.2), (None, None));
+    assert_eq!((any.1, any.2.as_deref()), (None, Some("high")));
+}
+
+/// The tools would think less by themselves. What somebody names wins, and in agy it can be a part of
+/// the name of the model.
+#[test]
+fn a_session_thinks_hard_when_nobody_said_how_hard() {
+    let mut r = Rig::new(&["claude-1", "codex-1", "agy-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    for (task, model, effort) in [
+        ("t1", "claude", Some("high")),
+        ("t2", "codex/big", Some("high")),
+        ("t3", "agy", None),
+        ("t4", "claude@low", Some("low")),
+        ("t5", "codex@max", Some("max")),
+        ("t6", "agy@low", Some("low")),
+    ] {
+        r.asks(&keeper, &["task", "One.", "--from", "t0", "--model", model]);
+        r.until("it is at work", |r| r.worker(task).is_some());
+        // What is on record is what the tool was given.
+        assert_eq!(r.worker(task).unwrap().effort.as_deref(), effort, "{model}");
+        assert_eq!(r.tools.effort.lock().unwrap().as_deref(), effort, "{model}");
+        // What was asked for stays as it was asked.
+        assert_eq!(r.task(task).model.as_deref(), Some(model));
+    }
+}
+
+/// An effort that hx chose changes nothing about what a failure means.
+#[test]
+fn a_failure_with_the_usual_effort_is_one_without_an_effort() {
+    let mut r = Rig::new(&["claude-1", "codex-1"]);
+    let closed = |r: &Rig, id: &str| {
+        let all = r.tools.accounts.lock().unwrap();
+        let account = all.iter().find(|a| a.id == id).unwrap();
+        let closed: Vec<String> = account.limits.closed.keys().cloned().collect();
+        closed.join(" ")
+    };
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.asks(&keeper, &["keeper", "codex/big"]);
+    r.owner_says("Go on.");
+    r.end_keeper();
+    let named = r.keeper().unwrap();
+    assert_eq!(
+        (&*named.account, named.effort.as_deref()),
+        ("codex-1", Some("high"))
+    );
+    assert_eq!(named.next_keeper.as_deref(), Some("codex/big"));
+    r.end_as(&named, broken());
+    // It was the one that was asked for, so it is not asked for again.
+    let failed = r.sessions().into_iter().find(|s| s.id == named.id).unwrap();
+    assert_eq!(failed.next_keeper, None);
+    assert_eq!(closed(&r, "codex-1"), "big");
+
+    // With an effort that was named, only the two together.
+    let keeper = r.keeper().unwrap();
+    assert_eq!(keeper.account, "claude-1");
+    r.asks(&keeper, &["keeper", "claude/big@high"]);
+    r.owner_says("Go on.");
+    r.end_keeper();
+    let named = r.keeper().unwrap();
+    r.end_as(&named, broken());
+    assert_eq!(closed(&r, "claude-1"), "big@high");
+}
+
+#[test]
+fn look_says_who_did_the_work_and_where_the_record_is() {
+    let mut r = Rig::new(&["claude-1", "codex-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let ends_with = |first: &str, other: Option<&str>, words: &str| Played {
+        models: Models {
+            first: Some(first.to_string()),
+            other: other.map(str::to_string),
+        },
+        ..well(words)
+    };
+    let look = |r: &mut Rig, model: &str, played: Played| {
+        let line = ["task", "One.", "--from", "t0", "--model", model];
+        let said = r.asks(&keeper, &line);
+        let task = said.split(' ').next().unwrap();
+        r.until("it is at work", |r| r.worker(task).is_some());
+        let worker = r.worker(task).unwrap();
+        r.end_as(&worker, played);
+        let record = format!("\n  its record: {}\n", r.record(&worker).display());
+        let look = r.asks(&keeper, &["look", task]);
+        assert!(look.contains(&record), "{look}");
+        look
+    };
+    let long = "é".repeat(SAID_MAX_BYTES);
+    for (model, first, other, line) in [
+        // A family: the tool picks one of it, and that is no other one.
+        (
+            "claude/big@low",
+            "big-5-6",
+            None,
+            "model big, effort low; big-5-6 answered\n",
+        ),
+        (
+            "claude",
+            "big-5-6",
+            None,
+            "no model named, effort high; big-5-6 answered\n",
+        ),
+        (
+            "claude/big",
+            "big-5-6",
+            Some("big-4-8"),
+            "model big, effort high; big-4-8 answered in place of big-5-6\n",
+        ),
+        // It never began with the one that was named.
+        (
+            "claude/big-5-6",
+            "big-5",
+            None,
+            "model big-5-6, effort high; big-5 answered in place of big-5-6\n",
+        ),
+        (
+            "claude/big-5-6",
+            "big-5-6-20261101",
+            None,
+            "model big-5-6, effort high; big-5-6-20261101 answered\n",
+        ),
+    ] {
+        let look = look(&mut r, model, ends_with(first, other, "Done."));
+        let line = format!(" on claude-1, started with {line}");
+        assert!(look.contains(&line), "{line}: {look}");
+        assert!(!look.contains("cut here"), "{look}");
+    }
+    let look = look(&mut r, "codex", well(&long));
+    assert!(
+        look.contains(" on codex-1, started with no model named, effort high\n"),
+        "{look}"
+    );
+    let cut = "é\n[cut here by hx: all of it is in the record of the session]\n";
+    assert!(look.contains(cut), "{look}");
+}
+
+/// A tool can take half a minute to answer. Nobody else waits for it.
+#[test]
+fn look_lists_what_an_account_offers_and_holds_up_nobody() {
+    let mut r = Rig::new(&["claude-1", "codex-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.asks(&keeper, &["task", "One."]);
+    r.tick();
+    let worker = r.worker("t1").unwrap();
+    r.owner_says("Use blue.");
+
+    let tools = r.tools.clone();
+    let slow = tools.is_slow.lock().unwrap();
+    let answers = [
+        r.sends(&keeper, &["look", "claude-1"]),
+        r.sends(&worker, &["look", "codex-1"]),
+    ];
+    assert_eq!(
+        r.asks(&worker, &["look", "t0"]),
+        "version t0, from the project"
+    );
+    assert!(r.asks(&keeper, &["say", "I look."]).starts_with("said"));
+    assert!(answers.iter().all(|a| !a.exists()));
+    drop(slow);
+    r.until("both have an answer", |_| {
+        answers.iter().all(|a| a.exists())
+    });
+    let [models, silent] = answers.map(|answer| {
+        let reply: Reply = serde_json::from_slice(&fs::read(answer).unwrap()).unwrap();
+        assert!(reply.ok);
+        reply.text
+    });
+    assert_eq!(
+        models,
+        "account\n  claude-1  not known how much is used\nmodels, and their efforts\n  \
+         big (Big 5): low, high\n  old\nThe owner wrote: \"Use blue.\""
+    );
+    let words = "\nits tool did not say which models it has: codex app-server timed out after 30s";
+    assert!(silent.ends_with(words), "{silent}");
+    assert_eq!(
+        r.is_refused(&keeper, &["look", "claude-9"]),
+        "there is no claude-9"
+    );
+
+    // One that has ended meanwhile gets none, and its folder stays gone.
+    let slow = tools.is_slow.lock().unwrap();
+    r.sends(&worker, &["look", "claude-1"]);
+    r.end(&worker, "Done.");
+    assert!(!r.folder(&worker).exists());
+    drop(slow);
+    std::thread::sleep(StdDuration::from_millis(100));
+    assert!(!r.folder(&worker).exists());
 }
 
 /// Esc in the window: the keeper stops and waits for the owner. Nobody else does.
@@ -1799,7 +2043,15 @@ fn after_a_crash_nothing_runs_twice_and_no_work_is_lost() {
     write(&r.folder(&worker), "project/half.txt", "half");
     // A request of a session that is gone is not answered any more.
     write(&r.folder(&worker), "outbox/1-1.json", "{}");
+    // Its stream stays, and says that another model answered.
+    let model = |name: &str| json!({"type": "assistant", "message": {"model": name}});
+    let stream = format!("{}\n{}\n", model("big-5-6"), model("big-4-8"));
+    fs::write(r.record(&worker), stream).unwrap();
     r.start();
+    let lost = r.sessions().into_iter().find(|s| s.id == worker.id);
+    let lost = lost.unwrap();
+    assert_eq!(lost.answered.as_deref(), Some("big-4-8"));
+    assert_eq!(lost.in_place_of.as_deref(), Some("big-5-6"));
     assert!(!is_process_group_alive(group));
     assert_eq!(r.ends("t1"), [(worker.account, SessionEnd::Lost)]);
     assert_eq!(r.task("t1").state, TaskState::Open);
@@ -1930,7 +2182,12 @@ fn the_answers_to_the_keeper() {
     let look = r.asks(&k, &["look", "t1"]);
     assert_eq!(
         look,
-        "t1, from t0, stopped\nFirst.\nwhy it is stopped: wrong direction\nversion t1.1, from t0"
+        format!(
+            "t1, from t0, stopped\nFirst.\nwhy it is stopped: wrong direction\nsession w2 on {}, \
+             started with no model named, effort high\n  its record: {}\nversion t1.1, from t0",
+            worker.account,
+            r.record(&worker).display()
+        )
     );
 
     let wait = r.asks(&k, &["wait", "12h"]);
@@ -2843,7 +3100,7 @@ fn a_look_says_how_much_of_each_limit_is_used() {
 
 // --- services -------------------------------------------------------------------------------------
 
-/// Answers `look` with what `ask look` says, `say` by trying to speak, else with `it is up`.
+/// Answers `look`, also with an ID, with what `ask look` says, `say` by trying to speak, else with `it is up`.
 const SERVE: &str = r#"#!/usr/bin/perl
 use IO::Socket::INET;
 $| = 1;
@@ -2852,7 +3109,7 @@ my $all = IO::Socket::INET->new(LocalAddr => '127.0.0.1', LocalPort => $ENV{PORT
 print "it is up\n";
 while (my $one = $all->accept) {
     my $line = <$one>;
-    if ($line =~ /look/) { print $one `ask look`; }
+    if ($line =~ /(look( [\w-]+)?)/) { print $one `ask $1`; }
     elsif ($line =~ /say/) { print $one `ask say Hello.`; }
     elsif ($line =~ /end/) { print $one "bye"; exit 0; }
     else { print $one "it is up"; }
@@ -2881,6 +3138,11 @@ fn a_service_stays_at_its_address() {
     let look = r.service_says("page", "look");
     assert!(
         look.starts_with("accounts\n") && !look.contains("Secret."),
+        "{look}"
+    );
+    let look = r.service_says("page", "look claude-1");
+    assert!(
+        look.contains("\n  big (Big 5): low, high\n") && !look.contains("Secret."),
         "{look}"
     );
     let said = r.service_says("page", "say");

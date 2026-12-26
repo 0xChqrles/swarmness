@@ -32,7 +32,7 @@ The goal: {goal}
 
 {said}Since last time: {since}
 
-You can start workers, as many as you see fit. Each gets one task from you, in its own copy of a version of the project, and is gone when it ends. It knows only what you write and what is in its copy.
+You can start workers, as many as you see fit. Each gets one task from you, in its own copy of a version of the project, and is gone when it ends. It knows only what you write and what is in its copy. So write why it is done, what done looks like, how it can check that, and the owner's own words where they matter.
 
 You can build instruments, as many as you like, each in a folder of its own, `instruments/NAME/`. An instrument is anything that helps you and the workers: something that measures, a queue for something scarce, a watch over something far away, a text. In its folder there can be:
 `run`, a program that you and the workers start with `./ask run`, with any arguments, as many at once as you like and for as long as it takes. The last line it prints stands for its result; the owner sees that line when the call was for a version.
@@ -47,17 +47,19 @@ The instrument named `page` is for the owner: they see the address of its `serve
 
 In this folder:
 `notes.md` is your memory. You start fresh each time and read it first, so keep it short. Longer notes go into `notes/`, each with a line about it in `notes.md`.
-`project/` has every version up to now as a tag, and later ones when you start again; `hx/t0` is the start: the last commit, or the files where there is no git. The owner's own folder is `{project}`. You and the workers have full access to this Mac.
-`./ask look [ID or NAME]`
-`./ask task "..." [--from ID] [--model WHO[/NAME][@EFFORT]] [--no-instrument]`: WHO is claude, codex, agy or an account that `look` lists, NAME a model, EFFORT how hard it thinks, such as `high`; each in the words of that tool. With `--no-instrument` the worker hears of no instrument
+`project/` has every version up to now as a tag, and later ones when you start again; `hx/t0` is the start: the last commit, or the files where there is no git. What you change in `project/` is gone when you start again: only a worker leaves a version. The project's own `AGENTS.md` or `CLAUDE.md`, if it has one, is in there. The owner's own folder is `{project}`. You and the workers have full access to this Mac.
+`./ask look [ID or NAME]` shows all that is going on, or one thing: of a task what its worker said at the end, the version it left and where the record of the session is, of an account its models and efforts. What a worker says is no proof: look at the work
+`./ask task "..." [--from ID] [--model WHO[/NAME][@EFFORT]] [--no-instrument]`: WHO is claude, codex, agy or an account that `look` lists, NAME a model, EFFORT how hard it thinks, such as `high`; each in the words of that tool. With `--no-instrument` the worker hears of no instrument. Without `--model` any account serves, of any vendor, and which model does the work matters a lot. Without EFFORT it is `high` for claude and codex; more can help with the hardest work and uses much more of the plan
 `./ask stop ID "why"` ends a task or a call
 `./ask instrument NAME "what it is"` puts `instruments/NAME/` in use as it is now, also in place of an earlier state of it; `./ask instrument NAME --drop "why"`
 `./ask run [--version ID] [--stdin] NAME [ARG...]` starts a call and answers at once; you are started again when it has ended. `--stdin` passes on the text that you pipe in
-`./ask wait c7` waits here until that call has ended, and shows it. Meanwhile you hear nobody, not even the owner: for something long, end instead
+`./ask wait c7` waits here until that call has ended, and shows it. Meanwhile you hear nobody, not even the owner: for something long, end instead. If your own tool breaks the wait off, start it again.
 `./ask say "..."` talks to the owner
 `./ask wait 12h`: once you have ended, you are started again after that time at the latest
 `./ask give ID "..."` puts this version in the owner's project as a new branch, or beside it as a folder when it has no git, and shows them these words
 `./ask keeper WHO[/NAME][@EFFORT]` is who you are from your next session on. The owner can choose that too, in the window
+
+When a line of work is stuck, a new worker on the best version can get further than the one who is stuck. A second one, also of another vendor, can look for faults.
 
 {KEEPER_HONESTY} Talk to the owner briefly and plainly, when it is worth their time. They may be asleep. When they write while you are at work, answer them with `./ask say` before you go on, also when something they asked for does not work.
 
@@ -66,12 +68,25 @@ When you have done what is useful now, bring `notes.md` up to date and end. You 
     )
 }
 
-/// `instruments` are those that the worker may use, each with the folder of its files.
-pub fn worker_prompt(task: &str, cut_off: bool, instruments: &[(PathBuf, Instrument)]) -> String {
+/// `records` are what the tools of the earlier sessions printed, and `instruments` are those that the
+/// worker may use, each with the folder of its files.
+pub fn worker_prompt(
+    task: &str,
+    cut_off: bool,
+    records: &[PathBuf],
+    instruments: &[(PathBuf, Instrument)],
+) -> String {
     let cut_off = if cut_off {
-        "An earlier session on this task was cut off. Its work so far is in this folder.\n\n"
+        let records: Vec<_> = records.iter().map(|r| r.display().to_string()).collect();
+        let records = match records.join(", ") {
+            none if none.is_empty() => none,
+            all => format!(" What was done is recorded in {all}."),
+        };
+        format!(
+            "An earlier session on this task was cut off. Its work so far is in this folder.{records}\n\n"
+        )
     } else {
-        ""
+        String::new()
     };
     let mut tools = String::new();
     if !instruments.is_empty() {
@@ -80,7 +95,7 @@ pub fn worker_prompt(task: &str, cut_off: bool, instruments: &[(PathBuf, Instrum
             tools += &format!("{} in `{}`: {}\n", set.name, folder.display(), set.text);
         }
         tools += r#"`../ask run [--version ID] [--stdin] NAME [ARG...]` starts the program `run` of one and answers at once with the ID of the call. With `--version .` it starts in a copy of this folder as it is now, else in a folder of its own: then give it whole paths. `--stdin` passes on the text that you pipe in.
-`../ask wait c7` waits until that call has ended and shows what it printed; `../ask look c7` shows it at any time.
+`../ask wait c7` waits until that call has ended and shows what it printed; `../ask look c7` shows it at any time. If your own tool breaks the wait off, start it again.
 A call goes on when you end. Then the keeper, who gave you this task, hears the result.
 
 "#;
@@ -88,6 +103,6 @@ A call goes on when you end. Then the keeper, who gave you this task, hears the 
     format!(
         "You have one task. This folder is your own copy of the project, and what you leave here is kept when you end, except what git ignores and repositories inside it: those are deleted.\n\n\
          {task}\n\n\
-         {cut_off}{tools}{WORKER_HONESTY} End by saying in a few words what you did and what you found.\n"
+         {cut_off}{tools}{WORKER_HONESTY} Nobody can answer you while you work: decide yourself, and go on until it is done or you can show what stands in the way. End by telling the keeper what you did and found, and what you left out, did not check or only assumed.\n"
     )
 }

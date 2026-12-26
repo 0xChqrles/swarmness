@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, FixedOffset, Local, NaiveTime, TimeDelta, Utc};
+use hx_adapters::activity::Activity;
 use hx_adapters::agy::{
     ensure_no_forbidden_agy_flags, parse_agy_quota_reset_duration, parse_agy_usage_json,
     AgyAdapter, AgyAdapterConfig,
@@ -193,6 +194,8 @@ fn a_session_never_gets_an_api_key() {
     let env = env.unwrap();
     assert_eq!(env["CLAUDE_CODE_RETRY_WATCHDOG"], "1");
     assert!(env.contains_key("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"));
+    // No limit on the time that it waits for its helpers.
+    assert_eq!(env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"], "0");
 
     let extra_env = BTreeMap::from([("OPENAI_API_KEY".to_string(), "placeholder".to_string())]);
     macro_rules! is_refused {
@@ -498,4 +501,95 @@ fn a_time_sent_as_data_is_kept_beside_the_one_in_the_words() {
         .quota_samples
         .iter()
         .any(|s| s.resets_at == Some(exact)));
+}
+
+/// As the vendors document it: nobody here has seen a change on a real stream.
+#[test]
+fn a_stream_says_which_model_answered() {
+    let init = |model: &str| json!({"type": "system", "subtype": "init", "model": model});
+    let says = |model: &str| json!({"type": "assistant", "parent_tool_use_id": null, "message": {"model": model, "content": []}});
+    let helper = json!({"type": "assistant", "parent_tool_use_id": "u1", "message": {"model": "small-5", "content": []}});
+    let refused = json!({"type": "system", "subtype": "model_refusal_fallback",
+        "original_model": "big-5-6", "fallback_model": "big-4-8"});
+    let scoped = |scope: &str| {
+        let mut line = refused.clone();
+        line["scope"] = json!(scope);
+        line
+    };
+    let item = |kind: &str, text: &str| json!({"type": "item.completed", "item": {"type": kind, "message": text, "text": text}});
+    let rerouted = "model rerouted: gpt-9 -> gpt-8-mini (HighRiskCyberActivity)";
+    let (claude, codex) = (ProviderKind::Claude, ProviderKind::Codex);
+    for (vendor, lines, first, other) in [
+        (claude, vec![says("<synthetic>")], None, None),
+        (
+            claude,
+            vec![
+                init("big-5-6[1m]"),
+                says("big-5-6"),
+                helper,
+                scoped("local"),
+            ],
+            Some("big-5-6[1m]"),
+            None,
+        ),
+        (
+            claude,
+            vec![init("big-5"), says("big-5-20261101")],
+            Some("big-5"),
+            None,
+        ),
+        // It stays another one, also when the first comes back.
+        (
+            claude,
+            vec![init("big-5-6"), says("big-5-5"), says("big-5-6")],
+            Some("big-5-6"),
+            Some("big-5-5"),
+        ),
+        (
+            claude,
+            vec![init("big-5-6"), refused.clone(), says("big-4-8")],
+            Some("big-5-6"),
+            Some("big-4-8"),
+        ),
+        (
+            claude,
+            vec![init("big-5-6"), scoped("session")],
+            Some("big-5-6"),
+            Some("big-4-8"),
+        ),
+        (claude, vec![refused], Some("big-5-6"), Some("big-4-8")),
+        (
+            claude,
+            vec![json!({"type": "system", "subtype": "model_refusal_fallback"})],
+            None,
+            None,
+        ),
+        (
+            codex,
+            vec![item("error", rerouted)],
+            Some("gpt-9"),
+            Some("gpt-8-mini"),
+        ),
+        (codex, vec![item("agent_message", rerouted)], None, None),
+        (
+            codex,
+            vec![item("error", "model rerouted: "), item("error", "no")],
+            None,
+            None,
+        ),
+        (ProviderKind::Agy, vec![init("big-5-6")], None, None),
+    ] {
+        let raw = self::lines(&lines);
+        let seen = match vendor {
+            ProviderKind::Claude => parse_claude_stream(&raw, "", Some(0), None, &clock()),
+            ProviderKind::Codex => parse_codex_stream(&raw, "", Some(0), None, &clock()),
+            ProviderKind::Agy => parse_agy_stream(&raw, "", Some(0), None, &clock()),
+        };
+        let models = (seen.models.first.as_deref(), seen.models.other.as_deref());
+        assert_eq!(models, (first, other), "{raw}");
+        // A window that looks on while it goes on sees the same.
+        let mut activity = Activity::new(vendor);
+        raw.lines().for_each(|line| activity.take(line));
+        assert_eq!(activity.models, seen.models);
+    }
 }

@@ -42,7 +42,7 @@ It runs as the owner, with everything the owner's user can, as every agent ([ful
 | `$HX_CALL` | `run` | `calls/c7` in the home of the goal, a folder for this one call. It stays, and the last part of its path is the ID |
 | `$HX_VERSION` | `run` with a version | the ID of that version |
 | `$PORT` | `serve` | a port of this Mac, picked once for each name and written in `goal.json` (`ports`) |
-| `ask` | all | a command, first on the `PATH`: `ask look [ID]` and `ask wake "..."`, nothing else ([requests](keeper.md#requests)) |
+| `ask` | all | a command, first on the `PATH`: `ask look [ID or NAME]` and `ask wake "..."`, nothing else ([requests](keeper.md#requests)) |
 | working folder | all | for `run` the copy of the version, else `$HX_CALL`; for `serve` and `stop` `$HX_DATA` |
 | standard input | all | for `run` what `--stdin` passed on, else nothing |
 

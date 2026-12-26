@@ -6,7 +6,8 @@ use std::ops::RangeInclusive;
 use chrono::{DateTime, TimeDelta, Utc};
 use crossterm::event::KeyCode;
 use hx_adapters::accounts::{
-    pick, shown, Account, Pick, Want, Window, FAILED_LAST, FIVE_HOURS, LIMIT_REACHED, VENDORS, WEEK,
+    pick, shown, usual_effort, Account, Pick, Want, Window, FAILED_LAST, FIVE_HOURS, LIMIT_REACHED,
+    VENDORS, WEEK,
 };
 use hx_adapters::ProviderKind;
 use hx_bench::ask::clock;
@@ -1282,8 +1283,8 @@ fn workers(app: &mut App, buf: &mut Buffer, body: Rect) {
     }
     let right_of = match app.view.tasks.iter().find(|t| t.id == ids[chosen]) {
         Some(task) => {
-            who_is_on(app, buf, right_of, task);
-            level(right_of, 1, right_of.height)
+            let high = who_is_on(app, buf, right_of, task);
+            level(right_of, high, right_of.height)
         }
         None => right_of,
     };
@@ -1292,8 +1293,9 @@ fn workers(app: &mut App, buf: &mut Buffer, body: Rect) {
     app.places.push((right_of, At::Text));
 }
 
-/// `Claude 1  opus high  3m 05s, 24.5k tokens` above what a worker does.
-fn who_is_on(app: &App, buf: &mut Buffer, area: Rect, task: &Task) {
+/// `Claude 1  opus high  3m 05s, 24.5k tokens` above what a worker does, and under it when another
+/// model answered. Returns how many lines that takes.
+fn who_is_on(app: &App, buf: &mut Buffer, area: Rect, task: &Task) -> u16 {
     let mut its = app.view.sessions.iter().rev();
     let Some(session) = its.find(|s| s.task.as_ref() == Some(&task.id)) else {
         let why = task.why.as_deref().unwrap_or_default();
@@ -1303,7 +1305,7 @@ fn who_is_on(app: &App, buf: &mut Buffer, area: Rect, task: &Task) {
         };
         let words = cut(&words, usize::from(area.width));
         line(buf, area, 0, &words, ink(theme::FAINT));
-        return;
+        return 1;
     };
     let name = account_name(&session.account);
     let model = [&session.model, &session.effort].into_iter().flatten();
@@ -1318,6 +1320,12 @@ fn who_is_on(app: &App, buf: &mut Buffer, area: Rect, task: &Task) {
         (&does, ink(theme::FAINT)),
     ];
     spans(buf, area, 0, &parts);
+    let Some(other) = chat::other_model(&app.streams, session) else {
+        return 1;
+    };
+    let other = cut(&other, usize::from(area.width));
+    line(buf, area, 1, &other, ink(theme::MUTE));
+    2
 }
 
 /// What can be set and done about this goal.
@@ -2432,9 +2440,13 @@ fn keeper_row(app: &App, row: KeeperRow, want: Option<&Want>) -> (&'static str, 
         (KeeperRow::Effort, Some(want)) => {
             let can_turn = !app.efforts(want).is_empty();
             let is_in_the_name = !can_turn && app.models_of(want).is_some();
-            let effort = match &want.effort {
-                None if is_in_the_name && want.model.is_some() => "As the model says".to_string(),
-                effort => effort.clone().unwrap_or_else(usual),
+            let its =
+                usual_effort(want.vendor).filter(|e| app.efforts(want).iter().any(|o| o == e));
+            let effort = match (&want.effort, its) {
+                (Some(effort), _) => effort.clone(),
+                (None, Some(its)) => format!("{USUAL}, {its}"),
+                _ if is_in_the_name && want.model.is_some() => "As the model says".to_string(),
+                _ => usual(),
             };
             ("Effort   ", effort, can_turn)
         }

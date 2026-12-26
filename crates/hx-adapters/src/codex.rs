@@ -19,7 +19,7 @@ use crate::env::{AllowListEnvBuilder, EnvConfig};
 use crate::error::{AdapterError, Result};
 use crate::types::{
     LegStartSpec, LimitWhat, NormalEvent, NormalEventKind, ParsedStream, PreflightOutcome,
-    QuotaProbeRow, SessionHandle, TokenCounts, ToolPhase,
+    ProviderKind, QuotaProbeRow, SessionHandle, TokenCounts, ToolPhase,
 };
 
 /// Default pinned Codex version .
@@ -313,6 +313,16 @@ pub fn ensure_no_forbidden_codex_flags(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// The model that a line names, and the one that took its place: `model rerouted: A -> B (WHY)`, an item of the type `error`.
+pub(crate) fn models_in(line: &Value) -> [Option<&str>; 2] {
+    let item = &line["item"];
+    let words = item["message"].as_str().filter(|_| item["type"] == "error");
+    let names = words.and_then(|w| w.strip_prefix("model rerouted:")?.split_once("->"));
+    names.map_or([None, None], |(from, to)| {
+        [from, to].map(|words| words.split_whitespace().next())
+    })
+}
+
 /// Parses Codex's `codex exec --json` raw stdout + stderr into a normalised stream.
 ///
 /// Key classification rules:
@@ -352,6 +362,7 @@ pub fn parse_codex_stream(
             }
         };
 
+        parsed.models.take(ProviderKind::Codex, &val);
         let event_type = val
             .get("type")
             .or_else(|| val.get("method"))
