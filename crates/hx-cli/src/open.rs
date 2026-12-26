@@ -17,8 +17,6 @@ use std::time::{Duration, Instant};
 use hx_adapters::accounts::RealTools;
 use hx_adapters::clock::SystemClock;
 use hx_adapters::env::is_forbidden_api_key_var;
-use hx_adapters::wall::SANDBOX_EXEC;
-use hx_adapters::AdapterError;
 use hx_bench::alerts::FileAlertSink;
 use hx_bench::common::{plain, BenchError, Result};
 use hx_bench::goal::check_place;
@@ -32,9 +30,7 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 
 use crate::supervisor_cmd::NoNetworkNeeded;
 
-/// How the engine ends when its last line is a whole sentence for the owner.
-const SAID: i32 = 2;
-/// How it ends when another one has the goal.
+/// How the engine ends when another one has the goal.
 const TAKEN: i32 = 3;
 const AGAIN_AFTER: Duration = Duration::from_secs(10);
 /// An engine that has run this long is well: what went wrong before is no trouble any more.
@@ -62,7 +58,7 @@ pub fn early(args: &[OsString]) -> Option<i32> {
 type Said = std::result::Result<(), String>;
 
 fn window() -> Said {
-    if !Path::new(SANDBOX_EXEC).exists() {
+    if !cfg!(target_os = "macos") {
         return Err("This first version of hx only runs on a Mac.".to_string());
     }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -84,8 +80,8 @@ fn window() -> Said {
     .map_err(|e| e.to_string())
 }
 
-/// The folder of hx, and what the processes behind the window take over from this one: the
-/// temporary folder, which every wall closes, and no API key.
+/// The folder of hx, and what the processes behind the window take over from this one: a temporary
+/// folder that does not end with the owner's shell, and no API key.
 fn make_root() -> io::Result<PathBuf> {
     let root = env::var_os("HX_ROOT").map(PathBuf::from);
     let usual = || Some(PathBuf::from(env::var_os("HOME")?).join(".hx"));
@@ -194,15 +190,10 @@ fn what_broke(status: ExitStatus, log: &Path, before: u64) -> String {
     let mut lines = printed.lines().map(str::trim).rev();
     // A panic ends with advice for programmers.
     let last = lines.find(|l| !l.is_empty() && !l.starts_with("note: "));
-    match (last, status.code()) {
-        (Some(sentence), Some(SAID)) => sentence.to_string(),
-        (last, _) => {
-            let ended = status.to_string();
-            let last = last.unwrap_or(&ended).trim_end_matches('.');
-            let log = log.display();
-            format!("Something broke: {last}. It is written in {log}. I try again.")
-        }
-    }
+    let ended = status.to_string();
+    let last = last.unwrap_or(&ended).trim_end_matches('.');
+    let log = log.display();
+    format!("Something broke: {last}. It is written in {log}. I try again.")
 }
 
 // --- the engine ----------------------------------------------------------------------------------
@@ -211,10 +202,6 @@ fn engine(home: &Path) -> i32 {
     match run_engine(home) {
         Ok(()) => 0,
         Err(BenchError::SupervisorAlreadyRunning) => TAKEN,
-        Err(BenchError::Adapter(AdapterError::Plain(sentence))) => {
-            eprintln!("{sentence}");
-            SAID
-        }
         Err(e) => {
             eprintln!("{}", plain(e));
             1
@@ -233,7 +220,6 @@ fn run_engine(home: &Path) -> Result<()> {
     let place = home.strip_prefix(root.join("goals")).unwrap_or(home);
     let work = root.join("work").join(place);
     let mut supervisor = start(home, &work)?.with_keeper(KeeperConfig {
-        root: root.to_path_buf(),
         work,
         project: goal.project,
         tools: Arc::new(RealTools {
@@ -288,9 +274,6 @@ mod tests {
             what_broke(ExitStatus::from_raw(status), &log, old.len() as u64)
         };
         let ended = |code: i32| code << 8;
-        let whole = "The protection around the agents does not work on this Mac.";
-        assert_eq!(said(&format!("{whole}\n"), ended(SAID)), whole);
-
         let panic = "thread 'main' panicked at x.rs:1:1:\nno room.\nnote: run with more\n\n";
         let tried = format!("It is written in {}. I try again.", log.display());
         let broke = |what: &str| format!("Something broke: {what}. {tried}");

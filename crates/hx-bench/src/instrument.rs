@@ -12,7 +12,6 @@ use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Utc};
 use hx_adapters::accounts::{can_start, owner_env};
-use hx_adapters::wall::{Wall, SANDBOX_EXEC};
 use hx_adapters::{is_process_group_alive, spawn_in_process_group, stop_process_group};
 use hx_core::keeper::{
     instrument_in_use, next_id, versions, Instrument, InstrumentState, Measure, Version, FAILED,
@@ -62,7 +61,7 @@ fn is_open(version: &Version) -> bool {
 }
 
 /// What a measure needs from its first call to its last: the files of the version and a temporary
-/// folder, which the program may change, and what it printed, which it may not.
+/// folder for the program, and what it printed.
 fn measure_dir(bench: &BenchService, version: &Version) -> PathBuf {
     let name = format!("{}-{}", version.id, version.measures.len());
     bench.home_dir().join("measures").join(name)
@@ -267,11 +266,7 @@ impl KeeperLoop {
         self.versions.plain_copy(&version.id, &files)?;
         let instrument = version.measures.last().map(|m| m.instrument.as_str());
         let instrument = instrument.unwrap_or_default();
-        let wall = self.wall(
-            vec![files.clone(), tmp.clone()],
-            vec![instrument_dir(bench, instrument), self.keeper_dir()],
-        );
-        let mut run = inside(&wall, &dir.join("wall.sb"), &run_of(bench, instrument))?;
+        let mut run = as_the_owner(&run_of(bench, instrument))?;
         run.arg(&files)
             .arg(&version.id)
             .current_dir(&files)
@@ -327,8 +322,6 @@ impl KeeperLoop {
 
     /// After a crash: the call that ran is made again, with the files that it had.
     pub(crate) fn recover_measures(&self, bench: &BenchService) -> Result<()> {
-        // The walls name it, and a wall names no folder that is missing.
-        fs::create_dir_all(bench.home_dir().join("instruments"))?;
         let mut open = versions(bench.ledger())?;
         open.retain(is_open);
         let open: Vec<PathBuf> = open.iter().map(|v| measure_dir(bench, v)).collect();
@@ -344,15 +337,11 @@ impl KeeperLoop {
     }
 }
 
-/// A program inside `wall`, with the owner's own folder and programs, and without input.
-pub(crate) fn inside(wall: &Wall, file: &Path, program: &Path) -> Result<Command> {
-    wall.write(file)?;
+/// A program with the owner's own folder and programs, and without input.
+pub(crate) fn as_the_owner(program: &Path) -> Result<Command> {
     let env = owner_env()?;
-    let mut command = Command::new(SANDBOX_EXEC);
+    let mut command = Command::new(program);
     command
-        .arg("-f")
-        .arg(file)
-        .arg(program)
         .env_clear()
         .env("HOME", env.home)
         .env("PATH", env.path)

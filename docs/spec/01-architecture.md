@@ -253,8 +253,7 @@ A goal that is started with `hx` ([09](09-owner-controls.md#14-the-window-of-hx)
 - **`hx-ask-goal`** must stand in the same folder as `hx`.
 - **No API key** goes to these processes: the window drops every such variable from their environment (D30).
 - **One parent for each goal** (PROPOSED): it holds `log/parent.lock`. The window asks for one every 30 s while no supervisor runs, and an engine that fails at its start would otherwise gather parents.
-- **Trouble.** When an engine breaks, the parent writes one sentence in `log/trouble`, which the window shows until an engine runs again. If the engine ended with code 2, that is its last line, a whole sentence such as "The protection around the agents does not work on this Mac, so I start none." Otherwise it is "Something broke: ... It is written in .../log/engine.log. I try again." The file goes when an engine has run for a minute or has ended well.
-- **The wall** is tried once at the start of an engine, and only when something is left to do: a goal that was stopped ends well on a machine whose wall fails.
+- **Trouble.** When an engine breaks, the parent writes one sentence in `log/trouble`, which the window shows until an engine runs again. It is "Something broke: ... It is written in .../log/engine.log. I try again." The file goes when an engine has run for a minute or has ended well.
 
 ## 5. The channel between a leg and the harness (D3)
 

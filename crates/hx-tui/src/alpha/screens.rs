@@ -30,10 +30,8 @@ const LEAST: (u16, u16) = (40, 12);
 /// Text wider than this is hard to read.
 const WIDEST: u16 = 72;
 
-const PROTECTION: &str = "Agents work under your own user on this Mac. hx closes its records \
-    and the accounts you add here to them. They can read your project folder and not change it. The \
-    rest of your home folder, with the sign-ins you use now, is not protected, and the network is \
-    open.";
+const ACCESS: &str = "Agents work under your own user, with full access to this Mac and the \
+    network. Nothing asks you first.";
 const PAID_USAGE: &str =
     "Switch off paid extra usage in this account's settings first: hx cannot do \
     that for you.";
@@ -108,10 +106,7 @@ pub(super) fn standing(v: &View, now: DateTime<Utc>) -> Standing {
         return plain(says, "");
     }
     match given(v) {
-        Some(place) => plain(
-            format!("It is {place}."),
-            "Your files are as you left them.",
-        ),
+        Some(place) => plain(format!("It is {place}."), ""),
         None => plain("Nothing is running.".to_string(), "Tell me how to go on."),
     }
 }
@@ -650,7 +645,7 @@ fn accounts(app: &mut App, buf: &mut Buffer, page: Rect) {
 
     let first_add = app.view.accounts.len();
     let mut note = Text::new(page);
-    note.say(PROTECTION, ink(theme::FAINT));
+    note.say(ACCESS, ink(theme::FAINT));
 
     // In a small window the note scrolls and the list keeps half of the room.
     let gap = air(room);

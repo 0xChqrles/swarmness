@@ -26,7 +26,6 @@ use crate::error::{AdapterError, Result};
 use crate::types::{
     LimitWhat, NormalEventKind, ParsedStream, ProviderKind, QuotaProbeRow, PAID_USAGE,
 };
-use crate::wall::SANDBOX_EXEC;
 
 /// Also the order in which accounts are listed.
 pub const VENDORS: [ProviderKind; 3] =
@@ -381,7 +380,9 @@ fn read_account(root: &Path, id: &str) -> Result<Account> {
 
 /// Runs `change` alone, over all goals: between a reading and the writing after it nobody else writes.
 fn locked<T>(root: &Path, change: impl FnOnce() -> Result<T>) -> Result<T> {
-    let lock = File::create(root.join("accounts/.lock"))?;
+    let accounts = root.join("accounts");
+    make_folder(&accounts)?;
+    let lock = File::create(accounts.join(".lock"))?;
     lock.lock_exclusive()?;
     let done = change();
     // Closing the file is not enough: a program that is being started at this moment has it too.
@@ -444,8 +445,6 @@ pub fn use_present(root: &Path, vendor: ProviderKind) -> Result<Account> {
         already_here: true,
         limits: Limits::default(),
     };
-    // It stays empty, but the wall of a session names it.
-    make_folder(&account_folder(root, &account.id))?;
     if !is_signed_in(&tool, &account, root)? {
         let name = shown(vendor);
         let words = format!("{name} is not signed in on this Mac yet. Choose Add {name}.");
@@ -623,7 +622,7 @@ pub fn owner_env() -> Result<EnvConfig> {
     })
 }
 
-/// Not the present TMPDIR: the supervisor's own is inside the closed folder.
+/// Not the present TMPDIR, which is that of hx itself.
 fn user_temp_dir() -> String {
     Command::new("/usr/bin/getconf")
         .arg("DARWIN_USER_TEMP_DIR")
@@ -688,8 +687,7 @@ fn make_folder(folder: &Path) -> Result<()> {
 /// The only seam that the tests of the loop replace.
 pub trait Tools: Send + Sync {
     fn accounts(&self) -> Result<Vec<Account>>;
-    /// `wall` is the file that `Wall::write` made for this session.
-    fn adapter(&self, a: &Account, wall: &Path) -> Result<Box<dyn Adapter>>;
+    fn adapter(&self, a: &Account) -> Result<Box<dyn Adapter>>;
     /// Changes what is on record of an account, and returns it as it is then.
     fn change(&self, id: &str, how: &mut dyn FnMut(&mut Account)) -> Result<Account>;
 }
@@ -703,19 +701,12 @@ impl Tools for RealTools {
         load(&self.root)
     }
 
-    fn adapter(&self, a: &Account, wall: &Path) -> Result<Box<dyn Adapter>> {
-        let tool = installed(a.vendor)?;
+    /// Every agent has full access to this Mac, as the owner decided.
+    fn adapter(&self, a: &Account) -> Result<Box<dyn Adapter>> {
+        let binary_path = installed(a.vendor)?;
         let folder = account_folder(&self.root, &a.id);
-        // The adapters put these first in every call, so every call of the tool is in the wall.
-        let extra_args = vec![
-            "-f".to_string(),
-            wall.to_string_lossy().into_owned(),
-            tool.to_string_lossy().into_owned(),
-        ];
-        let binary_path = PathBuf::from(SANDBOX_EXEC);
-
         let mut ask = Command::new(&binary_path);
-        ask.args(&extra_args).arg("--version");
+        ask.arg("--version");
         let answer = ask_tool(&mut ask, a, &folder)?;
         if !answer.status.success() {
             return Err(AdapterError::SpawnFailed(format!(
@@ -736,7 +727,6 @@ impl Tools for RealTools {
         Ok(match a.vendor {
             ProviderKind::Claude => Box::new(ClaudeAdapter::new(ClaudeAdapterConfig {
                 binary_path,
-                extra_args,
                 pinned_version,
                 doctor_passed_version,
                 overflow_attested_off,
@@ -744,12 +734,12 @@ impl Tools for RealTools {
                 env_config,
                 extra_env,
                 disable_web_search: false,
+                full_access: true,
                 quota_probe_mode: QuotaProbeMode::Usage,
                 ..Default::default()
             })),
             ProviderKind::Codex => Box::new(CodexAdapter::new(CodexAdapterConfig {
                 binary_path,
-                extra_args,
                 pinned_version,
                 doctor_passed_version,
                 overflow_attested_off,
@@ -757,12 +747,12 @@ impl Tools for RealTools {
                 env_config,
                 extra_env,
                 disable_web_search: false,
-                closed_by_hx: true,
+                full_access: true,
+                read_paid_usage: true,
                 ..Default::default()
             })),
             ProviderKind::Agy => Box::new(AgyAdapter::new(AgyAdapterConfig {
                 binary_path,
-                extra_args,
                 pinned_version,
                 doctor_passed_version,
                 overflow_attested_off,

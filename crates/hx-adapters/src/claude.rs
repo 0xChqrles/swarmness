@@ -95,6 +95,8 @@ pub struct ClaudeAdapterConfig {
     pub max_concurrent_subagents: u32,
     /// Disables web search tools (`--disallowedTools WebSearch,WebFetch`) for private legs.
     pub disable_web_search: bool,
+    /// The agent does everything without a check by the tool (`bypassPermissions`).
+    pub full_access: bool,
     /// Base allow-listed environment configuration (`06-adapters.md` §2.8).
     pub env_config: EnvConfig,
     /// Optional parent-environment override for hermetic testing of API-key refusal (M1-T01k/T03a).
@@ -133,6 +135,7 @@ impl std::fmt::Debug for ClaudeAdapterConfig {
             )
             .field("max_concurrent_subagents", &self.max_concurrent_subagents)
             .field("disable_web_search", &self.disable_web_search)
+            .field("full_access", &self.full_access)
             .field("stop_grace_ms", &self.stop_grace_ms)
             .field("context_limit_tokens", &self.context_limit_tokens)
             .finish()
@@ -154,6 +157,7 @@ impl Default for ClaudeAdapterConfig {
             retry_watchdog_max_wait_ms: DEFAULT_WATCHDOG_MAX_WAIT_MS,
             max_concurrent_subagents: DEFAULT_MAX_CONCURRENT_SUBAGENTS,
             disable_web_search: true,
+            full_access: false,
             env_config: EnvConfig::default(),
             parent_env_override: None,
             extra_args: Vec::new(),
@@ -172,6 +176,14 @@ pub struct ClaudeAdapter {
     children: Mutex<HashMap<u32, Child>>,
     session_counter: Mutex<u64>,
     probe_timeout: Mutex<Duration>,
+}
+
+fn permission_mode(cfg: &ClaudeAdapterConfig) -> &'static str {
+    if cfg.full_access {
+        "bypassPermissions"
+    } else {
+        "auto"
+    }
 }
 
 impl ClaudeAdapter {
@@ -237,7 +249,7 @@ impl ClaudeAdapter {
         args.push("stream-json".to_string());
         args.push("--verbose".to_string());
         args.push("--permission-mode".to_string());
-        args.push("auto".to_string());
+        args.push(permission_mode(cfg).to_string());
         args.push("--permission-prompts".to_string());
         args.push("none".to_string());
         args.push("--session-id".to_string());
@@ -273,7 +285,7 @@ impl ClaudeAdapter {
         args.push("stream-json".to_string());
         args.push("--verbose".to_string());
         args.push("--permission-mode".to_string());
-        args.push("auto".to_string());
+        args.push(permission_mode(cfg).to_string());
         args.push("--permission-prompts".to_string());
         args.push("none".to_string());
         if cfg.disable_web_search {

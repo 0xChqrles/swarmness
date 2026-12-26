@@ -643,7 +643,7 @@ Esc opens one panel: `Go back`, `Stop` or `Go on`, `Instrument` (once there was 
 
 | Screen | When | Shows |
 |---|---|---|
-| Accounts | none is connected, or from the panel | "Which accounts may I use?", then "Switch off paid extra usage in this account's settings first: hx cannot do that for you.", the accounts with their state, a row such as "Claude, as you use it now" for each installed tool whose own sign-in is not taken yet, one row to add for each vendor, and what hx closes to the agents and what not: "hx closes its records and the accounts you add here to them. They can read your project folder and not change it. The rest of your home folder, with the sign-ins you use now, is not protected, and the network is open." Enter opens the sign-in; on "as you use it now" it takes the sign-in that is there, and on an account that is connected it goes on. The list stays until the owner goes on |
+| Accounts | none is connected, or from the panel | "Which accounts may I use?", then "Switch off paid extra usage in this account's settings first: hx cannot do that for you.", the accounts with their state, a row such as "Claude, as you use it now" for each installed tool whose own sign-in is not taken yet, one row to add for each vendor, and what agents can do: "Agents work under your own user, with full access to this Mac and the network. Nothing asks you first." Enter opens the sign-in; on "as you use it now" it takes the sign-in that is there, and on an account that is connected it goes on. The list stays until the owner goes on |
 | Goal | no open goal | "What do you want?", the field, and where the work starts, with what is not in it. While something is typed the keys name `ctrl+j` for a new line: Shift and Enter is plain Enter in many terminals |
 | Talk | until the first task | the sentence of 14.3, and what was said |
 | Work | else | the same, with the last result under the sentence, whole ("Last result, t3.2: 41 of 44 checks pass"), the tasks at work (`●`) and waiting (`○`) with their first line, and one faint line on the instrument |
@@ -668,7 +668,7 @@ The first row that applies, on Talk and on Work.
 | the same, and the accounts are closed | "Every account is used up until 14:20. I go on then." |
 | the same, and the first to open rests after a session that failed | "The last session of Claude 1 failed: connection reset. I try again at 14:20." with the words of the tool: it is not used up (PROPOSED) |
 | every open task names an account that only the owner can make usable | the sentence above on that account being signed out or billing extra usage, or "Claude 2 is not connected. Tell me how to go on." when it is gone |
-| nothing is left, and a version was given | "It is on branch hx/csv-export. Your files are as you left them.", or "It is in the folder shop-csv-export. ..." |
+| nothing is left, and a version was given | "It is on branch hx/csv-export.", or "It is in the folder shop-csv-export. ..." |
 | nothing is left | "Nothing is running. Tell me how to go on." |
 | else | what comes by itself |
 

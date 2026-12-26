@@ -935,13 +935,13 @@ Added on 2026-12-26. The sections above stay in force for every other goal. A go
 
 | Decision | Elsewhere | Here | What is lost |
 |---|---|---|---|
-| D8, D57 | every verdict has an origin and names its lock | a measure names the instrument, and keeps what it printed. No lock hash: hx keeps a copy that no session can write | a proof, outside this Mac, of what was measured with what |
+| D8, D57 | every verdict has an origin and names its lock | a measure names the instrument, and keeps what it printed. No lock hash: hx keeps a copy of each instrument that was put in use | a proof, outside this Mac, of what was measured with what |
 | D9 | closures with a scope, and reopens | none. What was tried is in the tasks, the versions and the keeper's notes | a program that reminds the keeper of a closed way |
 | D20 to D23, D45 | one job shape, a null history, fixed looks, a panel, one rule for the verdict | one call of the keeper's program, whose result hx does not read | hx does not say whether a difference is real. Repeated runs and controls are the keeper's to build |
 | D42 | the charter holds what done means, budgets and actions | the charter holds the goal in the owner's words. It is `active`, then `ended` by the owner's `End this, start something new` | limits that a program holds. What is allowed is said in words |
 | D43 | legs propose, a program tests, the owner adopts and locks | the keeper builds the instrument, or has a worker build it, and puts it in use at once | a second opinion on what the goal means |
 | D44, D46 | an anchor from outside, twelve tests, an attack | none | nobody has shown that the instrument tells good from bad |
-| D47 | a working part, and an audit that no leg reads | a worker may read the instrument and have its work measured, unless the keeper gave out the task without it | work can fit itself to the instrument |
+| D47 | a working part, and an audit that no leg reads | a worker is told of the instrument and can have its work measured, unless the keeper gave out the task without it | work can fit itself to the instrument |
 | D48 | who wrote the judge does no work under it, and families are kept apart | the keeper builds the instrument and gives out the work, on any account | the same |
 | D49 | a leg files an issue, and the owner rules on it | the worker says it in its last words, and the keeper changes the instrument. Versions are measured again when the keeper asks | the record of an issue |
 

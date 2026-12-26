@@ -518,7 +518,7 @@ The home of a goal is `goals/<name of the project>-<8 hex>/<n>/` under hx's root
 
 ### 13.2 The instrument
 
-An instrument is a folder with anything in it. The keeper writes it in `instrument/` and puts it in use; hx copies it to `instruments/<o3>/`, which no session can write, so that what runs is what was put in use. **hx tests nothing and asks nobody.** A link in it is copied as a link, wherever it leads. A text without a program is an instrument too: the workers can read it.
+An instrument is a folder with anything in it. The keeper writes it in `instrument/` and puts it in use; hx copies it to `instruments/<o3>/`, so that what runs is what was put in use while the keeper goes on with its draft. **hx tests nothing and asks nobody.** A link in it is copied as a link, wherever it leads. A text without a program is an instrument too: the workers can read it.
 
 If the folder holds a program `run`, versions can be measured with it. For each measure hx starts `run <folder of the version> <its ID>`; that folder is a plain copy, and the current directory.
 
@@ -533,21 +533,13 @@ If the folder holds a program `run`, versions can be measured with it. For each 
 - What a call leaves running after "not yet" goes on until the measure ends or the owner stops the goal.
 - When the instrument changes, the open measures of the one before end with "the instrument changed".
 - After a stop or a crash, what is left of the call is ended first. Then the version is asked for again, with the same `$TMPDIR`.
-- The keeper says for each task whether its worker may use the instrument. With `--no-instrument` its wall closes the folder, its prompt names none, and `ask measure` is refused. It does not see results either.
+- The keeper says for each task whether its worker may use the instrument. With `--no-instrument` its prompt names none, and `ask measure` is refused. `ask look` shows it no results either.
 
-### 13.3 The wall around a call
+### 13.3 What a call can reach
 
-`run` starts what is in a version, and agents wrote both. So it runs under the same `sandbox-exec` wall as a session ([06](06-adapters.md#111-the-wall)), with these folders:
-
-| | Folders |
-|---|---|
-| may be changed | the copy of the version, and `$TMPDIR` |
-| may be read | the instrument in use, and the keeper's folder: so it can wait for a choice or a result of the keeper |
-| closed | everything else under hx's root, with the output that hx catches |
-
-It gets the owner's `HOME` and `PATH`, with the usual places for programs added, and has the network.
+Everything the owner's user can, as every agent ([06](06-adapters.md#111-full-access)). It gets the owner's `HOME` and `PATH`, with the usual places for programs added, and has the network. So it can wait for a choice or a result of the keeper in the keeper's folder.
 
 ### 13.4 What this does not hold
 
-- A version runs as the owner. It can write to the rest of the machine, and it has the network.
+- A version runs as the owner. It can write to the whole machine, hx's records included, and it has the network.
 - A version that finds out how the instrument measures can print what it wants to see. That is for the keeper to think of when it builds one.

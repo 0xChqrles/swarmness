@@ -38,7 +38,7 @@ You can build an instrument, in `instrument/`: anything that helps you and the w
 
 In this folder:
 `notes.md` is your memory. You start fresh each time.
-`project/` has every version up to now as a tag, and later ones when you start again; `hx/t0` is the start: the last commit, or the files where there is no git. The owner's own folder is `{project}`; you and the workers can read it and not change it.
+`project/` has every version up to now as a tag, and later ones when you start again; `hx/t0` is the start: the last commit, or the files where there is no git. The owner's own folder is `{project}`. You and the workers have full access to this Mac.
 `./ask look [ID]`
 `./ask task "..." [--from ID] [--model WHO[/NAME]] [--no-instrument]`: WHO is claude, codex, agy or an account that `look` lists, NAME a model
 `./ask stop ID "why"`

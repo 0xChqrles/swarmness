@@ -15,7 +15,7 @@ use hx_core::keeper::{next_id, page_online, GoalFile, Page, PageState};
 use crate::ask::{self, Ask, Reply};
 use crate::bench::BenchService;
 use crate::common::{atomic_write_bytes, atomic_write_json, Result};
-use crate::instrument::{fresh_output, inside, last_bytes, shorten};
+use crate::instrument::{as_the_owner, fresh_output, last_bytes, shorten};
 use crate::keeper_loop::{
     end_leftover, is_open, note_leader, record, refused, remove, KeeperLoop, STOP_GRACE,
 };
@@ -41,7 +41,7 @@ impl PageRun {
     }
 }
 
-/// What hx keeps of the page: `out`, `pid.json`, `wall.sb`, and `trouble` for the owner's window.
+/// What hx keeps of the page: `out`, `pid.json`, and `trouble` for the owner's window.
 fn page_dir(bench: &BenchService) -> PathBuf {
     bench.home_dir().join("page")
 }
@@ -125,12 +125,7 @@ impl KeeperLoop {
             // A box of its own: the one of a session is made new with each session.
             let desk = keeper.join(".page");
             ask::fresh_box(&desk)?;
-            let wall = self.wall(
-                vec![keeper.clone()],
-                vec![bench.home_dir().join("instruments")],
-            );
-            let serve = keeper.join("page/serve");
-            let mut serve = inside(&wall, &dir.join("wall.sb"), &serve)?;
+            let mut serve = as_the_owner(&keeper.join("page/serve"))?;
             let out = fresh_output(&dir.join("out"))?;
             serve
                 .current_dir(&keeper)

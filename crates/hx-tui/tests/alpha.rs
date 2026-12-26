@@ -276,12 +276,12 @@ fn a_given_version_is_said_when_nothing_runs() {
     let now = Utc::now();
     let mut h = at_rest();
     h.message("n1", "keeper", "Here it is.", Some("t0"));
-    let given = "It is on branch hx/csv-export. Your files are as you left them.";
+    let given = "It is on branch hx/csv-export.";
     assert_eq!(sentence(&h.view(), now), given);
     let mut v = h.view();
     v.messages[0].branch = None;
     v.messages[0].folder = Some("/x/shop-csv-export".into());
-    let given = "It is in the folder shop-csv-export. Your files are as you left them.";
+    let given = "It is in the folder shop-csv-export.";
     assert_eq!(sentence(&v, now), given);
     h.session("w2", None, "claude-1");
     assert_eq!(sentence(&h.view(), now), "The keeper is thinking.");
@@ -331,10 +331,8 @@ fn each_screen_says_what_the_specification_says() {
         ),
         (
             "accounts-none",
-            "Agents work under your own user on this Mac. hx closes its records and the \
-             accounts you add here to them. They can read your project folder and not change it. \
-             The rest of your home folder, with the sign-ins you use now, is not protected, and \
-             the network is open.",
+            "Agents work under your own user, with full access to this Mac and the network. \
+             Nothing asks you first.",
         ),
         (
             "accounts",
@@ -381,10 +379,7 @@ fn each_screen_says_what_the_specification_says() {
         ),
         ("history", "No instrument: It counted one list twice. 1 "),
         ("papers", "What changed since instrument 1"),
-        (
-            "given",
-            "It is on branch hx/csv-export. Your files are as you left them.",
-        ),
+        ("given", "It is on branch hx/csv-export."),
         ("paid", "Paid extra usage is on for Claude 1."),
         ("stopped", "Stopped. Enter goes on."),
         ("signed-out", "ChatGPT 1 is signed out. Enter signs in."),

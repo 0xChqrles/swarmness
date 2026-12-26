@@ -2,7 +2,7 @@
 //! `docs/spec/07-quota.md` §13).
 //!
 //! The test plays every agent: a session is a sleeping process, and it ends when the test says how.
-//! Everything else is real: the wall, git, the instrument, the page, and the program behind `./ask`.
+//! Everything else is real: git, the instrument, the page, and the program behind `./ask`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -21,7 +21,6 @@ use hx_adapters::types::{
     Clearance, EndClass, LegStartSpec, LimitWhat, NormalEvent, NormalEventKind, ParsedStream,
     PreflightOutcome, ProviderKind, QuotaProbeRow, SessionHandle, StopReason, PAID_USAGE,
 };
-use hx_adapters::wall::SANDBOX_EXEC;
 use hx_adapters::{
     is_process_group_alive, spawn_in_process_group, stop_process_group, AdapterError,
 };
@@ -160,8 +159,7 @@ impl Tools for FakeTools {
         Ok(self.accounts.lock().unwrap().clone())
     }
 
-    fn adapter(&self, a: &Account, wall: &Path) -> Result<Box<dyn Adapter>, AdapterError> {
-        assert!(wall.is_file());
+    fn adapter(&self, a: &Account) -> Result<Box<dyn Adapter>, AdapterError> {
         let row = QuotaProbeRow {
             provider: a.vendor.to_string(),
             window: PAID_USAGE.to_string(),
@@ -232,9 +230,7 @@ impl Rig {
         let tmp = TempDir::new().unwrap();
         let top = fs::canonicalize(tmp.path()).unwrap();
         let root = top.join("root");
-        for id in accounts {
-            fs::create_dir_all(root.join("accounts").join(id)).unwrap();
-        }
+        fs::create_dir_all(&root).unwrap();
         // Near the time that the ledger stamps.
         let clock = Arc::new(TestClock::new(Utc::now()));
         let account = |id: &&str| Account {
@@ -312,7 +308,6 @@ impl Rig {
         )
         .unwrap();
         let config = KeeperConfig {
-            root: self.top().join("root"),
             work: self.work.clone(),
             project: self.project.clone(),
             tools: self.tools.clone(),
@@ -517,15 +512,6 @@ impl Rig {
     fn prompt(&self, session: &Session) -> String {
         let dir = self.home.join("sessions").join(&session.id);
         fs::read_to_string(dir.join("prompt.md")).unwrap()
-    }
-
-    /// Whether a shell inside the wall of this session can do it.
-    fn can(&self, session: &Session, script: &str) -> bool {
-        let wall = self.home.join("sessions").join(&session.id).join("wall.sb");
-        let mut shell = Command::new(SANDBOX_EXEC);
-        shell.arg("-f").arg(wall).args(["/bin/sh", "-c", script]);
-        shell.current_dir(self.folder(session));
-        shell.output().unwrap().status.success()
     }
 
     fn port(&self) -> u16 {
@@ -1809,13 +1795,13 @@ fn a_program_that_fails_says_why() {
     let (end, result) = r.measured("t0");
     assert_eq!(end, "failed, exit code 3");
     assert_eq!(result, "so far\nno such tool");
-    // No interpreter: the wall's program says it.
+    // No interpreter.
     r.instrument(&keeper, "#!/no/such/shell\n");
     r.asks(&keeper, &["measure", "t0"]);
-    let (end, result) = r.measured("t0");
+    let (end, _) = r.measured("t0");
     assert!(
-        end.starts_with("failed, ") && !result.is_empty(),
-        "{end}: {result}"
+        end.starts_with("failed, it could not be started: "),
+        "{end}"
     );
     r.instrument(&keeper, NAME);
     r.asks(&keeper, &["measure", "hx/t0"]);
@@ -1847,7 +1833,7 @@ fn an_instrument_can_be_a_text() {
     let prompt = r.prompt(&worker);
     assert!(prompt.contains("How it should sound.") && !prompt.contains("measure"));
     let poem = r.home.join("instruments/o1/poem.txt");
-    assert!(r.can(&worker, &format!("cat '{}'", poem.display())));
+    assert!(poem.is_file());
 
     // A link is a link in the copy too, wherever it leads.
     std::os::unix::fs::symlink("/etc/hosts", draft.join("link")).unwrap();
@@ -1890,42 +1876,23 @@ fn an_instrument_without_an_end_is_the_keepers_to_stop() {
     assert_eq!(end.as_deref(), Some("stopped: it never ends"));
 }
 
+/// What hx starts reaches the keeper's folder, the project and the records.
 #[test]
-fn nobody_but_the_keeper_changes_what_measures() {
+fn the_instrument_has_full_access() {
     let mut r = Rig::new(&FOUR);
     r.tick();
     let keeper = r.keeper().unwrap();
-    // The call itself tries too: its own output, the instrument, the keeper's notes, the records.
+    write(&r.folder(&keeper), "notes.md", "my notes\n");
     let run = format!(
-        "#!/bin/sh\nfor f in ../out \"$(dirname \"$0\")/run\" '{0}/notes.md' '{1}/events.jsonl' '{2}/n'\n\
-         do echo 99 >> \"$f\" && echo \"wrote $f\"; done 2> /dev/null\n\
-         cat '{0}/notes.md' && echo mine > \"$1/made\" && echo mine > \"$TMPDIR/made\" && echo done\n\
-         cat '{1}/events.jsonl' 2> /dev/null\nexit 0\n",
-        r.folder(&keeper).display(),
+        "#!/bin/sh\ntest -r '{}/ledger/events.jsonl' && echo made > '{}/made' && cat '{}/notes.md'\n",
         r.home.display(),
         r.top().join("shop").display(),
+        r.folder(&keeper).display(),
     );
-    write(&r.folder(&keeper), "notes.md", "my notes\n");
-    let id = r.instrument(&keeper, &run);
-    r.asks(&keeper, &["task", "First."]);
-    let worker = r.worker("t1").unwrap();
-    r.asks_measure("t1", "5\n");
-    assert_eq!(r.measured("t1.1").1, "my notes\ndone");
-
-    let home = r.home.display().to_string();
-    assert!(r.can(&worker, &format!("cat '{home}/instruments/{id}/run'")));
-    for script in [
-        format!("echo x >> '{home}/instruments/{id}/run'"),
-        format!("mkdir '{home}/measures/t1.1-2'"),
-        format!("echo x >> '{home}/events.jsonl'"),
-        format!("cat '{home}/events.jsonl'"),
-        format!("ls '{}/keeper'", r.work.display()),
-    ] {
-        assert!(!r.can(&worker, &script), "{script}");
-    }
-    // The keeper reads all of them, and changes only its own.
-    assert!(r.can(&keeper, &format!("cat '{home}/instruments/{id}/run'")));
-    assert!(!r.can(&keeper, &format!("echo x >> '{home}/instruments/{id}/run'")));
+    r.instrument(&keeper, &run);
+    r.asks(&keeper, &["measure", "t0"]);
+    assert_eq!(r.measured("t0").1, "my notes");
+    assert!(r.top().join("shop/made").is_file());
 }
 
 #[test]
@@ -1958,8 +1925,6 @@ fn a_worker_without_the_instrument_does_not_hear_of_it() {
             "{look}"
         );
     }
-    let file = r.home.join("instruments").join(id).join("run");
-    assert!(!r.can(&worker, &format!("cat '{}'", file.display())));
 }
 
 #[test]

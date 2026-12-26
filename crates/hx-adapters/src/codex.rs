@@ -40,7 +40,6 @@ use crate::types::{
     PreflightOutcome, PreflightRefusalReason, QuotaProbeRow, SessionHandle, StopReason,
     TokenCounts, ToolPhase,
 };
-use crate::wall::SANDBOX_EXEC;
 
 /// Default pinned Codex version from `docs/spec/06-adapters.md` & `docs/EVIDENCE.md` §4.2.
 pub const DEFAULT_CODEX_VERSION: &str = "0.177.4";
@@ -91,9 +90,10 @@ pub struct CodexAdapterConfig {
     pub max_subagent_threads: u32,
     /// Disables web search for `private` legs (`-c web_search="disabled"`, D-13).
     pub disable_web_search: bool,
-    /// hx's own wall is around the tool, so the tool's own sandbox is off: macOS refuses a sandbox
-    /// inside a sandbox. Refused unless `binary_path` is `sandbox-exec`.
-    pub closed_by_hx: bool,
+    /// The agent does everything without the tool's sandbox and without a check.
+    pub full_access: bool,
+    /// Also says whether credits would be spent. Goals with a pacer do not know this row.
+    pub read_paid_usage: bool,
     /// Base allow-listed environment configuration (`06-adapters.md` §2.8).
     pub env_config: EnvConfig,
     /// Optional parent-environment override for hermetic API-key refusal tests.
@@ -127,7 +127,8 @@ impl std::fmt::Debug for CodexAdapterConfig {
             .field("clearance", &self.clearance)
             .field("max_subagent_threads", &self.max_subagent_threads)
             .field("disable_web_search", &self.disable_web_search)
-            .field("closed_by_hx", &self.closed_by_hx)
+            .field("full_access", &self.full_access)
+            .field("read_paid_usage", &self.read_paid_usage)
             .field("stop_grace_ms", &self.stop_grace_ms)
             .field("context_limit_tokens", &self.context_limit_tokens)
             .finish()
@@ -148,7 +149,8 @@ impl Default for CodexAdapterConfig {
             clearance: Clearance::Open,
             max_subagent_threads: DEFAULT_CODEX_MAX_SUBAGENT_THREADS,
             disable_web_search: true,
-            closed_by_hx: false,
+            full_access: false,
+            read_paid_usage: false,
             env_config: EnvConfig::default(),
             parent_env_override: None,
             extra_args: Vec::new(),
@@ -283,8 +285,8 @@ impl CodexAdapter {
     /// Builds the exact CLI argument vector for `codex exec --json --sandbox workspace-write ...`.
     ///
     /// Guarantees:
-    /// - `--json` and `--sandbox workspace-write` are always passed explicitly; inside hx's own
-    ///   wall (`closed_by_hx`) the tool's sandbox is off instead
+    /// - `--json` and `--sandbox workspace-write` are always passed explicitly; with `full_access`
+    ///   the tool's sandbox is off instead
     /// - Subagent thread cap `-c agents.max_threads=<cap>` (D-12)
     /// - Web search switched off when `disable_web_search` is true (`private` legs, D-13)
     /// - Never passes `--cloud`, `--env`, `--full-auto`, `--trust`, or `--bare`
@@ -299,7 +301,7 @@ impl CodexAdapter {
         args.extend(cfg.extra_args.iter().cloned());
         args.push("exec".to_string());
         args.push("--json".to_string());
-        args.extend(sandbox_args(cfg)?);
+        args.extend(sandbox_args(cfg));
         args.push("-c".to_string());
         args.push(format!("agents.max_threads={}", cfg.max_subagent_threads));
         if cfg.disable_web_search {
@@ -332,7 +334,7 @@ impl CodexAdapter {
         args.push("resume".to_string());
         args.push(session_id.to_string());
         args.push("--json".to_string());
-        args.extend(sandbox_args(cfg)?);
+        args.extend(sandbox_args(cfg));
         args.push("-c".to_string());
         args.push(format!("agents.max_threads={}", cfg.max_subagent_threads));
         if cfg.disable_web_search {
@@ -499,8 +501,8 @@ impl CodexAdapter {
             said => AdapterError::ProbeFailed(format!("{e}: {said}")),
         })?;
         let mut rows = parse_codex_rate_limits_response(&answer.to_string(), now)?;
-        // Credits are spent when the plan is used up. Goals with a pacer do not know this row.
-        if cfg.closed_by_hx && answer["result"]["rateLimits"]["credits"]["hasCredits"] == true {
+        // Credits are spent when the plan is used up.
+        if cfg.read_paid_usage && answer["result"]["rateLimits"]["credits"]["hasCredits"] == true {
             rows.push(QuotaProbeRow::paid_usage("codex", now));
         }
         Ok(rows)
@@ -1022,21 +1024,16 @@ impl Adapter for CodexAdapter {
     }
 }
 
-/// Exactly one wall: the tool's own sandbox, or hx's around the whole tool.
-fn sandbox_args(cfg: &CodexAdapterConfig) -> Result<Vec<String>> {
-    let args: &[&str] = if !cfg.closed_by_hx {
-        &["--sandbox", "workspace-write"]
-    } else if cfg.binary_path == Path::new(SANDBOX_EXEC) {
-        &[
+fn sandbox_args(cfg: &CodexAdapterConfig) -> Vec<String> {
+    let args = if cfg.full_access {
+        [
             "--dangerously-bypass-approvals-and-sandbox",
             "--skip-git-repo-check",
         ]
     } else {
-        return Err(AdapterError::InvalidConfig(
-            "codex runs without its own sandbox only inside hx's wall".to_string(),
-        ));
+        ["--sandbox", "workspace-write"]
     };
-    Ok(args.iter().map(|a| a.to_string()).collect())
+    args.map(str::to_string).to_vec()
 }
 
 /// Rejects flags that violate `06-adapters.md` §5 or D30 (`--cloud`, `--env`, `--full-auto`, `--trust`, `--bare`).

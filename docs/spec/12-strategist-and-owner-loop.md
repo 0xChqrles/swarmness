@@ -255,12 +255,12 @@ A goal that is started with `hx` in a project has a **keeper** in place of the s
 
 | Decision | For a goal with a keeper |
 |---|---|
-| D59, two tiers | the keeper writes tasks for workers and may stop one. It puts instruments in use and gives results to the owner without an approval ([11](11-goals-and-judges.md#19-a-goal-that-is-started-with-hx-has-an-instrument)). It changes no record: it can only ask (15.3) |
+| D59, two tiers | the keeper writes tasks for workers and may stop one. It puts instruments in use and gives results to the owner without an approval ([11](11-goals-and-judges.md#19-a-goal-that-is-started-with-hx-has-an-instrument)). It asks for what is to be on record, and the supervisor writes it (15.3) |
 | D60, wake-ups, share, notebook | wake-ups by events stay (15.2). No share. Its memory is its own file `notes.md` |
 | D61, admission and method-free briefs | none. A worker gets the keeper's text as it is |
 | D62, the lane outside its control | none |
 | D63, debriefs | the owner writes to the keeper, and it answers. A worker is not spoken to |
-| D64, privacy and honesty | one sign-in for each account, and one wall for every session ([06](06-adapters.md#111-the-wall)). The honesty sentence is in both prompts, which are in `keeper_prompt.rs` |
+| D64, privacy and honesty | one sign-in for each account, and full access for every session ([06](06-adapters.md#111-full-access)). The honesty sentence is in both prompts, which are in `keeper_prompt.rs` |
 
 ### 15.1 One pass
 
@@ -277,7 +277,7 @@ The supervisor keeps its other duties and does this in place of dispatching a qu
 
 **The folder of a task** goes when the task is over and what was in it is kept as a version. What git ignores and repositories inside it are not in a version and go with the folder; the worker is told so at its start. When keeping failed, the folder stays and the session says why. When the goal is closed, the keeper's copy of the project goes too; its notes and its instrument stay.
 
-A session has its folder `sessions/<id>/` with the prompt, the wall, the process group and the raw stream. If the wall does not hold, nothing starts and the supervisor ends.
+A session has its folder `sessions/<id>/` with the prompt, the process group and the raw stream.
 
 **After a crash** no session is taken over. A process group is ended if its leader has the start time that was noted. The work in its folder is kept as a version, the session ends as `lost`, and its task is open. A measure without an end is asked for again.
 
@@ -318,7 +318,7 @@ The owner's decisions are written to the ledger, with or without a supervisor, a
 
 The owner wanted a page about the goal that the keeper builds and keeps, at a link that never changes. There is one tool for it, and nothing about what a page is or who makes it.
 
-- hx starts `page/serve` in the keeper's folder, inside the keeper's wall, with `PORT` set. It has to answer on 127.0.0.1. When it ends hx starts it again after 10 seconds, and keeps what it printed last for `look page`.
+- hx starts `page/serve` in the keeper's folder, with `PORT` set. It has to answer on 127.0.0.1. When it ends hx starts it again after 10 seconds, and keeps what it printed last for `look page`.
 - The port is picked once and written in `goal.json`. If another program has it later, hx says so in the place of the link and does not move.
 - The program runs in the keeper's folder, so it can read any file there and call `./ask look`. It has a box of its own for that, `keeper/.page`, named in the variable `HX_BOX`; it can only look.
 - It stays online while the goal is open, also when nothing runs and after a stop. The supervisor does not end while a page is online.

@@ -12,7 +12,7 @@ swarmness is a harness that lets a handful of coding agents from three model fam
 
 ## Status
 
-**A first version for one person, on a Mac.** `hx` opens one window: connect the accounts you have, say what you want in the current project, and leave. One agent, the keeper, talks with you, gives the work to others, builds whatever it needs to measure it, and hands over the result as a new branch, or as a folder beside a project without git. Your files stay as they are.
+**A first version for one person, on a Mac.** `hx` opens one window: connect the accounts you have, say what you want in the current project, and leave. One agent, the keeper, talks with you, gives the work to others, builds whatever it needs to measure it, and hands over the result as a new branch, or as a folder beside a project without git.
 
 The measuring service of the specifications, for hard problems with a scarce evaluator, is written in Rust in the same repository and has its own commands (`hx --help`). It has not run on a real problem unattended.
 
@@ -31,7 +31,7 @@ cargo install --path crates/hx-bench --bin hx-ask-goal
 
 Both programs must end up in the same folder. Then, in the folder of a project, type `hx`. Its own files go to `~/.hx`, or to `$HX_ROOT`.
 
-- Agents work under your own user. hx closes its records and the accounts you add here to them. They can read your project folder and not change it. The rest of your home folder, with the sign-ins you use now, is not protected, and the network is open.
+- Agents work under your own user with full access: they can read, change and delete anything you can, and the network is open. Nothing asks you first. They work in copies of your project, and the result comes as a new branch.
 - Switch off paid extra usage in the settings of each account first: hx cannot do that for you.
 - To take an account out, stop the work in every project and delete its file and its folder in `~/.hx/accounts`, for example `claude-2.json` and `claude-2`.
 - The work goes on without the window. The Mac does not go to sleep by itself while something is at work or planned. `Stop` in the panel of Esc ends both.

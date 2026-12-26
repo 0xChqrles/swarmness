@@ -1,5 +1,5 @@
 //! A goal from the typed word `hx` to the branch in the owner's project, as the owner does it: in
-//! a terminal, with the real `hx`, wall, git and instrument. Only the three vendor tools are stubs
+//! a terminal, with the real `hx`, git and instrument. Only the three vendor tools are stubs
 //! (`alpha_walks/tool.sh`), so nothing here needs an account, a model or the network.
 //!
 //! [`Walk`] gets a folder of `alpha_walks/` and nothing else: the goal, the project, and what each
@@ -488,7 +488,7 @@ fn a_feature_arrives_as_a_branch() {
     w.sees(&["Do you want a comma between the fields?"]);
     w.types("A comma is fine.\r");
     w.sees(&["Sent."]);
-    let done = "It is on branch hx/add-an-export-of-the. Your files are as you left them.";
+    let done = "It is on branch hx/add-an-export-of-the.";
     let screen = w.sees(&[done, "Both checks pass."]);
     assert!(screen.contains("Instrument 1, since "), "{screen}");
 
@@ -545,7 +545,7 @@ fn a_killed_engine_and_a_second_window_change_nothing() {
 fn a_proof_in_an_empty_folder_arrives_as_a_folder() {
     let place = Place::new("proof");
     let w = walk(&place, "proof", &["ChatGPT"]);
-    w.sees(&["It is in the folder shop-prove-that-the-sum-of. Your files are as you left them."]);
+    w.sees(&["It is in the folder shop-prove-that-the-sum-of."]);
     let folder = place.top().join("shop-prove-that-the-sum-of");
     let step = |n| fs::read_to_string(folder.join(format!("step-{n}.txt"))).unwrap();
     assert!(step(1).contains("n = 2a") && step(2).contains("2(a + b)"));

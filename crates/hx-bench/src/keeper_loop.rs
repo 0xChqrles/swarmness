@@ -20,7 +20,6 @@ use hx_adapters::accounts::{after, how_it_ended, note_limits, pick, Account, Pic
 use hx_adapters::types::{
     LegCeilings, LegStartSpec, NormalEventKind, ParsedStream, SessionHandle, StopReason,
 };
-use hx_adapters::wall::{check_wall, Wall};
 use hx_adapters::{is_process_group_alive, stop_process_group, Adapter};
 use hx_core::keeper::{
     instrument_in_use, messages, next_id, page_online, sessions, tasks, versions, Message, Role,
@@ -58,7 +57,6 @@ pub(crate) const STOP_GRACE: StdDuration = StdDuration::from_secs(1);
 const NOTHING_PLANNED: &str = "nothing is running and nothing is planned";
 
 pub struct KeeperConfig {
-    pub root: PathBuf,
     pub work: PathBuf,
     pub project: PathBuf,
     pub tools: Arc<dyn Tools>,
@@ -114,7 +112,6 @@ struct Leader {
 impl<S: AlertSink> Supervisor<S> {
     /// Takes up a goal, after a crash too: no session is taken over, and no work is lost.
     pub fn with_keeper(mut self, config: KeeperConfig) -> Result<Self> {
-        let root = config.root.clone();
         let mut keeper = KeeperLoop {
             versions: Versions::open(self.bench.home_dir()),
             config,
@@ -128,10 +125,6 @@ impl<S: AlertSink> Supervisor<S> {
         };
         keeper.recover(&mut self.bench)?;
         self.keeper = Some(keeper);
-        // A goal that is stopped or closed ends well without the wall, and is not tried again.
-        if !self.nothing_left_to_do() {
-            check_wall(&root)?;
-        }
         Ok(self)
     }
 
@@ -579,8 +572,6 @@ impl KeeperLoop {
         now: DateTime<Utc>,
         mono: StdDuration,
     ) -> Result<bool> {
-        // Without the wall nothing starts, now or later: this ends the supervisor.
-        check_wall(&self.config.root)?;
         let launched = match self.launch(bench, &mut session, task.as_ref(), now) {
             Ok(Some(launched)) => launched,
             // Paid usage is on: the task has not failed, and the next pass takes another account.
@@ -650,14 +641,11 @@ impl KeeperLoop {
         fresh_dir(&dir)?;
         let folder = self.config.work.join(task.map_or("keeper", |t| &t.id));
         fs::create_dir_all(&folder)?;
-        let wall = dir.join("wall.sb");
-        self.wall_of_session(bench, session, task, &folder)?
-            .write(&wall)?;
 
         let mut account = tools.change(&session.account, &mut |account| {
             account.limits.last_start = Some(now);
         })?;
-        let adapter = tools.adapter(&account, &wall)?;
+        let adapter = tools.adapter(&account)?;
         let checked = adapter.preflight();
         session.tool_version = checked.tool_version.unwrap_or(session.tool_version.clone());
         if !checked.ok {
@@ -705,40 +693,6 @@ impl KeeperLoop {
             return Err(e);
         }
         Ok(Some((adapter, handle, folder)))
-    }
-
-    fn wall_of_session(
-        &self,
-        bench: &BenchService,
-        session: &Session,
-        task: Option<&Task>,
-        folder: &Path,
-    ) -> Result<Wall> {
-        let instruments = bench.home_dir().join("instruments");
-        let readable = match task {
-            None => vec![instruments],
-            Some(task) if task.no_instrument => vec![],
-            Some(_) => instrument_in_use(bench.ledger())?
-                .map(|o| instruments.join(o.id))
-                .into_iter()
-                .collect(),
-        };
-        let account = self.config.root.join("accounts").join(&session.account);
-        Ok(self.wall(vec![account, folder.to_path_buf()], readable))
-    }
-
-    /// The wall around whatever hx starts for this goal: `open` may be changed, `readable` read.
-    pub(crate) fn wall(&self, open: Vec<PathBuf>, readable: Vec<PathBuf>) -> Wall {
-        let programs = ["hx", "hx-ask-goal"];
-        Wall {
-            root: self.config.root.clone(),
-            project: self.config.project.clone(),
-            open,
-            readable,
-            own_programs: programs
-                .map(|name| self.config.ask_program.with_file_name(name))
-                .to_vec(),
-        }
     }
 
     /// The folder of a worker, and its prompt. One that is there already goes on as it is: what git

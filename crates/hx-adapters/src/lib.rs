@@ -15,7 +15,6 @@ pub mod fixtures_m2;
 pub mod quota;
 pub mod stub;
 pub mod types;
-pub mod wall;
 
 pub use adapter::{
     allocate_resume_audit_files, classify_pure, is_process_group_alive, needs_quota_probe,

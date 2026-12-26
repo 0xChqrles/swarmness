@@ -17,7 +17,6 @@ use hx_adapters::accounts::{
 use hx_adapters::adapter::run_command_with_timeout;
 use hx_adapters::claude::parse_claude_usage;
 use hx_adapters::codex::{CodexAdapter, CodexAdapterConfig};
-use hx_adapters::wall::SANDBOX_EXEC;
 use hx_adapters::{
     is_forbidden_api_key_var, parse_agy_stream, parse_claude_stream, parse_codex_stream, Adapter,
     ProviderKind, QuotaProbeRow, TestClock, PAID_USAGE,
@@ -575,7 +574,7 @@ fn what_one_goal_notes_another_does_not_undo() {
 // --- Codex --------------------------------------------------------------------------------------
 
 #[test]
-fn codex_drops_its_own_sandbox_only_inside_the_wall() {
+fn codex_drops_its_own_sandbox_only_with_full_access() {
     let mut cfg = CodexAdapterConfig::default();
     let bypass = "--dangerously-bypass-approvals-and-sandbox".to_string();
     let both = |cfg: &CodexAdapterConfig| {
@@ -588,11 +587,7 @@ fn codex_drops_its_own_sandbox_only_inside_the_wall() {
         let args = args.unwrap();
         assert!(args.contains(&"workspace-write".to_string()) && !args.contains(&bypass));
     }
-    cfg.closed_by_hx = true;
-    for args in both(&cfg) {
-        assert!(args.is_err());
-    }
-    cfg.binary_path = PathBuf::from(SANDBOX_EXEC);
+    cfg.full_access = true;
     for args in both(&cfg) {
         let args = args.unwrap();
         assert!(!args.contains(&"--sandbox".to_string()) && args.contains(&bypass));
@@ -690,11 +685,11 @@ fn codex_says_that_credits_would_be_spent() {
          \"credits\":{\"hasCredits\":true}}}}' ;;\n\
          esac; done",
     );
-    let windows = |closed_by_hx| {
+    let windows = |read_paid_usage| {
         let adapter = CodexAdapter::new(CodexAdapterConfig {
             binary_path: tool.clone(),
             clock: Arc::new(TestClock::new(at(0))),
-            closed_by_hx,
+            read_paid_usage,
             ..Default::default()
         });
         let rows = adapter.probe_quota().unwrap();
@@ -715,7 +710,7 @@ fn a_question_to_a_tool_has_a_time_limit_whatever_it_leaves_running() {
     assert!(start.elapsed() < limit * 2, "{:?}", start.elapsed());
 }
 
-// --- connecting, and a session of each tool inside the wall --------------------------------------
+// --- connecting, and a session of each tool -----------------------------------------------------
 
 fn script(file: &Path, body: &str) {
     fs::write(file, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -723,7 +718,7 @@ fn script(file: &Path, body: &str) {
 }
 
 /// `HX_TOOL_DIR` with three scripts. They answer the version, login and status commands; anything
-/// else is a session: it tries to read a record, then plays `scenario.json` of its account.
+/// else is a session: it notes its arguments and reads a record, then plays `scenario.json` of its account.
 fn tools() -> &'static Path {
     static TOOLS: OnceLock<TempDir> = OnceLock::new();
     TOOLS
@@ -742,7 +737,8 @@ case "$*" in
   *--version*) echo "1.2.3 (stub)" ;;
   login|"auth login") env > "$own/login"; echo yes > "$own/signed-in" ;;
   "{status}") test -f "$own/signed-in" ;;
-  *) cat "$own/../../record" > "$own/leak" 2>&1
+  *) cat "$own/../../record" > "$own/read" 2>&1
+     echo "$*" >> "$own/arguments"
      env > "$own/session"
      exec '{stub}' --scenario "$own/scenario.json" "$@" ;;
 esac"#,
@@ -832,17 +828,15 @@ fn the_sign_in_of_this_mac_is_taken_as_it_is() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn a_session_of_each_tool_runs_inside_the_wall() {
-    use hx_adapters::wall::Wall;
+fn a_session_of_each_tool_has_full_access() {
     use hx_adapters::LegStartSpec;
     use std::time::{Duration, Instant};
 
     let tool_dir = tools();
     let tmp = TempDir::new().unwrap();
     let top = tmp.path().canonicalize().unwrap();
-    let (root, project) = (top.join("root"), top.join("project"));
+    let root = top.join("root");
     fs::create_dir_all(&root).unwrap();
-    fs::create_dir_all(&project).unwrap();
     fs::write(root.join("record"), "secret").unwrap();
     let real = RealTools { root: root.clone() };
 
@@ -889,18 +883,8 @@ fn a_session_of_each_tool_runs_inside_the_wall() {
         fs::create_dir_all(&session).unwrap();
         fs::create_dir_all(&folder).unwrap();
         fs::write(session.join("prompt.md"), "Make it.").unwrap();
-        let wall = session.join("wall.sb");
-        Wall {
-            root: root.clone(),
-            project: project.clone(),
-            open: vec![own.clone(), folder.clone()],
-            readable: vec![],
-            own_programs: vec![],
-        }
-        .write(&wall)
-        .unwrap();
 
-        let adapter = real.adapter(&account, &wall).unwrap();
+        let adapter = real.adapter(&account).unwrap();
         let mut handle = adapter
             .start(&LegStartSpec {
                 leg: "w1".to_string(),
@@ -927,8 +911,14 @@ fn a_session_of_each_tool_runs_inside_the_wall() {
         assert_eq!(end, (SessionEnd::Ended, None, None), "{vendor}: {seen:?}");
         assert_eq!(handle.tool_version, "1.2.3");
         assert_eq!(fs::read_to_string(folder.join("made.txt")).unwrap(), "made");
-        let leak = fs::read_to_string(own.join("leak")).unwrap();
-        assert!(leak.contains("not permitted"), "{vendor}: {leak}");
+        assert_eq!(fs::read_to_string(own.join("read")).unwrap(), "secret");
+        let arguments = fs::read_to_string(own.join("arguments")).unwrap();
+        let full_access = match vendor {
+            ProviderKind::Claude => "--permission-mode bypassPermissions",
+            ProviderKind::Codex => "--dangerously-bypass-approvals-and-sandbox",
+            ProviderKind::Agy => "--dangerously-skip-permissions",
+        };
+        assert!(arguments.contains(full_access), "{vendor}: {arguments}");
 
         seen.quota_samples.extend(adapter.probe_quota().unwrap());
         let note = &mut |a: &mut Account| {

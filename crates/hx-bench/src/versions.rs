@@ -192,7 +192,7 @@ impl Versions {
     /// The tree of what is in `folder` now, and the names of what is not in it: what the project's
     /// own `.gitignore` names, what cannot be read, and repositories inside the project.
     fn tree_of(&self, folder: &Path, from: Option<&str>) -> Result<(String, Vec<String>)> {
-        // A link in its place could lead hx, which no wall holds, to files that are closed.
+        // A link in its place would have another folder kept as the work.
         if !fs::symlink_metadata(folder)?.is_dir() {
             let folder = folder.display();
             return Err(BenchError::Refused(format!("{folder} is not a folder")));

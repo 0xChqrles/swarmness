@@ -4,7 +4,7 @@ This file specifies the adapter: the thin layer between the runner and one vendo
 
 **Status of the vendor facts.** Every command, flag, field and text below was read in documentation and help output for `claude` 2.1.358, `codex` 0.177.4 and `agy` 1.6.3. None was run with a model call, apart from one sandbox check of Codex. `hx doctor` checks them ([M0](../milestones/M0.md), items D-01 to D-18). A line starting `VERIFY (M0):` names the doctor item that settles it.
 
-**A goal started with `hx`** (the alpha, 2026-12-25) uses the same adapters in another way: inside one wall, under the owner's own macOS user, with several accounts per vendor. [Section 11](#11-a-goal-started-with-hx) says what differs and why. Sections 1 to 10 hold for everything else.
+**A goal started with `hx`** (the alpha, 2026-12-25) uses the same adapters in another way: with full access, under the owner's own macOS user, and with several accounts per vendor. [Section 11](#11-a-goal-started-with-hx) says what differs and why. Sections 1 to 10 hold for everything else.
 
 ## 1. Rules for every adapter
 
@@ -314,7 +314,7 @@ Family: GPT. Class: `private` after the owner's attestation. Work: deep serial b
 | Topic | Specification |
 |---|---|
 | Start | `codex exec --json --sandbox workspace-write "<prompt>"` |
-| Sandbox | the default is read-only, so `--sandbox workspace-write` is always passed, except inside hx's own wall (section 11.2). `--full-auto` is no longer supported |
+| Sandbox | the default is read-only, so `--sandbox workspace-write` is always passed, except in a goal started with `hx` (section 11.2). `--full-auto` is no longer supported |
 | Project configuration | loads only in trusted projects (`--trust`). PROPOSED: not passed; a leg needs no project configuration |
 | Events | JSON lines: `thread.started`, `turn.started`, `turn.completed` (with token usage), `turn.failed`, `item.*`, `error` |
 | Last message, schema | `-o <file>` saves the last message; `--output-schema <file>` enforces a schema. PROPOSED: legs do not depend on either; `hx doctor` uses the schema for D-15 |
@@ -556,37 +556,27 @@ The owner asked for a personal alpha made of basic primitives: one person, one M
 
 | Decision | What changes | Why |
 |---|---|---|
-| D2 | the agents run under the owner's own macOS user, not a worker user, inside the wall of 11.1 | a second user needs new sign-ins and new tool installs, for a tool that one person uses on their own Mac. A second user stays the stronger choice if the wall proves too weak |
+| D2 | the agents run under the owner's own macOS user, not a worker user, and with full access (11.1) | the owner's choice (2026-12-26). A second user needs new sign-ins and new tool installs, for a tool that one person uses on their own Mac |
 | D54, D58 | the network is open to agents, to the instrument and to measured code | what an agent may reach outside is words from the owner to the keeper. hx has no feature for it and must not be in the way |
 
-### 11.1 The wall
+### 11.1 Full access
 
-`hx-adapters/src/wall.rs` writes one `sandbox-exec` profile per session. Everything is allowed except:
+"No protection please, yolo mode by default, full disk access for everybody" (the owner, 2026-12-26). hx puts nothing around an agent, the instrument or the page, and each tool runs with its own checks off. They can read and change whatever the owner's user can: the project, hx's records, the other accounts, the rest of the Mac. The network is open. The screen where accounts are connected says so.
 
-| Closed | To |
-|---|---|
-| hx's folder: records, other accounts, other sessions | reading and writing. The session's own account folder and its own work folder are open; the instrument in use can be read, unless the keeper gave out the task without it |
-| the owner's project | writing |
-| hx's own programs | writing |
-| all folders that lead to one of these, up to `/` | renaming and deleting. A folder with a new name is no longer closed: renaming a parent was tried, and worked until this rule |
-| `open` and Apple events | they would start or steer a program outside the wall. The rule for Apple events is only known to be accepted |
-| processes outside the wall | signals |
+- What keeps the owner's project as it is, is the way of working and no lock: each task has its own copy, and hx itself writes to the project only when the keeper gives a version ([03](03-pack-interface.md#131-versions)).
+- There is no setting for it. An owner who wants an agent to stay away from something says it to the keeper.
+- macOS has its own lock on some folders, such as those of Mail and Messages. The owner opens it for their terminal in the system settings (Full Disk Access). hx cannot, and does not ask. Whether what hx starts then has it too was not tried.
 
-- The paths are the real ones: a rule for `/tmp/x` does not close `/private/tmp/x`. A path with `"`, `\` or a newline is refused, and so is a folder that does not exist.
-- `check_wall` starts a wrapped shell that tries to read and to write a file in hx's folder. It must run and fail at both. Otherwise no session starts.
-- **What it does not protect:** the rest of the home folder, and the network. The screen where accounts are connected says so. "The other accounts" are their folders: whether one session can read the keychain entry of another Claude account is not known. The sign-ins that the tools have on this Mac anyway are not closed.
-
-### 11.2 The tools inside the wall
+### 11.2 The tools
 
 | | Setting |
 |---|---|
-| all | the binary is `/usr/bin/sandbox-exec`, and `-f <profile> <tool>` comes first in every call, the version and the limits included |
 | all | `HOME`, `USER` and `LANG` are the owner's; `PATH` is the owner's plus `~/.local/bin`, `~/.cargo/bin` and `/opt/homebrew/bin`; `TMPDIR` is the user's own temporary folder. API-key names stay refused |
 | all | the version is read before each session and noted. It is not pinned and needs no `hx doctor`: these tools update themselves (departs from section 8) |
 | all | web search is on. Whether paid usage is off is read from the vendor where it says so (11.4) |
 | all | for an account that is the sign-in of this Mac no account folder is named at all: `CLAUDE_CONFIG_DIR=~/.claude` is not the same as leaving it unset |
-| Claude | `CLAUDE_CONFIG_DIR` = the account's folder. Permissions as in section 4 |
-| Codex | `CODEX_HOME` = the account's folder. `--dangerously-bypass-approvals-and-sandbox --skip-git-repo-check` in place of `--sandbox workspace-write` (`closed_by_hx`): macOS refuses a sandbox inside a sandbox. The adapter refuses these flags unless its binary is `sandbox-exec` |
+| Claude | `CLAUDE_CONFIG_DIR` = the account's folder. `--permission-mode bypassPermissions` in place of `auto` (`full_access`) |
+| Codex | `CODEX_HOME` = the account's folder. `--dangerously-bypass-approvals-and-sandbox --skip-git-repo-check` in place of `--sandbox workspace-write` (`full_access`) |
 | Antigravity | `HOME` = the account's folder and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, a variable seen only in user reports and in the binary; `CARGO_HOME`, `RUSTUP_HOME` and `GIT_CONFIG_GLOBAL` point to the real home. `--no-server`, `--dangerously-skip-permissions`, no `--print-timeout` |
 
 ### 11.3 How a session ended
@@ -603,7 +593,7 @@ The lines of standard error have no place in the stream. In a session that answe
 
 ### 11.4 The limits and paid usage
 
-Seen with the real tools in the night of 2026-12-26, inside the wall. After a session that ended by itself, and before a start when the last reading is old, hx asks the tool about its limits. That costs no tokens.
+Seen with the real tools in the night of 2026-12-26. After a session that ended by itself, and before a start when the last reading is old, hx asks the tool about its limits. That costs no tokens.
 
 | | Asked with | Paid usage is on when |
 |---|---|---|
