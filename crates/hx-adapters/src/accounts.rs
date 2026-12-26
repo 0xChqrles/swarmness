@@ -75,9 +75,13 @@ fn yes() -> bool {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Limits {
-    /// The used part, from 0.0 to 1.0, of the fullest window that the tool reported.
+    /// The limits of the plan: [`FIVE_HOURS`], [`WEEK`], or another in the words of the tool.
+    #[serde(default)]
+    pub windows: BTreeMap<String, Window>,
+    /// The used part of the fullest of them. An hx from before 2026-12-27 knows only this one, and
+    /// drops `windows` when it notes something.
     pub used: Option<f64>,
-    /// When that window starts again.
+    /// When that one starts again.
     pub resets_at: Option<DateTime<Utc>>,
     pub last_start: Option<DateTime<Utc>>,
     /// When the tool was last asked about its limits.
@@ -89,6 +93,56 @@ pub struct Limits {
     /// By model as it was named; `""` when none was named. A failure of a session with an effort
     /// closes only `MODEL@EFFORT`: it may be the effort that the tool did not take.
     pub closed: BTreeMap<String, Closed>,
+}
+
+pub const FIVE_HOURS: &str = "five_hour";
+pub const WEEK: &str = "week";
+
+/// How much of a limit is used, and when it starts again.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Window {
+    /// From 0.0 to 1.0.
+    pub used: f64,
+    pub resets_at: Option<DateTime<Utc>>,
+}
+
+impl Window {
+    /// After its reset the last reading says nothing any more.
+    fn holds(&self, now: DateTime<Utc>) -> bool {
+        self.resets_at.is_none_or(|t| t > now)
+    }
+}
+
+impl Limits {
+    /// What is known now, by the name of the limit; `""` when only the fullest was noted.
+    pub fn known(&self, now: DateTime<Utc>) -> Vec<(&str, Window)> {
+        let resets_at = self.resets_at;
+        let fullest = self.used.map(|used| ("", Window { used, resets_at }));
+        let fullest = fullest.filter(|_| self.windows.is_empty());
+        let windows = self.windows.iter().map(|(name, w)| (name.as_str(), *w));
+        let all = windows.chain(fullest);
+        all.filter(|(_, w)| w.holds(now)).collect()
+    }
+
+    pub fn fullest(&self, now: DateTime<Utc>) -> Option<(&str, Window)> {
+        let known = self.known(now).into_iter();
+        known.max_by(|(_, x), (_, y)| x.used.total_cmp(&y.used))
+    }
+
+    /// Notes what a tool said: `is_all` when it was about every limit. No reading, no change.
+    fn note(&mut self, seen: Windows, is_all: bool, now: DateTime<Utc>) {
+        if seen.is_empty() {
+            return;
+        }
+        if is_all {
+            self.windows.clear();
+        }
+        self.windows.extend(seen);
+        self.windows.retain(|_, w| w.holds(now));
+        if let Some((_, w)) = self.fullest(now) {
+            (self.used, self.resets_at) = (Some(w.used), w.resets_at);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,10 +179,7 @@ impl Account {
     }
 
     fn used(&self, now: DateTime<Utc>) -> f64 {
-        match self.limits.resets_at {
-            Some(reset) if reset <= now => 0.0,
-            _ => self.limits.used.unwrap_or(0.0),
-        }
+        self.limits.fullest(now).map_or(0.0, |(_, w)| w.used)
     }
 }
 
@@ -265,28 +316,38 @@ pub fn pick(
     wait(next.map(|c| c.until), next.map_or("", |c| &c.why))
 }
 
-type Windows<'a> = BTreeMap<&'a str, (f64, Option<DateTime<Utc>>)>;
+type Windows = BTreeMap<String, Window>;
 
-/// Later readings of a window replace earlier ones.
-fn windows(seen: &[QuotaProbeRow], now: DateTime<Utc>) -> Windows<'_> {
-    seen.iter()
-        .filter(|row| row.resets_at.is_none_or(|t| t > now))
-        .filter_map(|row| Some((row.window.as_str(), (row.used_fraction?, row.resets_at))))
-        .collect()
+/// The same limit has other names in other answers of a tool. One for a single model, such as
+/// `seven_day_opus`, is another limit and keeps its name.
+fn name_of_window(name: &str) -> &str {
+    match name {
+        "week" | "weekly" | "weekly_all" | "seven_day" | "7d" => WEEK,
+        "five_hour" | "5h" | "session" => FIVE_HOURS,
+        name => name,
+    }
 }
 
-fn note_fullest(a: &mut Account, windows: &Windows) {
-    if let Some((used, reset)) = windows.values().max_by(|x, y| x.0.total_cmp(&y.0)) {
-        a.limits.used = Some(*used);
-        a.limits.resets_at = *reset;
-    }
+/// Later readings of a window replace earlier ones.
+fn windows(seen: &[QuotaProbeRow], now: DateTime<Utc>) -> Windows {
+    let read = |row: &QuotaProbeRow| {
+        let (used, resets_at) = (row.used_fraction?, row.resets_at);
+        Some((
+            name_of_window(&row.window).to_string(),
+            Window { used, resets_at },
+        ))
+    };
+    seen.iter()
+        .filter_map(read)
+        .filter(|(_, w)| w.holds(now))
+        .collect()
 }
 
 /// Notes what the tool answered when it was asked about its limits.
 pub fn note_limits(a: &mut Account, answer: &[QuotaProbeRow], now: DateTime<Utc>) {
     a.limits.read_at = Some(now);
     a.limits.is_paid = answer.iter().any(|row| row.window == PAID_USAGE);
-    note_fullest(a, &windows(answer, now));
+    a.limits.note(windows(answer, now), true, now);
 }
 
 /// What a session that ended says about its account. `model` as it was named, `""` for none.
@@ -300,7 +361,7 @@ pub fn after(
     now: DateTime<Utc>,
 ) {
     let windows = windows(seen, now);
-    note_fullest(a, &windows);
+    a.limits.note(windows.clone(), false, now);
 
     a.limits.closed.retain(|_, c| c.until > now);
     let why = match end {
@@ -320,8 +381,8 @@ pub fn after(
     // A reading of a full window is exact; the time in the tool's words is a clock without a date.
     let reset = windows
         .values()
-        .filter(|(used, _)| *used >= USED_UP)
-        .filter_map(|(_, reset)| *reset)
+        .filter(|w| w.used >= USED_UP)
+        .filter_map(|w| w.resets_at)
         .max()
         .or(resets_at)
         .filter(|t| end == SessionEnd::Limit && *t > now);

@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Utc};
-use hx_adapters::accounts::{Account, KeeperChoice, Limits, Tools};
+use hx_adapters::accounts::{Account, KeeperChoice, Limits, Tools, Window, FIVE_HOURS, WEEK};
 use hx_adapters::adapter::Adapter;
 use hx_adapters::clock::{Clock, TestClock};
 use hx_adapters::types::{
@@ -2806,6 +2806,39 @@ fn an_account_with_paid_usage_starts_nothing() {
     r.pass(11);
     r.asks(&keeper, &["task", "Second.", "--from", "t0"]);
     assert_eq!(r.worker("t2").unwrap().account, "claude-1");
+}
+
+/// The keeper reads of each limit what the owner sees in the window.
+#[test]
+fn a_look_says_how_much_of_each_limit_is_used() {
+    let mut r = Rig::new(&["claude-1", "agy-1", "codex-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    {
+        let mut all = r.tools.accounts.lock().unwrap();
+        for account in all.iter_mut() {
+            let window = |used| Window {
+                used,
+                resets_at: None,
+            };
+            account.limits.windows = match account.id.as_str() {
+                "agy-1" => [(FIVE_HOURS, 0.75), (WEEK, 0.3)]
+                    .map(|(name, used)| (name.to_string(), window(used)))
+                    .into(),
+                _ => Default::default(),
+            };
+            // As an hx from before noted it.
+            account.limits.used = (account.id == "codex-1").then_some(0.5);
+        }
+    }
+    let look = r.asks(&keeper, &["look"]);
+    for line in [
+        "agy-1  75 % used of 5 hours; 30 % used of the week\n",
+        "codex-1  50 % used\n",
+        "claude-1  not known how much is used\n",
+    ] {
+        assert!(look.contains(line), "{look}");
+    }
 }
 
 // --- services -------------------------------------------------------------------------------------

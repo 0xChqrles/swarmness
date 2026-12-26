@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use hx_adapters::accounts::{pick, shown, Account, Pick, Want, FAILED_LAST, VENDORS};
+use hx_adapters::accounts::{
+    pick, shown, Account, Pick, Want, FAILED_LAST, FIVE_HOURS, VENDORS, WEEK,
+};
 use hx_adapters::ProviderKind;
 use hx_bench::ask::clock;
 use hx_bench::services::address;
@@ -49,6 +51,8 @@ const KEEPER: &str = "The keeper";
 /// The columns of a row of the accounts: the box with the name, and the used part in words.
 const NAME_WIDTH: u16 = 19;
 const PART_WIDTH: u16 = 6;
+/// How long a bar beside the talk is.
+const SIDE_BAR: u16 = 3;
 /// What turns beside the sentence while an agent is at work.
 const TURNS: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -403,10 +407,20 @@ fn trouble_of(a: &Account) -> Option<&'static str> {
     }
 }
 
-/// The used part of the fullest limit. A limit that has begun again says nothing about its use.
-fn used_now(a: &Account, now: DateTime<Utc>) -> Option<f64> {
-    let is_old = a.limits.resets_at.is_some_and(|t| t <= now);
-    a.limits.used.filter(|_| !is_old)
+/// The limits that have a column of their own, with the words above it.
+const COLUMNS: [(&str, &str); 2] = [(FIVE_HOURS, "5h"), (WEEK, "week")];
+
+/// How much is used, for each column. `Err`: it is not known of which limit that is.
+type Used = Result<[Option<f64>; 2], f64>;
+
+fn used_now(a: &Account, now: DateTime<Utc>) -> Option<Used> {
+    let known = a.limits.known(now);
+    let used = |name: &str| known.iter().find(|(n, _)| *n == name).map(|(_, w)| w.used);
+    let columns = COLUMNS.map(|(name, _)| used(name));
+    if columns.iter().any(Option::is_some) {
+        return Some(Ok(columns));
+    }
+    a.limits.fullest(now).map(|(_, w)| Err(w.used))
 }
 
 fn tone_of(vendor: ProviderKind) -> Color {
@@ -758,12 +772,23 @@ fn standing_lines(app: &App, wide: usize, most: usize, has_side: bool) -> Vec<Li
     };
     if !has_side {
         let used = v.accounts.iter().filter_map(|a| {
-            let used = used_now(a, app.now)? * 100.0;
-            Some(format!("{} {used:.0} %", account_name(&a.id)))
+            let (name, w) = a.limits.fullest(app.now)?;
+            let of = COLUMNS.iter().find(|(n, _)| *n == name);
+            let of = of.map_or(String::new(), |(_, words)| format!(" of {words}"));
+            Some(format!(
+                "{} {:.0} %{of}",
+                account_name(&a.id),
+                w.used * 100.0
+            ))
         });
-        let used = used.collect::<Vec<_>>().join("   ");
-        let under = last_result(v).into_iter();
-        let under: Vec<String> = under.chain(Some(used).filter(|u| !u.is_empty())).collect();
+        let mut rows: Vec<String> = Vec::new();
+        for one in used {
+            match rows.last_mut() {
+                Some(row) if width(row) + 3 + width(&one) <= wide => *row += &format!("   {one}"),
+                _ => rows.push(one),
+            }
+        }
+        let under: Vec<String> = last_result(v).into_iter().chain(rows).collect();
         let left = most.saturating_sub(lines.len() + under.len());
         lines.extend(task_lines(app, wide, left));
         let faint = |words: &String| Line::styled(cut(words, wide), ink(theme::FAINT));
@@ -959,6 +984,7 @@ fn sidebar(app: &mut App, buf: &mut Buffer, area: Rect) {
 
     lines.push((head("Used"), Some(At::Tab(Tab::Accounts))));
     let first_account = lines.len();
+    let has_columns = has_columns(&used, app.now);
     lines.extend(
         used.iter()
             .map(|_| (Line::default(), Some(At::Tab(Tab::Accounts)))),
@@ -971,6 +997,10 @@ fn sidebar(app: &mut App, buf: &mut Buffer, area: Rect) {
 
     let drawn: Vec<Line> = lines.iter().map(|(l, _)| l.clone()).collect();
     draw_lines(buf, area, &drawn);
+    let top = row(area, first_account as u16 - 1);
+    if has_columns && !top.is_empty() {
+        columns(buf, top, SIDE_BAR);
+    }
     for (i, account) in used.iter().enumerate() {
         let at = row(area, (first_account + i) as u16);
         if at.is_empty() {
@@ -983,7 +1013,7 @@ fn sidebar(app: &mut App, buf: &mut Buffer, area: Rect) {
                 right(buf, at, 0, &cut(trouble, wide - 15), ink(theme::STOP));
             }
             (None, Some(used)) => {
-                usage(buf, at, used, tone, 10);
+                usage(buf, at, used, tone, SIDE_BAR);
             }
             _ => {}
         }
@@ -1249,6 +1279,11 @@ fn accounts(app: &mut App, buf: &mut Buffer, page: Rect) {
             Place::Air => {}
             Place::Head(words) => {
                 line(buf, at, 0, words, ink(theme::FAINT));
+                let there: Vec<&Account> = rows.iter().filter_map(AccountRow::there).collect();
+                if y == 0 && skip == 0 && has_columns(&there, app.now) {
+                    let inside = inset(beside(at), 1);
+                    columns(buf, inside, bar_in(inside));
+                }
             }
             Place::Row(i, item) => account_row(app, buf, beside(at), item, *i == chosen),
         }
@@ -1293,10 +1328,7 @@ fn account_row(app: &App, buf: &mut Buffer, at: Rect, item: &AccountRow, is_chos
             right(buf, inside, 0, trouble, ink(theme::STOP));
             width(trouble) as u16
         }
-        (None, Some(used)) => {
-            let long = if inside.width < 56 { 0 } else { 12 };
-            usage(buf, inside, used, tone, long)
-        }
+        (None, Some(used)) => usage(buf, inside, used, tone, bar_in(inside)),
         (None, None) if is_asked => {
             right(buf, inside, 0, "...", ink(theme::FAINT));
             3
@@ -1319,18 +1351,64 @@ fn account_row(app: &App, buf: &mut Buffer, at: Rect, item: &AccountRow, is_chos
     }
 }
 
-/// A bar in the colour of the vendor, and the part in words. Returns the cells it takes.
-fn usage(buf: &mut Buffer, area: Rect, used: f64, tone: Color, long: u16) -> u16 {
-    let part = match used {
-        used if used >= 0.9 => ink(theme::STOP),
-        used if used >= 0.75 => ink(theme::SIGNAL),
-        _ => ink(theme::MUTE),
+/// How long the bars in the list of accounts are.
+fn bar_in(area: Rect) -> u16 {
+    if area.width < 64 {
+        0
+    } else {
+        6
+    }
+}
+
+/// The columns of [`usage`] with bars of this length, each with a gap before it.
+fn column_areas(area: Rect, long: u16) -> [Rect; 2] {
+    let wide = 1 + long + PART_WIDTH;
+    [2, 1].map(|n| {
+        column(
+            area,
+            area.width.saturating_sub(n * wide),
+            wide.min(area.width),
+        )
+    })
+}
+
+fn has_columns(all: &[&Account], now: DateTime<Utc>) -> bool {
+    let has = |a: &&Account| trouble_of(a).is_none() && matches!(used_now(a, now), Some(Ok(_)));
+    all.iter().any(has)
+}
+
+/// The words above the columns.
+fn columns(buf: &mut Buffer, area: Rect, long: u16) {
+    for (at, (_, words)) in column_areas(area, long).into_iter().zip(COLUMNS) {
+        right(buf, at, 0, words, ink(theme::FAINT));
+    }
+}
+
+/// For each limit a bar in the colour of the vendor and the part in words, or one across both
+/// columns when it is not known which limit it is. Returns the cells it takes.
+fn usage(buf: &mut Buffer, area: Rect, used: Used, tone: Color, long: u16) -> u16 {
+    let areas = column_areas(area, long);
+    let taken = areas[0].width + areas[1].width;
+    let cells: Vec<(Rect, f64)> = match used {
+        Ok(used) => {
+            let cells = areas.into_iter().zip(used);
+            cells.filter_map(|(at, used)| Some((at, used?))).collect()
+        }
+        Err(used) => vec![(column(area, area.width - taken, taken), used)],
     };
-    let words = format!("{:.0} %", used * 100.0);
-    right(buf, area, 0, &words, part);
-    let at = column(area, area.width - PART_WIDTH - long, long);
-    kit::bar(buf, at, used, None, tone);
-    PART_WIDTH + long
+    for (at, used) in cells {
+        let part = match used {
+            used if used >= 0.9 => ink(theme::STOP),
+            used if used >= 0.75 => ink(theme::SIGNAL),
+            _ => ink(theme::MUTE),
+        };
+        right(buf, at, 0, &format!("{:.0} %", used * 100.0), part);
+        if long > 0 {
+            let bar = column(at, 1, at.width - 1 - PART_WIDTH);
+            kit::bar(buf, bar, used, None, tone);
+        }
+    }
+    taken
 }
 
 /// `Claude, opus, high`

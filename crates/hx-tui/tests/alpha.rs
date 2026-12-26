@@ -15,7 +15,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use example::{
     account, app, closed, cut_off, did, does, here, models, paid, press, says, scenes, Home,
 };
-use hx_adapters::accounts::{Account, FAILED_LAST};
+use hx_adapters::accounts::{Account, Window, FAILED_LAST, FIVE_HOURS, WEEK};
 use hx_adapters::ProviderKind;
 use hx_bench::ask::clock;
 use hx_tui::alpha::data::{papers, read_goal, start_line, View};
@@ -318,7 +318,7 @@ fn the_last_result_stands_alone() {
         line.split_whitespace().collect::<Vec<_>>().join(" ")
     };
     assert_eq!(line_after(&h, "1 worker is on it."), task);
-    assert_eq!(line_after(&h, "ChatGPT 1"), "Claude 1 61 %");
+    assert_eq!(line_after(&h, "ChatGPT 1"), "Claude 1 61 % of 5h");
     h.call("c1", Some("t1.1"), Some("ended"), "It reads well.");
     let last = "Last result, t1.1: It reads well.";
     assert_eq!(line_after(&h, "ChatGPT 1"), last);
@@ -419,7 +419,8 @@ fn each_screen_says_what_the_specification_says() {
         ("accounts-selected", "space deselect enter next tab menu"),
         (
             "accounts",
-            "[x] Claude 1 connected ━━━━━━━╾──── 61 % [x] ChatGPT 1 signed out Add an account",
+            "Your accounts 5h week [x] Claude 1 connected ━━━╾── 61 % ━───── 20 % [x] ChatGPT 1 \
+             signed out Add an account",
         ),
         ("accounts", "space deselect enter sign in esc back"),
         (
@@ -1133,12 +1134,26 @@ fn the_owner_says_who_the_keeper_is() {
 #[test]
 fn an_old_use_is_not_shown() {
     let mut v = no_goal(&["claude-1"]);
-    v.accounts[0].limits.used = Some(0.9);
-    v.accounts[0].limits.resets_at = Some(Utc::now() - TimeDelta::minutes(1));
-    let mut a = app(v);
+    let limits = &mut v.accounts[0].limits;
+    let over = Some(Utc::now() - TimeDelta::minutes(1));
+    (limits.used, limits.resets_at) = (Some(0.9), over);
+    let mut a = app(v.clone());
     choose(&mut a, "Accounts");
     let said = words(&mut a);
     assert!(said.contains("connected Add an account"), "{said}");
+    // The other limit goes on.
+    let window = |used, resets_at| Window { used, resets_at };
+    v.accounts[0].limits.windows = [
+        (FIVE_HOURS.to_string(), window(0.9, over)),
+        (WEEK.to_string(), window(0.5, None)),
+    ]
+    .into();
+    a.show(v);
+    let said = words(&mut a);
+    assert!(
+        said.contains("connected ━━━─── 50 % Add an account"),
+        "{said}"
+    );
 }
 
 /// Whose an account is and how much of it is used, as its tool says it.
@@ -1160,7 +1175,10 @@ fn the_accounts_in_sight_are_asked_about_themselves() {
     a.show_address("claude-1", Some("me@home.example".into()));
     a.show_address("codex-1", None);
     let said = words(&mut a);
-    let row = "[x] Claude 1 me@home.example ━━━━━━────── 50 % [ ] ChatGPT 1 on this Mac [x]";
+    // An hx from before noted one limit and not which: one bar, and no words above it.
+    let row =
+        "Your accounts [x] Claude 1 me@home.example ━━━━━━━━━╾───────── 50 % [ ] ChatGPT 1 on \
+               this Mac [x]";
     assert!(said.contains(row), "{said}");
     assert!(a.to_ask().is_empty());
     a.now += TimeDelta::minutes(6);

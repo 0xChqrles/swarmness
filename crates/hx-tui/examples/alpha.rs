@@ -9,7 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use hx_adapters::accounts::{Account, Closed, Limits, Model};
+use hx_adapters::accounts::{Account, Closed, Limits, Model, Window, FIVE_HOURS, WEEK};
 use hx_adapters::ProviderKind;
 use hx_core::keeper::{Instrument, SessionEnd, SessionState, TaskState, GOAL};
 use hx_core::{record_charter, Ledger};
@@ -128,13 +128,22 @@ impl Home {
     }
 }
 
+/// `used` is the part of its 5 hours, and a third of that is the part of its week.
 pub fn account(id: &str, used: Option<f64>) -> Account {
     let vendor = match id.split('-').next() {
         Some("claude") => ProviderKind::Claude,
         Some("codex") => ProviderKind::Codex,
         _ => ProviderKind::Agy,
     };
+    let window = |used| Window {
+        used,
+        resets_at: None,
+    };
+    let both = |used: f64| {
+        [(FIVE_HOURS, used), (WEEK, used / 3.0)].map(|(n, used)| (n.to_string(), window(used)))
+    };
     let limits = Limits {
+        windows: used.map(both).into_iter().flatten().collect(),
         used,
         ..Limits::default()
     };
