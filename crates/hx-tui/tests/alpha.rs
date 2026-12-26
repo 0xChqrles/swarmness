@@ -802,7 +802,7 @@ fn a_paste_that_is_too_long_is_said_to_be() {
 }
 
 #[test]
-fn up_and_down_move_in_the_text_and_then_in_what_was_said() {
+fn what_is_read_stays_in_sight() {
     let mut h = at_rest();
     let lines: Vec<String> = (0..60).map(|i| format!("line {i}.")).collect();
     h.message("n1", "keeper", &lines.join("\n"), None);
@@ -813,8 +813,7 @@ fn up_and_down_move_in_the_text_and_then_in_what_was_said() {
     assert_eq!(a.composer.text(), "one!\ntwo\nthree");
     press(&mut a, &[KeyCode::Down; 2]);
     assert!(words(&mut a).contains(" line 59."), "nothing has scrolled");
-    press(&mut a, &[KeyCode::Up; 2]);
-    press(&mut a, &[KeyCode::Up; 9]);
+    press(&mut a, &[KeyCode::PageUp]);
     assert!(!words(&mut a).contains(" line 59."));
     // What comes meanwhile does not move what is read.
     let read = |a: &mut App| {
@@ -830,6 +829,47 @@ fn up_and_down_move_in_the_text_and_then_in_what_was_said() {
     // What is sent brings the end back.
     enter(&mut a);
     assert!(words(&mut a).contains("And one more."));
+}
+
+#[test]
+fn up_brings_back_what_the_owner_said() {
+    let mut h = at_rest();
+    h.message("n1", "owner", "First\nand more.", None);
+    h.message("n2", "keeper", "An answer.", None);
+    h.message("n3", "owner", "Again.", None);
+    h.message("n4", "owner", "Again.", None);
+    let mut a = app(h.view());
+    let mut goes = |code, to: &str| {
+        words(&mut a);
+        press(&mut a, &[code]);
+        assert_eq!(a.composer.text(), to);
+    };
+    let (up, down) = (KeyCode::Up, KeyCode::Down);
+    goes(down, "");
+    goes(KeyCode::Char('x'), "x");
+    // What was said twice in a row comes once, and in a longer one Up goes through its lines.
+    goes(up, "Again.");
+    goes(up, "First\nand more.");
+    goes(up, "First\nand more.");
+    goes(up, "Do it");
+    goes(up, "Do it");
+    goes(down, "First\nand more.");
+    goes(down, "Again.");
+    goes(down, "x");
+    goes(down, "x");
+    // What was changed is new writing, and is not lost.
+    goes(up, "Again.");
+    goes(KeyCode::Char('!'), "Again.!");
+    goes(up, "Again.");
+    goes(down, "Again.!");
+    goes(up, "Again.");
+    assert_eq!(enter(&mut a), Some(Do::Say("Again.".into())));
+    // Before there is a goal nothing was said.
+    let mut a = app(no_goal(&["claude-1"]));
+    a.paste("A goal");
+    words(&mut a);
+    press(&mut a, &[up]);
+    assert_eq!(a.composer.text(), "A goal");
 }
 
 #[test]
@@ -1770,7 +1810,7 @@ fn all_of_a_step_opens_where_it_stands() {
     more(&mut a);
     let ctrl_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
     words(&mut a);
-    press(&mut a, &[KeyCode::Up; 60]);
+    press(&mut a, &[KeyCode::PageUp; 5]);
     let before = words(&mut a);
     let first = before.split("Ran run ").nth(1).unwrap();
     let first = format!("Ran run {}", first.split_whitespace().next().unwrap());
