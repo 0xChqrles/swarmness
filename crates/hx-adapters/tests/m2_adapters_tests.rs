@@ -15,21 +15,20 @@ use tempfile::TempDir;
 use hx_adapters::{
     build_agy_stub_adapter, build_codex_stub_adapter, detect_agy_quota_jump,
     ensure_no_forbidden_agy_flags, ensure_no_forbidden_codex_flags, exceeds_agy_context_ceiling,
-    is_gemini_pool_model, is_process_group_alive, m2_classification_fixtures,
-    parse_agy_quota_reset_duration, parse_agy_stream, parse_agy_usage_json,
-    parse_codex_limit_reset_text, parse_codex_rate_limits_response, parse_codex_stream,
-    run_agy_two_process_test, run_m2_t01_classification_suite,
-    scenario_agy_bare_429_with_quota_left, scenario_agy_hang, scenario_agy_isolation_clean,
-    scenario_agy_isolation_shared_conv_failure, scenario_agy_normal_leg,
-    scenario_agy_soft_denied_exit_0, scenario_codex_clean_no_artifact, scenario_codex_hang,
-    scenario_codex_normal_leg, scenario_codex_throttle_429, scenario_codex_usage_limit,
-    verify_resumed_conversation_id, Adapter, AgyAdapter, AgyAdapterConfig, AgyIsolationConfig,
-    AgyIsolationRecord, ClassifyContext, Clearance, Clock, CloseReason, CodexAdapter,
-    CodexAdapterConfig, EndClass, EnvConfig, FixtureOrigin, LegCeilings, LegStartSpec,
-    PreflightRefusalReason, ProviderKind, ProviderState, QuotaPacer, QuotaPacerConfig, StopReason,
-    StubScenario, StubStep, TestClock, TokenCounts, DEFAULT_AGY_CONTEXT_LIMIT_TOKENS,
-    DEFAULT_AGY_ISOLATION_TRIALS, DEFAULT_AGY_SESSION_CEILING, DEFAULT_AGY_VERSION,
-    DEFAULT_CODEX_VERSION, UNLOCKED_AGY_SESSION_CEILING,
+    is_process_group_alive, m2_classification_fixtures, parse_agy_quota_reset_duration,
+    parse_agy_stream, parse_agy_usage_json, parse_codex_limit_reset_text,
+    parse_codex_rate_limits_response, parse_codex_stream, run_agy_two_process_test,
+    run_m2_t01_classification_suite, scenario_agy_bare_429_with_quota_left, scenario_agy_hang,
+    scenario_agy_isolation_clean, scenario_agy_isolation_shared_conv_failure,
+    scenario_agy_normal_leg, scenario_agy_soft_denied_exit_0, scenario_codex_clean_no_artifact,
+    scenario_codex_hang, scenario_codex_normal_leg, scenario_codex_throttle_429,
+    scenario_codex_usage_limit, verify_resumed_conversation_id, Adapter, AgyAdapter,
+    AgyAdapterConfig, AgyIsolationConfig, AgyIsolationRecord, ClassifyContext, Clearance, Clock,
+    CloseReason, CodexAdapter, CodexAdapterConfig, EndClass, EnvConfig, FixtureOrigin, LegCeilings,
+    LegStartSpec, PreflightRefusalReason, ProviderKind, ProviderState, QuotaPacer,
+    QuotaPacerConfig, StopReason, StubScenario, StubStep, TestClock, TokenCounts,
+    DEFAULT_AGY_CONTEXT_LIMIT_TOKENS, DEFAULT_AGY_ISOLATION_TRIALS, DEFAULT_AGY_SESSION_CEILING,
+    DEFAULT_AGY_VERSION, DEFAULT_CODEX_VERSION, UNLOCKED_AGY_SESSION_CEILING,
 };
 
 fn hx_stub_bin() -> PathBuf {
@@ -499,16 +498,10 @@ fn m2_02_codex_quota_vs_throttle_produce_different_waits_and_never_resend() {
 // ===========================================================================
 
 #[test]
-fn m2_03_agy_args_gemini_pool_only_and_usage_json_filtering() {
+fn m2_03_agy_args_and_usage_json_filtering() {
     let cfg = AgyAdapterConfig::default();
     assert_eq!(cfg.clearance, Clearance::Open);
     assert_eq!(cfg.context_limit_tokens, DEFAULT_AGY_CONTEXT_LIMIT_TOKENS);
-
-    // Gemini-pool model succeeds.
-    assert!(is_gemini_pool_model("gemini-2.5-pro"));
-    assert!(is_gemini_pool_model(""));
-    assert!(!is_gemini_pool_model("claude-opus-4"));
-    assert!(!is_gemini_pool_model("gpt-5.2"));
 
     let args = AgyAdapter::build_start_args(&cfg, "Lift public piece", "gemini-2.5-pro").unwrap();
     assert!(args.contains(&"-p".to_string()));
@@ -519,9 +512,9 @@ fn m2_03_agy_args_gemini_pool_only_and_usage_json_filtering() {
     assert!(args.contains(&"--no-server".to_string()));
     assert!(!args.contains(&"--dangerously-skip-permissions".to_string()));
 
-    // Non-Gemini vendor models MUST be refused (`06-adapters.md` §6).
-    assert!(AgyAdapter::build_start_args(&cfg, "Solve", "claude-sonnet").is_err());
-    assert!(AgyAdapter::build_start_args(&cfg, "Solve", "gpt-5").is_err());
+    // A model of another vendor that Antigravity offers is passed on as it was named.
+    let args = AgyAdapter::build_start_args(&cfg, "Solve", "claude-sonnet").unwrap();
+    assert!(args.contains(&"claude-sonnet".to_string()));
 
     // Forbidden flags rejected.
     for bad in ["acp", "--bare", "--enable-telemetry"] {

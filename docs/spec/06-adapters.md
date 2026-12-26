@@ -382,7 +382,7 @@ Family: Gemini. Class: `open` only (D36). Work: accounts of public trees and dat
 | Status | one of `SUCCESS`, `ERROR`, `CANCELED`, `INTERRUPTED`, `INVALID`, `WAITING`, `RUNNING` |
 | Permissions | allow tools in `~/.gemini/antigravity-cli/settings.json` of the worker user, or pass `--dangerously-skip-permissions` inside the isolated worker zone |
 | Quota | `agy usage --json` (section 6.2) |
-| Models | only models of the Gemini pool. Other vendors' models inside the tool sit on a separate fixed limit, and certain advanced ones need telemetry on: never selected |
+| Models | every model that `agy models` lists, under the name it gives. Changed on 2026-12-26: hx refused those of other vendors, and a keeper whose owner wanted one could only fail. They have a separate limit [V], which hx does not show: when it is used up, only that model is closed. Certain advanced ones need telemetry on [V]: hx never switches it on |
 | Not used | `agy acp`, which serves the Agent Client Protocol over stdio. Never: the separate pilot for use in other apps, which logs prompts and code |
 | Sessions | start at 1 with short contexts; ceiling 2 once two processes are shown to stay apart |
 

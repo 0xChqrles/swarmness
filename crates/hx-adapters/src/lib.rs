@@ -24,11 +24,11 @@ pub use adapter::{
 };
 pub use agy::{
     detect_agy_quota_jump, detect_quota_jump, ensure_no_forbidden_agy_flags,
-    exceeds_agy_context_ceiling, is_gemini_pool_model, map_agy_window_name,
-    parse_agy_quota_reset_duration, parse_agy_stream, parse_agy_usage_json,
-    stderr_line_is_agy_soft_denial, verify_resumed_conversation_id, AgyAdapter, AgyAdapterConfig,
-    AgyQuotaProbeMode, DEFAULT_AGY_CONTEXT_LIMIT_TOKENS, DEFAULT_AGY_SESSION_CEILING,
-    DEFAULT_AGY_VERSION, UNLOCKED_AGY_SESSION_CEILING,
+    exceeds_agy_context_ceiling, map_agy_window_name, parse_agy_quota_reset_duration,
+    parse_agy_stream, parse_agy_usage_json, stderr_line_is_agy_soft_denial,
+    verify_resumed_conversation_id, AgyAdapter, AgyAdapterConfig, AgyQuotaProbeMode,
+    DEFAULT_AGY_CONTEXT_LIMIT_TOKENS, DEFAULT_AGY_SESSION_CEILING, DEFAULT_AGY_VERSION,
+    UNLOCKED_AGY_SESSION_CEILING,
 };
 pub use agy_isolation::{
     run_agy_two_process_test, AgyIsolationConfig, AgyIsolationRecord, AgyIsolationTrialResult,
