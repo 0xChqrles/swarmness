@@ -745,7 +745,7 @@ impl Page<'_> {
         let rows = rows.into_iter().map(|r| Line::styled(r, ink(TEXT)));
         let mut rows = marked("› ", ink(theme::MUTE), rows.collect());
         for row in &mut rows {
-            row.style = Style::default().bg(theme::LIFT);
+            row.style = Style::default().bg(theme::SAID);
         }
         rows
     }

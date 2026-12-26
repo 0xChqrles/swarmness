@@ -19,6 +19,8 @@ use ratatui::style::Color;
 pub const BG: Color = Color::Rgb(8, 8, 9);
 /// A surface lifted off the background: selected rows, inputs, overlays.
 pub const LIFT: Color = Color::Rgb(22, 22, 24);
+/// Under what the owner said, so that it stands apart from the answers.
+pub const SAID: Color = Color::Rgb(48, 48, 54);
 /// Hairlines and empty tracks.
 pub const HAIR: Color = Color::Rgb(52, 52, 55);
 /// The faintest mark that still reads as a mark.
