@@ -164,6 +164,8 @@ impl Tab {
 /// What is at a place of the window, for the mouse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum At {
+    /// Something that the owner said, to go back to.
+    Prompt(String),
     Tab(Tab),
     Task(String),
     Item(Item),
@@ -782,6 +784,10 @@ impl App {
                         return self.choose(item);
                     }
                     At::Item(item) => self.front = Front::Settings(item),
+                    At::Prompt(of) if self.front == Front::Back(of.clone()) => {
+                        return self.back_key(KeyCode::Enter, &of);
+                    }
+                    At::Prompt(of) => self.front = Front::Back(of),
                     At::Page(port) => return Some(Do::OpenPage(port)),
                     At::Text => self.mark = Some((place(), place())),
                 }
@@ -830,7 +836,9 @@ impl App {
 
     fn wheel(&mut self, up: isize) {
         match self.front {
-            Front::Nothing | Front::Workers if self.at_accounts.is_none() => self.tail.by(up),
+            Front::Nothing | Front::Workers | Front::Back(_) if self.at_accounts.is_none() => {
+                self.tail.by(up)
+            }
             _ => self.scroll.by(-up),
         }
     }
@@ -1137,8 +1145,9 @@ impl App {
         let at = at.unwrap_or(0);
         let entry = |at: usize| Front::Back(prompts[at.min(prompts.len() - 1)].0.to_string());
         match code {
-            KeyCode::Up => self.front = entry(at.saturating_sub(1)),
-            KeyCode::Down => self.front = entry(at + 1),
+            // The newest is at the bottom.
+            KeyCode::Up => self.front = entry(at + 1),
+            KeyCode::Down => self.front = entry(at.saturating_sub(1)),
             KeyCode::Esc => self.front = Front::Nothing,
             KeyCode::Enter => {
                 let (of, _, text) = prompts[at];

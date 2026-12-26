@@ -1250,9 +1250,13 @@ fn esc_stops_the_keeper_and_twice_goes_back() {
     assert_eq!(esc(&mut a), None);
     a.end(None);
     let said = words(&mut a);
-    assert!(said.contains("Settings Go back to The keeper forgets what came after it."));
-    assert!(said.contains("Red. The goal Do it"), "{said}");
-    press(&mut a, &[KeyCode::Down, KeyCode::Up, KeyCode::Enter]);
+    // The talk stays in sight above the list, and the list goes on as the talk does.
+    assert!(said.contains("● Red it is. "), "{said}");
+    assert!(said.contains("Go back to The keeper forgets what came after it."));
+    assert!(said.contains("Do it The goal › Red. Bright. "), "{said}");
+    press(&mut a, &[KeyCode::Up; 2]);
+    assert!(words(&mut a).contains("› Do it The goal Red. Bright. "));
+    press(&mut a, &[KeyCode::Down, KeyCode::Down, KeyCode::Enter]);
     assert_eq!(a.composer.text(), "Red.\nBright.");
     let said = words(&mut a);
     assert!(said.contains("Which colour?") && !said.contains("Red it is."));
@@ -1291,7 +1295,7 @@ fn esc_stops_the_keeper_and_twice_goes_back() {
     a.now += TimeDelta::seconds(5);
     esc(&mut a);
     esc(&mut a);
-    press(&mut a, &[KeyCode::Down; 4]);
+    press(&mut a, &[KeyCode::Up; 4]);
     press(&mut a, &[KeyCode::Enter]);
     assert_eq!(a.composer.text(), "Do it");
     assert!(matches!(enter(&mut a), Some(Do::SayInstead(of, _)) if of == "g1"));
@@ -1316,8 +1320,8 @@ fn going_back_does_not_get_in_the_way_of_a_message() {
     a.composer = Default::default();
     esc(&mut a);
     esc(&mut a);
-    press(&mut a, &[KeyCode::Down]);
-    // It arrives above the chosen entry, which stays the chosen one.
+    press(&mut a, &[KeyCode::Up]);
+    // It arrives below the chosen entry, which stays the chosen one.
     h.message("n3", "owner", "Third.", None);
     a.show(h.view());
     press(&mut a, &[KeyCode::Enter]);
@@ -1329,6 +1333,45 @@ fn going_back_does_not_get_in_the_way_of_a_message() {
     assert_eq!(a.waiting(), None);
     esc(&mut a);
     assert_eq!(a.composer.text(), "Third.");
+}
+
+#[test]
+fn a_long_list_to_go_back_to_keeps_the_chosen_one_in_sight() {
+    let mut h = at_rest();
+    for i in 0..30 {
+        let long = "and so on ".repeat(40);
+        h.message(
+            &format!("n{i}"),
+            "owner",
+            &format!("Wish {i}. {long}"),
+            None,
+        );
+    }
+    let mut a = app(h.view());
+    esc(&mut a);
+    esc(&mut a);
+    for i in (0..30).rev() {
+        for size in &SIZES[..6] {
+            let all = rows(&mut a, *size).join("\n");
+            assert!(all.contains(&format!("› Wish {i}. ")), "{size:?}: {all}");
+        }
+        press(&mut a, &[KeyCode::Up]);
+    }
+    assert!(words(&mut a).contains("› Do it The goal Wish 0."));
+    // One press chooses, and a second one takes it.
+    assert_eq!(click(&mut a, "Wish 0."), None);
+    assert!(a.composer.text().is_empty());
+    assert!(words(&mut a).contains("› Wish 0."));
+    // The talk above may show it too: the last one on the screen is that of the list.
+    let all = rows(&mut a, (80, 24));
+    let y = all.iter().rposition(|r| r.contains("› Wish 0.")).unwrap();
+    a.mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 8,
+        row: y as u16,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(a.composer.text().starts_with("Wish 0."));
 }
 
 #[test]
