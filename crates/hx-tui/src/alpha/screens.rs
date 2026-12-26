@@ -56,6 +56,8 @@ const PART_WIDTH: u16 = 7;
 /// The list of the accounts beside the chosen one, and the narrowest page with room for both.
 const LIST: (u16, u16) = (36, 56);
 const WITH_LIST: u16 = 70;
+/// The most lines that the list of what the owner said takes: five messages.
+const BACK_LINES: u16 = 15;
 /// What turns beside the sentence while an agent is at work.
 const TURNS: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -694,13 +696,15 @@ fn parts(app: &mut App, buf: &mut Buffer, area: Rect) {
 /// The talk, how the goal stands, and the field.
 fn talk(app: &mut App, buf: &mut Buffer, area: Rect, has_side: bool) {
     if let Front::Back(chosen) = app.front.clone() {
-        let keys = [
-            ("↑ ↓", "choose"),
-            ("enter", "change it"),
-            ("esc", "leave it"),
-        ];
+        let keys = [("↑ ↓", "choose"), ("enter", "select"), ("esc", "leave it")];
         let room = footer(app, buf, area, &keys);
-        let room = go_back(app, buf, room, &chosen);
+        let room = go_back(app, buf, room, chosen.as_deref());
+        let room = level(room, 0, room.height.saturating_sub(air(room)));
+        return said(app, buf, room);
+    }
+    if let Front::Sure(of, goes) = app.front.clone() {
+        let room = footer(app, buf, area, &[("enter", "do it"), ("esc", "back")]);
+        let room = sure(app, buf, room, &of, goes);
         let room = level(room, 0, room.height.saturating_sub(air(room)));
         return said(app, buf, room);
     }
@@ -1893,83 +1897,167 @@ fn turning(app: &App) -> Option<(&'static str, Color)> {
     Some((TURNS[step as usize], tone_of_id(&session.account)))
 }
 
-/// What the owner said, to go back to, in the place of the field: the oldest first, as in the talk
-/// above it. Returns what is left for the talk.
-fn go_back(app: &mut App, buf: &mut Buffer, room: Rect, chosen: &str) -> Rect {
-    let is_small = room.height < 16;
-    let mut head = Text::new(room);
-    head.say("Go back to", bold(theme::INK));
-    let words = "The keeper forgets what came after it. Workers go on, and their work stays.";
-    if room.height >= 10 {
-        head.say(words, ink(theme::FAINT));
+/// What stands in the place of the field, under a rule. Returns what is left for the talk.
+struct Below {
+    talk: Rect,
+    inside: Rect,
+}
+
+fn below(buf: &mut Buffer, room: Rect, high: u16) -> Below {
+    let high = (high + 1).min(room.height);
+    let at = level(room, room.height - high, high);
+    let rule = "─".repeat(usize::from(room.width));
+    line(buf, at, 0, &rule, ink(theme::HAIR));
+    Below {
+        talk: level(room, 0, room.height - high),
+        inside: level(at, 1, at.height),
     }
+}
+
+/// When it was said, or that it is the goal.
+fn when_said(app: &App, of: &str, at: Option<DateTime<Utc>>) -> String {
+    match at.filter(|_| of != GOAL) {
+        Some(at) => clock(at, app.now),
+        None => "The goal".to_string(),
+    }
+}
+
+/// The words, in at most so many lines.
+fn at_most(words: &str, wide: usize, most: usize) -> Vec<String> {
+    let mut rows = wrap(words.trim(), wide);
+    if rows.len() > most {
+        rows.truncate(most);
+        let last = rows.last_mut().expect("a row");
+        *last = cut(&format!("{last} …"), wide);
+    }
+    rows
+}
+
+/// What the owner said, to go back to: the oldest first, as in the talk above it, and now at the
+/// end.
+fn go_back(app: &mut App, buf: &mut Buffer, room: Rect, chosen: Option<&str>) -> Rect {
+    let is_small = room.height < 16;
     let wide = usize::from(room.width.saturating_sub(2)).max(1);
-    let mut lines: Vec<(Line, String)> = Vec::new();
+    let mut lines: Vec<(Line, At)> = Vec::new();
     // Where the chosen one stands among the lines.
     let mut place = (0, 0);
     let prompts = app.prompts();
-    let known = prompts.iter().any(|(of, ..)| *of == chosen);
-    let chosen = if known { chosen } else { prompts[0].0 };
-    for (of, at, words) in prompts.iter().rev() {
-        if !is_small && !lines.is_empty() {
-            lines.push((Line::default(), String::new()));
-        }
-        let from = lines.len();
-        let is_chosen = *of == chosen;
+    let chosen = chosen.filter(|c| prompts.iter().any(|(of, ..)| of == c));
+    let said = prompts.iter().rev().map(|p| Some(*p));
+    for prompt in said.chain([None]) {
+        let of = prompt.map(|(of, ..)| of);
+        let is_chosen = of == chosen;
         let style = match is_chosen {
             true => bold(theme::INK),
             false => ink(theme::MUTE),
         };
-        let mut rows = wrap(words.trim(), wide);
-        let most = if is_small { 1 } else { 2 };
-        if rows.len() > most {
-            rows.truncate(most);
-            let last = rows.last_mut().expect("a row");
-            *last = cut(&format!("{last} …"), wide);
-        }
+        let from = lines.len();
+        let words = prompt.map_or("(current)", |(_, _, words)| words);
+        let rows = at_most(words, wide, if is_small { 1 } else { 2 });
         let mut rows: Vec<Line> = rows.into_iter().map(|r| Line::styled(r, style)).collect();
-        if !is_small {
-            let when = match at.filter(|_| *of != GOAL) {
-                Some(at) => clock(at, app.now),
-                None => "The goal".to_string(),
-            };
-            rows.push(Line::styled(when, ink(theme::FAINT)));
+        if let Some((of, at, _)) = prompt.filter(|_| !is_small) {
+            rows.push(Line::styled(when_said(app, of, at), ink(theme::FAINT)));
         }
         let mark = if is_chosen { "› " } else { "  " };
         for mut row in marked(mark, bold(theme::INK), rows) {
             if is_chosen {
                 row.style = Style::default().bg(theme::SAID);
             }
-            lines.push((row, of.to_string()));
+            lines.push((row, At::Prompt(of.map(str::to_string))));
         }
         if is_chosen {
             place = (from, lines.len());
         }
-    }
-    // A rule, the words above the list and a line of air around it; the talk keeps a part.
-    let gap = air(room);
-    let above = 1 + head.height() + gap;
-    let most = room.height.saturating_sub(room.height / 4 + above + gap);
-    let high = u16::try_from(lines.len()).unwrap_or(most).min(most).max(1);
-    let left = room.height.saturating_sub(above + high + gap);
-    let panel = level(room, left, room.height);
-    let rule = "─".repeat(usize::from(room.width));
-    line(buf, panel, 0, &rule, ink(theme::HAIR));
-    head.draw(buf, level(panel, 1, panel.height), 0);
-    let list = level(panel, above, high);
-    // The chosen one is in the middle, but at the ends of the list.
-    let (from, to) = place;
-    let shown = usize::from(high);
-    let skip = ((from + to) / 2).saturating_sub(shown / 2);
-    let skip = skip.min(lines.len().saturating_sub(shown));
-    for (y, (row_of, of)) in (0..list.height).zip(lines.into_iter().skip(skip)) {
-        let at = row(list, y);
-        draw_lines(buf, at, &[row_of]);
-        if !of.is_empty() {
-            app.places.push((at, At::Prompt(of)));
+        if prompt.is_some() && !is_small {
+            lines.push((Line::default(), At::Text));
         }
     }
-    level(room, 0, left)
+    let gap = air(room);
+    let above = 1 + gap;
+    // The talk keeps a part of the room.
+    let most = room
+        .height
+        .saturating_sub(room.height / 4 + 1 + above + gap);
+    let most = most.clamp(1, BACK_LINES);
+    let high = u16::try_from(lines.len()).unwrap_or(most).min(most);
+    let Below { talk, inside } = below(buf, room, above + high + gap);
+    line(buf, inside, 0, "Go back to", bold(theme::INK));
+    let list = level(inside, above, high);
+    // The chosen one is in the middle, but at the ends of the list.
+    let shown = usize::from(high);
+    let skip = ((place.0 + place.1) / 2).saturating_sub(shown / 2);
+    let skip = skip.min(lines.len().saturating_sub(shown));
+    let total = lines.len();
+    for (y, (words, at)) in (0..list.height).zip(lines.into_iter().skip(skip)) {
+        let place = row(list, y);
+        draw_lines(buf, place, &[words]);
+        if at != At::Text {
+            app.places.push((place, at));
+        }
+    }
+    let with_gap = Rect {
+        width: list.width + 1,
+        ..list
+    };
+    scrollbar(buf, with_gap, skip, total);
+    talk
+}
+
+/// The chosen one once more, and what going back to it does.
+fn sure(app: &mut App, buf: &mut Buffer, room: Rect, of: &str, goes: bool) -> Rect {
+    let prompts = app.prompts();
+    let Some((of, at, words)) = prompts.iter().find(|(id, ..)| *id == of) else {
+        return room;
+    };
+    let wide = usize::from(room.width.saturating_sub(2)).max(1);
+    let is_small = room.height < 16;
+    let faint = ink(theme::FAINT);
+    let mut lines = vec![Line::styled("Go back", bold(theme::INK))];
+    let air = |lines: &mut Vec<Line>| {
+        if !is_small {
+            lines.push(Line::default());
+        }
+    };
+    air(&mut lines);
+    lines.push(Line::styled("To before you said this:", ink(theme::INK)));
+    air(&mut lines);
+    let rows = at_most(words, wide, if is_small { 1 } else { 6 });
+    let mut rows: Vec<(String, Style)> = rows.into_iter().map(|r| (r, ink(theme::INK))).collect();
+    if !is_small {
+        rows.push((when_said(app, of, *at), faint));
+    }
+    for (words, style) in rows {
+        let bar = Span::styled("▎ ", ink(theme::GHOST));
+        lines.push(Line::from(vec![bar, Span::styled(words, style)]));
+    }
+    air(&mut lines);
+    let does =
+        "It comes back into the field. When you send it, the keeper forgets what came after \
+                it. Workers go on, and their work stays.";
+    if room.height >= 12 {
+        let rows = wrap(does, usize::from(room.width).max(1));
+        lines.extend(rows.into_iter().map(|r| Line::styled(r, faint)));
+        air(&mut lines);
+    }
+    let first = lines.len();
+    for (words, is_chosen) in [("1. Go back", goes), ("2. Never mind", !goes)] {
+        let (mark, style) = match is_chosen {
+            true => ("› ", bold(theme::INK)),
+            false => ("  ", ink(theme::MUTE)),
+        };
+        lines.push(Line::styled(format!("{mark}{words}"), style));
+    }
+    air(&mut lines);
+    let Below { talk, inside } = below(buf, room, lines.len() as u16);
+    // In a window that is too low the choice stays in sight.
+    let skip = lines.len().saturating_sub(usize::from(inside.height));
+    draw_lines(buf, inside, &lines[skip..]);
+    for (y, goes) in [(first, true), (first + 1, false)] {
+        if let Some(y) = y.checked_sub(skip) {
+            app.places.push((row(inside, y as u16), At::Sure(goes)));
+        }
+    }
+    talk
 }
 
 fn history(app: &App, buf: &mut Buffer, page: Rect, chosen: usize) {

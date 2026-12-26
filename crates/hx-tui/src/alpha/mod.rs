@@ -118,9 +118,11 @@ enum Front {
     Leaving(Leaving),
     /// Who the keeper is: the chosen row, and what is set so far.
     Keeper(KeeperRow, Option<Want>),
-    /// What the owner has said, the newest first, and the id of the chosen entry: they can go back
-    /// there.
-    Back(String),
+    /// What the owner has said, and the id of the chosen entry: they can go back there. `None`: they
+    /// stay where they are.
+    Back(Option<String>),
+    /// The one that they chose, and whether they are about to go back to it.
+    Sure(String, bool),
     /// The history of the instruments, the newest first, and the chosen entry.
     History(usize),
     /// The files of the chosen one.
@@ -165,7 +167,9 @@ impl Tab {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum At {
     /// Something that the owner said, to go back to.
-    Prompt(String),
+    Prompt(Option<String>),
+    /// Whether they do.
+    Sure(bool),
     Tab(Tab),
     Task(String),
     /// A row of the accounts, by its id.
@@ -466,6 +470,7 @@ impl App {
                 | Front::Papers(..)
                 | Front::Settings(_)
                 | Front::Back(_)
+                | Front::Sure(..)
         );
         if is_part && !self.has_parts() {
             self.front = Front::Nothing;
@@ -803,9 +808,18 @@ impl App {
                     }
                     At::Item(item) => self.front = Front::Settings(item),
                     At::Prompt(of) if self.front == Front::Back(of.clone()) => {
-                        return self.back_key(KeyCode::Enter, &of);
+                        return self.press_key(KeyCode::Enter);
                     }
                     At::Prompt(of) => self.front = Front::Back(of),
+                    At::Sure(goes) => {
+                        let Front::Sure(of, now) = self.front.clone() else {
+                            return None;
+                        };
+                        if goes == now {
+                            return self.press_key(KeyCode::Enter);
+                        }
+                        self.front = Front::Sure(of, goes);
+                    }
                     At::Page(port) => return Some(Do::OpenPage(port)),
                     At::Text => self.mark = Some((place(), place())),
                 }
@@ -877,7 +891,9 @@ impl App {
 
     fn wheel(&mut self, up: isize) {
         match self.front {
-            Front::Nothing | Front::Workers | Front::Back(_) if self.at_accounts.is_none() => {
+            Front::Nothing | Front::Workers | Front::Back(_) | Front::Sure(..)
+                if self.at_accounts.is_none() =>
+            {
                 self.tail.by(up)
             }
             _ => self.scroll.by(-up),
@@ -1108,7 +1124,7 @@ impl App {
         let is_esc = key.code == KeyCode::Esc;
         let since = self.esc_at.take();
         let looks_back = match self.front {
-            Front::Back(_) => true,
+            Front::Back(_) | Front::Sure(..) => true,
             Front::Nothing => is_esc && self.has_talk(),
             Front::Workers | Front::History(_) | Front::Papers(..) | Front::Settings(_) => {
                 !is_enter
@@ -1142,7 +1158,8 @@ impl App {
             Front::Menu(chosen) => self.menu_key(key.code, chosen),
             Front::Leaving(chosen) => self.leaving_key(key.code, chosen),
             Front::Keeper(row, want) => self.keeper_key(key.code, row, want),
-            Front::Back(chosen) => self.back_key(key.code, &chosen),
+            Front::Back(chosen) => self.back_key(key.code, chosen),
+            Front::Sure(of, goes) => self.sure_key(key.code, of, goes),
             Front::History(chosen) => self.history_key(key.code, chosen),
             Front::Papers(_, chosen) => {
                 if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
@@ -1164,7 +1181,7 @@ impl App {
             return None;
         }
         if since.is_some_and(|at| self.now - at < TWICE) {
-            self.front = Front::Back(self.prompts()[0].0.to_string());
+            self.front = Front::Back(None);
             return None;
         }
         self.esc_at = Some(self.now);
@@ -1180,27 +1197,49 @@ impl App {
         None
     }
 
-    fn back_key(&mut self, code: KeyCode, chosen: &str) -> Option<Do> {
+    /// The list of what the owner said: the newest is at the bottom, and under it is now.
+    fn back_key(&mut self, code: KeyCode, chosen: Option<String>) -> Option<Do> {
         let prompts = self.prompts();
-        let at = prompts.iter().position(|(of, ..)| *of == chosen);
-        let at = at.unwrap_or(0);
-        let entry = |at: usize| Front::Back(prompts[at.min(prompts.len() - 1)].0.to_string());
-        match code {
-            // The newest is at the bottom.
-            KeyCode::Up => self.front = entry(at + 1),
-            KeyCode::Down => self.front = entry(at.saturating_sub(1)),
-            KeyCode::Esc => self.front = Front::Nothing,
-            KeyCode::Enter => {
-                let (of, _, text) = prompts[at];
-                let (of, text) = (of.to_string(), Composer::with(text));
-                self.front = Front::Nothing;
-                self.tail = Tail::default();
-                let before = std::mem::replace(&mut self.composer, text);
-                let before = before.text().to_string();
-                self.rewording = Some(Rewording { of, before });
+        let chosen = chosen.as_deref();
+        let at = prompts.iter().position(|(of, ..)| Some(*of) == chosen);
+        let older = at.map_or(0, |at| at + 1).min(prompts.len() - 1);
+        let newer = at.and_then(|at| at.checked_sub(1));
+        let entry = |at: usize| prompts[at].0.to_string();
+        let front = match (code, at) {
+            (KeyCode::Up, _) => Front::Back(Some(entry(older))),
+            (KeyCode::Down, _) => Front::Back(newer.map(entry)),
+            (KeyCode::Enter, Some(at)) => Front::Sure(entry(at), true),
+            (KeyCode::Esc | KeyCode::Enter, _) => Front::Nothing,
+            _ => return None,
+        };
+        self.front = front;
+        None
+    }
+
+    /// Whether the owner goes back to before this one. Nothing is forgotten before they send it.
+    fn sure_key(&mut self, code: KeyCode, of: String, goes: bool) -> Option<Do> {
+        let goes = match code {
+            KeyCode::Up | KeyCode::Down => {
+                self.front = Front::Sure(of, code == KeyCode::Up);
+                return None;
             }
-            _ => {}
+            KeyCode::Enter => goes,
+            KeyCode::Char('1') => true,
+            KeyCode::Char('2') | KeyCode::Esc => false,
+            _ => return None,
+        };
+        self.front = Front::Back(Some(of.clone()));
+        if !goes {
+            return None;
         }
+        let prompts = self.prompts();
+        let text = prompts.iter().find(|(id, ..)| *id == of).map(|p| p.2);
+        let text = Composer::with(text?);
+        self.front = Front::Nothing;
+        self.tail = Tail::default();
+        let before = std::mem::replace(&mut self.composer, text);
+        let before = before.text().to_string();
+        self.rewording = Some(Rewording { of, before });
         None
     }
 
