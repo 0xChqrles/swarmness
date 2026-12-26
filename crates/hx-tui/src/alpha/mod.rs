@@ -164,6 +164,8 @@ impl Tab {
 /// What is at a place of the window, for the mouse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum At {
+    /// Something that the owner said, to go back to.
+    Prompt(String),
     Tab(Tab),
     Task(String),
     /// A row of the accounts, by its id.
@@ -317,6 +319,15 @@ struct Rewording {
     before: String,
 }
 
+/// What Up has brought back into the field.
+struct Recalled {
+    /// How many of the owner's words are newer.
+    newer: usize,
+    text: String,
+    /// What stood in the field before.
+    draft: String,
+}
+
 /// Everything on the screen. Keys change it; what must happen outside is returned as [`Do`].
 pub struct App {
     view: View,
@@ -326,6 +337,8 @@ pub struct App {
     pub depth: Depth,
     /// What is typed. It is kept until it is sent, on every screen.
     pub composer: Composer,
+    /// Something that the owner said before stands in the field.
+    recalled: Option<Recalled>,
     /// The width of the box on the last frame: Up and Down go by the lines that are seen.
     box_width: usize,
     /// What is on its way. It comes back when it does not arrive.
@@ -392,6 +405,7 @@ impl App {
             now,
             depth: Depth::default(),
             composer: Composer::default(),
+            recalled: None,
             box_width: 0,
             sent: String::new(),
             rewording: None,
@@ -788,6 +802,10 @@ impl App {
                         return self.choose(item);
                     }
                     At::Item(item) => self.front = Front::Settings(item),
+                    At::Prompt(of) if self.front == Front::Back(of.clone()) => {
+                        return self.back_key(KeyCode::Enter, &of);
+                    }
+                    At::Prompt(of) => self.front = Front::Back(of),
                     At::Page(port) => return Some(Do::OpenPage(port)),
                     At::Text => self.mark = Some((place(), place())),
                 }
@@ -859,7 +877,9 @@ impl App {
 
     fn wheel(&mut self, up: isize) {
         match self.front {
-            Front::Nothing | Front::Workers if self.at_accounts.is_none() => self.tail.by(up),
+            Front::Nothing | Front::Workers | Front::Back(_) if self.at_accounts.is_none() => {
+                self.tail.by(up)
+            }
             _ => self.scroll.by(-up),
         }
     }
@@ -1166,8 +1186,9 @@ impl App {
         let at = at.unwrap_or(0);
         let entry = |at: usize| Front::Back(prompts[at.min(prompts.len() - 1)].0.to_string());
         match code {
-            KeyCode::Up => self.front = entry(at.saturating_sub(1)),
-            KeyCode::Down => self.front = entry(at + 1),
+            // The newest is at the bottom.
+            KeyCode::Up => self.front = entry(at + 1),
+            KeyCode::Down => self.front = entry(at.saturating_sub(1)),
             KeyCode::Esc => self.front = Front::Nothing,
             KeyCode::Enter => {
                 let (of, _, text) = prompts[at];
@@ -1300,9 +1321,43 @@ impl App {
             _ if self.composer.key(key) => {}
             (_, KeyCode::Up) if self.composer.step_line(self.box_width, false) => {}
             (_, KeyCode::Down) if self.composer.step_line(self.box_width, true) => {}
+            (_, KeyCode::Up) => self.recall(true),
+            (_, KeyCode::Down) => self.recall(false),
             (_, code) => self.tail_key(code),
         }
         None
+    }
+
+    /// Puts what the owner said before into the field, or after it, and at the end what they were
+    /// writing. What they changed in it is something they are writing.
+    fn recall(&mut self, is_older: bool) {
+        let mut said: Vec<String> = Vec::new();
+        for (_, _, text) in self.prompts() {
+            // As the field holds it.
+            let text = Composer::with(text).text().to_string();
+            if !text.is_empty() && said.last() != Some(&text) {
+                said.push(text);
+            }
+        }
+        let now = self.composer.text();
+        let recalled = self.recalled.take().filter(|r| r.text == now);
+        let (newer, draft) = match recalled {
+            Some(r) if is_older => (Some(r.newer + 1), r.draft),
+            Some(r) => (r.newer.checked_sub(1), r.draft),
+            None if is_older => (Some(0), now.to_string()),
+            None => return,
+        };
+        let Some(newer) = newer else {
+            self.composer = Composer::with(&draft);
+            return;
+        };
+        // The first one stays.
+        let newer = newer.min(said.len().saturating_sub(1));
+        let Some(text) = said.get(newer).cloned() else {
+            return;
+        };
+        self.composer = Composer::with(&text);
+        self.recalled = Some(Recalled { newer, text, draft });
     }
 
     fn enter(&mut self, screen: Screen) -> Option<Do> {
