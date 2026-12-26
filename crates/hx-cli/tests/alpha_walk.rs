@@ -706,7 +706,9 @@ fn a_text_needs_no_instrument() {
 fn the_owner_stops_the_keeper_and_says_it_in_other_words() {
     let place = Place::new("back");
     let mut w = walk(&place, "back", &[]);
-    // What it does is there while it does it.
+    // What it does is there while it does it: in one line, and step by step with Ctrl+O.
+    w.sees(&["● At work: 1 command, 1 file changed ⎿ Edited sea.txt"]);
+    w.types("\x0f");
     w.sees(&[
         "● Ran ls ⎿ sea.txt ● Edited sea.txt +1 −1 ⎿ - grey + blue",
         "The keeper is thinking.",

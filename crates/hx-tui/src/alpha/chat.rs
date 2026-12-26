@@ -2,7 +2,7 @@
 //!
 //! What a session does is read from the raw stream of its tool, which hx keeps for each of them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 use std::ops::Range;
@@ -17,9 +17,9 @@ use hx_core::keeper::{Instrument, Message, Role, Session, SessionEnd, SessionSta
 use hx_core::keeper::{TaskState, GOAL};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthChar;
 
 use super::data::View;
+use super::prose::prose;
 use super::screens::{account_name, first_line, tone_of_id, what_was_set};
 use crate::kit::ink;
 use crate::text::{clean, count, cut, fold, wrap};
@@ -161,6 +161,25 @@ impl Entry<'_> {
         self.id.split(' ').next() == Some(of)
     }
 
+    /// Tells its lines from those that it had before.
+    pub fn key(&self) -> String {
+        match &self.what {
+            Thing::Work(all, _) => {
+                let last = all.last().map_or("", |e| &e.id);
+                format!("{} and {} to {last}", self.id, all.len())
+            }
+            _ => self.id.clone(),
+        }
+    }
+
+    /// The ids of what is folded into it.
+    pub fn holds(&self) -> Vec<String> {
+        match &self.what {
+            Thing::Work(all, _) => all.iter().map(|e| e.id.clone()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// One line in all: several of them stand together.
     pub fn is_short(&self) -> bool {
         matches!(self.what, Thing::Instrument(_))
@@ -179,6 +198,29 @@ enum Thing<'a> {
     /// A task that is over, and who was on it if anybody was.
     Worker(&'a Task, Option<&'a Session>),
     Instrument(&'a Instrument),
+    /// What was done between two messages, and whether the keeper is still at it.
+    Work(Vec<Entry<'a>>, bool),
+}
+
+/// How much the talk shows of what the keeper did. Ctrl+O goes from one to the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Shown {
+    /// What was said, and one line for all that was done in between.
+    Talk,
+    /// Each step, with the first lines of what it printed.
+    Steps,
+    /// All that it printed.
+    Whole,
+}
+
+impl Shown {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Talk => Self::Steps,
+            Self::Steps => Self::Whole,
+            Self::Whole => Self::Talk,
+        }
+    }
 }
 
 /// The talk in its order.
@@ -300,6 +342,115 @@ pub(super) fn entries<'a>(v: &'a View, streams: &'a Streams) -> Vec<Entry<'a>> {
     }
     all.sort_by_key(|(at, _)| *at);
     all.into_iter().map(|(_, entry)| entry).collect()
+}
+
+/// The same with one entry for all that was done between two messages.
+pub(super) fn folded<'a>(v: &View, entries: Vec<Entry<'a>>) -> Vec<Entry<'a>> {
+    let answers = answers(v, &entries);
+    let is_live = |s: &Session| s.state == SessionState::Started && v.running;
+    let is_live = keepers(v).last().is_some_and(is_live);
+    let mut all = Vec::new();
+    let mut work: Vec<Entry> = Vec::new();
+    let put = |work: &mut Vec<Entry<'a>>, all: &mut Vec<Entry<'a>>, is_live: bool| {
+        if let Some(first) = work.first() {
+            all.push(Entry {
+                id: first.id.clone(),
+                is_now: is_live || work.iter().any(|e| e.is_now),
+                what: Thing::Work(std::mem::take(work), is_live),
+            });
+        }
+    };
+    for entry in entries {
+        if matches!(entry.what, Thing::Goal(_) | Thing::Said(_)) || answers.contains(&entry.id) {
+            put(&mut work, &mut all, false);
+            all.push(entry);
+        } else {
+            work.push(entry);
+        }
+    }
+    put(&mut work, &mut all, is_live);
+    // Nothing to tell of it, such as only what woke the keeper.
+    all.retain(|e| match &e.what {
+        Thing::Work(work, is_live) => *is_live || done(work) != (None, Vec::new()),
+        _ => true,
+    });
+    all
+}
+
+/// The last words of each session that the owner woke and that told them nothing with `./ask say`:
+/// they may be the answer.
+fn answers(v: &View, entries: &[Entry]) -> Vec<String> {
+    let is_silent = |s: &&Session| {
+        let by_owner = |part: &str| part.starts_with("the owner ");
+        let is_asked = s.why.as_deref().is_none_or(|w| w.split("; ").any(by_owner));
+        let during = |m: &&Message| m.at >= s.started_at && s.ended_at.is_none_or(|e| m.at <= e);
+        let has = |who: Who| v.messages.iter().filter(during).any(|m| m.who == who);
+        s.state == SessionState::Ended && (is_asked || has(Who::Owner)) && !has(Who::Keeper)
+    };
+    let last = |s: &Session| {
+        let its = |e: &&Entry| {
+            let is_said = matches!(
+                e.what,
+                Thing::Step(
+                    Step {
+                        what: What::Said(_),
+                        ..
+                    },
+                    _
+                )
+            );
+            is_said && e.is(&s.id)
+        };
+        entries.iter().rev().find(its).map(|e| e.id.clone())
+    };
+    keepers(v).filter(is_silent).filter_map(last).collect()
+}
+
+/// What the sessions that are over took, and what was done: "12 commands", "2 tasks done".
+fn done(work: &[Entry]) -> (Option<(TimeDelta, u64)>, Vec<String>) {
+    let mut took: Option<(TimeDelta, u64)> = None;
+    let (mut commands, mut others, mut ended, mut stopped) = (0, 0, 0, 0);
+    let (mut read, mut changed, mut instruments) =
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    for entry in work {
+        match &entry.what {
+            Thing::Over(session, its) => {
+                let end = session.ended_at.unwrap_or(session.started_at);
+                let (time, tokens) = took.unwrap_or_default();
+                took = Some((time + (end - session.started_at), tokens + its.new));
+            }
+            Thing::Read(paths, _) => read.extend(paths.iter().copied()),
+            Thing::Step(step, _) => match &step.what {
+                What::Command { .. } => commands += 1,
+                What::Read { path } => {
+                    read.insert(path);
+                }
+                What::Edit { path, .. } | What::Write { path, .. } => {
+                    changed.insert(path.as_str());
+                }
+                What::Other { .. } => others += 1,
+                What::Said(_) => {}
+            },
+            Thing::Worker(task, _) if task.state == TaskState::Stopped => stopped += 1,
+            Thing::Worker(..) => ended += 1,
+            Thing::Instrument(o) => {
+                instruments.insert(o.name.as_str());
+            }
+            Thing::Goal(_) | Thing::Said(_) | Thing::Woken(_) | Thing::Work(..) => {}
+        }
+    }
+    let counts = [
+        (commands, "command", ""),
+        (read.len(), "file", " read"),
+        (changed.len(), "file", " changed"),
+        (others, "other step", ""),
+        (instruments.len(), "instrument", " set"),
+        (ended, "task", " done"),
+        (stopped, "task", " stopped"),
+    ];
+    let counts = counts.into_iter().filter(|(n, ..)| *n > 0);
+    let counts = counts.map(|(n, what, how)| format!("{}{how}", count(n, what)));
+    (took, counts.collect())
 }
 
 /// What a worker was asked, and what it did.
@@ -520,7 +671,71 @@ impl Page<'_> {
                 let words = format!("Instrument {}: {}", o.name, what_was_set(o));
                 lines.push(Line::styled(cut(&words, self.width), faint));
             }
+            Thing::Work(work, is_live) => lines.extend(self.work(work, *is_live)),
         }
+        lines
+    }
+
+    /// One line for all of it, and under it what goes on or what went wrong at its end.
+    fn work(&self, work: &[Entry], is_live: bool) -> Vec<Line<'static>> {
+        let faint = ink(theme::FAINT);
+        let (took, done) = done(work);
+        let words = match is_live {
+            true if done.is_empty() => "At work".to_string(),
+            true => format!("At work: {}", done.join(", ")),
+            false => {
+                let took = took.map(|(time, tokens)| match tokens {
+                    0 => format!("Worked for {}", lasted(time)),
+                    _ => format!("Worked for {}, {} tokens", lasted(time), many(tokens)),
+                });
+                took.into_iter().chain(done).collect::<Vec<_>>().join(", ")
+            }
+        };
+        let rows = wrap(&words, self.width - 2);
+        let rows = rows.into_iter().map(|r| Line::styled(r, faint)).collect();
+        let mut lines = marked("● ", faint, rows);
+        let is_own =
+            |e: &&Entry| matches!(e.what, Thing::Step(..) | Thing::Read(..) | Thing::Over(..));
+        let under = match work.iter().rev().find(is_own) {
+            Some(Entry { what, is_now, .. }) if is_live => {
+                let words = match what {
+                    Thing::Step(
+                        Step {
+                            what: What::Said(text),
+                            ..
+                        },
+                        _,
+                    ) => {
+                        let words = prose(text, self.width - 4).into_iter().next();
+                        words.map_or(String::new(), |l| l.to_string())
+                    }
+                    Thing::Step(step, _) => self.head(step, *is_now).0,
+                    Thing::Read(paths, _) => {
+                        let verb = if *is_now { "Reading" } else { "Read" };
+                        let path = paths.last().map_or(String::new(), |p| self.short(p));
+                        format!("{verb} {path}")
+                    }
+                    _ => String::new(),
+                };
+                let words = cut(first_line(&words), self.width - 4);
+                Some(Line::styled(words, faint)).filter(|l| l.width() > 0)
+            }
+            Some(Entry {
+                what: Thing::Over(session, _),
+                ..
+            }) => trouble(session).map(|w| failed(&w)),
+            _ => None,
+        };
+        let under = under.into_iter().flat_map(|line| match line.width() {
+            wide if wide > self.width - 4 => {
+                let rows = wrap(&line.to_string(), self.width - 4);
+                rows.into_iter()
+                    .map(|r| Line::styled(r, line.style))
+                    .collect()
+            }
+            _ => vec![line],
+        });
+        lines.extend(marked("  ⎿ ", faint, under.collect()));
         lines
     }
 
@@ -762,16 +977,8 @@ impl Page<'_> {
         }
         words.push('.');
         let mut lines = self.note(&words, ink(theme::FAINT));
-        let own = session.words.as_deref().map(first_line).unwrap_or_default();
-        let why = match session.end {
-            Some(SessionEnd::Interrupted) => "You stopped it.".to_string(),
-            Some(SessionEnd::Failed) if own.is_empty() => "It failed.".to_string(),
-            Some(SessionEnd::Failed) => format!("It failed: {own}"),
-            Some(SessionEnd::Limit) => "The account is used up.".to_string(),
-            Some(SessionEnd::SignedOut) => "The account is signed out.".to_string(),
-            _ => return lines,
-        };
-        let rows = wrap(&why, self.width);
+        let why = trouble(session).map(|why| wrap(&why, self.width));
+        let rows = why.unwrap_or_default();
         lines.extend(rows.into_iter().map(|r| Line::styled(r, ink(theme::STOP))));
         lines
     }
@@ -822,6 +1029,19 @@ fn keeper_folder(home: &Path) -> Option<PathBuf> {
     let root = goal.parent()?.parent()?;
     let work = root.join("work").join(goal.file_name()?).join(number);
     Some(work.join("keeper"))
+}
+
+/// Why a session ended before its time.
+fn trouble(session: &Session) -> Option<String> {
+    let own = session.words.as_deref().map(first_line).unwrap_or_default();
+    Some(match session.end? {
+        SessionEnd::Interrupted => "You stopped it.".to_string(),
+        SessionEnd::Failed if own.is_empty() => "It failed.".to_string(),
+        SessionEnd::Failed => format!("It failed: {own}"),
+        SessionEnd::Limit => "The account is used up.".to_string(),
+        SessionEnd::SignedOut => "The account is signed out.".to_string(),
+        _ => return None,
+    })
 }
 
 fn more(lines: usize) -> String {
@@ -913,129 +1133,6 @@ pub(super) fn many(n: u64) -> String {
     }
 }
 
-/// The words of a model: headings, lists, code and what stands out in them.
-fn prose(text: &str, width: usize) -> Vec<Line<'static>> {
-    let code = ink(theme::CODE);
-    let mut lines = Vec::new();
-    let mut is_code = false;
-    let text = clean(text.trim());
-    for line in text.split('\n') {
-        if line.trim_start().starts_with("```") {
-            is_code = !is_code;
-            continue;
-        }
-        if is_code {
-            let rows = fold(line, width.saturating_sub(2));
-            lines.extend(
-                rows.into_iter()
-                    .map(|r| Line::styled(format!("  {r}"), code)),
-            );
-            continue;
-        }
-        let begin = line.trim_start();
-        let level = begin.chars().take_while(|c| *c == '#').count();
-        if (1..=6).contains(&level) && begin[level..].starts_with(' ') {
-            let rows = wrap(begin[level..].trim(), width);
-            lines.extend(rows.into_iter().map(|r| Line::styled(r, strong())));
-            continue;
-        }
-        lines.extend(rich(line, width));
-    }
-    lines
-}
-
-/// One paragraph, or one point of a list, whose other lines stand under its words.
-fn rich(line: &str, width: usize) -> Vec<Line<'static>> {
-    let indent = line.len() - line.trim_start().len();
-    let words = &line[indent..];
-    let digits = words.chars().take_while(char::is_ascii_digit).count();
-    let point = match words {
-        w if w.starts_with("- ") || w.starts_with("* ") => 2,
-        w if digits > 0 && w[digits..].starts_with(". ") => digits + 2,
-        _ => 0,
-    };
-    let under = if (indent + point) * 2 > width {
-        0
-    } else {
-        indent + point
-    };
-
-    // Each letter with its style, so that a line can be broken anywhere.
-    let mut letters: Vec<(char, Style)> = Vec::new();
-    letters.extend(
-        line[..indent + point]
-            .chars()
-            .map(|c| (c, Style::default())),
-    );
-    let mut rest = &words[point..];
-    while let Some(c) = rest.chars().next() {
-        let marks: [(&str, Style); 2] = [("**", strong()), ("`", ink(theme::CODE))];
-        let found = marks.iter().find_map(|(mark, style)| {
-            let inside = rest.strip_prefix(mark)?;
-            let end = inside.find(mark).filter(|end| *end > 0)?;
-            // `n ** 2` and `src/**/a` are no bold words.
-            let is_free = |c: char| !c.is_alphanumeric() && c != '/';
-            let is_word = letters.last().is_none_or(|(c, _)| is_free(*c))
-                && inside[..end].trim() == &inside[..end];
-            if *mark == "**" && !is_word {
-                return None;
-            }
-            Some((&inside[..end], &inside[end + mark.len()..], *style))
-        });
-        if let Some((inside, after, style)) = found {
-            letters.extend(inside.chars().map(|c| (c, style)));
-            rest = after;
-        } else {
-            letters.push((c, Style::default()));
-            rest = &rest[c.len_utf8()..];
-        }
-    }
-
-    let wide = |some: &[(char, Style)]| -> usize {
-        some.iter().map(|(c, _)| c.width().unwrap_or(0)).sum()
-    };
-    let mut rows = Vec::new();
-    let mut start = 0;
-    loop {
-        let room = width
-            .saturating_sub(if rows.is_empty() { 0 } else { under })
-            .max(1);
-        let mut end = start;
-        while end < letters.len() && wide(&letters[start..=end]) <= room {
-            end += 1;
-        }
-        let is_last = end == letters.len();
-        let mut next = end;
-        if !is_last {
-            // Broken at a space where there is one, but not within the mark of a point.
-            let least = if rows.is_empty() { under } else { 0 };
-            let space = (start + least + 1..=end)
-                .rev()
-                .find(|i| letters[*i].0 == ' ');
-            if let Some(space) = space {
-                (end, next) = (space, space + 1);
-            } else if end == start {
-                (end, next) = (start + 1, start + 1);
-            }
-        }
-        let mut row = Line::default();
-        if !rows.is_empty() && under > 0 {
-            row.push_span(Span::raw(" ".repeat(under)));
-        }
-        for (c, style) in &letters[start..end] {
-            match row.spans.last_mut() {
-                Some(last) if last.style == *style => last.content.to_mut().push(*c),
-                _ => row.push_span(Span::styled(c.to_string(), *style)),
-            }
-        }
-        rows.push(row);
-        start = next;
-        if is_last || start >= letters.len() {
-            return rows;
-        }
-    }
-}
-
 /// `You go back to what you said at 14:02.`
 pub(super) fn going_back(v: &View, to: &str, now: DateTime<Utc>) -> String {
     let there = v.messages.iter().find(|m| m.id == to);
@@ -1048,38 +1145,6 @@ pub(super) fn going_back(v: &View, to: &str, now: DateTime<Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn text(lines: &[Line]) -> Vec<String> {
-        lines.iter().map(|l| l.to_string()).collect()
-    }
-
-    #[test]
-    fn prose_keeps_its_lists_and_code() {
-        let said = "# Done\n- the **first** point is long\n12. `a b`\n```\nlet x;\n```\nEnd";
-        let lines = prose(said, 16);
-        let rows = [
-            "Done",
-            "- the first",
-            "  point is long",
-            "12. a b",
-            "  let x;",
-            "End",
-        ];
-        assert_eq!(text(&lines), rows);
-        assert_eq!(lines[1].spans[1].style, strong());
-        assert_eq!(lines[3].spans[1].style, ink(theme::CODE));
-        let said = "n ** 2 + m ** 2, src/**/*.rs, tests/**/*.rs";
-        assert_eq!(text(&prose(said, 60)), [said]);
-        assert_eq!(
-            text(&prose("```\na    b\nabc    d\n```", 6)),
-            ["  a   ", "   b", "  abc ", "     d"]
-        );
-        // A mark without its other half is a letter, and a long word is cut.
-        assert_eq!(
-            text(&prose("2 * 3 ** 4 ` 日本日本", 7)),
-            ["2 * 3", "** 4 `", "日本日", "本"]
-        );
-    }
 
     #[test]
     fn what_a_program_printed_is_only_text() {

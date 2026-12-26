@@ -1045,9 +1045,9 @@ fn keys_of_talk(app: &App) -> Vec<(&'static str, &'static str)> {
         keys.push(("esc esc", "go back"));
     }
     keys.push(("tab", "next page"));
-    keys.push(match app.is_whole {
-        true => ("ctrl+o", "less"),
-        false => ("ctrl+o", "more"),
+    keys.push(match app.shown {
+        chat::Shown::Whole => ("ctrl+o", "less"),
+        _ => ("ctrl+o", "more"),
     });
     keys
 }
