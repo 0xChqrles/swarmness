@@ -440,36 +440,47 @@ impl Drop for Place {
 
 /// The first start: connects accounts, says the goal, and stays at the window.
 fn walk(place: &Place, name: &str, add: &[&str]) -> Window {
+    let mut w = connect(place, add);
+    say_goal(&mut w, name);
+    w
+}
+
+/// Selects the account that this Mac has anyway, adds others, and goes on.
+fn connect(place: &Place, add: &[&str]) -> Window {
     let mut w = Window::open(place);
-    w.sees(&["Which accounts may I use?", "Claude, as you use it now"]);
-    w.types("\r");
-    w.sees(&["connected"]);
+    w.sees(&["Which accounts may I use?", "[ ] Claude 1 on this Mac"]);
+    w.types(" ");
+    w.sees(&["[x] Claude 1", "enter next"]);
     for account in add {
-        let line = format!("Add {account}");
-        choose_row(&mut w, &line);
+        choose_row(&mut w, &format!("+  {account}"));
         w.types("\r");
         w.sees(&["hx does not see your password.", "asks you to sign in."]);
         // Its row is there, and not only the news.
         let name = format!("{account} {}", if *account == "Claude" { 2 } else { 1 });
         w.sees(&[
             &format!("{name} is connected."),
-            &format!("{name} connected"),
+            &format!("[x] {name} connected"),
         ]);
     }
-    w.types("\x1b");
+    w.types("\r");
     w.sees(&["What do you want?"]);
+    w
+}
+
+fn say_goal(w: &mut Window, name: &str) {
     let goal = fs::read_to_string(story(name).join("goal.txt")).unwrap();
     w.types(goal.trim());
     w.types("\r");
-    w
 }
 
 /// Goes to this row of the accounts. Which one is chosen is only a colour, so it is counted.
 fn choose_row(w: &mut Window, row: &str) {
-    let screen = w.sees(&[row]);
+    let screen = w.sees(&["Add an account"]);
     let is_row = |l: &&str| {
         let l = l.trim();
-        l.starts_with("Add ") || l.ends_with("as you use it now") || l.contains("  connected")
+        ["[x] ", "[ ] ", "+  "]
+            .iter()
+            .any(|mark| l.starts_with(mark))
     };
     let mut rows = screen.lines().filter(is_row);
     let place = rows.position(|l| l.trim() == row).unwrap();
@@ -614,7 +625,18 @@ fn a_proof_in_an_empty_folder_arrives_as_a_folder() {
 #[test]
 fn a_text_needs_no_instrument() {
     let place = Place::new("text");
-    let mut w = walk(&place, "text", &[]);
+    let mut w = connect(&place, &[]);
+    w.chooses("Keeper");
+    w.sees(&["Who is the keeper?", "‹ Any account ›"]);
+    w.types("\x1b[C");
+    w.sees(&["‹ Claude ›", "Model The usual one"]);
+    w.types("\x1b[B\x1b[C");
+    w.sees(&["Model ‹ Big 5 ›"]);
+    w.types("\x1b[B\x1b[C");
+    w.sees(&["Effort ‹ low ›"]);
+    w.types("\r");
+    w.sees(&["Keeper: Claude, big, low."]);
+    say_goal(&mut w, "text");
     let none = "No instrument: the keeper decides by itself.";
     w.sees(&[
         none,
@@ -636,6 +658,12 @@ fn a_text_needs_no_instrument() {
         .unwrap()
         .contains("cat"));
     assert_eq!(place.with_ledger(calls), []);
+    let mut keepers = place.with_ledger(sessions);
+    keepers.retain(|s| s.task.is_none());
+    let is_chosen = |s: &hx_core::keeper::Session| {
+        s.model.as_deref() == Some("big") && s.effort.as_deref() == Some("low")
+    };
+    assert!(keepers.iter().all(is_chosen), "{keepers:?}");
     ends_it(&place, w);
 }
 

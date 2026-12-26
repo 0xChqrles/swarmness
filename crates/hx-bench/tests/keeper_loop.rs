@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Utc};
-use hx_adapters::accounts::{Account, Limits, Tools};
+use hx_adapters::accounts::{Account, KeeperChoice, Limits, Tools};
 use hx_adapters::adapter::{Adapter, ClassifyContext};
 use hx_adapters::clock::{Clock, TestClock};
 use hx_adapters::types::{
@@ -153,15 +153,30 @@ struct FakeTools {
     /// The accounts for which usage beyond the plan is on.
     paid: Mutex<Vec<String>>,
     accounts: Mutex<Vec<Account>>,
+    choice: Mutex<Option<KeeperChoice>>,
+    /// What the last adapter was made with.
+    effort: Mutex<Option<String>>,
     clock: Arc<TestClock>,
 }
 
 impl Tools for FakeTools {
     fn accounts(&self) -> Result<Vec<Account>, AdapterError> {
-        Ok(self.accounts.lock().unwrap().clone())
+        let mut all = self.accounts.lock().unwrap().clone();
+        all.retain(|a| a.selected);
+        Ok(all)
     }
 
-    fn adapter(&self, a: &Account) -> Result<Box<dyn Adapter>, AdapterError> {
+    fn to_stop(&self) -> Result<Vec<String>, AdapterError> {
+        let all = self.accounts.lock().unwrap().clone().into_iter();
+        Ok(all.filter(|a| a.stop).map(|a| a.id).collect())
+    }
+
+    fn keeper_choice(&self) -> Result<Option<KeeperChoice>, AdapterError> {
+        Ok(self.choice.lock().unwrap().clone())
+    }
+
+    fn adapter(&self, a: &Account, effort: Option<&str>) -> Result<Box<dyn Adapter>, AdapterError> {
+        *self.effort.lock().unwrap() = effort.map(str::to_string);
         let row = QuotaProbeRow {
             provider: a.vendor.to_string(),
             window: PAID_USAGE.to_string(),
@@ -254,10 +269,14 @@ impl Rig {
             signed_in: true,
             signed_in_at: None,
             already_here: false,
+            selected: true,
+            stop: false,
             limits: Limits::default(),
         };
         let tools = Arc::new(FakeTools {
             paid: Mutex::default(),
+            choice: Mutex::default(),
+            effort: Mutex::default(),
             accounts: Mutex::new(accounts.iter().map(account).collect()),
             clock: clock.clone(),
         });
@@ -1238,8 +1257,11 @@ fn the_keeper_says_who_it_is_and_another_serves_while_that_one_is_used_up() {
     let said = r.asks(&keeper, &["keeper", "claude-2/big"]);
     assert!(said.starts_with("you are claude-2/big from your next session on"));
     for (who, why) in [
-        ("claude-9", "there is no account claude-9"),
-        ("agy/x", "no account of agy is connected"),
+        (
+            "claude-9",
+            "there is no account claude-9 that the owner selected",
+        ),
+        ("agy/x", "no account of agy is selected"),
     ] {
         assert_eq!(r.is_refused(&keeper, &["keeper", who]), why);
     }
@@ -1262,6 +1284,97 @@ fn the_keeper_says_who_it_is_and_another_serves_while_that_one_is_used_up() {
     r.owner_says("And now?");
     r.end_keeper();
     assert_eq!(who(&r), big());
+}
+
+/// The owner's choice counts from the next session on, until a later keeper names another one. It is
+/// tried again after a failure: only the owner takes it back.
+#[test]
+fn the_owner_chooses_the_keeper() {
+    let mut r = Rig::new(&["claude-1", "codex-1"]);
+    let choose = |r: &Rig, who: Option<&str>| {
+        let (who, at) = (who.map(str::to_string), r.clock.now());
+        *r.tools.choice.lock().unwrap() = Some(KeeperChoice { who, at });
+    };
+    let next = |r: &mut Rig| {
+        r.owner_says("Go on.");
+        r.end_keeper();
+        let s = r.keeper().unwrap();
+        (s.account, s.model, s.effort)
+    };
+    let as_who = |account: &str, model: Option<&str>, effort: Option<&str>| {
+        let text = |s: &str| s.to_string();
+        (text(account), model.map(text), effort.map(text))
+    };
+    choose(&r, Some("codex/big@high"));
+    r.tick();
+    let first = r.keeper().unwrap();
+    assert_eq!(
+        (first.account, first.model, first.effort),
+        as_who("codex-1", Some("big"), Some("high"))
+    );
+    assert_eq!(r.tools.effort.lock().unwrap().as_deref(), Some("high"));
+    // What the owner says to one that is at work since before their choice counts too, and holds.
+    let keeper = r.keeper().unwrap();
+    r.clock.set(r.clock.now() + Duration::seconds(5));
+    choose(&r, Some("codex/other"));
+    r.clock.set(r.clock.now() + Duration::seconds(5));
+    r.asks(&keeper, &["keeper", "claude/small@low"]);
+    let small = as_who("claude-1", Some("small"), Some("low"));
+    assert_eq!(next(&mut r), small);
+    assert_eq!(next(&mut r), small);
+    // The owner's later word wins, also when the next keeper is being started just then.
+    r.clock.set(r.clock.now() + Duration::seconds(5));
+    choose(&r, Some("codex@max"));
+    assert_eq!(next(&mut r), as_who("codex-1", None, Some("max")));
+
+    // After a failure another one serves, and when the rest is over it is the chosen one again.
+    let keeper = r.keeper().unwrap();
+    r.end_as(&keeper, broken());
+    assert_eq!(r.keeper().unwrap().account, "claude-1");
+    r.pass(30);
+    assert_eq!(next(&mut r), as_who("codex-1", None, Some("max")));
+    r.clock.set(r.clock.now() + Duration::seconds(5));
+    choose(&r, None);
+    let any = next(&mut r);
+    assert_eq!((any.1, any.2), (None, None));
+}
+
+#[test]
+fn an_account_can_be_taken_away_during_work() {
+    for stop in [false, true] {
+        let mut r = Rig::new(&["claude-1", "codex-1"]);
+        r.tick();
+        let keeper = r.keeper().unwrap();
+        r.asks(&keeper, &["task", "One.", "--model", "claude"]);
+        r.tick();
+        r.asks(&keeper, &["task", "Two."]);
+        r.tick();
+        let on = |r: &Rig, id: &str| {
+            let all = r.live().into_iter();
+            all.filter(|s| s.account == id).count()
+        };
+        let before = on(&r, "claude-1");
+        assert!(before > 0);
+        {
+            let mut all = r.tools.accounts.lock().unwrap();
+            (all[0].selected, all[0].stop) = (false, stop);
+        }
+        r.tick();
+        if !stop {
+            assert_eq!(on(&r, "claude-1"), before, "they finish");
+            continue;
+        }
+        assert_eq!(on(&r, "claude-1"), 0);
+        // The task that named it waits, and is not lost.
+        let one = r.task("t1");
+        assert_eq!(one.state, TaskState::Open);
+        for _ in 0..3 {
+            r.tick();
+        }
+        assert!(r.keeper().is_some(), "another account has the keeper");
+        assert_eq!(on(&r, "claude-1"), 0);
+        assert!(on(&r, "codex-1") >= 2);
+    }
 }
 
 #[test]
@@ -1676,11 +1789,12 @@ fn the_answers_to_the_keeper() {
         (&["task", "More.", "--from", "t9"], "there is no version t9"),
         (
             &["task", "More.", "--from", "t0", "--model", "codex"],
-            "no account of codex is connected",
+            "no account of codex is selected",
         ),
         (
             &["task", "More.", "--from", "t0", "--model", "other/x"],
-            "say claude, codex, agy or an account of ./ask look, with /NAME for a model",
+            "say claude, codex, agy or an account of ./ask look, with /NAME for a model and \
+             @EFFORT after it",
         ),
         (
             &["instrument", "bench", "--drop", "x"],

@@ -11,10 +11,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::{mpsc, Arc, Mutex};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, NaiveTime, TimeZone, Utc, Weekday};
@@ -22,8 +21,8 @@ use serde_json::{json, Value};
 
 use crate::adapter::{
     allocate_resume_audit_files, classify_pure, exit_status_signal, is_process_group_alive,
-    needs_quota_probe, read_bounded_to_eof, run_command_with_timeout, spawn_in_process_group,
-    stop_child_process_group, stop_process_group, Adapter, ClassifyContext, ClassifyInput,
+    needs_quota_probe, run_command_with_timeout, spawn_in_process_group, stop_child_process_group,
+    stop_process_group, talk_in_json, Adapter, ClassifyContext, ClassifyInput,
     DEFAULT_PROBE_TIMEOUT_MS,
 };
 use crate::claude::{
@@ -46,9 +45,6 @@ pub const DEFAULT_CODEX_VERSION: &str = "0.177.4";
 
 /// Default subagent thread cap for Codex (D-12: capped so total sessions stay within ceiling).
 pub const DEFAULT_CODEX_MAX_SUBAGENT_THREADS: u32 = 1;
-
-/// How long the app server may take to end by itself before it is stopped.
-const APP_SERVER_END_WAIT: Duration = Duration::from_secs(5);
 
 /// How `CodexAdapter::probe_quota()` reads rate limits between legs (`06-adapters.md` §5.2).
 #[derive(Debug, Clone)]
@@ -92,6 +88,8 @@ pub struct CodexAdapterConfig {
     pub disable_web_search: bool,
     /// The agent does everything without the tool's sandbox and without a check.
     pub full_access: bool,
+    /// Optional `-c model_reasoning_effort=...` value.
+    pub effort: Option<String>,
     /// Also says whether credits would be spent. Goals with a pacer do not know this row.
     pub read_paid_usage: bool,
     /// Base allow-listed environment configuration (`06-adapters.md` §2.8).
@@ -128,6 +126,7 @@ impl std::fmt::Debug for CodexAdapterConfig {
             .field("max_subagent_threads", &self.max_subagent_threads)
             .field("disable_web_search", &self.disable_web_search)
             .field("full_access", &self.full_access)
+            .field("effort", &self.effort)
             .field("read_paid_usage", &self.read_paid_usage)
             .field("stop_grace_ms", &self.stop_grace_ms)
             .field("context_limit_tokens", &self.context_limit_tokens)
@@ -150,6 +149,7 @@ impl Default for CodexAdapterConfig {
             max_subagent_threads: DEFAULT_CODEX_MAX_SUBAGENT_THREADS,
             disable_web_search: true,
             full_access: false,
+            effort: None,
             read_paid_usage: false,
             env_config: EnvConfig::default(),
             parent_env_override: None,
@@ -312,6 +312,10 @@ impl CodexAdapter {
             args.push("--model".to_string());
             args.push(model.to_string());
         }
+        if let Some(effort) = &cfg.effort {
+            args.push("-c".to_string());
+            args.push(format!("model_reasoning_effort={}", json!(effort)));
+        }
         // End-of-options separator ensures briefs starting with `---` or `-` never parse as flags.
         args.push("--".to_string());
         args.push(prompt.to_string());
@@ -446,60 +450,10 @@ impl CodexAdapter {
         cmd.args(&cfg.extra_args)
             .arg("app-server")
             .env_clear()
-            .envs(env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = spawn_in_process_group(&mut cmd).map_err(|e| {
-            AdapterError::ProbeFailed(format!("failed to spawn codex app-server: {e}"))
-        })?;
-        let pgid = child.id();
-        let stop_grace = Duration::from_millis(cfg.stop_grace_ms.min(2_000));
-
-        // Drain stderr concurrently (bounded to 64 KiB capture, draining rest to EOF) so a noisy
-        // app-server can never deadlock on a full OS stderr pipe buffer.
-        let stderr_pipe = child.stderr.take();
-        let stderr_handle = std::thread::spawn(move || {
-            stderr_pipe
-                .map(|p| read_bounded_to_eof(p, 64 * 1024))
-                .unwrap_or_default()
-        });
-
-        let stdout_pipe = child.stdout.take();
-        let (tx, rx) = mpsc::channel::<Value>();
-        let stdout_handle = std::thread::spawn(move || {
-            let lines = stdout_pipe.map(|p| BufReader::new(p).lines());
-            for line in lines.into_iter().flatten().map_while(|line| line.ok()) {
-                if let Ok(message) = serde_json::from_str::<Value>(&line) {
-                    // Nobody listens any more once the answer is in; keep draining.
-                    let _ = tx.send(message);
-                }
-            }
-        });
-
-        let answer = child
-            .stdin
-            .take()
-            .ok_or_else(|| AdapterError::ProbeFailed("codex app-server has no stdin".to_string()))
-            // `stdin` is closed at the end of this call: that is how the server is told to end.
-            .and_then(|stdin| ask_for_rate_limits(stdin, &rx, timeout));
-
-        // The server may still have a renewed sign-in to save.
-        if answer.is_ok() {
-            let deadline = Instant::now() + APP_SERVER_END_WAIT;
-            while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-        let _ = stop_child_process_group(&mut child, pgid, stop_grace);
-        let _ = stdout_handle.join();
-        let stderr_bytes = stderr_handle.join().unwrap_or_default();
-
-        let answer = answer.map_err(|e| match String::from_utf8_lossy(&stderr_bytes).trim() {
-            "" => e,
-            said => AdapterError::ProbeFailed(format!("{e}: {said}")),
-        })?;
+            .envs(env);
+        let grace = Duration::from_millis(cfg.stop_grace_ms.min(2_000));
+        let request = json!({"method": "account/rateLimits/read"});
+        let answer = ask_app_server(&mut cmd, request, timeout, grace)?;
         let mut rows = parse_codex_rate_limits_response(&answer.to_string(), now)?;
         // Credits are spent when the plan is used up.
         if cfg.read_paid_usage && answer["result"]["rateLimits"]["credits"]["hasCredits"] == true {
@@ -509,52 +463,31 @@ impl CodexAdapter {
     }
 }
 
-/// The server refuses every request before the handshake.
-fn ask_for_rate_limits(
-    mut stdin: ChildStdin,
-    answers: &mpsc::Receiver<Value>,
+/// Sends one request to the app server that `cmd` starts. The server refuses every request before
+/// the handshake.
+pub(crate) fn ask_app_server(
+    cmd: &mut Command,
+    mut request: Value,
     timeout: Duration,
+    grace: Duration,
 ) -> Result<Value> {
-    let deadline = Instant::now() + timeout;
-    let mut send = |message: Value| {
-        writeln!(stdin, "{message}").map_err(|e| {
-            AdapterError::ProbeFailed(format!("failed writing app-server request: {e}"))
-        })
-    };
-    let answer_to = |id: i64| loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        match answers.recv_timeout(left) {
-            Ok(message) if message.get("id").and_then(Value::as_i64) == Some(id) => {
-                return Ok(message);
-            }
-            Ok(_) => {}
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                return Err(AdapterError::ProbeFailed(format!(
-                    "codex app-server timed out after {}ms waiting for rateLimits response",
-                    timeout.as_millis()
-                )));
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(AdapterError::ProbeFailed(
-                    "codex app-server returned no rateLimits response".to_string(),
-                ));
-            }
+    talk_in_json(cmd, "codex app-server", timeout, grace, |talk| {
+        let id = |id: i64| move |message: &Value| message["id"].as_i64() == Some(id);
+        let client = json!({"name": "hx", "title": "hx", "version": env!("CARGO_PKG_VERSION")});
+        talk.send(&json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {"clientInfo": client}}))?;
+        let hello = talk.hear(id(0))?;
+        if let Some(error) = hello.get("error") {
+            return Err(AdapterError::ProbeFailed(format!(
+                "codex app-server refused initialize: {error}"
+            )));
         }
-    };
-
-    let client = json!({"name": "hx", "title": "hx", "version": env!("CARGO_PKG_VERSION")});
-    send(
-        json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"clientInfo": client}}),
-    )?;
-    let hello = answer_to(0)?;
-    if let Some(error) = hello.get("error") {
-        return Err(AdapterError::ProbeFailed(format!(
-            "codex app-server refused initialize: {error}"
-        )));
-    }
-    send(json!({"jsonrpc": "2.0", "method": "initialized"}))?;
-    send(json!({"jsonrpc": "2.0", "id": 1, "method": "account/rateLimits/read"}))?;
-    answer_to(1)
+        talk.send(&json!({"jsonrpc": "2.0", "method": "initialized"}))?;
+        request["jsonrpc"] = json!("2.0");
+        request["id"] = json!(1);
+        talk.send(&request)?;
+        talk.hear(id(1))
+    })
 }
 
 impl Adapter for CodexAdapter {

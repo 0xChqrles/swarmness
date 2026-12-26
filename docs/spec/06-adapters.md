@@ -575,6 +575,7 @@ The owner asked for a personal alpha made of basic primitives: one person, one M
 | all | the version is read before each session and noted. It is not pinned and needs no `hx doctor`: these tools update themselves (departs from section 8) |
 | all | web search is on. Whether paid usage is off is read from the vendor where it says so (11.4) |
 | all | for an account that is the sign-in of this Mac no account folder is named at all: `CLAUDE_CONFIG_DIR=~/.claude` is not the same as leaving it unset |
+| all | an effort that is named goes to the tool as it is: `--effort X` for Claude and Antigravity, `-c model_reasoning_effort="X"` for Codex |
 | Claude | `CLAUDE_CONFIG_DIR` = the account's folder. `--permission-mode bypassPermissions` in place of `auto` (`full_access`) |
 | Codex | `CODEX_HOME` = the account's folder. `--dangerously-bypass-approvals-and-sandbox --skip-git-repo-check` in place of `--sandbox workspace-write` (`full_access`) |
 | Antigravity | `HOME` = the account's folder and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, a variable seen only in user reports and in the binary; `CARGO_HOME`, `RUSTUP_HOME` and `GIT_CONFIG_GLOBAL` point to the real home. `--no-server`, `--dangerously-skip-permissions`, no `--print-timeout` |

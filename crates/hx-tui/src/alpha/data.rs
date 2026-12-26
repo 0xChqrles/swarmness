@@ -6,16 +6,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use chrono::Utc;
-use hx_adapters::accounts::{self, can_start, tool_path, Account, VENDORS};
-use hx_adapters::ProviderKind;
+use hx_adapters::accounts::{self, can_start, Account};
 use hx_bench::ask::clock;
 use hx_bench::goal::find_goal;
 use hx_bench::host_faults::{DiskSpaceProbe, SystemDiskSpaceProbe};
-use hx_bench::keeper_loop::DISK_LEFT;
+use hx_bench::keeper_loop::{who_is_next, DISK_LEFT};
 use hx_bench::morning::{is_supervisor_running, open_verified_ledger};
 use hx_bench::versions::what_it_starts_from;
 use hx_core::keeper::{
-    self, Call, GoalFile, Instrument, InstrumentState, Message, Session, Task, GOAL, PAGE,
+    self, Call, GoalFile, Instrument, InstrumentState, Message, Role, Session, Task, GOAL, PAGE,
 };
 use hx_core::{load_charter, Ledger};
 
@@ -24,9 +23,12 @@ const PAPERS_MAX_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct View {
+    /// Those that hx may use.
     pub accounts: Vec<Account>,
-    /// The tools that are installed and whose own sign-in is no account yet.
-    pub here: Vec<ProviderKind>,
+    /// Those that the owner has not selected.
+    pub others: Vec<Account>,
+    /// Who the next keeper is asked to be, as [`accounts::Want::read`] reads it.
+    pub keeper: Option<String>,
     pub home: Option<PathBuf>,
     pub goal: Option<String>,
     pub messages: Vec<Message>,
@@ -50,14 +52,11 @@ pub fn read(root: &Path, project: &Path) -> io::Result<View> {
         Some(home) => read_goal(&home)?,
         None => View::default(),
     };
-    view.accounts = accounts::load(root).map_err(io::Error::other)?;
-    let is_taken = |vendor| {
-        let mut all = view.accounts.iter();
-        all.any(|a| a.vendor == vendor && a.already_here)
-    };
-    view.here = VENDORS.to_vec();
-    view.here
-        .retain(|vendor| !is_taken(*vendor) && tool_path(*vendor).is_some());
+    let all = accounts::load(root).map_err(io::Error::other)?;
+    (view.accounts, view.others) = all.into_iter().partition(|a| a.selected);
+    let choice = accounts::keeper_choice(root).map_err(io::Error::other)?;
+    let last = view.sessions.iter().rev().find(|s| s.role == Role::Keeper);
+    view.keeper = who_is_next(last, choice.as_ref());
     Ok(view)
 }
 

@@ -16,7 +16,9 @@ use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Utc};
-use hx_adapters::accounts::{after, how_it_ended, note_limits, pick, Account, Pick, Tools, Want};
+use hx_adapters::accounts::{
+    after, how_it_ended, note_limits, pick, Account, KeeperChoice, Pick, Tools, Want,
+};
 use hx_adapters::types::{
     LegCeilings, LegStartSpec, NormalEventKind, ParsedStream, SessionHandle, StopReason,
 };
@@ -156,6 +158,7 @@ impl<S: AlertSink> Supervisor<S> {
         keeper.has_room = !self.disk_above_watermark;
         keeper.answer_requests(&mut self.bench, now)?;
         keeper.collect_ended(&mut self.bench, now)?;
+        keeper.end_taken_away(&mut self.bench, now)?;
         keeper.watch_silence(&mut self.bench, now, now_mono)?;
         keeper.see_to_calls(&mut self.bench, now)?;
         let mut is_wanted = false;
@@ -274,6 +277,17 @@ impl KeeperLoop {
         Ok(())
     }
 
+    /// Ends what runs on an account that the owner took away at once. A task goes on elsewhere.
+    fn end_taken_away(&mut self, bench: &mut BenchService, now: DateTime<Utc>) -> Result<()> {
+        let gone = self.config.tools.to_stop()?;
+        let on_it = self.live.values().map(|l| &l.session);
+        let on_it = on_it.filter(|s| gone.contains(&s.account));
+        for id in on_it.map(|s| s.id.clone()).collect::<Vec<_>>() {
+            self.end_session(bench, &id, Over::Hx(SessionEnd::Stopped), now)?;
+        }
+        Ok(())
+    }
+
     /// Ends one session: its processes, its work, its account and its records, in this order. `true`
     /// when nothing of it runs any more.
     pub(crate) fn end_session(
@@ -323,8 +337,8 @@ impl KeeperLoop {
             if let Some(answer) = &answer {
                 note_limits(account, answer, now);
             }
-            let model = session.model.as_deref().unwrap_or_default();
-            after(account, model, started, end, resets_at, &seen, now);
+            let closes = what_it_closes(&session, end);
+            after(account, &closes, started, end, resets_at, &seen, now);
         });
         if let Err(e) = noted {
             words.push(format!("the limits of its account could not be saved: {e}"));
@@ -508,9 +522,11 @@ impl KeeperLoop {
         let Some(why) = wake_reason(bench.ledger(), &all, &silent, now)? else {
             return Ok(false);
         };
+        let choice = self.config.tools.keeper_choice()?;
         let before = last_keeper(bench.ledger())?;
-        let named = before.and_then(|last| last.next_keeper);
-        let mut want = named.as_deref().and_then(Want::read);
+        let who = who_is_next(before.as_ref(), choice.as_ref());
+        let (named, named_at) = before.map_or((None, None), |s| (s.next_keeper, s.named_at));
+        let mut want = who.as_deref().and_then(Want::read);
         let mut account = self.take_account(want.as_ref(), now)?;
         // The owner is always heard: while that one cannot be used, any other serves.
         if account.is_none() && want.take().is_some() {
@@ -522,6 +538,7 @@ impl KeeperLoop {
         let session = Session {
             why: Some(why),
             next_keeper: named,
+            named_at,
             ..new_session(bench, Role::Keeper, account, want)?
         };
         if self.start(bench, session, None, now, mono)? {
@@ -639,8 +656,8 @@ impl KeeperLoop {
         session.end = Some(SessionEnd::Failed);
         session.words = Some(words);
         self.config.tools.change(&session.account, &mut |account| {
-            let model = session.model.as_deref().unwrap_or_default();
-            after(account, model, now, SessionEnd::Failed, None, &[], now);
+            let closes = what_it_closes(&session, SessionEnd::Failed);
+            after(account, &closes, now, SessionEnd::Failed, None, &[], now);
         })?;
         forget_who_failed(&mut session);
         record(bench, "session.changed", &session)
@@ -663,7 +680,7 @@ impl KeeperLoop {
         let mut account = tools.change(&session.account, &mut |account| {
             account.limits.last_start = Some(now);
         })?;
-        let adapter = tools.adapter(&account)?;
+        let adapter = tools.adapter(&account, session.effort.as_deref())?;
         let checked = adapter.preflight();
         session.tool_version = checked.tool_version.unwrap_or(session.tool_version.clone());
         if !checked.ok {
@@ -809,7 +826,8 @@ fn new_session(
         role,
         task: None,
         account,
-        model: want.and_then(|w| w.model),
+        model: want.as_ref().and_then(|w| w.model.clone()),
+        effort: want.and_then(|w| w.effort),
         tool_version: "unknown".to_string(),
         why: None,
         state: SessionState::Started,
@@ -817,6 +835,7 @@ fn new_session(
         words: None,
         wake_at: None,
         next_keeper: None,
+        named_at: None,
         started_at: DateTime::UNIX_EPOCH,
         ended_at: None,
     })
@@ -826,9 +845,11 @@ fn new_session(
 /// would wait for one more failure each time.
 fn forget_who_failed(session: &mut Session) {
     let named = session.next_keeper.as_deref().and_then(Want::read);
-    let was_it = |w: Want| w.fits(&session.account) && w.model == session.model;
+    let was_it = |w: Want| {
+        w.fits(&session.account) && w.model == session.model && w.effort == session.effort
+    };
     if session.end == Some(SessionEnd::Failed) && named.is_some_and(was_it) {
-        session.next_keeper = None;
+        (session.next_keeper, session.named_at) = (None, None);
     }
 }
 
@@ -851,11 +872,32 @@ pub fn wake_reason(
         return Ok(Some(format!("{why}; your last session was cut off")));
     }
     let model = last.model.map(|m| format!("/{m}")).unwrap_or_default();
-    let who = format!("{}{model}", last.account);
+    let effort = last.effort.map(|e| format!("@{e}")).unwrap_or_default();
+    let who = format!("{}{model}{effort}", last.account);
     let words = last.words.unwrap_or_default().replace('\n', " ");
     Ok(Some(format!(
         "{why}; your last session, as {who}, failed: {words}"
     )))
+}
+
+/// Whom the next keeper is asked to be: what a keeper named, or what the owner chose in the window,
+/// whichever was said later.
+pub fn who_is_next(last: Option<&Session>, choice: Option<&KeeperChoice>) -> Option<String> {
+    let named = last.and_then(|s| Some((s.named_at, s.next_keeper.clone()?)));
+    match (named, choice) {
+        (Some((at, _)), Some(choice)) if at.is_none_or(|at| at <= choice.at) => choice.who.clone(),
+        (Some((_, who)), _) => Some(who),
+        (None, choice) => choice?.who.clone(),
+    }
+}
+
+/// What a session closes on its account when it ends like this.
+fn what_it_closes(session: &Session, end: SessionEnd) -> String {
+    let model = session.model.as_deref().unwrap_or_default();
+    match &session.effort {
+        Some(effort) if end == SessionEnd::Failed => format!("{model}@{effort}"),
+        _ => model.to_string(),
+    }
 }
 
 fn last_keeper(l: &Ledger) -> Result<Option<Session>> {

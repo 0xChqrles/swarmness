@@ -134,7 +134,7 @@ const USAGE: [(&str, &str); 10] = [
     ("look", "ask look [ID]"),
     (
         "task",
-        "ask task \"...\" [--from ID] [--model claude|codex|agy|ACCOUNT[/NAME]] [--no-instrument]",
+        "ask task \"...\" [--from ID] [--model claude|codex|agy|ACCOUNT[/NAME][@EFFORT]] [--no-instrument]",
     ),
     ("stop", "ask stop ID \"why\""),
     (
@@ -145,7 +145,7 @@ const USAGE: [(&str, &str); 10] = [
     ("say", "ask say \"...\""),
     ("give", "ask give ID \"...\""),
     ("wait", "ask wait c7, or ask wait 30m, 12h or 3d"),
-    ("keeper", "ask keeper ACCOUNT[/NAME]"),
+    ("keeper", "ask keeper ACCOUNT[/NAME][@EFFORT]"),
     ("wake", "ask wake \"...\""),
 ];
 
@@ -663,6 +663,7 @@ impl KeeperLoop {
         let live = self.live.get_mut(session);
         let live = live.ok_or_else(|| refused("this session has ended"))?;
         live.session.next_keeper = Some(who.clone());
+        live.session.named_at = Some(now);
         // At once: a session that is cut off has said it too.
         record(bench, "session.changed", &live.session)?;
         Ok(format!(
@@ -672,7 +673,10 @@ impl KeeperLoop {
 
     fn check_who(&self, who: &str, now: DateTime<Utc>) -> Result<()> {
         let want = Want::read(who).ok_or_else(|| {
-            refused("say claude, codex, agy or an account of ./ask look, with /NAME for a model")
+            refused(
+                "say claude, codex, agy or an account of ./ask look, with /NAME for a model and \
+                 @EFFORT after it",
+            )
         })?;
         match pick(
             &self.config.tools.accounts()?,

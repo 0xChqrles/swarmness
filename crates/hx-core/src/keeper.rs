@@ -215,6 +215,8 @@ pub struct Session {
     pub task: Option<String>,
     pub account: String,
     pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
     pub tool_version: String,
     /// What woke the keeper.
     pub why: Option<String>,
@@ -223,8 +225,11 @@ pub struct Session {
     /// The tool's own error.
     pub words: Option<String>,
     pub wake_at: Option<DateTime<Utc>>,
-    /// Who the keeper is from its next session on, in its own words: `claude-2/NAME`.
+    /// Who the keeper is from its next session on, in its own words: `claude-2/NAME@high`.
     pub next_keeper: Option<String>,
+    /// When a keeper said that. It is handed on together with it.
+    #[serde(default)]
+    pub named_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing)]
     pub started_at: DateTime<Utc>,
     #[serde(skip_serializing)]
