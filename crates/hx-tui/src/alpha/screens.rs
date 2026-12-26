@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use crossterm::event::KeyCode;
 use hx_adapters::accounts::{
     pick, shown, Account, Pick, Want, Window, FAILED_LAST, FIVE_HOURS, LIMIT_REACHED, VENDORS, WEEK,
@@ -441,6 +441,8 @@ struct Limit {
     used: f64,
     /// When it starts again, and how long that is from now.
     again: Option<(String, String)>,
+    /// The same where there is little room: the time within a day from now, and else the day.
+    short: String,
 }
 
 impl Limit {
@@ -455,8 +457,17 @@ impl Limit {
             };
             (clock(at, now), left)
         });
+        let is_soon = |at: DateTime<Utc>| at - now < TimeDelta::days(1);
+        let is_soon = window.resets_at.is_some_and(is_soon);
+        let time = again.as_ref().map_or("", |(time, _)| time);
+        let short = match time.rsplit_once(' ') {
+            Some((_, time)) if is_soon => time,
+            Some((day, _)) => day,
+            None => time,
+        };
         Self {
             used: window.used,
+            short: short.to_string(),
             again,
         }
     }
@@ -1704,7 +1715,7 @@ impl Plan {
         let dark = if is_on { 0.0 } else { 0.4 };
         let tone = theme::mix(theme::heat_ink(limit.used), theme::BG, dark);
         let (time, left) = limit.again.clone().unwrap_or_default();
-        let day = time.rsplit_once(' ').map_or(time.as_str(), |(day, _)| day);
+        let short = limit.short.as_str();
         let (mute, faint) = (ink(theme::MUTE), ink(theme::FAINT));
         match self.form.says {
             Says::Digits | Says::Tall => {
@@ -1729,7 +1740,7 @@ impl Plan {
                 let at = column(at, x, at.width);
                 line(buf, at, y, words[0], mute);
                 let fits = is_unclear || width(&time) <= usize::from(at.width);
-                line(buf, at, y + 1, if fits { words[1] } else { day }, faint);
+                line(buf, at, y + 1, if fits { words[1] } else { short }, faint);
             }
             Says::Right => {
                 let at = column(at, wide + 1, at.width);
@@ -1737,14 +1748,14 @@ impl Plan {
                 let words = match (is_unclear, time.is_empty()) {
                     (true, _) => ["5h or", "week"],
                     (_, true) => ["", ""],
-                    _ => ["again", day],
+                    _ => ["again", short],
                 };
                 line(buf, at, 3, words[0], faint);
                 line(buf, at, 4, words[1], mute);
             }
             Says::Line => {
                 line(buf, at, high, &written(limit.used), bold(tone));
-                let words = if is_unclear { "5h/week" } else { day };
+                let words = if is_unclear { "5h/week" } else { short };
                 line(buf, column(at, 6, at.width), high, words, faint);
             }
         }
