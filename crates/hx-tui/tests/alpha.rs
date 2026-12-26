@@ -1422,14 +1422,14 @@ fn esc_stops_the_keeper_and_twice_goes_back() {
     // The talk stays in sight above the list, and the list goes on as the talk does.
     assert!(said.contains("● Red it is. "), "{said}");
     assert!(
-        said.contains("Go back to Do it The goal Red. Bright. "),
+        said.contains("Rewind to Do it The goal Red. Bright. "),
         "{said}"
     );
     assert!(said.contains("› (current)"), "{said}");
     // The current one changes nothing.
     press(&mut a, &[KeyCode::Down, KeyCode::Enter]);
     assert_eq!(a.composer.text(), "and");
-    assert!(!words(&mut a).contains("Go back to"));
+    assert!(!words(&mut a).contains("Rewind to"));
     a.now += TimeDelta::seconds(5);
     esc(&mut a);
     esc(&mut a);
@@ -1437,10 +1437,13 @@ fn esc_stops_the_keeper_and_twice_goes_back() {
     assert!(words(&mut a).contains("› Do it The goal Red. Bright. "));
     press(&mut a, &[KeyCode::Down, KeyCode::Enter]);
     // It is asked once more, and nothing has changed yet.
-    let asks = "To before you said this: ▎ Red. ▎ Bright. ▎ ";
+    let asks = "To the point before you said this: ▎ Red. ▎ Bright. ▎ ";
     let said = words(&mut a);
     assert!(said.contains(asks), "{said}");
-    assert!(said.contains("› 1. Go back 2. Never mind"), "{said}");
+    assert!(
+        said.contains("› 1. Rewind to this message 2. Never mind"),
+        "{said}"
+    );
     assert_eq!(a.composer.text(), "and");
     // Never mind, by each of its ways, leads back to the list.
     for never in [
@@ -1456,10 +1459,7 @@ fn esc_stops_the_keeper_and_twice_goes_back() {
     assert_eq!(a.composer.text(), "Red.\nBright.");
     let said = words(&mut a);
     assert!(said.contains("Which colour?") && !said.contains("Red it is."));
-    assert!(
-        said.contains("enter go on from here esc leave it"),
-        "{said}"
-    );
+    assert!(said.contains("enter go on from here esc cancel"), "{said}");
 
     // Esc leaves it all as it was, with what stood in the field.
     assert_eq!(esc(&mut a), None);
@@ -1550,7 +1550,7 @@ fn a_long_list_to_go_back_to_keeps_the_chosen_one_in_sight() {
     // It has at most 15 lines, also in a high window.
     let all = rows(&mut a, (120, 90));
     let place = |words: &str| all.iter().rposition(|r| r.contains(words)).unwrap();
-    assert_eq!(place("› (current)") - place("Go back to"), 1 + 15);
+    assert_eq!(place("› (current)") - place("Rewind to"), 1 + 15);
     for i in (0..30).rev() {
         press(&mut a, &[KeyCode::Up]);
         for size in &SIZES[..6] {
@@ -1578,12 +1578,12 @@ fn a_long_list_to_go_back_to_keeps_the_chosen_one_in_sight() {
         row: y as u16,
         modifiers: KeyModifiers::NONE,
     });
-    assert!(words(&mut a).contains("To before you said this: ▎ Wish 0."));
+    assert!(words(&mut a).contains("To the point before you said this: ▎ Wish 0."));
     assert_eq!(click(&mut a, "2. Never mind"), None);
     assert!(words(&mut a).contains("› 2. Never mind"));
-    click(&mut a, "1. Go back");
+    click(&mut a, "1. Rewind to this message");
     assert!(a.composer.text().is_empty());
-    click(&mut a, "1. Go back");
+    click(&mut a, "1. Rewind to this message");
     assert!(a.composer.text().starts_with("Wish 0."));
 }
 
@@ -1592,13 +1592,13 @@ fn esc_alone_stops_only_a_keeper_that_is_at_work() {
     let mut h = at_rest();
     let mut a = app(h.view());
     assert_eq!(esc(&mut a), None);
-    assert!(words(&mut a).contains("Esc once more goes back in the talk."));
+    assert!(words(&mut a).contains("Esc once more to rewind."));
     // Two presses far apart are not one, and neither are two with a letter between them.
     a.now += TimeDelta::seconds(3);
     assert_eq!(esc(&mut a), None);
     press(&mut a, &[KeyCode::Char('x')]);
     assert_eq!(esc(&mut a), None);
-    assert!(!words(&mut a).contains("Go back to"));
+    assert!(!words(&mut a).contains("Rewind to"));
     // Workers are not stopped by it.
     h.task("t1", "running", "One.");
     h.session("w2", Some("t1"), "claude-1");
