@@ -33,8 +33,9 @@ Both programs must end up in the same folder. Then, in the folder of a project, 
 
 - Agents work under your own user with full access: they can read, change and delete anything you can, and the network is open. Nothing asks you first. They work in copies of your project, and the result comes as a new branch.
 - Switch off paid extra usage in the settings of each account first: hx cannot do that for you.
-- `Accounts` in the panel of Esc says which accounts hx may use, also during work. `Keeper` says who the keeper is: the account, the model and the effort. Both count for every project.
-- The work goes on without the window. The Mac does not go to sleep by itself while something is at work or planned. `Stop` in the panel of Esc ends both.
+- Tab opens the menu. `Accounts` says which accounts hx may use, also during work. `Keeper` says who the keeper is: the account, the model and the effort. Both count for every project.
+- The work goes on without the window. The Mac does not go to sleep by itself while something is at work or planned. `Stop` in the menu ends both.
+- Esc stops the keeper until you write again. Esc twice goes back to something you said, the goal too, and you say it in other words: the keeper forgets what came after it, and the workers and their work stay. Shift and Enter is a new line where the terminal can tell it from Enter, else Ctrl+J.
 - The work also goes on when you log in again. For that, hx writes one file when you open it on an open goal: `~/Library/LaunchAgents/dev.swarmness.hx.plist`. It starts the goals that are open and not stopped, and nothing else. Delete the file when you remove hx; while you use hx, it comes back the next time you open a goal. With `$HX_ROOT` set, hx writes no such file.
 
 ## How to build on it

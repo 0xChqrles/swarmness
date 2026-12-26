@@ -260,7 +260,7 @@ fn last_part(text: &str) -> String {
 }
 
 /// Copies files, folders and links, and nothing else that a folder can hold. `left_out` stays.
-fn copy_folder(from: &Path, to: &Path, left_out: &Path) -> Result<()> {
+pub(crate) fn copy_folder(from: &Path, to: &Path, left_out: &Path) -> Result<()> {
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let (kind, to) = (entry.file_type()?, to.join(entry.file_name()));

@@ -287,7 +287,7 @@ A session has its folder `sessions/<id>/` with the prompt, the process group and
 
 There is one keeper at a time. It is woken for what has happened since the start of its last session that ended by itself, and all reasons are in one line:
 
-- the goal is new, or the owner wrote;
+- the goal is new, or the owner wrote, or went back in the talk (15.4);
 - a task ended: `t3 ended`;
 - a program of an instrument said `ask wake`: `queue says: TEXT` for a service, `c7 (queue) says: TEXT` for a call. When one source said it several times, its last text and `(and 12 before)`;
 - a call ended: `c7 (bench, t3.2) ended: LINE`, `c8 (submit) failed, exit code 3: LINE`, `c9 (bench) was cut off: hx was stopped`. A call that somebody stopped is no reason;
@@ -298,7 +298,7 @@ Of the calls and of the sources that spoke only the last 10 are named, then `and
 
 If no task is open or running, no call runs, no time is waited for, and its last session gave no version, it is woken **once more** with "no task or call is open and nothing is planned". A service does not count here. That reason does not count twice in a row: then only the owner starts it. An open task that names an account which only the owner can make usable again (it is signed out, not selected, bills extra usage, or is gone) does not count as open here: the keeper can choose another one.
 
-A session that is cut off has dealt with nothing: the next one gets the same reasons and messages, and "your last session was cut off", because its notes do not say what was done already. After a failure it reads who it was and the words of the tool: "your last session, as claude-2/NAME, failed: ...".
+A session that is cut off has dealt with nothing: the next one gets the same reasons and messages, and "your last session was cut off", because its notes do not say what was done already. After the owner's own stop (15.4) it is "the owner stopped your last session". After a failure it reads who it was and the words of the tool: "your last session, as claude-2/NAME, failed: ...".
 
 ### 15.3 Requests
 
@@ -330,6 +330,10 @@ Every answer to the keeper ends with what the owner has written meanwhile. The a
 ### 15.4 The owner
 
 The owner's decisions are written to the ledger, with or without a supervisor, and the loop acts on them: a message, and the end of the goal. The end is always `ended`: the owner started something new. After a version was given nothing happens until the owner writes, and then the same keeper goes on with its notes.
+
+**Stopping it.** The owner can end the keeper's session and nothing else (`interrupt` of the control requests; it ends as `interrupted`). Then no reason of 15.2 starts a keeper before the owner has written. The workers, the calls and the open tasks go on.
+
+**Going back.** The owner can put something they said in other words, or the goal. That is one `message.said` with `instead_of` ([02](02-data-model.md)): the talk goes on from there, and the next prompt has nothing of what was said after it. The keeper at work is ended, and `notes.md` and `notes/` are as they were at the start of the first keeper that heard those words: hx copies them to `sessions/<id>/notes/` at each start of a keeper. Nothing else goes back: the workers and calls go on, and versions, instruments and what was given stay. The keeper hears of it in its reasons, and can stop what no longer fits.
 
 ### 15.5 A page for the owner
 

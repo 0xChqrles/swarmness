@@ -311,7 +311,11 @@ pub fn after(
             a.signed_in &= a.signed_in_at.is_some_and(|at| started < at);
             return;
         }
-        SessionEnd::Ended | SessionEnd::Silent | SessionEnd::Stopped | SessionEnd::Lost => return,
+        SessionEnd::Ended
+        | SessionEnd::Silent
+        | SessionEnd::Stopped
+        | SessionEnd::Interrupted
+        | SessionEnd::Lost => return,
     };
     // A reading of a full window is exact; the time in the tool's words is a clock without a date.
     let reset = windows
@@ -766,17 +770,59 @@ impl Connecting {
 }
 
 fn is_signed_in(tool: &Path, account: &Account, root: &Path) -> Result<bool> {
+    Ok(says_signed_in(&ask_status(tool, account, root)?))
+}
+
+fn ask_status(tool: &Path, account: &Account, root: &Path) -> Result<Output> {
     let mut status = Command::new(tool);
     status.args(match account.vendor {
         ProviderKind::Claude => ["auth", "status", "--json"].as_slice(),
         ProviderKind::Codex => ["login", "status"].as_slice(),
         ProviderKind::Agy => ["login", "--status"].as_slice(),
     });
-    let answer = ask_tool(&mut status, account, &account_folder(root, &account.id))?;
-    Ok(says_signed_in(&answer))
+    ask_tool(&mut status, account, &account_folder(root, &account.id))
 }
 
-/// The exit code first. The answer can name the owner, so it is never shown. Only Claude also answers in JSON.
+/// The address that this account is signed in with, as its tool says it. The window shows it to the
+/// owner; it is written nowhere.
+pub fn address(root: &Path, account: &Account) -> Result<Option<String>> {
+    let tool = installed(account.vendor)?;
+    Ok(match account.vendor {
+        ProviderKind::Claude => {
+            let answer = ask_status(&tool, account, root)?;
+            let answer: Value = serde_json::from_slice(&answer.stdout)?;
+            answer["email"].as_str().map(str::to_string)
+        }
+        ProviderKind::Codex => {
+            let mut ask = Command::new(tool);
+            ask.arg("app-server").current_dir("/");
+            as_account(&mut ask, account, &account_folder(root, &account.id))?;
+            let request = json!({"method": "account/read", "params": {"refreshToken": false}});
+            let answer = ask_app_server(&mut ask, request, ANSWER, END)?;
+            let address = &answer["result"]["account"]["email"];
+            address.as_str().map(str::to_string)
+        }
+        ProviderKind::Agy => {
+            let answer = ask_status(&tool, account, root)?;
+            let words = String::from_utf8_lossy(&answer.stdout).into_owned();
+            let address = words.split_whitespace().find(|word| word.contains('@'));
+            address.map(|word| {
+                word.trim_matches(['<', '>', '(', ')', ',', '.'])
+                    .to_string()
+            })
+        }
+    })
+}
+
+/// Asks the tool how much of this account is used, and notes it.
+pub fn read_limits(root: &Path, account: &Account) -> Result<()> {
+    let tools = RealTools { root: root.into() };
+    let answer = tools.adapter(account, None)?.probe_quota()?;
+    let mut note = |a: &mut Account| note_limits(a, &answer, Utc::now());
+    tools.change(&account.id, &mut note).map(|_| ())
+}
+
+/// The exit code first. The answer can name the owner: it goes into no message. Only Claude also answers in JSON.
 fn says_signed_in(answer: &Output) -> bool {
     let json: Option<serde_json::Value> = serde_json::from_slice(&answer.stdout).ok();
     answer.status.success() && json.is_none_or(|j| j["loggedIn"] != false)

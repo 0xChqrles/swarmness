@@ -10,6 +10,7 @@ use ratatui::style::Color;
 //   SIGNAL    something waits for the owner
 //   STOP      stopped, frozen, refused, over a limit
 //   SURPRISE  a result nobody expected
+// In the window of `hx` each vendor also has one, on the names and the bars of its accounts.
 // What is normal has no colour. Every colour also has a sign or a word, so nothing depends on
 // seeing it.
 // ---------------------------------------------------------------------------
@@ -35,6 +36,11 @@ pub const SURPRISE: Color = Color::Rgb(188, 130, 255);
 pub const SIGNAL: Color = Color::Rgb(255, 92, 26);
 /// Stopped, refused, over a limit.
 pub const STOP: Color = Color::Rgb(255, 48, 64);
+
+/// The accounts of each vendor.
+pub const CLAUDE: Color = Color::Rgb(222, 128, 94);
+pub const CHATGPT: Color = Color::Rgb(56, 190, 150);
+pub const GEMINI: Color = Color::Rgb(104, 156, 255);
 
 const HEAT: [(u8, u8, u8); 7] = [
     (38, 70, 235),

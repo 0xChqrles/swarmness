@@ -6,7 +6,7 @@
 //! end because an owner accepted a proposal twice.
 
 use chrono::{DateTime, Duration, Utc};
-use hx_core::keeper::{self, GOAL};
+use hx_core::keeper::{self, messages, Message, Who, GOAL};
 use hx_core::{
     accept_proposal, close_charter, load_fleet_config, reject_proposal, set_fleet_config,
     set_slot_enabled, set_slot_share_pct, set_strategist_enabled, set_strategist_mode,
@@ -83,6 +83,9 @@ pub enum OwnerDecision {
     /// Words to the keeper of the goal.
     Say {
         text: String,
+        /// The owner goes back: this stands in place of their message with this id, or of the goal.
+        #[serde(default)]
+        instead_of: Option<String>,
     },
     /// Ends the goal. Only the owner does.
     End,
@@ -240,12 +243,18 @@ fn apply(ledger: &mut Ledger, decision: &OwnerDecision, now: DateTime<Utc>) -> A
             set_fleet_config(ledger, &fleet, "owner")?;
             format!("up to {} legs at once", fleet.max_total_legs)
         }
-        OwnerDecision::Say { text } => {
+        OwnerDecision::Say { text, instead_of } => {
             if text.trim().is_empty() {
                 return Err("there is nothing to say".into());
             }
+            if let Some(of) = instead_of.as_deref().filter(|of| *of != GOAL) {
+                let is_it = |m: &Message| m.id == of && m.who == Who::Owner;
+                if !messages(ledger)?.iter().any(is_it) {
+                    return Err("That is no longer part of the talk.".into());
+                }
+            }
             let id = keeper::next_id(ledger, "n")?;
-            let said = json!({"id": id, "who": "owner", "text": text});
+            let said = json!({"id": id, "who": "owner", "text": text, "instead_of": instead_of});
             ledger.append("message.said", "owner", said)?;
             format!("{id} said")
         }

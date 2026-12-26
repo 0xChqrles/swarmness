@@ -5,7 +5,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use hx_adapters::accounts::{self, can_start, Account};
 use hx_bench::ask::clock;
 use hx_bench::goal::find_goal;
@@ -14,9 +14,9 @@ use hx_bench::keeper_loop::{who_is_next, DISK_LEFT};
 use hx_bench::morning::{is_supervisor_running, open_verified_ledger};
 use hx_bench::versions::what_it_starts_from;
 use hx_core::keeper::{
-    self, Call, GoalFile, Instrument, InstrumentState, Message, Role, Session, Task, GOAL, PAGE,
+    self, Call, GoalFile, Instrument, InstrumentState, Message, Role, Session, Task, PAGE,
 };
-use hx_core::{load_charter, Ledger};
+use hx_core::Ledger;
 
 /// The most that is shown of the files of an instrument, and of what changed in them.
 const PAPERS_MAX_BYTES: u64 = 256 * 1024;
@@ -31,6 +31,8 @@ pub struct View {
     pub keeper: Option<String>,
     pub home: Option<PathBuf>,
     pub goal: Option<String>,
+    /// When the owner put the goal in other words.
+    pub goal_at: Option<DateTime<Utc>>,
     pub messages: Vec<Message>,
     pub tasks: Vec<Task>,
     pub sessions: Vec<Session>,
@@ -89,10 +91,11 @@ pub fn read_goal(home: &Path) -> io::Result<View> {
 }
 
 fn records(l: &Ledger) -> hx_core::Result<View> {
-    let (_, charter, _, _) = load_charter(l, GOAL)?;
+    let talk = keeper::talk(l)?;
     Ok(View {
-        goal: Some(charter.goal.statement),
-        messages: keeper::messages(l)?,
+        goal: Some(talk.goal),
+        goal_at: talk.goal_at,
+        messages: talk.messages,
         tasks: keeper::tasks(l)?,
         sessions: keeper::sessions(l)?,
         instruments: keeper::instruments(l)?,

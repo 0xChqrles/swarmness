@@ -56,6 +56,10 @@ fn enter(app: &mut App) -> Option<Do> {
     app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
 }
 
+fn esc(app: &mut App) -> Option<Do> {
+    app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+}
+
 /// The rows of the open panel, without the words of the screen behind it.
 fn panel_rows(app: &mut App) -> Vec<String> {
     let menu = rows(app, (80, 24));
@@ -81,7 +85,7 @@ fn in_front(app: &mut App) -> String {
 
 /// Chooses a row of the panel by its words.
 fn choose(app: &mut App, item: &str) -> Option<Do> {
-    press(app, &[KeyCode::Esc]);
+    press(app, &[KeyCode::Tab]);
     let menu = panel_rows(app);
     let at = menu.iter().position(|r| r.starts_with(item));
     let at = at.unwrap_or_else(|| panic!("no {item} in {menu:#?}"));
@@ -266,7 +270,8 @@ fn the_last_result_stands_alone() {
     let mut h = at_rest();
     let line_after = |h: &Home, sentence: &str| {
         let rows = rows(&mut app(h.view()), (80, 24));
-        let at = rows.iter().position(|r| r.trim() == sentence);
+        // What turns beside it is no part of it.
+        let at = rows.iter().position(|r| r.trim().ends_with(sentence));
         rows[at.unwrap() + 1].trim().to_string()
     };
     h.task("t1", "running", "Begin.");
@@ -353,7 +358,7 @@ fn each_screen_says_what_the_specification_says() {
             "Which accounts may I use? Switch off paid extra usage in the settings of each \
              account first: hx cannot do that for you. Add an account + Claude + ChatGPT + \
              Antigravity Agents work under your own user, with full access to this Mac and the \
-             network. Nothing asks you first. enter sign in esc menu",
+             network. Nothing asks you first. enter sign in tab menu",
         ),
         (
             "accounts-looking",
@@ -364,15 +369,15 @@ fn each_screen_says_what_the_specification_says() {
             "Your accounts [ ] Claude 1 on this Mac [ ] ChatGPT 1 on this Mac Add an account + \
              Claude",
         ),
-        ("accounts-first", "asks you first. space select esc menu"),
+        ("accounts-first", "asks you first. space select tab menu"),
         (
             "accounts-selected",
             "[x] Claude 1 on this Mac [ ] ChatGPT 1",
         ),
-        ("accounts-selected", "space deselect enter next esc menu"),
+        ("accounts-selected", "space deselect enter next tab menu"),
         (
             "accounts",
-            "[x] Claude 1 connected, 61 % used [x] ChatGPT 1 signed out Add an account",
+            "[x] Claude 1 connected ━━━━━━━╾──── 61 % [x] ChatGPT 1 signed out Add an account",
         ),
         ("accounts", "space deselect enter sign in esc back"),
         (
@@ -389,7 +394,7 @@ fn each_screen_says_what_the_specification_says() {
         ),
         (
             "goal",
-            "export/. Keeper: any account, with its usual model. Esc changes it.",
+            "export/. Keeper: any account, with its usual model. Tab changes it.",
         ),
         (
             "talk-thinking",
@@ -402,7 +407,7 @@ fn each_screen_says_what_the_specification_says() {
         ),
         (
             "work",
-            "● Write dates and prices the way the page shows them. ●",
+            "● Write dates and prices the way the page shows them. Claude 1 ●",
         ),
         (
             "work",
@@ -680,7 +685,7 @@ fn enter_agrees_only_to_what_has_been_in_sight() {
     words(&mut a);
     assert_eq!(enter_now(&mut a), None);
     // Time that passes behind the menu does not count.
-    press(&mut a, &[KeyCode::Esc]);
+    press(&mut a, &[KeyCode::Tab]);
     words(&mut a);
     a.now += TimeDelta::seconds(9);
     press(&mut a, &[KeyCode::Esc]);
@@ -701,7 +706,7 @@ fn typing_talks_to_the_keeper() {
         "no paste sends"
     );
     let said = Do::Say("make it seven\nand quick".into());
-    press(&mut a, &[KeyCode::Esc]);
+    press(&mut a, &[KeyCode::Tab]);
     a.paste("lost");
     press(&mut a, &[KeyCode::Char('x'), KeyCode::Esc]);
     assert_eq!(
@@ -773,7 +778,7 @@ fn up_and_down_move_in_the_text_and_then_in_what_was_said() {
 fn the_panel_has_what_can_be_done_now() {
     let panel = |view: View| {
         let mut a = app(view);
-        press(&mut a, &[KeyCode::Esc]);
+        press(&mut a, &[KeyCode::Tab]);
         panel_rows(&mut a).join(" ")
     };
     let h = at_rest();
@@ -808,11 +813,11 @@ fn the_panel_has_what_can_be_done_now() {
     assert_eq!(choose(&mut a, "End this"), Some(Do::End));
 
     // What is chosen stays chosen when rows appear above it, and nothing takes its place.
-    press(&mut a, &[KeyCode::Esc]);
+    press(&mut a, &[KeyCode::Tab]);
     press(&mut a, &[KeyCode::Down; 9]);
     a.show(full.view());
     assert_eq!(enter(&mut a), Some(Do::Leave));
-    press(&mut a, &[KeyCode::Esc, KeyCode::Down]);
+    press(&mut a, &[KeyCode::Tab, KeyCode::Down]);
     let mut stopped = full.view();
     stopped.stopped = true;
     a.show(stopped);
@@ -821,7 +826,7 @@ fn the_panel_has_what_can_be_done_now() {
     let mut two = at_rest();
     two.instrument("o1", "bench", "in_use", "Counts.");
     let mut a = app(two.view());
-    press(&mut a, &[KeyCode::Esc, KeyCode::Down, KeyCode::Down]);
+    press(&mut a, &[KeyCode::Tab, KeyCode::Down, KeyCode::Down]);
     two.instrument("o2", "queue", "in_use", "One at a time.");
     a.show(two.view());
     assert_eq!(enter(&mut a), None);
@@ -858,10 +863,10 @@ fn an_account_is_added_and_then_enter_goes_on() {
     let said = words(&mut a);
     assert!(said.contains("[x] ChatGPT 1 connected"), "{said}");
     assert!(said.contains("ChatGPT 1 is connected."), "{said}");
-    press(&mut a, &[KeyCode::Esc]);
+    press(&mut a, &[KeyCode::Tab]);
     assert!(panel_rows(&mut a).join(" ").starts_with("Go back Leave"));
     press(&mut a, &[KeyCode::Esc]);
-    assert!(words(&mut a).contains("space deselect enter next esc menu"));
+    assert!(words(&mut a).contains("space deselect enter next tab menu"));
     assert_eq!(enter(&mut a), None);
     assert!(words(&mut a).contains("What do you want?"));
 
@@ -1049,7 +1054,7 @@ fn the_owner_says_who_the_keeper_is() {
     let mut v = no_goal(&["claude-1", "codex-1"]);
     v.keeper = Some("claude/old@high".to_string());
     a.show(v.clone());
-    assert!(words(&mut a).contains("Keeper: Claude, old, high. Esc changes it."));
+    assert!(words(&mut a).contains("Keeper: Claude, old, high. Tab changes it."));
     open(&mut a);
     assert!(words(&mut a).contains("Model old Effort"));
     // While a tool has not answered, or did not, what is set stays.
@@ -1088,6 +1093,171 @@ fn an_old_use_is_not_shown() {
     choose(&mut a, "Accounts");
     let said = words(&mut a);
     assert!(said.contains("connected Add an account"), "{said}");
+}
+
+/// Whose an account is and how much of it is used, as its tool says it.
+#[test]
+fn the_accounts_in_sight_are_asked_about_themselves() {
+    let mut v = no_goal(&["claude-1"]);
+    v.accounts[0].limits.used = Some(0.5);
+    v.others = vec![here("codex-1"), account("agy-1", None)];
+    v.others[1].signed_in = false;
+    let mut a = app(v.clone());
+    assert!(a.to_ask().is_empty(), "nobody looks at them");
+    choose(&mut a, "Accounts");
+    let ids = |all: Vec<Account>| all.into_iter().map(|a| a.id).collect::<Vec<_>>();
+    assert_eq!(ids(a.to_ask()), ["claude-1", "codex-1"]);
+    a.now += TimeDelta::hours(1);
+    assert!(a.to_ask().is_empty(), "they are being asked");
+    assert!(words(&mut a).contains("[ ] ChatGPT 1 on this Mac ..."));
+
+    a.show_address("claude-1", Some("me@home.example".into()));
+    a.show_address("codex-1", None);
+    let said = words(&mut a);
+    let row = "[x] Claude 1 me@home.example ━━━━━━────── 50 % [ ] ChatGPT 1 on this Mac [x]";
+    assert!(said.contains(row), "{said}");
+    assert!(a.to_ask().is_empty());
+    a.now += TimeDelta::minutes(6);
+    assert_eq!(ids(a.to_ask()), ["claude-1", "codex-1"]);
+    // One that does not answer this time is still the same one.
+    a.show_address("claude-1", None);
+    assert!(words(&mut a).contains("me@home.example"));
+    // After a new sign-in it may be another.
+    a.connected(&v.accounts[0]);
+    assert!(!words(&mut a).contains("me@home.example"));
+}
+
+/// Once stops the keeper, twice goes back, as in other tools of this kind.
+#[test]
+fn esc_stops_the_keeper_and_twice_goes_back() {
+    let mut h = at_rest();
+    h.message("n1", "keeper", "Which colour?", None);
+    h.message("n2", "owner", "Red.\nBright.", None);
+    h.message("n3", "keeper", "Red it is.", None);
+    h.session("w2", None, "claude-1");
+    let mut a = app(h.view());
+    a.paste("and");
+    assert!(words(&mut a).contains("esc stop"));
+    assert_eq!(esc(&mut a), Some(Do::Interrupt));
+    // The second press comes while the first is carried out.
+    a.begin(&Do::Interrupt);
+    assert_eq!(esc(&mut a), None);
+    a.end(None);
+    let said = words(&mut a);
+    assert!(said.starts_with("Go back to The keeper forgets what came after it."));
+    assert!(said.contains("Red. The goal Do it"), "{said}");
+    press(&mut a, &[KeyCode::Down, KeyCode::Up, KeyCode::Enter]);
+    assert_eq!(a.composer.text(), "Red.\nBright.");
+    let said = words(&mut a);
+    assert!(said.contains("Which colour?") && !said.contains("Red it is."));
+    assert!(
+        said.contains("enter go on from here esc leave it"),
+        "{said}"
+    );
+
+    // Esc leaves it all as it was, with what stood in the field.
+    assert_eq!(esc(&mut a), None);
+    assert_eq!(a.composer.text(), "and");
+    assert!(words(&mut a).contains("Red it is."));
+
+    // What did not arrive is still meant for the same place.
+    let back = |a: &mut App| {
+        a.now += TimeDelta::seconds(5);
+        esc(a);
+        esc(a);
+        press(a, &[KeyCode::Enter, KeyCode::Char('!')]);
+    };
+    back(&mut a);
+    let act = Some(Do::SayInstead("n2".into(), "Red.\nBright.!".into()));
+    assert_eq!(enter(&mut a), act);
+    a.begin(act.as_ref().unwrap());
+    a.end(Some("No answer yet. Try once more.".into()));
+    assert_eq!(enter(&mut a), act);
+    a.end(None);
+    // The draft that stood there is back.
+    assert_eq!(a.composer.text(), "and");
+    a.composer = Default::default();
+    a.paste("More.");
+    assert_eq!(enter(&mut a), Some(Do::Say("More.".into())));
+    a.end(None);
+
+    // The goal is what the owner said first.
+    a.now += TimeDelta::seconds(5);
+    esc(&mut a);
+    esc(&mut a);
+    press(&mut a, &[KeyCode::Down; 4]);
+    press(&mut a, &[KeyCode::Enter]);
+    assert_eq!(a.composer.text(), "Do it");
+    assert!(matches!(enter(&mut a), Some(Do::SayInstead(of, _)) if of == "g1"));
+}
+
+/// What happens while a message is on its way.
+#[test]
+fn going_back_does_not_get_in_the_way_of_a_message() {
+    let mut h = at_rest();
+    h.message("n1", "owner", "First.", None);
+    h.message("n2", "owner", "Second.", None);
+    h.session("w2", None, "claude-1");
+    let mut a = app(h.view());
+    a.paste("Third.");
+    let act = enter(&mut a).unwrap();
+    a.begin(&act);
+    // Esc counts as soon as that is done, and the menu does not open over it.
+    assert_eq!(esc(&mut a), None);
+    assert_eq!(a.waiting(), None);
+    press(&mut a, &[KeyCode::Tab, KeyCode::Char('x')]);
+    assert_eq!(a.composer.text(), "x");
+    a.composer = Default::default();
+    esc(&mut a);
+    esc(&mut a);
+    press(&mut a, &[KeyCode::Down]);
+    // It arrives above the chosen entry, which stays the chosen one.
+    h.message("n3", "owner", "Third.", None);
+    a.show(h.view());
+    press(&mut a, &[KeyCode::Enter]);
+    assert_eq!(a.composer.text(), "First.");
+    // When it did not arrive, it waits behind the words that are being changed.
+    a.end(Some("No answer yet. Try once more.".into()));
+    assert_eq!(a.composer.text(), "First.");
+    assert_eq!(a.waiting(), Some(Do::Interrupt));
+    assert_eq!(a.waiting(), None);
+    esc(&mut a);
+    assert_eq!(a.composer.text(), "Third.");
+}
+
+#[test]
+fn esc_alone_stops_only_a_keeper_that_is_at_work() {
+    let mut h = at_rest();
+    let mut a = app(h.view());
+    assert_eq!(esc(&mut a), None);
+    assert!(words(&mut a).contains("Esc once more goes back in the talk."));
+    // Two presses far apart are not one, and neither are two with a letter between them.
+    a.now += TimeDelta::seconds(3);
+    assert_eq!(esc(&mut a), None);
+    press(&mut a, &[KeyCode::Char('x')]);
+    assert_eq!(esc(&mut a), None);
+    assert!(!words(&mut a).contains("Go back to"));
+    // Workers are not stopped by it.
+    h.task("t1", "running", "One.");
+    h.session("w2", Some("t1"), "claude-1");
+    let mut a = app(h.view());
+    assert_eq!(esc(&mut a), None);
+
+    // The keeper that was stopped says so, until the owner has written.
+    let now = Utc::now();
+    let mut h = at_rest();
+    h.session("w2", None, "claude-1");
+    h.session_ended("w2", "keeper", "claude-1", json!({"end": "interrupted"}));
+    let stopped = "I stopped thinking. Tell me how to go on.";
+    assert_eq!(sentence(&h.view(), now), stopped);
+    h.task("t1", "running", "One.");
+    h.session("w3", Some("t1"), "claude-1");
+    let waits = "1 worker is on it. The keeper waits for you.";
+    assert_eq!(sentence(&h.view(), now), waits);
+    let goal = json!({"id": "n1", "who": "owner", "text": "Do more", "instead_of": "g1"});
+    h.add("message.said", "owner", goal);
+    assert_eq!(sentence(&h.view(), now), "1 worker is on it.");
+    assert_eq!(h.view().goal.as_deref(), Some("Do more"));
 }
 
 /// Everything that was said stays, the newest first.

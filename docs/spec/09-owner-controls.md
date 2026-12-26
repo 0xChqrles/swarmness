@@ -634,10 +634,15 @@ Everywhere: `1` to `6` or Tab change screens, `d` goes to Decide, `?` lists the 
 - **Enter on the empty field does what the screen offers**, and only what has been in sight for 0.6 s: an Enter meant for the screen before does nothing. This takes the place of the two steps of 13.1.
 - **Nothing that was typed is lost.** While something is on its way the owner can write on, and what did not arrive comes back into the field. A paste that is longer than the field holds is said to be. Up and Down move in the text, and from its first and last line in what was said.
 - **hx says what an instrument printed and never what it means.** It shows the last line, word for word.
-- **Colour** marks what is blocked, nothing else. The words say the same.
+- **Colour** marks what is blocked, and each vendor has one, on its accounts and on what is at work with them. A used part of 75 % and of 90 % stands out (PROPOSED). The words say the same.
+- **Something turns** beside the sentence while an agent is at work.
 - The mouse stays with the terminal, so a path on the screen can be selected.
 
-Esc opens one panel: `Go back`, `Stop` or `Go on`, `Instrument` (once there was one; `Instruments` with more), `Page` (it opens it in the browser), `Accounts`, `Keeper`, `End this, start something new` (it cannot be undone, so its words say it), `Leave, work goes on`. What is chosen stays chosen when an entry appears; when it is gone, `Go back` is.
+**Esc** on Talk and Work stops the keeper, when it is at work: no worker and no call. It says "I stopped thinking. Tell me how to go on." and waits for the owner ([12](12-strategist-and-owner-loop.md), section 15.4). **Esc twice**, within 2 s (PROPOSED), lists what the owner has said, the newest first and the goal last. Enter on one puts it into the field to be changed, and the talk shows only what stays; Enter then sends it from there, and Esc leaves everything as it was, with what stood in the field before. Everywhere else Esc goes back one step.
+
+**A new line** is Shift and Enter where the terminal can tell it from Enter: hx asks it once and then switches the keyboard protocol of kitty on. Elsewhere it is Ctrl+J. The keys at the foot name the one that works.
+
+Tab opens one panel: `Go back`, `Stop` or `Go on`, `Instrument` (once there was one; `Instruments` with more), `Page` (it opens it in the browser), `Accounts`, `Keeper`, `End this, start something new` (it cannot be undone, so its words say it), `Leave, work goes on`. What is chosen stays chosen when an entry appears; when it is gone, `Go back` is.
 
 **Stop** ends every agent and every call at once. Then each instrument in use may run its `stop`, for at most 2 minutes, and its service ends ([03](03-pack-interface.md#135-services)). So the page is offline while the goal is stopped, and back at the same link when the owner goes on.
 
@@ -645,12 +650,12 @@ Esc opens one panel: `Go back`, `Stop` or `Go on`, `Instrument` (once there was 
 
 | Screen | When | Shows |
 |---|---|---|
-| Accounts | none is selected, or from the panel | "Which accounts may I use?", "Switch off paid extra usage in the settings of each account first: hx cannot do that for you.", and two parts. "Your accounts": every account on record with a box, `[x]` or `[ ]`, and its state: "connected", or "on this Mac" for the sign-in that a tool had here before hx, with what is used of it. "Add an account": one row for each vendor. Under them what agents can do: "Agents work under your own user, with full access to this Mac and the network. Nothing asks you first." The space bar selects and deselects, Enter goes on; on a row to add, and on a selected account that is signed out, Enter opens the sign-in. A new account is selected, and the cursor is on it. Boxes count when the owner goes on, and one account that is signed in has to be selected. Esc goes back without a change when the owner opened the list from the panel, else it opens the panel |
+| Accounts | none is selected, or from the panel | "Which accounts may I use?", "Switch off paid extra usage in the settings of each account first: hx cannot do that for you.", and two parts. "Your accounts": every account on record with a box, `[x]` or `[ ]`, with the address that it is signed in with, and a bar of what is used of its fullest limit. Before the tool has said the address it is "connected", or "on this Mac" for the sign-in that a tool had here before hx. The tools are asked when the list is in sight, and again after 5 minutes (PROPOSED). In a narrow window the bar goes first, then the address is cut. "Add an account": one row for each vendor. Under them what agents can do: "Agents work under your own user, with full access to this Mac and the network. Nothing asks you first." The space bar selects and deselects, Enter goes on; on a row to add, and on a selected account that is signed out, Enter opens the sign-in. A new account is selected, and the cursor is on it. Boxes count when the owner goes on, and one account that is signed in has to be selected. Esc goes back without a change when the owner opened the list from the panel |
 | Taking an account out during work | the owner goes on, and agents of this goal are at work on an account that they deselected | "The keeper and 2 workers are at work with Claude 1. What they have done is kept either way.", and `Let them finish`, `Stop them now, in every project`, `Go back`. What stops is in [13](13-account-pools-and-routing.md), section 9 |
 | Keeper | from the panel | "Who is the keeper?", with what holds now, also when the keeper named it, in three rows: the account (any, any of a vendor, or one), the model and the effort. Left and Right change a row, Enter saves, Esc goes back. The models and efforts are those that the tool lists, asked when the screen opens; "The usual one" names none. In Antigravity the effort is a part of the model's name |
-| Goal | no open goal | "What do you want?", the field, where the work starts, with what is not in it, and who the keeper is. While something is typed the keys name `ctrl+j` for a new line: Shift and Enter is plain Enter in many terminals |
+| Goal | no open goal | "What do you want?", the field, where the work starts, with what is not in it, and who the keeper is. While something is typed the keys name the one for a new line |
 | Talk | until the first task | the sentence of 14.3, and what was said |
-| Work | else | the same, with the last result under the sentence, whole ("Last result, t3.2: 41 of 44 checks pass": the last call that had a version and ended by itself; other calls are not shown), the tasks at work (`●`) and waiting (`○`) with their first line, and one faint line on the instruments |
+| Work | else | the same, with the last result under the sentence, whole ("Last result, t3.2: 41 of 44 checks pass": the last call that had a version and ended by itself; other calls are not shown), the tasks at work (`●`, with the account at the right) and waiting (`○`) with their first line, and one faint line on the instruments |
 
 **What was said** is one text that scrolls, the newest first, each part under a faint line with its time: "The keeper, 06:50", "You, 23:45", and "The goal" as the last one. An instrument has one line in all, "Instrument bench, 04:19: counts the checks that pass." or "Instrument bench, 04:19: Not in use any more: ...", so that several of them do not push a question of the keeper out of sight; the panel has the whole of its text. In a small window the tasks give way too, down to two lines, for the keeper's newest words.
 
@@ -666,12 +671,13 @@ The first row that applies, on Talk and on Work.
 |---|---|
 | stopped | "Stopped. Enter goes on." |
 | trouble | the line in `log/trouble` while no engine runs, else "Less than 1 GB is free. I go on when there is room." (PROPOSED: the window looks at the disk itself) |
-| an agent is at work, whatever the accounts say: others may share the one that is closed | "2 workers are on it.", or "The keeper is thinking." when it runs alone |
+| an agent is at work, whatever the accounts say: others may share the one that is closed | "2 workers are on it.", or "The keeper is thinking." when it runs alone. After the owner stopped the keeper, "2 workers are on it. The keeper waits for you." |
 | no account can start a session, and one is signed out | "Claude 1 is signed out. Enter signs in." |
 | the same, and a vendor would bill extra usage | "Paid extra usage is on for Claude 1. Switch it off in its settings; I check again." |
 | the same, and the accounts are closed | "Every account is used up until 14:20. I go on then." |
 | the same, and the first to open rests after a session that failed | "The last session of Claude 1 failed: connection reset. I try again at 14:20." with the words of the tool: it is not used up (PROPOSED) |
 | every open task names an account that only the owner can make usable | the sentence above on that account being signed out or billing extra usage, or "Claude 2 is not selected. Select it under Accounts, or tell me how to go on.", or "Claude 2 is not connected. Tell me how to go on." when it is gone |
+| the owner stopped the keeper and has not written since | "I stopped thinking. Tell me how to go on." |
 | nothing is left, and a version was given | "It is on branch hx/csv-export.", or "It is in the folder shop-csv-export. ..." |
 | nothing is left | "No agent is at work. Tell me how to go on." A service may still run |
 | else | what comes by itself |

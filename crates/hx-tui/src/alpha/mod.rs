@@ -26,6 +26,7 @@ use hx_bench::goal::start_goal;
 use hx_bench::owner_decisions::OwnerDecision;
 use hx_bench::services::address;
 use hx_bench::supervisor::{send_owner_command, OwnerCommand};
+use hx_core::keeper::{Who, GOAL};
 use ratatui::Frame;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
@@ -35,7 +36,7 @@ use crate::actions::TuiResult;
 use crate::composer::Composer;
 use crate::fx::Depth;
 use crate::kit::{Cursor, Scroll};
-use crate::{install_panic_hook, Ending, Guard};
+use crate::{install_panic_hook, tells_keys_apart, Ending, Guard};
 
 /// How often the records are read.
 const LOOK: Duration = Duration::from_secs(1);
@@ -49,6 +50,10 @@ const START_AGAIN: Duration = Duration::from_secs(30);
 const IN_SIGHT: TimeDelta = TimeDelta::milliseconds(600);
 /// How long good news stays. Bad news stays until the next key.
 const GOOD_NEWS: TimeDelta = TimeDelta::seconds(4);
+/// Two presses of Esc within this time are one: they go back in the talk.
+const TWICE: TimeDelta = TimeDelta::seconds(2);
+/// How long what a tool said about an account counts, before it is asked again.
+const ASK_AGAIN: TimeDelta = TimeDelta::minutes(5);
 
 const NO_ANSWER: &str = "No answer yet. Try once more.";
 const NOT_KNOWN: &str =
@@ -82,6 +87,10 @@ pub enum Do {
     Keeper(Option<String>),
     Start(String),
     Say(String),
+    /// Goes back in the talk: these words stand in place of what the owner said there.
+    SayInstead(String, String),
+    /// Stops the keeper, and nothing else, until the owner writes.
+    Interrupt,
     Stop,
     GoOn,
     /// Reads the files of an instrument.
@@ -95,12 +104,15 @@ pub enum Do {
 #[derive(Debug, Clone, PartialEq)]
 enum Front {
     Nothing,
-    /// The panel of Esc, and what is chosen in it: its rows come and go.
+    /// The panel of Tab, and what is chosen in it: its rows come and go.
     Menu(Item),
     /// Agents are at work on accounts that are to be taken out: what becomes of them.
     Leaving(Leaving),
     /// Who the keeper is: the chosen row, and what is set so far.
     Keeper(KeeperRow, Option<Want>),
+    /// What the owner has said, the newest first, and the id of the chosen entry: they can go back
+    /// there.
+    Back(String),
     /// The history of the instruments, the newest first, and the chosen entry.
     History(usize),
     /// The files of the chosen one.
@@ -188,6 +200,23 @@ enum By {
     Owner,
 }
 
+/// What a tool said about an account. It is kept nowhere else.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Asked {
+    /// `None` while the tool is being asked.
+    done_at: Option<DateTime<Utc>>,
+    address: Option<String>,
+}
+
+/// The owner is putting something they said in other words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Rewording {
+    /// The id of the message, or the goal.
+    of: String,
+    /// What stood in the field before.
+    before: String,
+}
+
 /// Everything on the screen. Keys change it; what must happen outside is returned as [`Do`].
 pub struct App {
     view: View,
@@ -201,6 +230,15 @@ pub struct App {
     box_width: usize,
     /// What is on its way. It comes back when it does not arrive.
     sent: String,
+    rewording: Option<Rewording>,
+    /// The same for what is on its way.
+    sent_rewording: Option<Rewording>,
+    /// When Esc was last pressed and nothing else since.
+    esc_at: Option<DateTime<Utc>>,
+    /// The keeper is to be stopped as soon as what is under way is done.
+    stops_next: bool,
+    /// The key for a new line, as this terminal has it.
+    pub new_line: &'static str,
     front: Front,
     /// The accounts stay in front until the owner goes on: there may be more than one to add.
     at_accounts: Option<By>,
@@ -213,6 +251,8 @@ pub struct App {
     go_to: Option<String>,
     /// What each tool answered. `None`: nothing of use.
     models: BTreeMap<&'static str, Option<Vec<Model>>>,
+    /// By the id of the account.
+    asked: BTreeMap<String, Asked>,
     scroll: Scroll,
     /// Where the work would start.
     start: String,
@@ -235,6 +275,11 @@ impl App {
             composer: Composer::default(),
             box_width: 0,
             sent: String::new(),
+            rewording: None,
+            sent_rewording: None,
+            esc_at: None,
+            stops_next: false,
+            new_line: "ctrl+j",
             front: Front::Nothing,
             at_accounts: None,
             boxes: BTreeMap::new(),
@@ -242,6 +287,7 @@ impl App {
             chosen: Cursor::default(),
             go_to: None,
             models: BTreeMap::new(),
+            asked: BTreeMap::new(),
             scroll: Scroll::default(),
             start: String::new(),
             busy: None,
@@ -304,8 +350,35 @@ impl App {
         }
     }
 
+    /// The accounts in sight whose tools have to be asked now. They count as asked then.
+    pub fn to_ask(&mut self) -> Vec<Account> {
+        if self.screen() != Some(Screen::Accounts) {
+            return Vec::new();
+        }
+        let now = self.now;
+        let is_due = |a: &&Account| match self.asked.get(&a.id) {
+            None => true,
+            Some(asked) => asked.done_at.is_some_and(|at| at + ASK_AGAIN <= now),
+        };
+        let due = self.all_accounts().filter(|a| a.signed_in).filter(is_due);
+        let due: Vec<Account> = due.cloned().collect();
+        for account in &due {
+            self.asked.entry(account.id.clone()).or_default().done_at = None;
+        }
+        due
+    }
+
+    /// A tool has answered. Without an address the last one stays.
+    pub fn show_address(&mut self, id: &str, address: Option<String>) {
+        let asked = self.asked.entry(id.to_string()).or_default();
+        asked.done_at = Some(self.now);
+        asked.address = address.or(asked.address.take());
+    }
+
     /// The owner has signed in.
     pub fn connected(&mut self, account: &Account) {
+        // It may be somebody else now.
+        self.asked.remove(&account.id);
         self.boxes.remove(&account.id);
         self.go_to = Some(account.id.clone());
         self.say(format!("{} is connected.", account_name(&account.id)), true);
@@ -326,7 +399,7 @@ impl App {
     pub fn begin(&mut self, act: &Do) {
         self.busy = Some(match act {
             Do::Start(_) => "Copying the project",
-            Do::Stop => "Stopping",
+            Do::Stop | Do::Interrupt => "Stopping",
             _ => "One moment",
         });
     }
@@ -336,12 +409,42 @@ impl App {
     pub fn end(&mut self, failed: Option<String>) {
         self.busy = None;
         let sent = take(&mut self.sent);
-        let Some(why) = failed else { return };
-        if !sent.is_empty() {
-            let all = format!("{sent}\n{}", self.composer.text());
+        let rewording = self.sent_rewording.take();
+        let Some(why) = failed else {
+            // What stood in the field before is there again.
+            if let Some(rewording) = rewording {
+                self.put_before(&rewording.before);
+            }
+            return;
+        };
+        match (&mut self.rewording, rewording) {
+            // Meanwhile the field holds other words, meant for another place.
+            (Some(open), None) if !sent.is_empty() => {
+                let all = format!("{sent}\n{}", open.before);
+                open.before = all.trim_end().to_string();
+                return self.say(why, false);
+            }
+            (open, Some(failed)) => *open = Some(failed),
+            _ => {}
+        }
+        self.put_before(&sent);
+        self.say(why, false);
+    }
+
+    /// Puts words into the field, before what was typed since.
+    fn put_before(&mut self, words: &str) {
+        if !words.is_empty() {
+            let all = format!("{words}\n{}", self.composer.text());
             self.composer = Composer::with(all.trim_end());
         }
-        self.say(why, false);
+    }
+
+    /// What the owner asked for while something else was under way.
+    pub fn waiting(&mut self) -> Option<Do> {
+        if self.busy.is_some() || !take(&mut self.stops_next) {
+            return None;
+        }
+        screens::keeper_at_work(&self.view).map(|_| Do::Interrupt)
     }
 
     /// `None` before the first view.
@@ -516,6 +619,20 @@ impl App {
         }
     }
 
+    /// What the owner has said, the newest first, and the goal at the end: the id of each, when it
+    /// was, and the words.
+    fn prompts(&self) -> Vec<(&str, Option<DateTime<Utc>>, &str)> {
+        let said = self.view.messages.iter().rev();
+        let said = said.filter(|m| m.who == Who::Owner);
+        let said = said.map(|m| (m.id.as_str(), Some(m.at), m.text.as_str()));
+        let goal = self.view.goal.as_deref().unwrap_or_default();
+        said.chain([(GOAL, self.view.goal_at, goal)]).collect()
+    }
+
+    fn has_talk(&self) -> bool {
+        matches!(self.screen(), Some(Screen::Talk | Screen::Work))
+    }
+
     fn has_field(&self) -> bool {
         !matches!(self.screen(), None | Some(Screen::Accounts))
     }
@@ -527,15 +644,27 @@ impl App {
         }
         // One decision at a time, but the owner can go on writing.
         let is_enter = key.code == KeyCode::Enter && key.modifiers.is_empty();
-        let decides = is_enter || key.code == KeyCode::Esc || self.front != Front::Nothing;
-        if self.busy.is_some() && decides {
+        let is_esc = key.code == KeyCode::Esc;
+        let since = self.esc_at.take();
+        let looks_back = match self.front {
+            Front::Back(_) => true,
+            Front::Nothing => is_esc && self.has_talk(),
+            _ => false,
+        };
+        let decides =
+            is_enter || is_esc || key.code == KeyCode::Tab || self.front != Front::Nothing;
+        if self.busy.is_some() && decides && !looks_back {
             return None;
         }
         (self.note, self.note_ends) = (None, None);
+        if self.front == Front::Nothing && is_esc && self.has_talk() {
+            return self.esc(since);
+        }
         match self.front.clone() {
             Front::Menu(chosen) => self.menu_key(key.code, chosen),
             Front::Leaving(chosen) => self.leaving_key(key.code, chosen),
             Front::Keeper(row, want) => self.keeper_key(key.code, row, want),
+            Front::Back(chosen) => self.back_key(key.code, &chosen),
             Front::History(chosen) => self.history_key(key.code, chosen),
             Front::Papers(_, chosen) => {
                 if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
@@ -550,13 +679,59 @@ impl App {
         }
     }
 
+    /// Esc on the talk: once it stops the keeper, twice it goes back.
+    fn esc(&mut self, since: Option<DateTime<Utc>>) -> Option<Do> {
+        if let Some(rewording) = self.rewording.take() {
+            self.composer = Composer::with(&rewording.before);
+            return None;
+        }
+        if since.is_some_and(|at| self.now - at < TWICE) {
+            self.front = Front::Back(self.prompts()[0].0.to_string());
+            return None;
+        }
+        self.esc_at = Some(self.now);
+        if screens::keeper_at_work(&self.view).is_some() {
+            self.stops_next = true;
+            return self.waiting();
+        }
+        if self.busy.is_none() {
+            self.say("Esc once more goes back in the talk.".to_string(), true);
+            // As long as it is true.
+            self.note_ends = Some(self.now + TWICE);
+        }
+        None
+    }
+
+    fn back_key(&mut self, code: KeyCode, chosen: &str) -> Option<Do> {
+        let prompts = self.prompts();
+        let at = prompts.iter().position(|(of, ..)| *of == chosen);
+        let at = at.unwrap_or(0);
+        let entry = |at: usize| Front::Back(prompts[at.min(prompts.len() - 1)].0.to_string());
+        match code {
+            KeyCode::Up => self.front = entry(at.saturating_sub(1)),
+            KeyCode::Down => self.front = entry(at + 1),
+            KeyCode::Esc => self.front = Front::Nothing,
+            KeyCode::Enter => {
+                let (of, _, text) = prompts[at];
+                let (of, text) = (of.to_string(), Composer::with(text));
+                self.front = Front::Nothing;
+                self.scroll = Scroll::default();
+                let before = std::mem::replace(&mut self.composer, text);
+                let before = before.text().to_string();
+                self.rewording = Some(Rewording { of, before });
+            }
+            _ => {}
+        }
+        None
+    }
+
     fn menu_key(&mut self, code: KeyCode, chosen: Item) -> Option<Do> {
         let items = self.menu_items();
         let at = place_of(chosen, &items);
         match code {
             KeyCode::Up => self.front = Front::Menu(items[at.saturating_sub(1)]),
             KeyCode::Down => self.front = Front::Menu(items[(at + 1).min(items.len() - 1)]),
-            KeyCode::Esc => self.front = Front::Nothing,
+            KeyCode::Esc | KeyCode::Tab => self.front = Front::Nothing,
             KeyCode::Enter => {
                 self.front = Front::Nothing;
                 return self.choose(items[at]);
@@ -613,7 +788,8 @@ impl App {
             (_, KeyCode::Esc) if is_ready && self.at_accounts == Some(By::Owner) => {
                 self.leave_accounts();
             }
-            (_, KeyCode::Esc) => self.front = Front::Menu(Item::Back),
+            (_, KeyCode::Esc) => {}
+            (_, KeyCode::Tab) => self.front = Front::Menu(Item::Back),
             (None, _) => {}
             (Some(Screen::Accounts), code) => return self.accounts_key(code),
             (Some(screen), KeyCode::Enter) if key.modifiers.is_empty() => {
@@ -632,8 +808,10 @@ impl App {
         if !typed.is_empty() {
             self.composer = Composer::default();
             self.sent = typed.clone();
-            return Some(match screen {
-                Screen::Goal => Do::Start(typed),
+            self.sent_rewording = self.rewording.take();
+            return Some(match (screen, &self.sent_rewording) {
+                (Screen::Goal, _) => Do::Start(typed),
+                (_, Some(rewording)) => Do::SayInstead(rewording.of.clone(), typed),
                 _ => Do::Say(typed),
             });
         }
@@ -810,6 +988,8 @@ enum News {
     /// The sign-ins of this Mac are found, with the records as they are then.
     Looked(io::Result<View>),
     Models(ProviderKind, Option<Vec<Model>>),
+    /// What the tool of an account said about it. What is used of it is on record then.
+    Address(String, Option<String>),
     /// How a decision went, with the records as they are after it.
     Did(Result<Outcome, String>, io::Result<View>),
 }
@@ -844,6 +1024,9 @@ pub fn run_window(w: Window) -> TuiResult<()> {
     let mut guard = Guard::enter()?;
     // The mouse stays with the terminal, so that a path on the screen can be copied.
     guard.toggle_mouse()?;
+    if tells_keys_apart() {
+        app.new_line = "shift+enter";
+    }
     let mut outside = Outside {
         w,
         tell,
@@ -854,6 +1037,10 @@ pub fn run_window(w: Window) -> TuiResult<()> {
     while !ending.asked.load(Ordering::Relaxed) {
         outside.hear(&mut app);
         app.now = Utc::now();
+        outside.ask_accounts(&mut app);
+        if let Some(act) = app.waiting() {
+            outside.start(&mut app, act);
+        }
         guard.screen.draw(|f| app.draw(f))?;
         if !event::poll(Duration::from_millis(100))? {
             continue;
@@ -922,6 +1109,7 @@ impl Outside {
                     self.take_in(app, view);
                 }
                 News::Models(vendor, models) => app.show_models(vendor, models),
+                News::Address(id, address) => app.show_address(&id, address),
                 News::Did(outcome, view) => {
                     app.end(outcome.as_ref().err().cloned());
                     match outcome {
@@ -980,6 +1168,23 @@ impl Outside {
             std::thread::spawn(move || {
                 let models = accounts::models(&root, &account).ok();
                 let _ = tell.send(News::Models(vendor, models));
+            });
+        }
+    }
+
+    /// Asks the tools of the accounts in sight whose they are and how much of them is used.
+    fn ask_accounts(&self, app: &mut App) {
+        for account in app.to_ask() {
+            let (root, tell) = (self.w.root.clone(), self.tell.clone());
+            let look = self.look.clone();
+            std::thread::spawn(move || {
+                std::thread::scope(|both| {
+                    // Without an answer the last reading stays.
+                    let _ = both.spawn(|| accounts::read_limits(&root, &account).is_ok());
+                    let address = accounts::address(&root, &account).ok().flatten();
+                    let _ = tell.send(News::Address(account.id.clone(), address));
+                });
+                let _ = look.send(());
             });
         }
     }
@@ -1077,9 +1282,16 @@ fn carry_out(root: &Path, project: &Path, view: &View, act: Do) -> Result<Outcom
     let decide = |decision| OwnerCommand::Decide { decision };
     match act {
         Do::Say(text) => {
-            send(home, decide(OwnerDecision::Say { text }))?;
+            let instead_of = None;
+            send(home, decide(OwnerDecision::Say { text, instead_of }))?;
             Ok(Outcome::Sent)
         }
+        Do::SayInstead(of, text) => {
+            let instead_of = Some(of);
+            send(home, decide(OwnerDecision::Say { text, instead_of }))?;
+            Ok(Outcome::Sent)
+        }
+        Do::Interrupt => send(home, OwnerCommand::Interrupt).map(|()| Outcome::Seen),
         Do::Stop => send(home, OwnerCommand::Stop).map(|()| Outcome::Seen),
         Do::GoOn => {
             send(home, OwnerCommand::Resume { provider: None })?;

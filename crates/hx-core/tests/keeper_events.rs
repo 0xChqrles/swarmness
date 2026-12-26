@@ -535,3 +535,58 @@ fn a_ledger_built_again_from_its_events_gives_the_same_records() {
     h.l.rebuild().unwrap();
     assert_eq!(h.all(), all);
 }
+
+/// Going back is one message in place of another: nothing is deleted, and it can be done again.
+#[test]
+fn the_talk_goes_on_from_where_the_owner_went_back() {
+    let mut h = Home::new();
+    let mut at = Vec::new();
+    for (n, who, text, instead_of) in [
+        (1, "owner", "one", None),
+        (2, "keeper", "two", None),
+        (3, "owner", "three", None),
+        (4, "keeper", "four", None),
+        (5, "owner", "five", Some("n3")),
+        (6, "keeper", "six", None),
+        (7, "owner", "seven", Some("n5")),
+    ] {
+        let by = if who == "owner" { "owner" } else { "runner" };
+        let more =
+            json!({"id": format!("n{n}"), "who": who, "text": text, "instead_of": instead_of});
+        h.add("message.said", by, message(more));
+        at.push(messages(&h.l).unwrap().pop().unwrap().at);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let said = |h: &Home| -> Vec<String> {
+        let all = messages(&h.l).unwrap().into_iter();
+        all.map(|m| m.text).collect()
+    };
+    assert_eq!(said(&h), ["one", "two", "seven"]);
+    assert_eq!(next_id(&h.l, "n").unwrap(), "n8");
+    // The earliest point, for one who has heard neither, and the last for one who heard the first.
+    let start = chrono::DateTime::UNIX_EPOCH;
+    let to = |at, is_reworded| Some(WentBack { at, is_reworded });
+    assert_eq!(went_back(&h.l, start).unwrap(), to(at[2], false));
+    assert_eq!(went_back(&h.l, at[4]).unwrap(), to(at[4], true));
+    assert_eq!(went_back(&h.l, at[6]).unwrap(), None);
+
+    let goal = json!({"id": "n8", "who": "owner", "text": "Another.", "instead_of": GOAL});
+    h.add("message.said", "owner", message(goal));
+    assert_eq!(said(&h), [""; 0]);
+    assert_eq!(went_back(&h.l, at[6]).unwrap(), to(start, false));
+
+    // The keeper cannot, and it is always a message or the goal.
+    for (by, more) in [
+        ("runner", json!({"id": "n9", "instead_of": "n1"})),
+        (
+            "owner",
+            json!({"id": "n9", "who": "owner", "instead_of": "t1"}),
+        ),
+        (
+            "owner",
+            json!({"id": "n9", "who": "owner", "instead_of": "n1.2"}),
+        ),
+    ] {
+        assert!(h.l.append("message.said", by, message(more)).is_err());
+    }
+}

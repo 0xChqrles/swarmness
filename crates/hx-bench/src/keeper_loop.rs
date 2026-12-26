@@ -24,11 +24,11 @@ use hx_adapters::types::{
 };
 use hx_adapters::{is_process_group_alive, stop_process_group, Adapter};
 use hx_core::keeper::{
-    calls, instruments_in_use, messages, next_id, sessions, tasks, versions, wakes, Call,
-    Instrument, Message, Role, Session, SessionEnd, SessionState, Task, TaskState, Version, Wake,
-    Who, CUT_OFF, ENDED, GOAL, PAGE, SAID_MAX_BYTES, START,
+    calls, instruments_in_use, messages, next_id, sessions, talk, tasks, versions, wakes,
+    went_back, Call, Instrument, Message, Role, Session, SessionEnd, SessionState, Task, TaskState,
+    Version, Wake, WentBack, Who, CUT_OFF, ENDED, GOAL, PAGE, SAID_MAX_BYTES, START,
 };
-use hx_core::{load_charter, Ledger};
+use hx_core::Ledger;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -40,7 +40,7 @@ use crate::common::{
     atomic_write_bytes, atomic_write_json, plain, remove_tree_force, truncate_str_chars,
     BenchError, Result,
 };
-use crate::instrument::instrument_dir;
+use crate::instrument::{copy_folder, instrument_dir};
 use crate::keeper_prompt::{keeper_prompt, worker_prompt};
 use crate::leftovers::end_leftovers;
 use crate::services::Service;
@@ -58,6 +58,12 @@ pub const DISK_LEFT: u64 = 1_000_000_000;
 pub(crate) const STOP_GRACE: StdDuration = StdDuration::from_secs(1);
 /// The reason of the one wake that nothing asked for.
 const NOTHING_PLANNED: &str = "no task or call is open and nothing is planned";
+/// What the next keeper hears of an owner who went back in the talk.
+const WENT_BACK: &str =
+    "the owner went back to an earlier point of the talk and goes on from there \
+    in other words: what was said after it is gone, and your notes are as they were then. The \
+    workers and calls started since go on, and versions, instruments and what you gave are still \
+    there: look, and stop what no longer fits";
 /// Why a call was cut off.
 const WAS_STOPPED: &str = "hx was stopped";
 pub(crate) const BROKE_OFF: &str = "hx broke off";
@@ -86,6 +92,8 @@ pub(crate) struct KeeperLoop {
     /// The last message of the owner that the running keeper was given: an answer to it brings only
     /// newer ones.
     pub(crate) told: Option<String>,
+    /// To where the keeper was taken back, until the next one starts.
+    back_at: Option<WentBack>,
     /// While it runs, the Mac does not go to sleep by itself.
     awake: Option<Child>,
     last_pass: Option<StdDuration>,
@@ -133,6 +141,7 @@ impl<S: AlertSink> Supervisor<S> {
             services: BTreeMap::new(),
             has_room: true,
             told: None,
+            back_at: None,
             awake: None,
             last_pass: None,
             is_cleared: false,
@@ -156,6 +165,7 @@ impl<S: AlertSink> Supervisor<S> {
             return Ok(());
         }
         keeper.has_room = !self.disk_above_watermark;
+        keeper.go_back(&mut self.bench, now)?;
         keeper.answer_requests(&mut self.bench, now)?;
         keeper.collect_ended(&mut self.bench, now)?;
         keeper.end_taken_away(&mut self.bench, now)?;
@@ -169,6 +179,14 @@ impl<S: AlertSink> Supervisor<S> {
         let is_needed = is_wanted || keeper.has_work(self.bench.ledger())?;
         keeper.keep_awake(is_needed);
         Ok(())
+    }
+
+    /// The owner stops the keeper. The workers and the calls go on.
+    pub fn interrupt_keeper(&mut self, now: DateTime<Utc>) -> Result<()> {
+        match self.keeper.as_mut() {
+            Some(keeper) => keeper.end_keeper(&mut self.bench, SessionEnd::Interrupted, now),
+            None => Ok(()),
+        }
     }
 
     /// Runs in every pass, also in one of a goal that is stopped: a service takes time to end.
@@ -243,6 +261,60 @@ impl KeeperLoop {
             if task.state == TaskState::Running {
                 self.put_back(bench, task)?;
             }
+        }
+        Ok(())
+    }
+
+    fn end_keeper(
+        &mut self,
+        bench: &mut BenchService,
+        end: SessionEnd,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let keeper = self.live.values().find(|l| l.session.role == Role::Keeper);
+        if let Some(id) = keeper.map(|l| l.session.id.clone()) {
+            self.end_session(bench, &id, Over::Hx(end), now)?;
+        }
+        Ok(())
+    }
+
+    /// When the owner has gone back in the talk, the keeper goes back too: the one at work ends, and
+    /// its notes are again as they were. The workers go on, and all that was made stays.
+    fn go_back(&mut self, bench: &mut BenchService, now: DateTime<Utc>) -> Result<()> {
+        let last = last_keeper(bench.ledger())?;
+        let since = last.map_or(DateTime::UNIX_EPOCH, |s| s.started_at);
+        let to = went_back(bench.ledger(), since)?;
+        if to.is_none() || to == self.back_at {
+            self.back_at = to;
+            return Ok(());
+        }
+        let Some(back) = to else { return Ok(()) };
+        self.end_keeper(bench, SessionEnd::Stopped, now)?;
+        // The first one that heard what is taken back.
+        let heard = |s: &Session| {
+            let was_there = !back.is_reworded && s.ended_at.is_none_or(|end| end >= back.at);
+            s.role == Role::Keeper && (was_there || s.started_at >= back.at)
+        };
+        let all = sessions(bench.ledger())?.into_iter().filter(heard);
+        let mut kept = all.map(|s| self.session_dir(bench, &s.id).join("notes"));
+        if let Some(kept) = kept.find(|kept| kept.is_dir()) {
+            let own = self.keeper_dir();
+            remove(&own.join("notes.md"))?;
+            remove(&own.join("notes"))?;
+            copy_folder(&kept, &own, Path::new(""))?;
+        }
+        self.back_at = to;
+        Ok(())
+    }
+
+    /// Keeps the notes as this keeper finds them, for an owner who goes back to before it.
+    fn keep_notes(&self, dir: &Path) -> Result<()> {
+        let (own, kept) = (self.keeper_dir(), dir.join("notes"));
+        fresh_dir(&kept)?;
+        fs::copy(own.join("notes.md"), kept.join("notes.md"))?;
+        if own.join("notes").is_dir() {
+            fs::create_dir(kept.join("notes"))?;
+            copy_folder(&own.join("notes"), &kept.join("notes"), Path::new(""))?;
         }
         Ok(())
     }
@@ -458,7 +530,9 @@ impl KeeperLoop {
         let is_at_work = !self.live.is_empty() || self.services.iter().any(serves);
         let waits = |last: Session| last.wake_at.is_some();
         let all = self.config.tools.accounts()?;
-        Ok(is_at_work || is_work_open(l, &all)? || last_whole_wake(l)?.is_some_and(waits))
+        let is_waited_for =
+            last_whole_wake(l)?.is_some_and(waits) && !is_held(l, last_keeper(l)?.as_ref())?;
+        Ok(is_at_work || is_work_open(l, &all)? || is_waited_for)
     }
 
     fn keep_awake(&mut self, is_needed: bool) {
@@ -629,7 +703,10 @@ impl KeeperLoop {
                 task.why = None;
                 record(bench, "task.changed", &task)?;
             }
-            None => self.told = last_of_owner(&messages(bench.ledger())?),
+            None => {
+                self.told = last_of_owner(&messages(bench.ledger())?);
+                self.back_at = None;
+            }
         }
         let (adapter, handle, folder) = launched;
         let live = Live {
@@ -707,7 +784,14 @@ impl KeeperLoop {
                 folder.join("project"),
                 self.worker_folder(bench, &folder, task)?,
             ),
-            None => (folder.clone(), self.keeper_folder(bench, &folder, session)?),
+            None => {
+                let prompt = self.keeper_folder(bench, &folder, session)?;
+                // Notes that cannot be copied hold up nobody: going back then leaves them.
+                if self.keep_notes(&dir).is_err() {
+                    remove(&dir.join("notes"))?;
+                }
+                (folder.clone(), prompt)
+            }
         };
         ask::prepare(&folder, &self.config.ask_program)?;
         fs::write(dir.join("prompt.md"), prompt)?;
@@ -759,10 +843,10 @@ impl KeeperLoop {
         if fs::symlink_metadata(folder.join("notes.md")).is_err() {
             fs::write(folder.join("notes.md"), "")?;
         }
-        let goal = load_charter(ledger, GOAL)?.1.goal.statement;
-        let said = messages(ledger)?;
+        let talk = talk(ledger)?;
         let since = session.why.as_deref().unwrap_or_default();
-        Ok(keeper_prompt(&goal, &self.config.project, &said, since))
+        let project = &self.config.project;
+        Ok(keeper_prompt(&talk.goal, project, &talk.messages, since))
     }
 
     /// Ends every call and every session, with what the sessions left running, and puts the tasks
@@ -862,14 +946,22 @@ pub fn wake_reason(
     silent: &[String],
     now: DateTime<Utc>,
 ) -> Result<Option<String>> {
+    let last = last_keeper(l)?;
+    if is_held(l, last.as_ref())? {
+        return Ok(None);
+    }
     let why = what_happened(l, all, silent, now)?;
-    let last = last_keeper(l)?.filter(|s| s.end != Some(SessionEnd::Ended));
+    let last = last.filter(|s| s.end != Some(SessionEnd::Ended));
     let (Some(why), Some(last)) = (&why, last) else {
         return Ok(why);
     };
     // Its notes do not say what that one has done already.
-    if last.end != Some(SessionEnd::Failed) {
-        return Ok(Some(format!("{why}; your last session was cut off")));
+    match last.end {
+        Some(SessionEnd::Failed) => {}
+        Some(SessionEnd::Interrupted) => {
+            return Ok(Some(format!("{why}; the owner stopped your last session")))
+        }
+        _ => return Ok(Some(format!("{why}; your last session was cut off"))),
     }
     let model = last.model.map(|m| format!("/{m}")).unwrap_or_default();
     let effort = last.effort.map(|e| format!("@{e}")).unwrap_or_default();
@@ -878,6 +970,16 @@ pub fn wake_reason(
     Ok(Some(format!(
         "{why}; your last session, as {who}, failed: {words}"
     )))
+}
+
+/// The owner stopped the last keeper, and has not written since: nothing starts another one.
+fn is_held(l: &Ledger, last: Option<&Session>) -> Result<bool> {
+    let interrupted = last.filter(|s| s.end == Some(SessionEnd::Interrupted));
+    let Some(at) = interrupted.and_then(|s| s.ended_at) else {
+        return Ok(false);
+    };
+    let is_new = |m: &Message| m.who == Who::Owner && m.at >= at;
+    Ok(!messages(l)?.iter().any(is_new) && went_back(l, at)?.is_none())
 }
 
 /// Whom the next keeper is asked to be: what a keeper named, or what the owner chose in the window,
@@ -921,6 +1023,9 @@ fn what_happened(
     said.retain(|m| m.at >= since);
     if said.iter().any(|m| m.who == Who::Owner) {
         why.push("the owner wrote".to_string());
+    }
+    if went_back(l, since)?.is_some() {
+        why.push(WENT_BACK.to_string());
     }
     let tasks = tasks(l)?;
     let is_over = |t: &&Task| t.state == TaskState::Ended && t.at >= since;
