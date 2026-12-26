@@ -484,7 +484,7 @@ fn each_screen_says_what_the_specification_says() {
             "space turn off, asks first x remove a add esc back",
         ),
         ("accounts-many", "18 % left"),
-        ("accounts-many", "No 5-hour limit"),
+        ("accounts-many", "no limit"),
         ("accounts-full", "me@work.example."),
         ("accounts-unnamed", "It is not known which limit that is. "),
         ("accounts-out", "Signed out Paid usage is on"),
@@ -1514,7 +1514,7 @@ fn an_old_use_is_not_shown() {
     assert!(said.contains("5 hours not known yet"), "{said}");
     assert!(said.contains("Week 50 % left"), "{said}");
     assert!(!said.contains("10 %"), "{said}");
-    assert!(!said.contains("No 5-hour limit"), "{said}");
+    assert!(!said.contains("no limit"), "{said}");
 }
 
 /// Whose an account is and how much of it is left, as its tool says it.
@@ -1657,15 +1657,15 @@ fn how_much_is_left_of_every_account_is_in_sight_at_once() {
                     "{n} at {size:?}: {all}"
                 );
             }
-            assert!(all.contains("No 5-hour limit"), "{all}");
+            assert!(all.contains("no limit"), "{all}");
         }
-        // Here the first number of each is large. One is a red field, and one has no other number.
+        // Here the first number of each is large. One is a red field, and one has no 5 hours.
         let all = rows(&mut a, (160, 44));
         let accounts = if name == "accounts-many" { 5 } else { 8 };
         let large = large_ones(&all);
-        assert_eq!(large, accounts, "{all:#?}");
+        assert_eq!(large, accounts - 1, "{all:#?}");
         let small = all.iter().map(|r| r.matches(" % left").count());
-        assert_eq!(small.sum::<usize>(), accounts - 1);
+        assert_eq!(small.sum::<usize>(), accounts, "the week of each: {all:#?}");
     }
     // A week that is nearly used up weighs as much as the 5 hours: it has their dots.
     let mut a = scene("accounts-eight");
@@ -1707,7 +1707,7 @@ fn every_number_says_that_it_is_left() {
 /// The owner: "it means I have a x20 sub with no 5h limit". The week takes its place then, and it is
 /// said once. While nothing is known of the week it is still known that there are no 5 hours.
 #[test]
-fn a_plan_without_5_hours_has_only_its_week() {
+fn a_plan_without_5_hours_says_so_and_its_week_stands_as_any_other() {
     let week = example::used("claude-1", None, Some((0.53, 7200)));
     let unread = account("claude-1", None);
     for (a, says) in [(week, "47 % left"), (unread, "not known yet")] {
@@ -1719,10 +1719,11 @@ fn a_plan_without_5_hours_has_only_its_week() {
         for size in [(160, 44), (110, 32), (80, 24), (60, 20), (40, 12)] {
             let all = rows(&mut a, size).join("\n");
             assert_eq!(all.matches("Week  ").count(), 1, "{size:?}: {all}");
-            assert_eq!(all.matches("No 5-hour limit").count(), 1, "{all}");
-            assert!(!all.contains("5 hours"), "{size:?}: {all}");
-            let is_large = says.starts_with("47") && large_ones(&rows(&mut a, size)) == 1;
-            assert!(is_large || all.contains(says), "{size:?}: {all}");
+            assert_eq!(all.matches("5 hours").count(), 1, "{size:?}: {all}");
+            assert_eq!(all.matches("no limit").count(), 1, "{size:?}: {all}");
+            assert!(all.contains(says), "{size:?}: {all}");
+            assert!(!all.contains('●'), "no dots for no limit, {size:?}: {all}");
+            assert_eq!(large_ones(&rows(&mut a, size)), 0, "{size:?}: {all}");
         }
     }
 }
@@ -1924,12 +1925,12 @@ fn the_sidebar_has_a_line_of_dots_for_each_limit() {
         (buf, side, text)
     };
     let (buf, all, text) = side("work-many", (160, 44));
-    let left = "Claude 1 5 hours 39 % left Week 80 % left Claude 2 Week 47 % left ChatGPT 1 \
+    let left = "Claude 1 5 hours 39 % left Week 80 % left Claude 2 5 hours no limit Week 47 % left ChatGPT 1 \
                 5 hours 100 % left Week 91 % left ChatGPT 2 off 5 hours 18 % left Week 24 % left \
                 Antigravity 1 5 hours Used up until ";
     assert!(text.contains(left), "{text}");
-    // The only limit of a plan is its first one, and has the large dots.
-    for (words, dot) in [("80 % left", '•'), ("47 % left", '●')] {
+    // A week has the small dots, also where the plan has no 5 hours.
+    for (words, dot) in [("39 % left", '●'), ("80 % left", '•'), ("47 % left", '•')] {
         let row = all.iter().find(|r| r.contains(words)).unwrap();
         assert!(row.contains(dot), "{row}");
     }
