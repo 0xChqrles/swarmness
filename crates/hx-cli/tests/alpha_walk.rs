@@ -188,7 +188,8 @@ impl Window {
         self.screen.lock().unwrap().text()
     }
 
-    /// The screen once it shows all of `words`. A sentence may be broken into lines.
+    /// The screen once it shows all of `words`. A sentence may be broken into lines, and stand in
+    /// one of two columns.
     fn sees(&self, words: &[&str]) -> String {
         let start = Instant::now();
         let mut before = String::new();
@@ -197,7 +198,10 @@ impl Window {
             if text != before && std::env::var_os("HX_WALK_SHOW").is_some() {
                 eprintln!("{}\n{text}\n", "=".repeat(SIZE.0));
             }
-            let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let halves = text.lines().map(|l| l.split_once(" │").unwrap_or((l, "")));
+            let (left, right): (Vec<&str>, Vec<&str>) = halves.unzip();
+            let flat = left.iter().chain(&right).flat_map(|l| l.split_whitespace());
+            let flat = flat.collect::<Vec<_>>().join(" ");
             if words.iter().all(|w| flat.contains(w)) {
                 return text;
             }
@@ -486,7 +490,8 @@ fn connect(place: &Place, add: &[&str]) -> Window {
     // The tool has said how much of it is used.
     w.sees(&[
         "Which accounts may I use?",
-        "[ ] Claude 1 on this Mac",
+        "[ ] Claude 1",
+        "Claude 1 not selected on this Mac",
         "20 %",
     ]);
     w.types(" ");
@@ -499,7 +504,8 @@ fn connect(place: &Place, add: &[&str]) -> Window {
         let name = format!("{account} {}", if *account == "Claude" { 2 } else { 1 });
         w.sees(&[
             &format!("{name} is connected."),
-            &format!("[x] {name} connected"),
+            &format!("[x] {name}"),
+            &format!("{name} selected connected"),
         ]);
     }
     w.types("\r");
@@ -522,7 +528,9 @@ fn choose_row(w: &mut Window, row: &str) {
             .iter()
             .any(|mark| l.starts_with(mark))
     };
-    let mut rows = screen.lines().filter(is_row);
+    // What is said about the chosen one stands beside the list.
+    let list = screen.lines().map(|l| l.split(" │").next().unwrap());
+    let mut rows = list.filter(is_row);
     let place = rows.position(|l| l.trim() == row).unwrap();
     w.types(&"\x1b[A".repeat(9));
     w.types(&"\x1b[B".repeat(place));

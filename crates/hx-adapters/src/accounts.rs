@@ -37,6 +37,8 @@ const REST: TimeDelta = TimeDelta::minutes(10);
 
 /// Why an account rests after a session that failed.
 pub const FAILED_LAST: &str = "the last session failed";
+/// Why it is closed after one that used it up.
+pub const LIMIT_REACHED: &str = "limit reached";
 
 /// How long a tool may take to answer a question about itself, and then to end.
 const ANSWER: Duration = Duration::from_secs(30);
@@ -365,7 +367,7 @@ pub fn after(
 
     a.limits.closed.retain(|_, c| c.until > now);
     let why = match end {
-        SessionEnd::Limit => "limit reached",
+        SessionEnd::Limit => LIMIT_REACHED,
         SessionEnd::Throttle => "too many requests",
         SessionEnd::Failed => FAILED_LAST,
         SessionEnd::SignedOut => {

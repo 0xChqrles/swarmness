@@ -168,7 +168,15 @@ enum At {
     Prompt(String),
     Tab(Tab),
     Task(String),
+    /// A row of the accounts, by its id.
+    Account(String),
+    /// The box of an account.
+    Box(String),
+    /// What a key does, where the foot of the accounts says it.
+    Key(KeyCode),
+    /// An entry of the settings, or of the panel that stands in front.
     Item(Item),
+    Leaving(Leaving),
     Page(u16),
     /// Text that can be marked and copied.
     Text,
@@ -764,9 +772,6 @@ impl App {
             MouseEventKind::ScrollDown => self.wheel(-3),
             MouseEventKind::Down(MouseButton::Left) => {
                 self.mark = None;
-                if matches!(self.front, Front::Leaving(_)) {
-                    return None;
-                }
                 let hit = self.places.iter().find(|(there, _)| there.contains(at));
                 match hit.map(|(_, what)| what.clone())? {
                     At::Tab(tab) => self.open(tab),
@@ -777,6 +782,19 @@ impl App {
                         self.task.select(id);
                         self.tail = Tail::default();
                     }
+                    At::Account(id) => return self.press_account(id, false),
+                    At::Box(id) => return self.press_account(id, true),
+                    At::Key(code) => return self.press_key(code),
+                    At::Item(item) if matches!(self.front, Front::Menu(_)) => {
+                        if self.front == Front::Menu(item) {
+                            return self.press_key(KeyCode::Enter);
+                        }
+                        self.front = Front::Menu(item);
+                    }
+                    At::Leaving(item) if self.front == Front::Leaving(item) => {
+                        return self.press_key(KeyCode::Enter);
+                    }
+                    At::Leaving(item) => self.front = Front::Leaving(item),
                     At::Item(item) if self.front == Front::Settings(item) => {
                         if self.busy.is_some() {
                             return None;
@@ -809,6 +827,29 @@ impl App {
             }
             _ => {}
         }
+        None
+    }
+
+    fn press_key(&mut self, code: KeyCode) -> Option<Do> {
+        self.key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    /// As in the settings: a first press chooses a row, and a second one does what it is for. A box
+    /// needs only one.
+    fn press_account(&mut self, id: String, is_box: bool) -> Option<Do> {
+        let rows = self.account_rows();
+        let at = rows.iter().position(|row| row.id() == id)?;
+        let does = match rows[at] {
+            AccountRow::There(_) => KeyCode::Char(' '),
+            AccountRow::Add(_) => KeyCode::Enter,
+        };
+        let was_chosen = at == self.chosen.index();
+        (self.note, self.note_ends) = (None, None);
+        self.chosen.select(id);
+        if is_box || was_chosen {
+            return self.press_key(does);
+        }
+        self.scroll = Scroll::default();
         None
     }
 
@@ -1346,8 +1387,11 @@ impl App {
         self.chosen.follow(&ids);
         let row = &rows[self.chosen.index()];
         match (code, row) {
-            (KeyCode::Up, _) => self.chosen.step(&ids, -1),
-            (KeyCode::Down, _) => self.chosen.step(&ids, 1),
+            (KeyCode::Up | KeyCode::Down, _) => {
+                let by = if code == KeyCode::Up { -1 } else { 1 };
+                self.chosen.step(&ids, by);
+                self.scroll = Scroll::default();
+            }
             (KeyCode::Char(' '), AccountRow::There(a)) => {
                 self.boxes.insert(a.id.clone(), !self.is_selected(a));
             }
