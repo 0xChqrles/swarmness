@@ -5,15 +5,17 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use hx_adapters::accounts::{self, tool_path, Account, VENDORS};
+use chrono::Utc;
+use hx_adapters::accounts::{self, can_start, tool_path, Account, VENDORS};
 use hx_adapters::ProviderKind;
+use hx_bench::ask::clock;
 use hx_bench::goal::find_goal;
 use hx_bench::host_faults::{DiskSpaceProbe, SystemDiskSpaceProbe};
 use hx_bench::keeper_loop::DISK_LEFT;
 use hx_bench::morning::{is_supervisor_running, open_verified_ledger};
 use hx_bench::versions::what_it_starts_from;
 use hx_core::keeper::{
-    self, GoalFile, Instrument, InstrumentState, Message, Session, Task, Version, GOAL,
+    self, Call, GoalFile, Instrument, InstrumentState, Message, Session, Task, GOAL, PAGE,
 };
 use hx_core::{load_charter, Ledger};
 
@@ -29,10 +31,10 @@ pub struct View {
     pub goal: Option<String>,
     pub messages: Vec<Message>,
     pub tasks: Vec<Task>,
-    pub versions: Vec<Version>,
     pub sessions: Vec<Session>,
-    /// The history, the newest last.
+    /// The history of all of them, the newest last.
     pub instruments: Vec<Instrument>,
+    pub calls: Vec<Call>,
     /// Where the page is, while one is online.
     pub port: Option<u16>,
     /// Why it does not answer there.
@@ -64,9 +66,12 @@ pub fn read_goal(home: &Path) -> io::Result<View> {
     let opened = open_verified_ledger(home).map_err(io::Error::other)?;
     let mut view = records(&opened.ledger).map_err(io::Error::other)?;
     let file: GoalFile = serde_json::from_slice(&fs::read(home.join("goal.json"))?)?;
-    let page = keeper::page_online(&opened.ledger).map_err(io::Error::other)?;
-    view.port = file.port.filter(|_| page.is_some());
     view.stopped = home.join("STOP").exists();
+    let serves = |o: &&Instrument| can_start(&home.join("instruments").join(&o.id).join("serve"));
+    let in_use = keeper::in_use(&view.instruments);
+    let page = in_use.into_iter().find(|o| o.name == PAGE).filter(serves);
+    let port = file.ports.get(PAGE).copied();
+    view.port = port.filter(|_| page.is_some() && !view.stopped);
     view.running = is_supervisor_running(home);
     let trouble = |file: &str| {
         let said = fs::read_to_string(home.join(file)).unwrap_or_default();
@@ -79,7 +84,7 @@ pub fn read_goal(home: &Path) -> io::Result<View> {
     view.trouble = trouble("log/trouble")
         .filter(|_| !view.running)
         .or(is_full.then_some(full));
-    view.page_trouble = trouble("page/trouble");
+    view.page_trouble = trouble("services/page/trouble");
     view.home = Some(home.to_path_buf());
     Ok(view)
 }
@@ -90,20 +95,20 @@ fn records(l: &Ledger) -> hx_core::Result<View> {
         goal: Some(charter.goal.statement),
         messages: keeper::messages(l)?,
         tasks: keeper::tasks(l)?,
-        versions: keeper::versions(l)?,
         sessions: keeper::sessions(l)?,
         instruments: keeper::instruments(l)?,
+        calls: keeper::calls(l)?,
         ..View::default()
     })
 }
 
-/// What changed in an instrument since the one before, and its files as text.
+/// What changed in an instrument since it was put in use before, and its files as text.
 pub fn papers(home: &Path, all: &[Instrument], id: &str) -> io::Result<String> {
-    let in_use = |o: &&Instrument| o.state == InstrumentState::InUse;
-    let before = all.iter().take_while(|o| o.id != id).filter(in_use).last();
     let Some(it) = all.iter().find(|o| o.id == id) else {
         return Err(io::Error::other(format!("there is no {id}")));
     };
+    let in_use = |o: &&Instrument| o.name == it.name && o.state == InstrumentState::InUse;
+    let before = all.iter().take_while(|o| o.id != id).filter(in_use).last();
     let mut text = it.text.trim().to_string();
     if it.state == InstrumentState::Dropped {
         return Ok(text);
@@ -120,17 +125,12 @@ pub fn papers(home: &Path, all: &[Instrument], id: &str) -> io::Result<String> {
             "" => "Nothing.".to_string(),
             changed => changed.to_string(),
         };
-        let number = number(before);
-        text += &format!("\n\nWhat changed since instrument {number}\n\n{changed}");
+        let since = clock(before.at, Utc::now());
+        text += &format!("\n\nWhat changed since {since}\n\n{changed}");
     }
     let mut left = PAPERS_MAX_BYTES;
     add_files(&folder.join(id), Path::new(""), &mut left, &mut text)?;
     Ok(text)
-}
-
-/// `o3` is instrument 3.
-pub(super) fn number(o: &Instrument) -> &str {
-    o.id.trim_start_matches('o')
 }
 
 fn add_files(dir: &Path, below: &Path, left: &mut u64, text: &mut String) -> io::Result<()> {

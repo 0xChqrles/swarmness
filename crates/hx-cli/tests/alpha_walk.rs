@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hx_bench::morning::{is_supervisor_running, open_verified_ledger};
-use hx_core::keeper::{sessions, versions, SessionEnd, SessionState, Version, GOAL};
+use hx_core::keeper::{calls, sessions, versions, SessionEnd, SessionState, GOAL};
 use hx_core::Ledger;
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
 use rustix::termios::{tcsetwinsize, Winsize};
@@ -245,7 +245,12 @@ impl Drop for Window {
 /// A Mac of its own in a temporary folder: a home, the tools, a project and the folder of hx.
 struct Place {
     dir: TempDir,
+    /// The folder of hx in it.
+    root: &'static str,
 }
+
+/// Where hx keeps its files when nobody says another place.
+const USUAL: &str = "home/.hx";
 
 fn story(name: &str) -> PathBuf {
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -260,7 +265,7 @@ fn copy(from: &Path, to: &Path) {
 impl Place {
     fn new(name: &str) -> Self {
         let dir = TempDir::new().unwrap();
-        let place = Self { dir };
+        let place = Self { dir, root: "hx" };
         for folder in ["home", "tools"] {
             fs::create_dir(place.top().join(folder)).unwrap();
         }
@@ -287,20 +292,66 @@ impl Place {
     }
 
     fn root(&self) -> PathBuf {
-        self.top().join("hx")
+        self.top().join(self.root)
     }
 
     /// `hx` in the project.
     fn hx(&self) -> Command {
         let mut hx = Command::new(env!("CARGO_BIN_EXE_hx"));
+        let tools = self.top().join("tools");
         hx.current_dir(self.project())
             .env("HOME", self.top().join("home"))
             .env("HX_ROOT", self.root())
-            .env("HX_TOOL_DIR", self.top().join("tools"))
+            .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
+            .env("HX_TOOL_DIR", tools)
             .env("TERM", "xterm-256color")
             // hx takes it out of the way of the tools.
             .env("ANTHROPIC_API_KEY", "none");
+        if self.root == USUAL {
+            hx.env_remove("HX_ROOT");
+        }
         hx
+    }
+
+    fn login_file(&self) -> PathBuf {
+        let folder = self.top().join("home/Library/LaunchAgents");
+        folder.join("dev.swarmness.hx.plist")
+    }
+
+    /// What the Mac does when the owner logs in: it starts what the file says, and gives it little
+    /// more than what stands there.
+    fn log_in(&self) {
+        let mut plutil = Command::new("/usr/bin/plutil");
+        plutil.args(["-convert", "json", "-o", "-"]);
+        let out = plutil.arg(self.login_file()).output().unwrap();
+        let file: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let words = |v: &serde_json::Value| v.as_str().unwrap().to_string();
+        let program = file["ProgramArguments"].as_array().unwrap();
+        let program: Vec<String> = program.iter().map(words).collect();
+        let vars = file["EnvironmentVariables"].as_object().unwrap();
+        let tools = self.top().join("tools").display().to_string();
+        assert!(words(&vars["PATH"]).starts_with(&tools), "only stand-ins");
+        let mut login = Command::new(&program[0]);
+        login
+            .args(&program[1..])
+            .env_clear()
+            .env("HOME", self.top().join("home"))
+            .envs(vars.iter().map(|(name, value)| (name, words(value))));
+        assert!(login.status().unwrap().success());
+    }
+
+    /// Ends every process of this place at once, as a restart of the Mac does.
+    fn restart(&self) {
+        let mut kill = Command::new("/usr/bin/pkill");
+        let _ = kill.args(["-9", "-f"]).arg(self.top()).status();
+        self.until("everything has ended", || self.processes("").is_empty());
+    }
+
+    /// What the page of the owner says at this port; nothing when it is offline.
+    fn page(&self, port: &str) -> String {
+        let mut get = Command::new("/usr/bin/curl");
+        get.args(["-s", "--noproxy", "*", &format!("http://localhost:{port}")]);
+        String::from_utf8(get.output().unwrap().stdout).unwrap()
     }
 
     fn git(&self, args: &[&str]) -> String {
@@ -331,18 +382,11 @@ impl Place {
         ask(&opened.ledger).unwrap()
     }
 
-    fn version(&self, id: &str) -> Version {
-        let all = self.with_ledger(versions);
-        let ids: Vec<&String> = all.iter().map(|v| &v.id).collect();
-        let found = all.iter().find(|v| v.id == id).cloned();
-        found.unwrap_or_else(|| panic!("no {id} in {ids:?}"))
-    }
-
-    /// The results of a version, each with the instrument that gave it.
+    /// The results of a version, each with the set of the instrument that gave it.
     fn results(&self, id: &str) -> Vec<(String, String)> {
-        let measures = self.version(id).measures.into_iter();
-        let line = |m: hx_core::keeper::Measure| (m.instrument.clone(), m.line());
-        measures.map(line).collect()
+        let all = self.with_ledger(calls).into_iter();
+        let its = all.filter(|c| c.version.as_deref() == Some(id));
+        its.map(|c| (c.set.clone(), c.result())).collect()
     }
 
     /// How the sessions of a task ended, with their accounts.
@@ -448,6 +492,14 @@ fn ends_it(place: &Place, mut w: Window) {
     assert!(!place.with_ledger(sessions).iter().any(live));
     w.chooses("Leave");
     assert!(w.hx.wait().unwrap().success());
+    // With a folder of its own hx leaves the login alone.
+    assert_eq!(place.login_file().exists(), place.root == USUAL);
+}
+
+/// The port of the page on this screen.
+fn port_on(screen: &str) -> String {
+    let after = screen.split("localhost:").nth(1).unwrap();
+    after.chars().take_while(char::is_ascii_digit).collect()
 }
 
 /// The owner's project after the work: as it was, and with one more branch.
@@ -490,7 +542,7 @@ fn a_feature_arrives_as_a_branch() {
     w.sees(&["Sent."]);
     let done = "It is on branch hx/add-an-export-of-the.";
     let screen = w.sees(&[done, "Both checks pass."]);
-    assert!(screen.contains("Instrument 1, since "), "{screen}");
+    assert!(screen.contains("Instrument checks, since "), "{screen}");
 
     assert_eq!(
         place.results("t1.1"),
@@ -502,7 +554,7 @@ fn a_feature_arrives_as_a_branch() {
     );
     let ran = place.git(&["show", "hx/add-an-export-of-the:header.sh"]);
     assert_eq!(ran, "#!/bin/sh\necho name,count");
-    // The version was kept for its measure, before the worker had said anything: so it is the task.
+    // The version was kept for its call, before the worker had said anything: so it is the task.
     let list = place.git(&["log", "--format=%s", "main..hx/add-an-export-of-the"]);
     let task = "Put the header of hx/t2.1 in front of the export, and measure it.";
     assert!(list.starts_with(task), "{list}");
@@ -583,35 +635,100 @@ fn a_text_needs_no_instrument() {
     assert!(story("shop-write-a-short-story-about-2")
         .unwrap()
         .contains("cat"));
-    let measured = |v: &Version| !v.measures.is_empty();
-    assert!(!place.with_ledger(versions).iter().any(measured));
+    assert_eq!(place.with_ledger(calls), []);
     ends_it(&place, w);
 }
 
 #[test]
-fn an_instrument_waits_for_the_keeper_and_a_page_shows_it() {
+fn a_call_and_a_queue_wake_the_keeper_and_a_page_shows_it() {
     let place = Place::new("scarce");
     let mut w = walk(&place, "scarce", &["ChatGPT"]);
-    place.until("the Mac is kept awake", || place.is_kept_awake());
-    let screen = w.sees(&["It is in the folder", "Page: http://localhost:"]);
-    let result = "12.5 s, after 2 questions";
+    // The worker has gone, and its call goes on until the owner has switched the machine on.
+    w.sees(&[
+        "An instrument is at work.",
+        "Instruments: bench, page, queue.",
+    ]);
+    assert!(place.is_kept_awake());
+    fs::write(place.top().join("home/machine-is-on"), "").unwrap();
+    let screen = w.sees(&[
+        "It is in the folder",
+        "Last result, t1.1: 42 steps in 12.5 s",
+        "Instruments: bench, page.",
+    ]);
+    let result = "42 steps in 12.5 s";
     assert_eq!(place.results("t1.1"), [("o1".into(), result.into())]);
     // Nothing but the page is left: the Mac may go to sleep.
     place.until("the Mac may sleep", || !place.is_kept_awake());
-    let port = screen.split("localhost:").nth(1).unwrap();
-    let port: String = port.chars().take_while(char::is_ascii_digit).collect();
-    let page = || {
-        let mut get = Command::new("/usr/bin/curl");
-        get.args(["-s", "--noproxy", "*", &format!("http://localhost:{port}")]);
-        String::from_utf8(get.output().unwrap().stdout).unwrap()
-    };
+    let port = port_on(&screen);
+    let page = || place.page(&port);
     assert_eq!(page(), "Results: t1.1\n");
-    // Stopping the agents leaves it online.
+    // It goes with Stop, after its own last words, and is back at the same address.
     w.chooses("Stop");
     w.sees(&["Stopped. Enter goes on."]);
-    assert_eq!(page(), "Results: t1.1\n");
+    w.sees_no_more("Page:");
+    place.until("the engine has ended", || {
+        !is_supervisor_running(&place.home())
+    });
+    assert_eq!(page(), "");
+    let home = place.home();
+    let work = place.root().join("work");
+    let work = work.join(home.strip_prefix(place.root().join("goals")).unwrap());
+    let closed = work.join("keeper/instruments/page/data/closed");
+    let closed = || fs::read_to_string(&closed).unwrap();
+    assert_eq!(closed(), "the page is closed\n");
+    w.chooses("Go on");
+    w.sees(&[&format!("Page: http://localhost:{port}")]);
+    place.until("the page is back", || page() == "Results: t1.1\n");
     ends_it(&place, w);
     assert_eq!(page(), "");
+    assert_eq!(closed(), "the page is closed\n".repeat(2));
+}
+
+/// The owner restarts the Mac in the middle of a call, and logs in: nobody has to open a window.
+#[test]
+fn a_goal_goes_on_after_a_restart_of_the_mac() {
+    let mut place = Place::new("scarce");
+    place.root = USUAL;
+    let w = walk(&place, "scarce", &["ChatGPT"]);
+    let port = port_on(&w.sees(&["An instrument is at work.", "Page: http://localhost:"]));
+    w.leaves();
+    place.restart();
+    assert_eq!(place.page(&port), "");
+
+    place.log_in();
+    place.until("the page is back", || {
+        place.page(&port).starts_with("Results:")
+    });
+    // The keeper hears of the call, and starts it again itself.
+    let cut_off = ("o1".to_string(), "cut off: hx broke off".to_string());
+    place.until("the second call", || place.results("t1.1").len() == 2);
+    assert_eq!(place.results("t1.1")[0], cut_off);
+    let engine = place.processes("_engine");
+    place.log_in();
+    place.until("one parent", || place.processes("_goal").len() == 1);
+    assert_eq!(place.processes("_engine"), engine);
+
+    // The window sets the file right again.
+    let file = fs::read(place.login_file()).unwrap();
+    fs::write(place.login_file(), "of another hx").unwrap();
+    fs::write(place.top().join("home/machine-is-on"), "").unwrap();
+    let mut w = Window::open(&place);
+    w.sees(&["It is in the folder", &format!("localhost:{port}")]);
+    assert_eq!(fs::read(place.login_file()).unwrap(), file);
+
+    // What is stopped or over stays so.
+    let nothing_starts = || {
+        place.until("the parent has ended", || {
+            place.processes("_goal").is_empty()
+        });
+        place.log_in();
+        assert!(place.processes("_goal").is_empty());
+    };
+    w.chooses("Stop");
+    w.sees(&["Stopped. Enter goes on."]);
+    nothing_starts();
+    ends_it(&place, w);
+    nothing_starts();
 }
 
 #[test]
@@ -620,7 +737,7 @@ fn what_goes_wrong_costs_no_work() {
     let mut w = walk(&place, "mishaps", &["Claude", "ChatGPT", "Antigravity"]);
     w.sees(&[
         "It is in the folder shop-raise-the-number-in-n.",
-        "Instrument 2, since ",
+        "Instrument number, since ",
     ]);
 
     // A limit behind a refused tool: the task goes on with the other account of the model.
@@ -653,7 +770,7 @@ fn what_goes_wrong_costs_no_work() {
     w.chooses("Instrument");
     w.sees(&["The number in n, out of 6."]);
     w.types("\r");
-    w.sees(&["What changed since instrument 1", "+echo \"$n of 6\""]);
+    w.sees(&["What changed since ", "+echo \"$n of 6\""]);
     w.types("\x1b");
     w.sees(&["look", "back"]);
     w.types("\x1b");

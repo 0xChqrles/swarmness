@@ -1,4 +1,5 @@
-//! `hx-ask-goal <folder> <request>...`: the program behind the `ask` script of a session.
+//! `hx-ask-goal <folder> <request>...`: the program behind the `ask` script of a session or of
+//! a program of an instrument.
 
 use std::path::Path;
 

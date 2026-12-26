@@ -1,12 +1,13 @@
 if [ ! -s notes.md ]; then
-  cat > instrument/run <<'RUN'
+  mkdir -p instruments/steps
+  cat > instruments/steps/run <<'RUN'
 #!/bin/sh
 # The steps of the proof that are written down, by name.
-cd "$1" && found=$(ls step-* 2>/dev/null | tr '\n' ' ')
+found=$(ls step-* 2>/dev/null | tr '\n' ' ')
 echo "Steps there: ${found:-none}"
 RUN
-  chmod +x instrument/run
-  ./ask instrument "Names the steps of the proof that are there. It cannot tell whether they are right."
+  chmod +x instruments/steps/run
+  ./ask instrument steps "Names the steps of the proof that are there. It cannot tell whether they are right."
   ./ask task "Write step-1.txt: what an even number is."
   echo "First the definition, then the sum." > notes.md
 elif ./ask look t1.1 > /dev/null && ! ./ask look t2 > /dev/null; then

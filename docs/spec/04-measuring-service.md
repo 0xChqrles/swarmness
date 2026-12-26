@@ -620,4 +620,4 @@ Beside the drift of the null history (section 8.10), acceptances under one judge
 
 ## 18. A goal that is started with `hx`
 
-Added on 2026-12-26. Nothing in this file holds for such a goal, and no rule or test in it changes. There the measuring is a program of the keeper, and hx keeps what it prints ([03](03-pack-interface.md#132-the-instrument)): no base and copy, no jobs, no error bar, no verdict. The owner, asked how often to measure: "it's not a rule, it depend on what judge the keeper will build". A keeper that needs repeated runs or a control writes them into its instrument.
+Added on 2026-12-26. Nothing in this file holds for such a goal, and no rule or test in it changes. There the keeper measures with instruments of its own, and hx keeps what they print ([03](03-pack-interface.md#132-instruments)): no base and copy, no jobs, no error bar, no verdict. The owner, asked how often to measure: "it's not a rule, it depend on what judge the keeper will build". A keeper that needs repeated runs or a control writes them into an instrument.

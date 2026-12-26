@@ -2,7 +2,7 @@
 //! (`docs/spec/12-strategist-and-owner-loop.md` §15, `docs/spec/07-quota.md` §13).
 //!
 //! The ledger holds everything that has to outlive this process. What is only in memory (the live
-//! sessions, their clocks, the call of the instrument) is made again by
+//! sessions, their clocks, the calls and services of the instruments) is made again by
 //! [`Supervisor::with_keeper`].
 
 use std::collections::BTreeMap;
@@ -22,8 +22,9 @@ use hx_adapters::types::{
 };
 use hx_adapters::{is_process_group_alive, stop_process_group, Adapter};
 use hx_core::keeper::{
-    instrument_in_use, messages, next_id, page_online, sessions, tasks, versions, Message, Role,
-    Session, SessionEnd, SessionState, Task, TaskState, Version, Who, GOAL, SAID_MAX_BYTES, START,
+    calls, instruments_in_use, messages, next_id, sessions, tasks, versions, wakes, Call,
+    Instrument, Message, Role, Session, SessionEnd, SessionState, Task, TaskState, Version, Wake,
+    Who, CUT_OFF, ENDED, GOAL, PAGE, SAID_MAX_BYTES, START,
 };
 use hx_core::{load_charter, Ledger};
 use serde::{Deserialize, Serialize};
@@ -32,20 +33,20 @@ use serde_json::Value;
 use crate::alerts::AlertSink;
 use crate::ask;
 use crate::bench::BenchService;
+use crate::calls::{by_end, Running, Waiting};
 use crate::common::{
     atomic_write_bytes, atomic_write_json, plain, remove_tree_force, truncate_str_chars,
     BenchError, Result,
 };
-use crate::instrument::{instrument_dir, Call};
+use crate::instrument::instrument_dir;
 use crate::keeper_prompt::{keeper_prompt, worker_prompt};
 use crate::leftovers::end_leftovers;
-use crate::page::PageRun;
+use crate::services::Service;
 use crate::supervisor::{run_until, Supervisor};
 use crate::versions::Versions;
 
-/// Without new output for this long, a worker is a reason to wake the keeper, and so is a call of
-/// the instrument that takes this long. PROPOSED.
-pub(crate) const SILENT: StdDuration = StdDuration::from_secs(45 * 60);
+/// Without new output for this long, a worker is a reason to wake the keeper. PROPOSED.
+const SILENT: StdDuration = StdDuration::from_secs(45 * 60);
 /// How long a keeper may be silent. PROPOSED.
 const TOO_LONG: StdDuration = StdDuration::from_secs(2 * 3600);
 /// A longer time between two passes means that the Mac slept: nobody was silent then.
@@ -54,7 +55,12 @@ const SLEPT: StdDuration = StdDuration::from_secs(120);
 pub const DISK_LEFT: u64 = 1_000_000_000;
 pub(crate) const STOP_GRACE: StdDuration = StdDuration::from_secs(1);
 /// The reason of the one wake that nothing asked for.
-const NOTHING_PLANNED: &str = "nothing is running and nothing is planned";
+const NOTHING_PLANNED: &str = "no task or call is open and nothing is planned";
+/// Why a call was cut off.
+const WAS_STOPPED: &str = "hx was stopped";
+pub(crate) const BROKE_OFF: &str = "hx broke off";
+/// The most calls that one reason names.
+const NAMED: usize = 10;
 
 pub struct KeeperConfig {
     pub work: PathBuf,
@@ -68,17 +74,21 @@ pub(crate) struct KeeperLoop {
     pub(crate) config: KeeperConfig,
     pub(crate) versions: Versions,
     pub(crate) live: BTreeMap<String, Live>,
-    pub(crate) call: Option<Call>,
-    /// By version: when its measure is asked for, or asked for again. One that is not in here is
-    /// asked for now.
-    pub(crate) due: BTreeMap<String, StdDuration>,
-    pub(crate) page: PageRun,
+    /// The calls that run, and who waits for the end of one.
+    pub(crate) calls: Vec<Running>,
+    pub(crate) waits: Vec<Waiting>,
+    /// By the name of the instrument.
+    pub(crate) services: BTreeMap<String, Service>,
+    /// Whether the disk has room for something new.
+    pub(crate) has_room: bool,
     /// The last message of the owner that the running keeper was given: an answer to it brings only
     /// newer ones.
     pub(crate) told: Option<String>,
     /// While it runs, the Mac does not go to sleep by itself.
     awake: Option<Child>,
     last_pass: Option<StdDuration>,
+    /// The goal is closed, and what it no longer needs is gone.
+    is_cleared: bool,
 }
 
 pub(crate) struct Live {
@@ -86,7 +96,7 @@ pub(crate) struct Live {
     adapter: Box<dyn Adapter>,
     handle: SessionHandle,
     /// Its own work folder, which holds `ask`, `outbox/` and `inbox/`.
-    folder: PathBuf,
+    pub(crate) folder: PathBuf,
     /// How much it had written at the last look, and when that grew.
     written: u64,
     grew_at: StdDuration,
@@ -116,14 +126,16 @@ impl<S: AlertSink> Supervisor<S> {
             versions: Versions::open(self.bench.home_dir()),
             config,
             live: BTreeMap::new(),
-            call: None,
-            due: BTreeMap::new(),
-            page: PageRun::default(),
+            calls: Vec::new(),
+            waits: Vec::new(),
+            services: BTreeMap::new(),
+            has_room: true,
             told: None,
             awake: None,
             last_pass: None,
+            is_cleared: false,
         };
-        keeper.recover(&mut self.bench)?;
+        keeper.recover(&mut self.bench, self.clock.now())?;
         self.keeper = Some(keeper);
         Ok(self)
     }
@@ -134,14 +146,18 @@ impl<S: AlertSink> Supervisor<S> {
             return Ok(());
         };
         if !is_open(self.bench.ledger())? {
-            keeper.stop_page();
-            keeper.stop_all(&mut self.bench, now);
-            return keeper.clear_all(&mut self.bench);
+            if !keeper.is_cleared {
+                keeper.stop_all(&mut self.bench, WAS_STOPPED, now);
+                keeper.clear_all(&mut self.bench)?;
+                keeper.is_cleared = true;
+            }
+            return Ok(());
         }
+        keeper.has_room = !self.disk_above_watermark;
         keeper.answer_requests(&mut self.bench, now)?;
         keeper.collect_ended(&mut self.bench, now)?;
         keeper.watch_silence(&mut self.bench, now, now_mono)?;
-        keeper.see_to_measures(&mut self.bench, now_mono, may_start)?;
+        keeper.see_to_calls(&mut self.bench, now)?;
         let mut is_wanted = false;
         if may_start {
             is_wanted = keeper.start_keeper(&mut self.bench, now, now_mono)?;
@@ -152,48 +168,61 @@ impl<S: AlertSink> Supervisor<S> {
         Ok(())
     }
 
-    /// Runs in every pass, also in one of a goal that is stopped: the page stays up then.
-    pub(crate) fn tick_page(&mut self, now: DateTime<Utc>, now_mono: StdDuration) -> Result<()> {
-        match self.keeper.as_mut() {
-            Some(keeper) => keeper.see_to_page(&mut self.bench, now, now_mono),
-            None => Ok(()),
-        }
+    /// Runs in every pass, also in one of a goal that is stopped: a service takes time to end.
+    pub(crate) fn tick_services(
+        &mut self,
+        now: DateTime<Utc>,
+        now_mono: StdDuration,
+    ) -> Result<()> {
+        let Some(keeper) = self.keeper.as_mut() else {
+            return Ok(());
+        };
+        let goes_on = !self.stopped && is_open(self.bench.ledger())?;
+        keeper.see_to_services(&mut self.bench, goes_on, now, now_mono)
     }
 
-    /// Ends every session and the call of the instrument.
+    /// Ends every session and every call. The services end in the passes that follow.
     pub(crate) fn stop_sessions(&mut self) -> bool {
+        self.stop_agents(WAS_STOPPED)
+    }
+
+    fn stop_agents(&mut self, why: &str) -> bool {
         let now = self.clock.now();
         match self.keeper.as_mut() {
-            Some(keeper) => keeper.stop_all(&mut self.bench, now),
+            Some(keeper) => keeper.stop_all(&mut self.bench, why, now),
             None => true,
         }
     }
 
-    /// Whether the goal is stopped or closed, no session lives and no page is online.
+    /// Whether the goal is stopped or closed, and no session, call or service is left.
     pub fn nothing_left_to_do(&self) -> bool {
         let Some(keeper) = &self.keeper else {
             return true;
         };
-        let l = self.bench.ledger();
-        let is_open = is_open(l).unwrap_or(false);
-        let is_online = is_open && page_online(l).is_ok_and(|p| p.is_some());
-        keeper.live.is_empty() && !is_online && !keeper.page.runs() && (self.stopped || !is_open)
+        let is_open = is_open(self.bench.ledger()).unwrap_or(false);
+        let is_quiet = keeper.live.is_empty() && keeper.calls.is_empty();
+        is_quiet && keeper.services.is_empty() && (self.stopped || !is_open)
     }
 }
 
-/// Runs until nothing is left to do. Whatever ends it, no agent and no page goes on without it.
+/// Runs until nothing is left to do. Whatever ends it, no agent and no program goes on without it.
 pub fn run_goal<S: AlertSink>(sup: &mut Supervisor<S>, stop: &AtomicBool) -> Result<()> {
     let done = run_until(sup, stop, Supervisor::nothing_left_to_do);
     if let Some(keeper) = &mut sup.keeper {
-        keeper.stop_page();
+        keeper.end_services();
     }
-    sup.stop_sessions();
+    sup.stop_agents(match done {
+        Ok(()) => WAS_STOPPED,
+        Err(_) => BROKE_OFF,
+    });
     done
 }
 
 impl KeeperLoop {
     /// Ends what an earlier supervisor left behind.
-    fn recover(&mut self, bench: &mut BenchService) -> Result<()> {
+    fn recover(&mut self, bench: &mut BenchService, now: DateTime<Utc>) -> Result<()> {
+        self.recover_calls(bench, now)?;
+        self.recover_services(bench);
         // A session that was started just before a crash is not in the ledger yet.
         end_leftover(&self.session_dir(bench, &next_id(bench.ledger(), "w")?));
         let all = sessions(bench.ledger())?;
@@ -202,7 +231,7 @@ impl KeeperLoop {
             session.state = SessionState::Ended;
             session.end = Some(SessionEnd::Lost);
             if let Some(task) = &session.task {
-                end_leftovers(&self.config.work.join(task), None);
+                self.end_rest(&self.config.work.join(task));
                 session.words = self.keep(bench, task, None).err().map(|e| not_kept(&e));
             }
             record(bench, "session.changed", &session)?;
@@ -212,8 +241,6 @@ impl KeeperLoop {
                 self.put_back(bench, task)?;
             }
         }
-        self.recover_measures(bench)?;
-        self.recover_page(bench);
         Ok(())
     }
 
@@ -225,9 +252,10 @@ impl KeeperLoop {
             };
             let folder = live.folder.clone();
             for request in ask::take_requests(&folder) {
-                let reply = self.answer(bench, &session, request, now)?;
-                // A session that broke its own inbox does not hear the answer.
-                let _ = ask::send_reply(&folder, &reply);
+                let done = self.answer(bench, &session, &request.id, request.ask, now);
+                if let Some(done) = done.transpose() {
+                    self.reply(bench, &session, request.id, done, false)?;
+                }
             }
         }
         Ok(())
@@ -264,8 +292,11 @@ impl KeeperLoop {
         // What the session started goes with it: it could still write in the folder that is kept.
         let gone = stop_process_group(live.handle.pgid, STOP_GRACE);
         if live.session.task.is_some() {
-            end_leftovers(&live.folder, None);
+            self.end_rest(&live.folder);
         }
+        // Nobody hears an answer any more, also not to what it still waits for.
+        self.waits.retain(|w| w.session != id);
+        let _ = ask::fresh_box(&live.folder);
         let parsed = live.adapter.events(&live.handle).unwrap_or_default();
 
         let mut session = live.session;
@@ -330,9 +361,6 @@ impl KeeperLoop {
             // What this keeper was told and did not finish with, the next one is told again.
             None if end != SessionEnd::Ended => {
                 self.live.values_mut().for_each(|l| l.silence_said = false);
-                if let Some(call) = &mut self.call {
-                    call.length_said = false;
-                }
             }
             None => {}
         }
@@ -385,7 +413,6 @@ impl KeeperLoop {
             from: Some(task.from),
             commit: kept.commit,
             left_out: kept.left_out,
-            measures: Vec::new(),
             at: DateTime::UNIX_EPOCH,
         };
         record(bench, "version.kept", &version)?;
@@ -401,7 +428,7 @@ impl KeeperLoop {
         }
     }
 
-    /// The same for the whole goal, when it is closed. The keeper's notes and instrument stay.
+    /// The same for the whole goal, when it is closed. The keeper's notes and instruments stay.
     fn clear_all(&self, bench: &mut BenchService) -> Result<()> {
         for task in tasks(bench.ledger())? {
             if matches!(task.state, TaskState::Open | TaskState::Running) {
@@ -413,7 +440,8 @@ impl KeeperLoop {
 
     /// Whether something goes on or comes, even when nobody writes. A page alone does not count.
     fn has_work(&self, l: &Ledger) -> Result<bool> {
-        let is_at_work = !self.live.is_empty() || self.call.is_some();
+        let serves = |(name, service): (&String, &Service)| name != PAGE && service.is_kept_up();
+        let is_at_work = !self.live.is_empty() || self.services.iter().any(serves);
         let waits = |last: Session| last.wake_at.is_some();
         let all = self.config.tools.accounts()?;
         Ok(is_at_work || is_work_open(l, &all)? || last_whole_wake(l)?.is_some_and(waits))
@@ -440,15 +468,13 @@ impl KeeperLoop {
     ) -> Result<()> {
         let last = self.last_pass.replace(mono);
         let slept = last.is_some_and(|last| mono.saturating_sub(last) > SLEPT);
-        if let Some(call) = self.call.as_mut().filter(|_| slept) {
-            call.started = mono;
-        }
         for live in self.live.values_mut() {
             let written = fs::metadata(&live.handle.raw_stdout).map_or(0, |m| m.len());
             if written != live.written {
                 live.silence_said = false;
             }
-            if slept || written != live.written {
+            let waits = self.waits.iter().any(|w| w.session == live.session.id);
+            if slept || waits || written != live.written {
                 live.written = written;
                 live.grew_at = mono;
             }
@@ -474,17 +500,12 @@ impl KeeperLoop {
         }
         let is_new = |l: &&Live| !l.silence_said && l.is_silent(mono, SILENT);
         let silent = self.live.values().filter(is_new);
-        let mut too_long: Vec<String> = silent
+        let silent: Vec<String> = silent
             .filter_map(|l| l.session.task.as_ref())
             .map(|task| format!("{task} has said nothing for a long time"))
             .collect();
-        let call = self.call.as_ref();
-        if let Some(call) = call.filter(|c| !c.length_said && c.is_long(mono)) {
-            let words = "the instrument has been at work for a long time on";
-            too_long.push(format!("{words} {}", call.version));
-        }
         let all = self.config.tools.accounts()?;
-        let Some(why) = wake_reason(bench.ledger(), &all, &too_long, now)? else {
+        let Some(why) = wake_reason(bench.ledger(), &all, &silent, now)? else {
             return Ok(false);
         };
         let before = last_keeper(bench.ledger())?;
@@ -506,9 +527,6 @@ impl KeeperLoop {
         if self.start(bench, session, None, now, mono)? {
             for live in self.live.values_mut() {
                 live.silence_said |= live.is_silent(mono, SILENT);
-            }
-            if let Some(call) = &mut self.call {
-                call.length_said |= call.is_long(mono);
             }
         }
         Ok(true)
@@ -703,15 +721,11 @@ impl KeeperLoop {
         }
         let ledger = bench.ledger();
         let cut_off = versions(ledger)?.iter().any(|v| v.task == task.id);
-        let instrument = match task.no_instrument {
-            true => None,
-            false => instrument_in_use(ledger)?,
-        };
-        let instrument = instrument.map(|o| (instrument_dir(bench, &o.id), o.text));
-        let instrument = instrument
-            .as_ref()
-            .map(|(dir, text)| (dir.as_path(), &**text));
-        Ok(worker_prompt(&task.text, cut_off, instrument))
+        let mut sets = instruments_in_use(ledger)?;
+        sets.retain(|_| !task.no_instrument);
+        let place = |set: Instrument| (instrument_dir(bench, &set.id), set);
+        let instruments: Vec<_> = sets.into_iter().map(place).collect();
+        Ok(worker_prompt(&task.text, cut_off, &instruments))
     }
 
     /// The folder of the keeper, with a new copy of the project, and its prompt.
@@ -724,7 +738,7 @@ impl KeeperLoop {
         let ledger = bench.ledger();
         remove(&folder.join("project"))?;
         self.versions.copy(START, &folder.join("project"))?;
-        fs::create_dir_all(folder.join("instrument"))?;
+        fs::create_dir_all(folder.join("instruments"))?;
         if fs::symlink_metadata(folder.join("notes.md")).is_err() {
             fs::write(folder.join("notes.md"), "")?;
         }
@@ -734,17 +748,36 @@ impl KeeperLoop {
         Ok(keeper_prompt(&goal, &self.config.project, &said, since))
     }
 
-    /// Ends every session and what the sessions left running, puts the tasks back, and ends the call
-    /// of the instrument, which is made again when the goal goes on. A page that runs stays.
-    fn stop_all(&mut self, bench: &mut BenchService, now: DateTime<Utc>) -> bool {
-        let mut gone = self.stop_calls(bench);
+    /// Ends every call and every session, with what the sessions left running, and puts the tasks
+    /// back. `true` when nothing of them runs any more.
+    fn stop_all(&mut self, bench: &mut BenchService, why: &str, now: DateTime<Utc>) -> bool {
+        let mut gone = self.cut_off_calls(bench, why, now).unwrap_or(false);
         for id in self.live.keys().cloned().collect::<Vec<_>>() {
             let ended = self.end_session(bench, &id, Over::Hx(SessionEnd::Stopped), now);
             gone &= ended.unwrap_or(false);
         }
-        end_leftovers(&self.config.work, self.page.group());
+        self.end_rest(&self.config.work);
         self.keep_awake(false);
         gone
+    }
+
+    /// Ends what the sessions of `folder` have left running. What an instrument has started is not
+    /// theirs: a call can work in the folder of a worker. Whatever works in the data of an instrument
+    /// may belong to its service, and stays until the last service has ended.
+    pub(crate) fn end_rest(&self, folder: &Path) {
+        let mut groups: Vec<u32> = self.calls.iter().map(Running::group).collect();
+        groups.extend(self.services.values().flat_map(Service::groups));
+        let own = self.keeper_dir().join("instruments");
+        let own = fs::canonicalize(&own).unwrap_or(own);
+        // `NAME/data/...`
+        let is_data = |place: &Path| {
+            let below = place.strip_prefix(&own).ok();
+            let below = below.filter(|_| !self.services.is_empty());
+            below.and_then(|p| p.iter().nth(1)) == Some("data".as_ref())
+        };
+        end_leftovers(folder, |group, place| {
+            groups.contains(&group) || is_data(place)
+        });
     }
 
     fn session_dir(&self, bench: &BenchService, id: &str) -> PathBuf {
@@ -800,15 +833,15 @@ fn forget_who_failed(session: &mut Session) {
 }
 
 /// Why the keeper has to be woken, in one line: what has happened since the start of its last
-/// session that ended by itself. `all` are the accounts, and `too_long` the sentences on what has
-/// gone on for too long.
+/// session that ended by itself. `all` are the accounts, and `silent` the sentences on workers that
+/// have said nothing for a long time.
 pub fn wake_reason(
     l: &Ledger,
     all: &[Account],
-    too_long: &[String],
+    silent: &[String],
     now: DateTime<Utc>,
 ) -> Result<Option<String>> {
-    let why = what_happened(l, all, too_long, now)?;
+    let why = what_happened(l, all, silent, now)?;
     let last = last_keeper(l)?.filter(|s| s.end != Some(SessionEnd::Ended));
     let (Some(why), Some(last)) = (&why, last) else {
         return Ok(why);
@@ -833,56 +866,106 @@ fn last_keeper(l: &Ledger) -> Result<Option<Session>> {
 fn what_happened(
     l: &Ledger,
     all: &[Account],
-    too_long: &[String],
+    silent: &[String],
     now: DateTime<Utc>,
 ) -> Result<Option<String>> {
-    let Some(last) = last_whole_wake(l)? else {
-        return Ok(Some("the owner has just given you this goal".to_string()));
-    };
-    let since = last.started_at;
+    let last = last_whole_wake(l)?;
+    let since = last.as_ref().map_or(DateTime::UNIX_EPOCH, |s| s.started_at);
     let mut why = Vec::new();
+    if last.is_none() {
+        why.push("the owner has just given you this goal".to_string());
+    }
     let mut said = messages(l)?;
     said.retain(|m| m.at >= since);
     if said.iter().any(|m| m.who == Who::Owner) {
         why.push("the owner wrote".to_string());
     }
-    let mut running = Vec::new();
-    for task in tasks(l)? {
-        if task.state == TaskState::Running {
-            running.push(task.id);
-        } else if task.state == TaskState::Ended && task.at >= since {
-            why.push(format!("{} ended", task.id));
-        }
-    }
-    let versions = versions(l)?;
-    let measures = versions
-        .iter()
-        .flat_map(|v| v.measures.iter().map(move |m| (v, m)));
-    for (version, measure) in measures {
-        let id = &version.id;
-        // The keeper ended the others itself, and a worker that is at work reads its own.
-        let is_news = measure.ended_by_itself() && !running.contains(&version.task);
-        if is_news && measure.at.is_some_and(|at| at >= since) {
-            why.push(format!("{id} was measured: {}", measure.line()));
-        } else if measure.end.is_none() && measure.asked_at.is_some_and(|at| at >= since) {
-            why.push(format!("the instrument says of {id}: {}", measure.line()));
-        }
-    }
-    why.extend_from_slice(too_long);
-    if last.wake_at.is_some_and(|at| at <= now) {
+    let tasks = tasks(l)?;
+    let is_over = |t: &&Task| t.state == TaskState::Ended && t.at >= since;
+    let over = tasks.iter().filter(is_over);
+    why.extend(over.map(|t| format!("{} ended", t.id)));
+    let mut spoke = wakes(l)?;
+    spoke.retain(|k| k.at >= since);
+    why.extend(last_of(what_they_said(&spoke), "wakes"));
+    // A worker that is at work reads how its own calls ended.
+    let find = |id: &Option<String>| tasks.iter().find(|t| Some(&t.id) == id.as_ref());
+    let is_heard = |id: &Option<String>| find(id).is_some_and(|t| t.state == TaskState::Running);
+    let is_new = |c: &Call| c.is_news() && c.ended_at.is_some_and(|at| at >= since);
+    let ended = calls(l)?
+        .into_iter()
+        .filter(|c| is_new(c) && !is_heard(&c.task));
+    let mut ended = by_end(ended.collect());
+    // Those that ended while their worker was at work come first: they are the ones to leave out.
+    ended.sort_by_key(|c| find(&c.task).is_none_or(|t| c.ended_at > Some(t.at)));
+    why.extend(last_of(
+        ended.iter().map(how_a_call_ended).collect(),
+        "calls",
+    ));
+    why.extend_from_slice(silent);
+    let wake_at = last.as_ref().and_then(|s| s.wake_at);
+    if wake_at.is_some_and(|at| at <= now) {
         why.push("the time you asked for has come".to_string());
     }
-    if !why.is_empty() {
+    let Some(last) = last.filter(|_| why.is_empty()) else {
         return Ok(Some(why.join("; ")));
-    }
+    };
 
-    let something_comes = last.wake_at.is_some() || is_work_open(l, all)?;
+    let something_comes = wake_at.is_some() || is_work_open(l, all)?;
     let said_so = last.why.is_some_and(|why| why.starts_with(NOTHING_PLANNED));
     let gave = said.iter().any(|m| m.result.is_some());
     Ok((!something_comes && !said_so && !gave).then(|| NOTHING_PLANNED.to_string()))
 }
 
-/// Whether a task or a measure goes on or comes. A task that names an account which only the owner
+/// `c7 (bench, t3.2) ended: LINE`
+fn how_a_call_ended(call: &Call) -> String {
+    let version = call.version.iter().map(|v| format!(", {v}"));
+    let what = format!("{}{}", call.instrument, version.collect::<String>());
+    let verb = match call.end.as_deref() {
+        Some(ENDED) => "ended: ",
+        Some(end) if end.starts_with(CUT_OFF) => "was ",
+        _ => "",
+    };
+    format!("{} ({what}) {verb}{}", call.id, call.result())
+}
+
+/// One line for each call or service that spoke: `queue says: TEXT (and 12 before)`.
+pub(crate) fn what_they_said(wakes: &[Wake]) -> Vec<String> {
+    let mut last: Vec<(&Wake, usize)> = Vec::new();
+    for wake in wakes.iter().rev() {
+        let source = (&wake.instrument, &wake.call);
+        let known = last
+            .iter_mut()
+            .find(|(k, _)| (&k.instrument, &k.call) == source);
+        match known {
+            Some((_, before)) => *before += 1,
+            None => last.push((wake, 0)),
+        }
+    }
+    let line = |(wake, before): (&Wake, usize)| {
+        let who = match &wake.call {
+            Some(call) => format!("{call} ({})", wake.instrument),
+            None => wake.instrument.clone(),
+        };
+        let before = match before {
+            0 => String::new(),
+            n => format!(" (and {n} before)"),
+        };
+        format!("{who} says: {}{before}", wake.text)
+    };
+    last.into_iter().rev().map(line).collect()
+}
+
+/// The last ones, and how many more there are.
+fn last_of(mut lines: Vec<String>, what: &str) -> Vec<String> {
+    let more = lines.len().saturating_sub(NAMED);
+    lines.drain(..more);
+    if more > 0 {
+        lines.push(format!("and {more} more {what}"));
+    }
+    lines
+}
+
+/// Whether a task or a call goes on or comes. A task that names an account which only the owner
 /// can make usable again does not come: the keeper has to hear of it.
 fn is_work_open(l: &Ledger, all: &[Account]) -> Result<bool> {
     let want = |t: &Task| t.model.as_deref().and_then(Want::read);
@@ -891,8 +974,7 @@ fn is_work_open(l: &Ledger, all: &[Account]) -> Result<bool> {
         TaskState::Open => want(t).is_none_or(|want| want.can_be_met(all)),
         TaskState::Ended | TaskState::Stopped => false,
     };
-    let is_measured = |v: &Version| v.measures.iter().any(|m| m.end.is_none());
-    Ok(tasks(l)?.iter().any(is_open) || versions(l)?.iter().any(is_measured))
+    Ok(tasks(l)?.iter().any(is_open) || calls(l)?.iter().any(|c| c.end.is_none()))
 }
 
 pub(crate) fn is_open(l: &Ledger) -> Result<bool> {
@@ -957,6 +1039,11 @@ pub(crate) fn remove(path: &Path) -> Result<()> {
     }
 }
 
+pub(crate) fn entries(dir: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.map(|e| e.path()).collect()
+}
+
 pub(crate) fn fresh_dir(path: &Path) -> Result<()> {
     remove(path)?;
     Ok(fs::create_dir_all(path)?)
@@ -978,12 +1065,7 @@ pub(crate) fn note_leader(dir: &Path, group: u32) -> Result<()> {
 
 /// Ends the process group named in `dir`, if it still is the one that was started for it.
 pub(crate) fn end_leftover(dir: &Path) {
-    end_noted(&dir.join("pid.json"));
-}
-
-/// The same for one file like `pid.json`.
-pub(crate) fn end_noted(file: &Path) {
-    let raw = fs::read(file).unwrap_or_default();
+    let raw = fs::read(dir.join("pid.json")).unwrap_or_default();
     let Ok(leader) = serde_json::from_slice::<Leader>(&raw) else {
         return;
     };
@@ -993,7 +1075,11 @@ pub(crate) fn end_noted(file: &Path) {
     if is_process_group_alive(leader.group) && (now.is_none() || now == leader.started) {
         stop_process_group(leader.group, STOP_GRACE);
     }
-    let _ = fs::remove_file(file);
+    let _ = forget_leader(dir);
+}
+
+pub(crate) fn forget_leader(dir: &Path) -> std::io::Result<()> {
+    fs::remove_file(dir.join("pid.json"))
 }
 
 /// When a process started, as `ps` says it.

@@ -3,7 +3,8 @@ has() { ./ask look "$1" > /dev/null; }
 is_over() { ./ask look "$1" | grep -q ', ended$'; }
 {
 if ! has o1; then
-  cat > instrument/run <<'RUN'
+  mkdir -p instruments/checks
+  cat > instruments/checks/run <<'RUN'
 #!/bin/sh
 # One point for each check that holds.
 n=0
@@ -12,8 +13,8 @@ case $out in *apple,3*) n=$((n + 1)) ;; esac
 case $out in name,count*) n=$((n + 1)) ;; esac
 echo "$n of 2 checks pass."
 RUN
-  chmod +x instrument/run
-  ./ask instrument "Counts the checks that pass: the orders are in the file, and it has a header."
+  chmod +x instruments/checks/run
+  ./ask instrument checks "Counts the checks that pass: the orders are in the file, and it has a header."
   ./ask say "I give the export and its header to two workers. Do you want a comma between the fields?"
 fi
 has t1 || ./ask task "Write export.sh: it prints every order as name,count." --from t0

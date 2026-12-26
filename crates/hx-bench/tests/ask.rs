@@ -2,11 +2,12 @@
 //! is in `keeper_loop.rs`.
 
 use std::fs;
+use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-use hx_bench::ask::{parse, Ask, Reply, Request};
+use hx_bench::ask::{parse, Ask, Reply, Request, Run};
 use tempfile::TempDir;
 
 fn words(line: &[&str]) -> Vec<String> {
@@ -27,10 +28,11 @@ fn every_verb_is_read() {
     };
     let say = |text: &str| Ask::Say { text: text.into() };
     let instrument = |text: &str, drop| Ask::Instrument {
+        name: "bench".into(),
         text: text.into(),
         drop,
     };
-    let cases: [(&[&str], Ask); 25] = [
+    let cases: [(&[&str], Ask); 22] = [
         (&["look"], Ask::Look { id: None }),
         (&["look", "t5.1"], Ask::Look { id: some("t5.1") }),
         (&["task", "Write it."], task(None, None)),
@@ -58,13 +60,20 @@ fn every_verb_is_read() {
                 no_instrument: true,
             },
         ),
-        (&["instrument", "Counts."], instrument("Counts.", false)),
         (
-            &["instrument", "--drop", "It is wrong."],
+            &["instrument", "bench", "Counts."],
+            instrument("Counts.", false),
+        ),
+        (
+            &["instrument", "bench", "--drop", "It is wrong."],
             instrument("It is wrong.", true),
         ),
-        (&["page"], Ask::Page { drop: false }),
-        (&["page", "--drop"], Ask::Page { drop: true }),
+        (
+            &["wake", "A place is free."],
+            Ask::Wake {
+                text: "A place is free.".into(),
+            },
+        ),
         (
             &["give", "t5.1", "It works."],
             Ask::Give {
@@ -72,13 +81,12 @@ fn every_verb_is_read() {
                 text: "It works.".into(),
             },
         ),
-        (&["measure"], Ask::Measure { id: None }),
-        (&["measure", "t5"], Ask::Measure { id: some("t5") }),
         (&["say", "It works."], say("It works.")),
         (&["say", "-- and more\nlines"], say("-- and more\nlines")),
         (&["wait", "30m"], Ask::Wait { minutes: 30 }),
         (&["wait", "12h"], Ask::Wait { minutes: 720 }),
         (&["wait", "3d"], Ask::Wait { minutes: 4320 }),
+        (&["wait", "c7"], Ask::WaitFor { id: "c7".into() }),
         (
             &["keeper", "claude-2/x"],
             Ask::Keeper {
@@ -87,7 +95,6 @@ fn every_verb_is_read() {
         ),
         // A version is also named by its tag, as `project/` has it.
         (&["look", "hx/t5.1"], Ask::Look { id: some("t5.1") }),
-        (&["measure", "hx/t0"], Ask::Measure { id: some("t0") }),
         (
             &["task", "Write it.", "--from", "hx/t0"],
             task(some("t0"), None),
@@ -112,9 +119,36 @@ fn every_verb_is_read() {
     }
 }
 
+/// The options of `run` stand before the name. What comes after it is not for hx.
+#[test]
+fn what_stands_after_the_name_belongs_to_the_program() {
+    let run = |version: Option<&str>, has_input: bool, args: &[&str]| Run {
+        name: "bench".into(),
+        version: version.map(String::from),
+        stdin: has_input.then(String::new),
+        args: words(args),
+    };
+    let given = ["--version", "t1", "--stdin", "--", "-x", "hx/t0"];
+    let odd = ["", " two words ", "*"];
+    let cases: [(&[&str], Run); 5] = [
+        (&["bench"], run(None, false, &[])),
+        (&["--version", ".", "bench"], run(Some("."), false, &[])),
+        (
+            &["--stdin", "--version", "hx/t3.2", "bench", "a"],
+            run(Some("t3.2"), true, &["a"]),
+        ),
+        (&[&["bench"], &given[..]].concat(), run(None, false, &given)),
+        (&[&["bench"], &odd[..]].concat(), run(None, false, &odd)),
+    ];
+    for (line, run) in cases {
+        let line = words(&[&["run"], line].concat());
+        assert_eq!(parse(&line), Ok(Ask::Run(run)), "{line:?}");
+    }
+}
+
 #[test]
 fn a_wrong_line_is_answered_with_the_usage_of_its_verb() {
-    let cases: [(&[&str], &str); 21] = [
+    let cases: [(&[&str], &str); 25] = [
         (&["task"], "ask task "),
         (&["task", "  "], "ask task "),
         (&["task", "a", "b"], "ask task "),
@@ -123,22 +157,32 @@ fn a_wrong_line_is_answered_with_the_usage_of_its_verb() {
         (&["task", "a", "--done", "3"], "ask task "),
         (&["stop", "t5"], "ask stop "),
         (&["instrument"], "ask instrument "),
-        (&["instrument", "--drop"], "ask instrument "),
-        (&["instrument", "--done", "6", "Six."], "ask instrument "),
-        (&["page", "now"], "ask page"),
+        (&["instrument", "bench"], "ask instrument "),
+        (&["instrument", "bench", "--drop"], "ask instrument "),
+        (
+            &["instrument", "bench", "--done", "Six."],
+            "ask instrument ",
+        ),
+        (&["run"], "ask run "),
+        (&["run", "--stdin"], "ask run "),
+        (&["run", "--version", "t1"], "ask run "),
+        (&["run", "--fast", "bench"], "ask run "),
+        (&["wake"], "ask wake "),
         (&["give", "t5"], "ask give "),
         (&["say", "a", "--result", "t5"], "ask say "),
-        (&["measure", "a", "b"], "ask measure "),
         (&["say"], "ask say "),
         (&["keeper"], "ask keeper "),
-        (&["wait"], "say a time such as 30m, 12h or 3d"),
-        (&["wait", "tomorrow"], "say a time such as 30m, 12h or 3d"),
-        (&["wait", "0m"], "say a time such as 30m, 12h or 3d"),
+        (&["wait"], "ask wait c7, or ask wait 30m, 12h or 3d"),
+        (
+            &["wait", "tomorrow"],
+            "ask wait c7, or ask wait 30m, 12h or 3d",
+        ),
+        (&["wait", "0m"], "ask wait c7, or ask wait 30m, 12h or 3d"),
         (
             &["wait", "99999999999999999999d"],
-            "say a time such as 30m, 12h or 3d",
+            "ask wait c7, or ask wait 30m, 12h or 3d",
         ),
-        (&["wait", "é"], "say a time such as 30m, 12h or 3d"),
+        (&["wait", "é"], "ask wait c7, or ask wait 30m, 12h or 3d"),
     ];
     for (line, usage) in cases {
         let said = parse(&words(line)).unwrap_err();
@@ -152,11 +196,22 @@ fn a_wrong_line_is_answered_with_the_usage_of_its_verb() {
 
 /// Runs the program of a session, and answers its request as the supervisor would.
 fn ask(folder: &Path, line: &[&str], ok: bool, answer: &str) -> (Request, Output) {
+    ask_with(Stdio::null(), folder, line, ok, answer)
+}
+
+fn ask_with(
+    input: Stdio,
+    folder: &Path,
+    line: &[&str],
+    ok: bool,
+    answer: &str,
+) -> (Request, Output) {
     let program = env!("CARGO_BIN_EXE_hx-ask-goal");
     let child = Command::new(program)
         .arg(folder)
         .args(line)
-        .stdout(std::process::Stdio::piped())
+        .stdin(input)
+        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     let outbox = folder.join("outbox");
@@ -186,16 +241,11 @@ fn ask(folder: &Path, line: &[&str], ok: bool, answer: &str) -> (Request, Output
 #[test]
 fn a_request_goes_out_and_its_answer_is_printed() {
     let tmp = TempDir::new().unwrap();
-    let (request, out) = ask(
-        tmp.path(),
-        &["measure", "t5"],
-        true,
-        "t5.1 is being measured",
-    );
-    assert_eq!(request.ask, Ask::Measure { id: some("t5") });
+    let (request, out) = ask(tmp.path(), &["look", "t5"], true, "t5, from t0, open");
+    assert_eq!(request.ask, Ask::Look { id: some("t5") });
     assert!(request.id.bytes().all(|b| b.is_ascii_digit() || b == b'-'));
     assert_eq!(out.status.code(), Some(0));
-    assert_eq!(out.stdout, b"t5.1 is being measured\n");
+    assert_eq!(out.stdout, b"t5, from t0, open\n");
 
     let (_, out) = ask(
         tmp.path(),
@@ -207,12 +257,56 @@ fn a_request_goes_out_and_its_answer_is_printed() {
     assert_eq!(out.stdout, b"there is no task t9\n");
 }
 
+/// The input of an agent may never end, so it is read only when the line says so.
+#[test]
+fn the_input_is_passed_on_only_when_it_is_asked_for() {
+    let tmp = TempDir::new().unwrap();
+    for (line, given) in [
+        (&["run", "bench"][..], None),
+        (&["run", "--stdin", "bench"], Some("one\ntwo\n")),
+    ] {
+        let (theirs, mut ours) = std::io::pipe().unwrap();
+        if let Some(given) = given {
+            ours.write_all(given.as_bytes()).unwrap();
+        }
+        // Without the option this end stays open for as long as the program runs.
+        let open = given.is_none().then_some(ours);
+        let (request, out) = ask_with(theirs.into(), tmp.path(), line, true, "c1 is running");
+        drop(open);
+        let Ask::Run(run) = request.ask else {
+            panic!("{request:?}");
+        };
+        assert_eq!(run.stdin.as_deref(), given);
+        assert_eq!(out.status.code(), Some(0));
+    }
+}
+
+#[test]
+fn an_input_that_is_no_text_is_refused_with_a_way_out() {
+    let tmp = TempDir::new().unwrap();
+    let picture = tmp.path().join("picture");
+    fs::write(&picture, [0xff, 0xd8, 0xff]).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_hx-ask-goal"))
+        .arg(tmp.path())
+        .args(["run", "--stdin", "queue"])
+        .stdin(fs::File::open(&picture).unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        said.ends_with(": write it into a file and name the file\n"),
+        "{said}"
+    );
+    assert!(!tmp.path().join("outbox").exists());
+}
+
 #[test]
 fn a_wrong_line_asks_nothing() {
     let tmp = TempDir::new().unwrap();
     let long = "x".repeat(300 * 1024);
     for (line, said) in [
-        (vec!["wait", "soon"], "say a time such as"),
+        (vec!["wait", "soon"], "ask wait c7, or ask wait 30m"),
         (vec!["say", long.as_str()], "that is too long"),
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_hx-ask-goal"))

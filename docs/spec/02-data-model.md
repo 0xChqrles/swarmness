@@ -1214,7 +1214,7 @@ Amended by D59 to D64 (strategic partner and owner loop). This section adds the 
 
 ## 14. Records of a goal with a keeper and workers
 
-Added on 2026-12-26 for a goal that is started with `hx` alone. One model, the keeper, stays with the goal and opens tasks; workers do them. The owner asked for a personal first version made of basic primitives, so these records say only what was said, what was asked for, what was kept, who ran and what the keeper measures with. They hold no question, leg, claim, price, job, trial or verdict: hx keeps what an instrument prints and does not read it ([03](03-pack-interface.md#13-the-versions-and-the-instrument-of-a-goal-that-is-started-with-hx)). The charter stays the record of the sections above, and is only ever `active`, then `ended`. All of it is PROPOSED.
+Added on 2026-12-26 for a goal that is started with `hx` alone. One model, the keeper, stays with the goal and opens tasks; workers do them. The owner asked for a personal first version made of basic primitives, so these records say only what was said, what was asked for, what was kept, who ran, which instruments are in use and how their calls ended. They hold no question, leg, claim, price, job, trial or verdict: hx keeps what an instrument prints and does not read it ([03](03-pack-interface.md#13-the-versions-and-the-instruments-of-a-goal-that-is-started-with-hx)). The charter stays the record of the sections above, and is only ever `active`, then `ended`. All of it is PROPOSED.
 
 There is one home, and so one ledger, per goal. Its charter always has the id `g1`.
 
@@ -1224,10 +1224,10 @@ There is one home, and so one ledger, per goal. Its charter always has the id `g
 |---|---|---|---|
 | `t3` | task | `n4` | message |
 | `t3.2` | the second version kept of task `t3` | `w7` | session |
-| `t0` | the first version: the project as it was at the start. No task made it | `o3` | a change of the instrument: one put in use, or dropped |
-| `p1` | a change of the page | | |
+| `t0` | the first version: the project as it was at the start. No task made it | `o3` | a set: one time that an instrument was put in use, or dropped |
+| `c7` | a call: one start of the `run` of an instrument | `k1` | a wake: a program of an instrument asked for the keeper |
 
-These ids count for themselves. Trials, anchor sets and observations use `t`, `n` and `o` too and stay what they are: the ledger's counter would call the fifth task `t157`. An id has one spelling only (`t3.2`, never `t03.2`), because it becomes the name of a folder and of a git tag.
+These ids count for themselves. Other records use some of the same letters and stay what they are: the ledger's counter would call the fifth task `t157`. An id has one spelling only (`t3.2`, never `t03.2`), because it becomes the name of a folder and of a git tag. An instrument has a name, and none that looks like an id.
 
 ### 14.2 New events
 
@@ -1235,19 +1235,22 @@ These ids count for themselves. Trials, anchor sets and observations use `t`, `n
 |---|---|---|---|
 | `message.said` | `id`, `who` (`owner`, `keeper`), `text` | `result` (a version that was given to the owner), and with it `branch` or `folder`: where it is | owner for `who: owner`, else runner |
 | `task.changed` | `id`, `state` (`open`, `running`, `ended`, `stopped`), `text`, `from` (a version) | `model`, `no_instrument`, `said` (the worker's last words, at most 4096 bytes), `why` | runner |
-| `version.kept` | `id`, `task`, `commit`, `left_out` (paths), `measures` | `from` (absent for `t0`) | runner |
+| `version.kept` | `id`, `task`, `commit`, `left_out` (paths) | `from` (absent for `t0`) | runner |
 | `session.changed` | `id`, `role` (`keeper`, `worker`), `account`, `tool_version`, `state` (`started`, `ended`) | `task`, `model`, `why` (what woke the keeper), `end` (`ended`, `limit`, `throttle`, `signed_out`, `failed`, `silent`, `stopped`, `lost`), `words` (the tool's own error), `wake_at`, `next_keeper` (who the keeper is from its next session on, in its own words: `claude-2/NAME`) | runner |
-| `instrument.set` | `id`, `state` (`in_use`, `dropped`), `text` (the keeper's: what it measures, or why there is none) | | runner |
-| `page.set` | `id`, `state` (`online`, `dropped`) | | runner |
+| `instrument.set` | `id`, `name`, `state` (`in_use`, `dropped`), `text` (what it is, or why it is out of use) | | runner |
+| `call.changed` | `id`, `instrument` (its name), `set`, `args` (at most 200 characters) | `task` (whose worker called it; without one the keeper did), `version`, `line`, `end` | runner |
+| `keeper.woken` | `id`, `instrument`, `text` (at most 200 characters) | `call` (without one the service said it) | runner |
 
-Each entry of `measures` has `instrument`. `result` is the last 4 KB of what it printed, `asked_at` the time of the first "not yet", `end` a word or a sentence (`measured`, `failed, exit code 3`, `stopped: too slow`, `the instrument changed`), and `at` the time of the end. Without `end` it runs or waits.
+A call without `end` runs. `end` is `ended`, or begins with `failed`, `stopped: ` or `cut off: ` ([03](03-pack-interface.md#134-calls)). `line` is the last line that it printed, or of its errors when it failed, at most 200 characters. What it printed is in its folder and never in the ledger.
 
 ```json
 {"type":"message.said","by":"runner","data":{"id":"n4","who":"keeper","text":"The export works.","result":"t3.2","branch":"hx/csv-export"}}
 {"type":"task.changed","by":"runner","data":{"id":"t3","state":"open","text":"Write the export.","from":"t0","model":"claude"}}
-{"type":"version.kept","by":"runner","data":{"id":"t3.2","task":"t3","from":"t0","commit":"4a4a","left_out":["node_modules/"],"measures":[{"instrument":"o3","result":"41 of 44 checks pass","end":"measured","at":"2026-12-26T14:20:00Z"}]}}
+{"type":"version.kept","by":"runner","data":{"id":"t3.2","task":"t3","from":"t0","commit":"4a4a","left_out":["node_modules/"]}}
 {"type":"session.changed","by":"runner","data":{"id":"w7","role":"worker","task":"t3","account":"claude-1","tool_version":"<version>","state":"ended","end":"limit","words":"<the tool's words>"}}
-{"type":"instrument.set","by":"runner","data":{"id":"o3","state":"in_use","text":"Counts the checks that pass."}}
+{"type":"instrument.set","by":"runner","data":{"id":"o3","name":"bench","state":"in_use","text":"Counts the checks that pass."}}
+{"type":"call.changed","by":"runner","data":{"id":"c7","instrument":"bench","set":"o3","task":"t3","version":"t3.2","args":"--fast","line":"41 of 44 checks pass","end":"ended"}}
+{"type":"keeper.woken","by":"runner","data":{"id":"k1","instrument":"queue","text":"the machine is free"}}
 ```
 
 - Every event carries all its required fields, so each can be read alone. An optional field that is absent keeps its value; `null` clears it.
@@ -1257,6 +1260,6 @@ Each entry of `measures` has `instrument`. `result` is the last 4 KB of what it 
 
 ### 14.3 The view
 
-No new table. A record is one row of `state` with the key `keeper:<type>:<id>`, for example `keeper:task.changed:t3`: the fields of each event laid over the row that is there, plus `at`, the time of the last event. A session has `started_at`, from its first event, and `ended_at` too.
+No new table. A record is one row of `state` with the key `keeper:<type>:<id>`, for example `keeper:task.changed:t3`: the fields of each event laid over the row that is there, plus `at`, the time of the last event. A session and a call have `started_at`, from their first event, and `ended_at` too.
 
-**No version is the best one.** hx does not know what a result means, so it compares none. The history of the instrument is the list of its events; the files of each are in `instruments/<id>/`.
+**No version is the best one.** hx does not know what a result means, so it compares none. The history of the instruments is the list of their sets, and the newest set of a name counts; the files of each are in `instruments/<id>/`.

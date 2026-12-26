@@ -1,354 +1,198 @@
-//! The instrument of a goal (`docs/spec/03-pack-interface.md` §13): the folder that the keeper puts
-//! in use, and the calls of the program `run` in it. hx starts it, keeps what it prints, and does
-//! not read that.
+//! The instruments of a goal (`docs/spec/03-pack-interface.md` §13): folders with programs in them
+//! that the keeper or a worker puts in use. What they are for is not the business of hx. The calls
+//! of `run` are in `calls.rs`, and what `serve` keeps up is in `services.rs`.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{symlink, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::time::Duration as StdDuration;
+use std::process::{Child, Command, Stdio};
 
 use chrono::{DateTime, Utc};
 use hx_adapters::accounts::{can_start, owner_env};
-use hx_adapters::{is_process_group_alive, spawn_in_process_group, stop_process_group};
+use hx_adapters::{spawn_in_process_group, stop_process_group};
 use hx_core::keeper::{
-    instrument_in_use, next_id, versions, Instrument, InstrumentState, Measure, Version, FAILED,
-    MEASURED, SAID_MAX_BYTES,
+    instruments_in_use, is_name, next_id, one_line, Instrument, InstrumentState, Wake,
+    SAID_MAX_BYTES,
 };
+use hx_core::Ledger;
 
+use crate::ask::{self, Ask, Reply};
 use crate::bench::BenchService;
-use crate::common::{plain, Result};
+use crate::common::Result;
 use crate::keeper_loop::{
-    end_leftover, end_noted, find_version, note_leader, record, refused, remove, KeeperLoop,
-    SILENT, STOP_GRACE,
+    note_leader, record, refused, remove, KeeperConfig, KeeperLoop, STOP_GRACE,
 };
+use crate::services::{address, port_of};
 use crate::versions::make_whole;
 
-/// The exit code that means "not yet".
-const NOT_YET: i32 = 75;
-const ASKED_AGAIN_AFTER: StdDuration = StdDuration::from_secs(5 * 60);
 /// A program that prints without an end must not fill the disk.
-const MOST_OUTPUT: u64 = 64 * 1024 * 1024;
+pub(crate) const MOST_OUTPUT: u64 = 64 * 1024 * 1024;
 
-/// One call of the instrument. One runs at a time.
-pub(crate) struct Call {
-    pub(crate) version: String,
-    child: Child,
-    pub(crate) started: StdDuration,
-    /// The keeper has been told that it takes long.
-    pub(crate) length_said: bool,
+/// The files of a set, as they were when it was put in use.
+pub(crate) fn instrument_dir(bench: &BenchService, set: &str) -> PathBuf {
+    bench.home_dir().join("instruments").join(set)
 }
 
-impl Call {
-    pub(crate) fn is_long(&self, mono: StdDuration) -> bool {
-        mono.saturating_sub(self.started) >= SILENT
-    }
+/// The folder in which an instrument is built.
+fn draft_dir(config: &KeeperConfig, name: &str) -> PathBuf {
+    config.work.join("keeper/instruments").join(name)
 }
 
-pub(crate) fn instrument_dir(bench: &BenchService, id: &str) -> PathBuf {
-    bench.home_dir().join("instruments").join(id)
+/// What is the instrument's own: every set of it finds the same.
+pub(crate) fn data_dir(config: &KeeperConfig, name: &str) -> PathBuf {
+    draft_dir(config, name).join("data")
 }
 
-fn run_of(bench: &BenchService, id: &str) -> PathBuf {
-    instrument_dir(bench, id).join("run")
-}
-
-/// Its last measure has not ended: it runs, waits for its turn, or waits to be asked again.
-fn is_open(version: &Version) -> bool {
-    version.measures.last().is_some_and(|m| m.end.is_none())
-}
-
-/// What a measure needs from its first call to its last: the files of the version and a temporary
-/// folder for the program, and what it printed.
-fn measure_dir(bench: &BenchService, version: &Version) -> PathBuf {
-    let name = format!("{}-{}", version.id, version.measures.len());
-    bench.home_dir().join("measures").join(name)
+pub(crate) fn find_in_use(l: &Ledger, name: &str) -> Result<Instrument> {
+    let found = instruments_in_use(l)?.into_iter().find(|o| o.name == name);
+    found.ok_or_else(|| refused(&format!("there is no instrument {name} in use")))
 }
 
 impl KeeperLoop {
-    /// Puts `instrument/` of the keeper in use as it is now. Whatever is in it is the keeper's
-    /// choice.
-    pub(crate) fn use_instrument(&self, bench: &mut BenchService, text: String) -> Result<String> {
-        let id = next_id(bench.ledger(), "o")?;
-        let (draft, to) = (
-            self.keeper_dir().join("instrument"),
-            instrument_dir(bench, &id),
-        );
-        if !fs::symlink_metadata(&draft).is_ok_and(|m| m.is_dir()) {
-            return Err(refused("there is no folder instrument/"));
-        }
-        remove(&to)?;
-        make_whole(&to, |new| copy_folder(&draft, new))?;
-        self.change_instrument(bench, &id, InstrumentState::InUse, text)?;
-        let run = to.join("run");
-        Ok(match (can_start(&run), run.exists()) {
-            (true, _) => format!("{id} is in use"),
-            (false, true) => format!("{id} is in use, but its run is no program that can start"),
-            (false, false) => format!("{id} is in use; it has no run, so it measures nothing"),
-        })
-    }
-
-    pub(crate) fn drop_instrument(&self, bench: &mut BenchService, why: String) -> Result<String> {
-        if instrument_in_use(bench.ledger())?.is_none() {
-            return Err(refused("there is no instrument in use"));
-        }
-        let id = next_id(bench.ledger(), "o")?;
-        self.change_instrument(bench, &id, InstrumentState::Dropped, why)?;
-        Ok("no instrument is in use".to_string())
-    }
-
-    fn change_instrument(
+    /// Puts `instruments/NAME` of the keeper in use as it is now. Whatever is in it is not checked.
+    pub(crate) fn use_instrument(
         &self,
         bench: &mut BenchService,
-        id: &str,
-        state: InstrumentState,
+        name: String,
         text: String,
-    ) -> Result<()> {
-        let id = id.to_string();
-        let at = DateTime::UNIX_EPOCH;
-        let set = Instrument {
-            id,
-            state,
-            text,
-            at,
-        };
-        record(bench, "instrument.set", &set)
-    }
-
-    /// Has a version measured, again if it was before. One that waits is asked for now.
-    pub(crate) fn measure(&mut self, bench: &mut BenchService, id: &str) -> Result<String> {
-        self.can_measure(bench)?;
-        let mut version = find_version(bench.ledger(), id)?;
-        self.due.remove(id);
-        if !is_open(&version) {
-            let instrument = instrument_in_use(bench.ledger())?;
-            version.measures.push(Measure {
-                instrument: instrument.map(|o| o.id).unwrap_or_default(),
-                result: None,
-                end: None,
-                asked_at: None,
-                at: None,
-            });
-            record(bench, "version.kept", &version)?;
-        }
-        Ok(format!(
-            "{id} is being measured; ./ask look {id} shows the result"
-        ))
-    }
-
-    /// The error says what is missing.
-    pub(crate) fn can_measure(&self, bench: &BenchService) -> Result<()> {
-        let instrument = instrument_in_use(bench.ledger())?;
-        let instrument = instrument.ok_or_else(|| refused("there is no instrument in use"))?;
-        match can_start(&run_of(bench, &instrument.id)) {
-            true => Ok(()),
-            false => Err(refused("there is no run in the instrument")),
-        }
-    }
-
-    pub(crate) fn stop_measure(
-        &mut self,
-        bench: &mut BenchService,
-        id: &str,
-        why: &str,
     ) -> Result<String> {
-        let version = find_version(bench.ledger(), id)?;
-        if !is_open(&version) {
-            return Err(refused(&format!("{id} is not being measured")));
+        if !is_name(&name) {
+            return Err(refused(
+                "a name has only letters, digits, - and _, and is not like an ID such as t3 or c7",
+            ));
         }
-        self.end_measure(bench, version, &format!("stopped: {why}"), None)?;
-        Ok(format!("the measure of {id} is stopped"))
-    }
-
-    pub(crate) fn see_to_measures(
-        &mut self,
-        bench: &mut BenchService,
-        mono: StdDuration,
-        may_start: bool,
-    ) -> Result<()> {
-        let in_use = instrument_in_use(bench.ledger())?.map(|o| o.id);
-        for version in versions(bench.ledger())? {
-            let of_another = |m: &Measure| Some(&m.instrument) != in_use.as_ref();
-            if is_open(&version) && version.measures.last().is_some_and(of_another) {
-                self.end_measure(bench, version, "the instrument changed", None)?;
+        let draft = draft_dir(&self.config, &name);
+        if !fs::symlink_metadata(&draft).is_ok_and(|m| m.is_dir()) {
+            return Err(refused(&format!("there is no folder {}", draft.display())));
+        }
+        let id = next_id(bench.ledger(), "o")?;
+        let to = instrument_dir(bench, &id);
+        remove(&to)?;
+        make_whole(&to, |new| copy_folder(&draft, new, &draft.join("data")))?;
+        let mut said = format!("{id} is in use");
+        for file in ["run", "serve", "stop"] {
+            if to.join(file).exists() && !can_start(&to.join(file)) {
+                said += &format!(", but its {file} is no program that can start");
             }
         }
-        self.read_call(bench, mono)?;
-        if may_start && self.call.is_none() {
-            self.start_call(bench, mono)?;
+        if can_start(&to.join("serve")) {
+            let port = port_of(bench, &name)?;
+            said += &format!("; its serve gets the address {}", address(port));
         }
-        Ok(())
+        set_instrument(bench, id, name, InstrumentState::InUse, text)?;
+        Ok(said)
     }
 
-    fn read_call(&mut self, bench: &mut BenchService, mono: StdDuration) -> Result<()> {
-        let Some(call) = &mut self.call else {
-            return Ok(());
-        };
-        let mut version = find_version(bench.ledger(), &call.version)?;
-        let dir = measure_dir(bench, &version);
-        let Some(status) = call.child.try_wait()? else {
-            ["out", "err"]
-                .iter()
-                .for_each(|name| shorten(&dir.join(name), MOST_OUTPUT));
-            return Ok(());
-        };
-        let group = call.child.id();
-        if status.code() != Some(NOT_YET) {
-            stop_process_group(group, STOP_GRACE);
-            let printed = last_bytes(&dir.join("out"));
-            let (end, result) = match status.success() {
-                true => (MEASURED.to_string(), printed),
-                false => {
-                    let complaint = last_bytes(&dir.join("err"));
-                    let both = format!("{printed}\n{complaint}");
-                    (failed(status), last_part(both.trim()))
+    /// Its service ends in the next passes.
+    pub(crate) fn drop_instrument(
+        &self,
+        bench: &mut BenchService,
+        name: String,
+        why: String,
+    ) -> Result<String> {
+        find_in_use(bench.ledger(), &name)?;
+        let id = next_id(bench.ledger(), "o")?;
+        let said = format!("{name} is not in use any more");
+        set_instrument(bench, id, name, InstrumentState::Dropped, why)?;
+        Ok(said)
+    }
+
+    /// Answers what a program of an instrument has asked. `call` is `None` for its service.
+    pub(crate) fn answer_program(
+        &self,
+        bench: &mut BenchService,
+        desk: &Path,
+        instrument: &str,
+        call: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        for request in ask::take_requests(desk) {
+            let done = match request.ask {
+                Ask::Look { id } => self.look(bench, id.as_deref(), true, now),
+                Ask::Wake { text } => {
+                    let wake = Wake {
+                        id: next_id(bench.ledger(), "k")?,
+                        instrument: instrument.to_string(),
+                        call: call.map(String::from),
+                        text: short(&text),
+                        at: DateTime::UNIX_EPOCH,
+                    };
+                    record(bench, "keeper.woken", &wake)?;
+                    // Without a word: it would stand in what the program prints.
+                    Ok(String::new())
                 }
+                _ => Err(refused("a program has look and wake")),
             };
-            return self.end_measure(bench, version, &end, Some(result));
-        }
-        self.call = None;
-        self.due
-            .insert(version.id.clone(), mono + ASKED_AGAIN_AFTER);
-        // What it has started and left running goes on until the measure ends.
-        let noted = dir.join("pid.json");
-        if is_process_group_alive(group) {
-            fs::rename(noted, dir.join(format!("pid-{group}.json")))?;
-        } else {
-            remove(&noted)?;
-        }
-        let result = Some(last_bytes(&dir.join("out")));
-        if let Some(measure) = version.measures.last_mut() {
-            if measure.asked_at.is_none() || measure.result != result {
-                measure.result = result;
-                // The clock of the ledger, because it is compared with times of the ledger.
-                measure.asked_at.get_or_insert_with(Utc::now);
-                record(bench, "version.kept", &version)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// The one that has waited longest since it was due.
-    fn start_call(&mut self, bench: &mut BenchService, mono: StdDuration) -> Result<()> {
-        let mut open = versions(bench.ledger())?;
-        open.retain(is_open);
-        for version in &open {
-            self.due.entry(version.id.clone()).or_insert(mono);
-        }
-        let due = |v: &Version| self.due.get(&v.id).copied().unwrap_or_default();
-        let next = open.into_iter().min_by_key(due);
-        let Some(version) = next.filter(|v| due(v) <= mono) else {
-            return Ok(());
-        };
-        match self.spawn(bench, &version) {
-            Ok(child) => {
-                self.call = Some(Call {
-                    version: version.id,
-                    child,
-                    started: mono,
-                    length_said: false,
-                });
-                Ok(())
-            }
-            Err(e) => {
-                let end = format!("{FAILED}, it could not be started: {}", plain(e));
-                self.end_measure(bench, version, &end, None)
-            }
-        }
-    }
-
-    fn spawn(&self, bench: &BenchService, version: &Version) -> Result<Child> {
-        let dir = measure_dir(bench, version);
-        let (files, tmp) = (dir.join("version"), dir.join("tmp"));
-        fs::create_dir_all(&tmp)?;
-        self.versions.plain_copy(&version.id, &files)?;
-        let instrument = version.measures.last().map(|m| m.instrument.as_str());
-        let instrument = instrument.unwrap_or_default();
-        let mut run = as_the_owner(&run_of(bench, instrument))?;
-        run.arg(&files)
-            .arg(&version.id)
-            .current_dir(&files)
-            .env("TMPDIR", &tmp)
-            .stdout(fresh_output(&dir.join("out"))?)
-            .stderr(fresh_output(&dir.join("err"))?);
-        let child = spawn_in_process_group(&mut run)?;
-        note_leader(&dir, child.id())?;
-        Ok(child)
-    }
-
-    fn end_measure(
-        &mut self,
-        bench: &mut BenchService,
-        mut version: Version,
-        end: &str,
-        result: Option<String>,
-    ) -> Result<()> {
-        if self.call.as_ref().is_some_and(|c| c.version == version.id) {
-            self.stop_call();
-        }
-        self.due.remove(&version.id);
-        let dir = measure_dir(bench, &version);
-        if let Some(measure) = version.measures.last_mut() {
-            measure.end = Some(end.to_string());
-            measure.result = result.or(measure.result.take());
-            measure.at = Some(Utc::now());
-        }
-        record(bench, "version.kept", &version)?;
-        end_all_in(&dir);
-        // A folder that stays costs room, and nothing else.
-        let _ = remove(&dir);
-        Ok(())
-    }
-
-    /// `true` when nothing of it runs any more.
-    fn stop_call(&mut self) -> bool {
-        self.call.take().is_none_or(|mut call| {
-            let gone = stop_process_group(call.child.id(), STOP_GRACE);
-            let _ = call.child.try_wait();
-            gone
-        })
-    }
-
-    /// Ends the call, and what earlier ones left running. The measures stay open.
-    pub(crate) fn stop_calls(&mut self, bench: &BenchService) -> bool {
-        let gone = self.stop_call();
-        for dir in entries(&bench.home_dir().join("measures")) {
-            end_all_in(&dir);
-        }
-        gone
-    }
-
-    /// After a crash: the call that ran is made again, with the files that it had.
-    pub(crate) fn recover_measures(&self, bench: &BenchService) -> Result<()> {
-        let mut open = versions(bench.ledger())?;
-        open.retain(is_open);
-        let open: Vec<PathBuf> = open.iter().map(|v| measure_dir(bench, v)).collect();
-        for dir in entries(&bench.home_dir().join("measures")) {
-            if open.contains(&dir) {
-                end_leftover(&dir);
-            } else {
-                end_all_in(&dir);
-                let _ = remove(&dir);
-            }
+            // A program that has ended does not hear the answer.
+            let _ = ask::send_reply(desk, &Reply::new(request.id, done));
         }
         Ok(())
     }
 }
 
-/// A program with the owner's own folder and programs, and without input.
-pub(crate) fn as_the_owner(program: &Path) -> Result<Command> {
+fn set_instrument(
+    bench: &mut BenchService,
+    id: String,
+    name: String,
+    state: InstrumentState,
+    text: String,
+) -> Result<()> {
+    let at = DateTime::UNIX_EPOCH;
+    let set = Instrument {
+        id,
+        name,
+        state,
+        text,
+        at,
+    };
+    record(bench, "instrument.set", &set)
+}
+
+/// All of a text in one line, as short as a record wants it.
+pub(crate) fn short(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    one_line(&words.join(" ")).unwrap_or_default()
+}
+
+/// The program `file` of the instrument `name`, ready to start as the owner would. `desk` is a
+/// folder of its own: there hx keeps what it prints, and there is its `ask`.
+pub(crate) fn program(
+    config: &KeeperConfig,
+    name: &str,
+    file: &Path,
+    desk: &Path,
+) -> Result<Command> {
+    let data = data_dir(config, name);
+    fs::create_dir_all(&data)?;
+    fs::create_dir_all(desk)?;
+    ask::prepare(desk, &config.ask_program)?;
+    let out = fresh_output(&desk.join("out"))?;
     let env = owner_env()?;
-    let mut command = Command::new(program);
+    let mut command = Command::new(file);
     command
         .env_clear()
         .env("HOME", env.home)
-        .env("PATH", env.path)
+        .env("PATH", format!("{}:{}", desk.display(), env.path))
         .env("USER", env.user)
         .env("LANG", env.lang)
-        .stdin(Stdio::null());
+        .env("HX_DATA", &data)
+        .current_dir(&data)
+        .stdin(Stdio::null())
+        .stdout(out.try_clone()?)
+        .stderr(out);
     Ok(command)
+}
+
+/// Starts it. From here on a later supervisor finds it by `pid.json`.
+pub(crate) fn begin(program: &mut Command, desk: &Path) -> Result<Child> {
+    let child = spawn_in_process_group(program)?;
+    if let Err(e) = note_leader(desk, child.id()) {
+        stop_process_group(child.id(), STOP_GRACE);
+        return Err(e);
+    }
+    Ok(child)
 }
 
 /// Written at its end only: [`shorten`] frees what stands before.
@@ -359,7 +203,7 @@ pub(crate) fn fresh_output(path: &Path) -> Result<File> {
 }
 
 /// Gives back the disk of all but the end of a file that takes more than `most` bytes. A program
-/// may be writing in it, and its last line is the result: so nothing is moved or cut.
+/// may be writing in it, and its last line stands for its result: so nothing is moved or cut.
 pub(crate) fn shorten(path: &Path, most: u64) {
     let Ok(file) = OpenOptions::new().write(true).open(path) else {
         return;
@@ -415,37 +259,17 @@ fn last_part(text: &str) -> String {
     text[start..].to_string()
 }
 
-fn failed(status: ExitStatus) -> String {
-    use std::os::unix::process::ExitStatusExt;
-    match (status.code(), status.signal()) {
-        (Some(code), _) => format!("{FAILED}, exit code {code}"),
-        (None, signal) => format!("{FAILED}, signal {}", signal.unwrap_or_default()),
-    }
-}
-
-/// Ends every process group that is noted in a folder.
-fn end_all_in(dir: &Path) {
-    for file in entries(dir) {
-        let name = file.file_name().unwrap_or_default().to_string_lossy();
-        if name.starts_with("pid") && name.ends_with(".json") {
-            end_noted(&file);
-        }
-    }
-}
-
-fn entries(dir: &Path) -> Vec<PathBuf> {
-    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
-    entries.map(|e| e.path()).collect()
-}
-
-/// Copies files, folders and links, and nothing else that a folder can hold.
-fn copy_folder(from: &Path, to: &Path) -> Result<()> {
+/// Copies files, folders and links, and nothing else that a folder can hold. `left_out` stays.
+fn copy_folder(from: &Path, to: &Path, left_out: &Path) -> Result<()> {
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let (kind, to) = (entry.file_type()?, to.join(entry.file_name()));
+        if entry.path() == left_out {
+            continue;
+        }
         if kind.is_dir() {
             fs::create_dir(&to)?;
-            copy_folder(&entry.path(), &to)?;
+            copy_folder(&entry.path(), &to, left_out)?;
         } else if kind.is_file() {
             fs::copy(entry.path(), &to)?;
         } else if kind.is_symlink() {
