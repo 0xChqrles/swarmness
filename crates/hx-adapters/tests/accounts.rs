@@ -1,19 +1,20 @@
 //! The owner's accounts (contract of the alpha, sections 5.2 and 6). No vendor tool and no
 //! sign-in: three scripts stand in for the tools, and `hx-stub` for their sessions.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use hx_adapters::accounts::{
-    address, after, connect, find_present, how_it_ended, load, models, note_limits, pick,
-    read_limits, select, Account, Closed, Limits, Pick, RealTools, Tools, Want, FIVE_HOURS,
-    VENDORS, WEEK,
+    address, after, choose_keeper, connect, find_present, how_it_ended, keeper_choice, load,
+    models, note_limits, pick, read_limits, remove, select, Account, Closed, KeeperChoice, Limits,
+    Pick, RealTools, Tools, Want, FIVE_HOURS, VENDORS, WEEK,
 };
 use hx_adapters::adapter::run_command_with_timeout;
 use hx_adapters::agy::parse_agy_usage_json;
@@ -45,6 +46,7 @@ fn account(id: &str, used: Option<f64>) -> Account {
         already_here: false,
         selected: true,
         stop: false,
+        removal: None,
         limits: Limits {
             used,
             ..Default::default()
@@ -870,6 +872,9 @@ fn script(file: &Path, body: &str) {
     fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+/// One test takes a tool away for a moment: who needs that tool holds this meanwhile.
+static ALL_THERE: RwLock<()> = RwLock::new(());
+
 /// `HX_TOOL_DIR` with three scripts. They answer the version, login and status commands; anything
 /// else is a session: it notes its arguments and reads a record, then plays `scenario.json` of its account.
 fn tools() -> &'static Path {
@@ -904,6 +909,8 @@ if test -z "$own" || test "$own" = "$OWNER_HOME"; then own="${{0%/*}}/{tool}-her
 case "$*" in
   *--version*) echo "1.2.3 (stub)" ;;
   login|"auth login") env > "$own/login"; echo yes > "$own/signed-in" ;;
+  logout|"auth logout") env > "$own/../../logout"; pwd >> "$own/../../logout"
+     test -f "$own/stuck" && exit 1; rm -f "$own/signed-in" ;;
   "{status}") echo '{answer}'; test -f "$own/signed-in" ;;
   app-server) while read -r line; do case "$line" in
      *'"initialize"'*) hello="$line"; echo '{{"id":0,"result":{{}}}}' ;;
@@ -997,7 +1004,7 @@ fn the_sign_in_of_this_mac_is_taken_as_it_is() {
         [],
         "the owner has not selected it"
     );
-    let choose = |on| select(root, &BTreeMap::from([("claude-1".to_string(), on)]), true).unwrap();
+    let choose = |on| select(root, "claude-1", on, true).unwrap();
     choose(true);
     assert_eq!(tools.to_stop().unwrap(), [""; 0]);
     find_present(root).unwrap();
@@ -1017,6 +1024,16 @@ fn the_sign_in_of_this_mac_is_taken_as_it_is() {
     let own = sign_in(root, ProviderKind::Claude, None);
     assert_eq!((own.id.as_str(), own.already_here), ("claude-2", false));
 
+    // It is the owner's, not hx's: it is never signed out.
+    let before = load(root).unwrap();
+    let said = remove(root, "claude-1", || false).unwrap_err().to_string();
+    assert_eq!(
+        said,
+        "The sign-in of this Mac can be turned off, not removed."
+    );
+    assert_eq!(load(root).unwrap(), before);
+    assert!(here.join("signed-in").exists() && !here.join("../../logout").exists());
+
     // The window looks for it while the owner may be signing in to another one: that keeps its number.
     let root = TempDir::new().unwrap();
     let root = root.path();
@@ -1030,6 +1047,112 @@ fn the_sign_in_of_this_mac_is_taken_as_it_is() {
         .map(|a| (a.id.as_str(), a.already_here))
         .collect();
     assert_eq!(all, [("claude-1", false), ("claude-2", true)]);
+}
+
+#[test]
+fn an_account_is_signed_out_and_forgotten() {
+    tools();
+    let _there = ALL_THERE.read();
+    for vendor in VENDORS {
+        let root = TempDir::new().unwrap();
+        let root = &root.path().canonicalize().unwrap();
+        let id = sign_in(root, vendor, None).id;
+        let other = sign_in(root, vendor, None).id;
+        let tools = RealTools { root: root.into() };
+        let who = Some(format!("{id}/big"));
+        choose_keeper(root, &KeeperChoice { who, at: at(0) }).unwrap();
+        // What a link in the folder leads to is not the account's.
+        let outside = root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("kept"), "").unwrap();
+        let own = root.join("accounts").join(&id);
+        std::os::unix::fs::symlink(&outside, own.join("link")).unwrap();
+        // A build tool can leave folders in it that nobody may write in.
+        let shut = own.join("pkg/shut");
+        fs::create_dir_all(&shut).unwrap();
+        fs::write(shut.join("file"), "").unwrap();
+        fs::set_permissions(&shut, fs::Permissions::from_mode(0o555)).unwrap();
+        let mut late = connect(root, vendor, Some(&id)).unwrap();
+
+        // It is out of use before anything else, and its agents end first.
+        let looks = Cell::new(0);
+        let is_at_work = || {
+            assert_eq!(tools.to_stop().unwrap(), [id.as_str()]);
+            assert!(tools.accounts().unwrap().iter().all(|a| a.id != id));
+            assert!(own.join("signed-in").exists());
+            looks.set(looks.get() + 1);
+            looks.get() < 3
+        };
+        remove(root, &id, is_at_work).unwrap();
+        assert!(looks.get() > 3);
+        // Its own tool did it, in its own folder.
+        let env = fs::read_to_string(root.join("logout")).unwrap();
+        assert!(env.contains(&format!("={}\n", own.display())), "{env}");
+        assert!(env.trim_end().ends_with(&own.display().to_string()));
+        // What else stands in the owner's terminal could name another sign-in.
+        assert!(!env.contains("OWNER_HOME"), "{env}");
+        assert!(!own.exists() && outside.join("kept").exists());
+
+        // It is nowhere, and the keeper is anybody again. The other one is as it was.
+        let left = load(root).unwrap();
+        assert!(left.len() == 1 && left[0].id == other && left[0].selected);
+        assert_eq!(keeper_choice(root).unwrap().unwrap().who, None);
+        for refused in [
+            select(root, &id, true, false).is_err(),
+            connect(root, vendor, Some(&id)).is_err(),
+        ] {
+            assert!(refused);
+        }
+        assert!(!own.exists());
+        // A session that ended late has nothing to note, and brings nothing back.
+        tools.change(&id, &mut |a| a.selected = true).unwrap();
+        assert_eq!(load(root).unwrap().len(), 1);
+        // An hx from before reads one that is off and signed out.
+        let record = fs::read_to_string(own.with_extension("json")).unwrap();
+        let record: serde_json::Value = serde_json::from_str(&record).unwrap();
+        assert_eq!(
+            (&record["selected"], &record["signed_in"]),
+            (&json!(false), &json!(false))
+        );
+        // A sign-in that was open in the browser meanwhile leaves nothing behind.
+        fs::create_dir(&own).unwrap();
+        assert!(late.login.status().unwrap().success());
+        assert!(own.join("signed-in").exists());
+        let said = late.finish().unwrap_err().to_string();
+        assert_eq!(said, "That account was removed.");
+        assert!(!own.exists());
+        assert_eq!(load(root).unwrap().len(), 1);
+        // Its number is not given again.
+        assert_eq!(sign_in(root, vendor, None).id, format!("{vendor}-3"));
+        remove(root, &id, || false).unwrap();
+        assert!(remove(root, "claude-9", || false).is_err());
+        assert!(remove(root, "../outside", || false).is_err());
+        assert!(outside.join("kept").exists());
+    }
+}
+
+#[test]
+fn an_account_that_cannot_be_signed_out_is_not_used_and_can_be_removed_later() {
+    tools();
+    let _there = ALL_THERE.read();
+    let root = TempDir::new().unwrap();
+    let root = root.path();
+    for vendor in VENDORS {
+        let id = sign_in(root, vendor, None).id;
+        let own = root.join("accounts").join(&id);
+        fs::write(own.join("stuck"), "").unwrap();
+        let said = remove(root, &id, || false).unwrap_err().to_string();
+        assert_eq!(said, "Its tool could not sign it out.");
+        let all = load(root).unwrap();
+        let kept = all.iter().find(|a| a.id == id).unwrap();
+        assert!(!kept.selected && !kept.signed_in && kept.stop && own.exists());
+        assert!(select(root, &id, true, false).is_err());
+        assert!(connect(root, vendor, Some(&id)).is_err());
+
+        fs::remove_file(own.join("stuck")).unwrap();
+        remove(root, &id, || false).unwrap();
+        assert!(!own.exists() && load(root).unwrap().is_empty());
+    }
 }
 
 /// An account of an earlier hx was in use, and stays so.
@@ -1087,6 +1210,7 @@ fn who_is_wanted_is_read_and_written_the_same() {
 #[test]
 fn a_tool_says_which_models_it_has() {
     tools();
+    let _there = ALL_THERE.read();
     let root = TempDir::new().unwrap();
     let root = root.path();
     let read = |vendor| {
@@ -1119,6 +1243,7 @@ fn a_tool_says_which_models_it_has() {
 #[test]
 fn a_tool_says_whose_account_it_is() {
     tools();
+    let _there = ALL_THERE.read();
     let root = TempDir::new().unwrap();
     let root = root.path();
     for vendor in VENDORS {
@@ -1126,7 +1251,7 @@ fn a_tool_says_whose_account_it_is() {
         let expected = format!("a@{vendor}.example");
         assert_eq!(address(root, &account).unwrap(), Some(expected));
         // It is not selected, and asked all the same.
-        select(root, &BTreeMap::from([(account.id.clone(), false)]), true).unwrap();
+        select(root, &account.id, false, true).unwrap();
         let own = root.join("accounts").join(&account.id);
         fs::write(own.join("scenario.json"), scenario(vendor, &[])).unwrap();
         read_limits(root, &account).unwrap();
@@ -1251,8 +1376,11 @@ fn a_session_of_each_tool_has_full_access() {
     let ids: Vec<String> = load(&root).unwrap().into_iter().map(|a| a.id).collect();
     assert_eq!(ids, ["claude-1", "codex-1", "agy-1"]);
 
-    fs::remove_file(tool_dir.join("agy")).unwrap();
+    let alone = ALL_THERE.write().unwrap();
+    fs::rename(tool_dir.join("agy"), tool_dir.join("away")).unwrap();
     let missing = connect(&root, ProviderKind::Agy, None);
+    fs::rename(tool_dir.join("away"), tool_dir.join("agy")).unwrap();
+    drop(alone);
     assert_eq!(
         missing.err().unwrap().to_string(),
         "Antigravity's tool is not installed. Install it, then try again."

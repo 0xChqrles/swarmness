@@ -11,6 +11,7 @@ pub mod clock;
 pub mod codex;
 pub mod env;
 pub mod error;
+mod folders;
 pub mod types;
 
 pub use adapter::{is_process_group_alive, spawn_in_process_group, stop_process_group, Adapter};
@@ -20,6 +21,7 @@ pub use clock::{Clock, SystemClock, TestClock};
 pub use codex::parse_codex_stream;
 pub use env::is_forbidden_api_key_var;
 pub use error::AdapterError;
+pub use folders::remove_tree_force;
 pub use types::{
     LegStartSpec, NormalEventKind, ParsedStream, ProviderKind, QuotaProbeRow, PAID_USAGE,
 };

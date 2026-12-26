@@ -6,6 +6,7 @@
 mod example;
 
 use std::collections::BTreeMap;
+use std::mem::take;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
@@ -15,14 +16,15 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use example::{
     account, app, closed, cut_off, did, does, here, models, more, paid, press, says, scenes, Home,
 };
-use hx_adapters::accounts::{Account, Window, FAILED_LAST, FIVE_HOURS, WEEK};
+use hx_adapters::accounts::{Account, Closed, Removal, Window, FAILED_LAST, FIVE_HOURS, WEEK};
 use hx_adapters::ProviderKind;
 use hx_bench::ask::clock;
+use hx_core::keeper::SessionState;
 use hx_tui::alpha::data::{papers, read_goal, start_line, View};
 use hx_tui::alpha::screens::{screen_of, sentence, Screen};
 use hx_tui::alpha::{App, Do};
 use hx_tui::is_clean;
-use hx_tui::theme::{heat_ink, LIFT};
+use hx_tui::theme::{heat_ink, RAISED};
 use ratatui::backend::TestBackend;
 use ratatui::style::Modifier;
 use ratatui::Terminal;
@@ -62,6 +64,13 @@ fn words(app: &mut App) -> String {
     words.collect::<Vec<_>>().join(" ")
 }
 
+/// The words of a page without its signs: the dots, the switches, the edges and the bars.
+fn page(app: &mut App, size: (u16, u16)) -> String {
+    let all = rows(app, size).join(" ");
+    let all = all.replace(['·', '●', '•', '█', '│', '┃'], " ");
+    all.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Draws, waits until what is offered counts, and presses Enter.
 fn enter(app: &mut App) -> Option<Do> {
     words(app);
@@ -83,17 +92,6 @@ fn panel_rows(app: &mut App) -> Vec<String> {
     let rows = rows.skip_while(|r| !r.starts_with("Go back"));
     let rows = rows.map(|r| r.trim_end().to_string());
     rows.take_while(|r| !r.is_empty()).collect()
-}
-
-/// What stands in the columns of a panel that also says something.
-fn in_front(app: &mut App) -> String {
-    let all = rows(app, (80, 24));
-    let place = |r: &String| r.find("Go back").map(|at| r[..at].chars().count());
-    let left = all.iter().find_map(place).unwrap();
-    let inside = |r: String| r.chars().skip(left).take(32).collect::<String>();
-    let all: Vec<String> = all.into_iter().map(inside).collect();
-    let words = all.iter().flat_map(|r| r.split_whitespace());
-    words.collect::<Vec<_>>().join(" ")
 }
 
 /// Presses and releases the mouse on these words.
@@ -210,6 +208,10 @@ fn the_first_row_that_applies_is_said() {
     let mut v = cut_off(v);
     assert_eq!(sentence(&v, now), "Claude 1 is signed out. Enter signs in.");
     let out = v.accounts.remove(0);
+    let mut none_on = v.clone();
+    none_on.others = take(&mut none_on.accounts);
+    let says = "No account is on. Turn one on, or add one, under Accounts.";
+    assert_eq!(sentence(&none_on, now), says);
     let is_paid = "Paid extra usage is on for ChatGPT 1. Switch it off in its settings; I check \
         again.";
     assert_eq!(sentence(&v, now), is_paid);
@@ -259,9 +261,15 @@ fn a_task_that_waits_for_the_owner_is_said() {
     );
     let gone = "Claude 2 is not connected. Tell me how to go on.";
     assert_eq!(sentence(&with(v.clone(), "claude-2"), now), gone);
+    // One whose removal did not come to its end cannot be turned on.
+    let mut going = with(v.clone(), "claude-2");
+    let mut one = account("claude-2", None);
+    (one.selected, one.signed_in, one.removal) = (false, false, Some(Removal::Begun));
+    going.others = vec![one];
+    assert_eq!(sentence(&going, now), gone);
     let mut not_on = with(v.clone(), "codex");
     not_on.others = vec![not_on.accounts.remove(1)];
-    let says = "ChatGPT is not selected. Select it under Accounts, or tell me how to go on.";
+    let says = "ChatGPT is off. Turn it on under Accounts, or tell me how to go on.";
     assert_eq!(sentence(&not_on, now), says);
 
     let mut costs = with(v.clone(), "codex");
@@ -334,7 +342,7 @@ fn the_last_result_stands_alone() {
         line.split_whitespace().collect::<Vec<_>>().join(" ")
     };
     assert_eq!(line_after(&h, "1 worker is on it."), task);
-    assert_eq!(line_after(&h, "ChatGPT 1"), "Claude 1 61 % of 5h");
+    assert_eq!(line_after(&h, "ChatGPT 1"), "Claude 1 5h 61 % used");
     h.call("c1", Some("t1.1"), Some("ended"), "It reads well.");
     let last = "Last result, t1.1: It reads well.";
     assert_eq!(line_after(&h, "ChatGPT 1"), last);
@@ -408,69 +416,106 @@ fn every_scene_draws_at_every_size() {
 fn each_screen_says_what_the_specification_says() {
     let mut said: BTreeMap<&str, String> = BTreeMap::new();
     for (name, mut app) in scenes() {
-        said.insert(name, words(&mut app));
+        let text = match name.starts_with("accounts") {
+            true => page(&mut app, (80, 24)),
+            false => words(&mut app),
+        };
+        said.insert(name, text);
     }
     for (scene, text) in [
+        ("accounts-none", "Which accounts may I use? "),
         (
             "accounts-none",
-            "Claude ChatGPT Antigravity Add a Claude account",
+            "Claude ChatGPT Antigravity enter sign in Before you sign in, switch off paid usage at \
+             the vendor. Agents have full access to this Mac. hx does not see your password. You \
+             can add several, one for work and one of your own. arrows choose enter opens its \
+             sign-in tab menu",
         ),
-        ("accounts-none", "← → choose enter sign in tab menu"),
-        (
-            "accounts-none",
-            "Add a Claude account Enter opens the sign-in of Claude. hx does not see your \
-             password. You can add several, one for work and one of your own. Switch off paid \
-             extra usage in the settings of each account first: hx cannot do that for you. Agents \
-             work under your own user, with full access to this Mac and the network. Nothing asks \
-             you first.",
-        ),
-        ("accounts-looking", "Looking for accounts on this Mac [ ] "),
+        ("accounts-looking", "Looking for accounts on this Mac "),
         (
             "accounts-first",
-            "Which accounts may I use? Add + Claude + ChatGPT + Antigravity [ ] Claude 1 [ ] \
-             ChatGPT 1 on this Mac on this Mac",
+            "Which accounts may I use? Claude 1 off ChatGPT 1 off this Mac's own sign-in",
         ),
-        ("accounts-first", "space select tab menu"),
-        ("accounts-first", "Nothing asks you first."),
+        ("accounts-first", "+ Add an account a"),
         (
-            "accounts-selected",
-            "[x] Claude 1 [ ] ChatGPT 1 on this Mac",
+            "accounts-first",
+            "space turn on now x can't remove a add tab menu",
         ),
-        ("accounts-selected", "space deselect enter next tab menu"),
+        (
+            "accounts-first",
+            "Can be turned off, not removed. Switch off paid usage at the vendor. Agents have \
+             full access to this Mac.",
+        ),
+        ("accounts", "Claude 1 on ChatGPT 1 paused"),
+        ("accounts", "ChatGPT 1 paused "),
+        ("accounts", "61 % used Signed out"),
         (
             "accounts",
-            "[x] Claude 1 [x] ChatGPT 1 connected 5 hours Week signed out",
+            "enter sign in space turn off now x remove a add",
         ),
-        ("accounts", " 61 % "),
-        ("accounts", " 20 % "),
-        ("accounts", "ChatGPT 1 Signed out. Enter signs in."),
         (
-            "accounts-first",
-            "Claude 1 not selected on this Mac Switch off paid",
+            "accounts-asked",
+            "enter go on space turn off now x remove a add esc back",
         ),
         (
             "accounts-odd",
-            "[x] Claude 1 ●●●●●●···· 61 % Claude 1 ●●········ 20 % [x] Claude 2 ●●●●●●●●●● 100 % \
-             Claude 2 ●●●······· 33 % [x] ChatGPT 1 ●●●●●●●●·· 78 % ChatGPT 1 5h or week [x] \
-             ChatGPT 2 signed out [ ] Antigravity 1 paid usage on [ ] Antigravity 2 not known",
+            "Claude 1 on Claude 2 on ChatGPT 1 on 5 hours 61 % used 5 hours 100 % used 5h \
+             or week 78 % used",
         ),
-        ("accounts-odd", "Claude 1 me@home.example 5 hours: again "),
-        ("accounts-odd", "At work: 1 worker"),
-        ("accounts-many", "At work: 1 worker"),
-        ("accounts-full", "me@work.example Used up until "),
-        ("accounts-unnamed", "ChatGPT 1 me@home.example An hx from "),
-        ("accounts-unnamed", "and not which limit it is."),
+        ("accounts-odd", " Used up until "),
+        ("accounts-odd", "Week 20 % used Week 33 % used"),
         (
-            "accounts-paid",
-            "Antigravity 1 not selected me@work.example Paid extra usage is on. Switch it off in \
-             its settings; I check again.",
+            "accounts-odd",
+            "ChatGPT 2 paused Antigravity 1 off Antigravity 2 off Signed out Paid usage is on 5 \
+             hours not known yet Sign in to use it. Switch it off in the",
+        ),
+        (
+            "accounts-odd",
+            "Antigravity 3 Not removed yet + Add an account a x tries again.",
+        ),
+        ("accounts-odd", "Claude 1: 5 hours resets in 2h "),
+        (
+            "accounts-odd",
+            "Week resets in 3 days. me@home.example. 1 worker at work.",
+        ),
+        ("accounts-many", "1 worker at work"),
+        (
+            "accounts-many",
+            "space turn off, asks first x remove a add esc back",
+        ),
+        ("accounts-many", "82 % used"),
+        ("accounts-full", "me@work.example."),
+        ("accounts-unnamed", "It is not known which limit that is. "),
+        ("accounts-out", "Signed out Paid usage is on"),
+        (
+            "accounts-out",
+            "enter sign in space turn off now x remove a add esc back",
+        ),
+        (
+            "accounts-here",
+            "me@home.example, this Mac's own sign-in. Can be turned off, not removed.",
+        ),
+        (
+            "accounts-going",
+            "arrows choose x tries again a add esc back",
         ),
         (
             "accounts-add",
-            "Add a ChatGPT account Enter opens the sign-in",
+            "Switch off paid usage at the vendor. Agents have full access to this Mac.",
         ),
-        ("accounts-add", "enter sign in esc back"),
-        ("accounts", "space deselect enter sign in esc back"),
+        ("accounts-add", "Add an account "),
+        (
+            "accounts-add",
+            "arrows choose enter opens its sign-in esc back",
+        ),
+        ("accounts-adding", "5 hours checking…"),
+        ("accounts-remove", "Remove Claude 2?"),
+        (
+            "accounts-remove",
+            "arrows choose enter do it esc change nothing",
+        ),
+        ("accounts-turn-off", "Turn Claude 1 off?"),
+        ("accounts-adding", "1 worker finishing"),
         (
             "keeper",
             "Account ‹ Any account › Model The usual one Effort The usual one While it",
@@ -575,7 +620,9 @@ fn the_long_and_the_odd_stay_on_the_screen() {
         "claude-1", "claude-2", "codex-1", "codex-2", "agy-1",
     ]));
     choose(&mut far, "Accounts");
+    rows(&mut far, (40, 12));
     press(&mut far, &[KeyCode::Down; 20]);
+    press(&mut far, &[KeyCode::Right; 20]);
     for size in SIZES {
         for app in [&mut odd_talk, &mut talk, &mut work, &mut far] {
             rows(app, size);
@@ -583,7 +630,7 @@ fn the_long_and_the_odd_stay_on_the_screen() {
     }
     for size in &SIZES[..SIZES.len() - 1] {
         let far = rows(&mut far, *size).join("\n");
-        assert!(far.contains("Add an Antigravity account"), "{far}");
+        assert!(far.contains("+ Antigravity"), "{far}");
         let work = rows(&mut work, *size).join("\n");
         assert!(work.contains("more"), "{work}");
     }
@@ -692,6 +739,33 @@ fn the_records_are_read_as_they_are() {
     // One that is only a text has no address.
     h.instrument("o4", "page", "in_use", "Later.");
     assert_eq!(read_goal(&dir).unwrap().port, None);
+}
+
+/// An account that was removed is nowhere, and a keeper that was chosen on it is any one again.
+#[test]
+fn a_removed_account_is_not_shown() {
+    let root = tempfile::tempdir().unwrap();
+    let accounts = root.path().join("accounts");
+    std::fs::create_dir_all(&accounts).unwrap();
+    let project = root.path().join("shop");
+    std::fs::create_dir(&project).unwrap();
+    let write = |a: &Account| {
+        let json = serde_json::to_string(a).unwrap();
+        std::fs::write(accounts.join(format!("{}.json", a.id)), json).unwrap();
+    };
+    let mut gone = account("claude-1", None);
+    write(&gone);
+    write(&account("codex-1", None));
+    let choice = json!({"who": "claude-1/big", "at": Utc::now()});
+    std::fs::write(root.path().join("keeper.json"), choice.to_string()).unwrap();
+    let read = || hx_tui::alpha::data::read(root.path(), &project).unwrap();
+    assert_eq!(read().keeper.as_deref(), Some("claude-1/big"));
+    (gone.selected, gone.removal) = (false, Some(Removal::Done));
+    write(&gone);
+    let v = read();
+    assert_eq!(v.keeper, None);
+    let ids: Vec<&str> = v.accounts.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!((ids, v.others.len()), (vec!["codex-1"], 0));
 }
 
 #[test]
@@ -974,38 +1048,81 @@ fn the_settings_have_what_can_be_done_now() {
 
 const SPACE: KeyCode = KeyCode::Char(' ');
 
-fn choice(of: &[(&str, bool)]) -> Option<Do> {
-    let of = of.iter().map(|(id, on)| (id.to_string(), *on));
+/// The account is turned on, or off.
+fn turn(id: &str, is_on: bool) -> Option<Do> {
     Some(Do::Select {
-        boxes: of.collect(),
+        account: id.to_string(),
+        is_on,
         stop: false,
     })
 }
 
+/// Turns an account on or off as the window does: it writes that down, and shows it.
+fn carried_out(a: &mut App, act: Option<Do>) {
+    let Some(Do::Select { account, is_on, .. }) = act else {
+        panic!("{act:?}");
+    };
+    a.turn(&account, is_on);
+}
+
+fn key(a: &mut App, code: KeyCode) -> Option<Do> {
+    words(a);
+    a.now += TimeDelta::seconds(1);
+    a.key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
 #[test]
 fn an_account_is_added_and_then_enter_goes_on() {
-    let vendor = ProviderKind::Codex;
-    let sign_in = |account: Option<&str>| {
+    let sign_in = |vendor, account: Option<&str>| {
         let account = account.map(String::from);
         Some(Do::SignIn { vendor, account })
     };
-    let mut a = app(no_goal(&[]));
-    press(&mut a, &[KeyCode::Down]);
-    assert_eq!(enter(&mut a), sign_in(None));
+    let vendor = ProviderKind::Codex;
+    // Without any, the page is the choice of what to add.
+    for (keys, vendor) in [
+        (&[][..], ProviderKind::Claude),
+        (&[KeyCode::Down], ProviderKind::Codex),
+        (&[KeyCode::Right], ProviderKind::Codex),
+        (&[KeyCode::Right; 3], ProviderKind::Agy),
+        (&[KeyCode::Right, KeyCode::Left], ProviderKind::Claude),
+    ] {
+        let mut a = app(no_goal(&[]));
+        press(&mut a, keys);
+        assert_eq!(enter(&mut a), sign_in(vendor, None));
+    }
 
-    // It is there with the next look, selected, and Enter on it goes on. Esc does not.
+    // It is there with the next look, on and chosen, and Enter goes on. Esc does not.
+    let mut a = app(no_goal(&[]));
     a.connected(&account("codex-1", None));
     a.show(no_goal(&[]));
-    a.show(no_goal(&["codex-1"]));
+    a.show(no_goal(&["claude-1", "codex-1"]));
     let said = words(&mut a);
-    assert!(said.contains("[x] ChatGPT 1 connected"), "{said}");
     assert!(said.contains("ChatGPT 1 is connected."), "{said}");
+    assert_eq!(lifted(&mut a, (80, 24)), "ChatGPT 1");
     press(&mut a, &[KeyCode::Tab]);
     assert!(panel_rows(&mut a).join(" ").starts_with("Go back Leave"));
     press(&mut a, &[KeyCode::Esc]);
-    assert!(words(&mut a).contains("space deselect enter next tab menu"));
+    let foot = "enter go on space turn off now x remove a add tab menu";
+    assert!(words(&mut a).contains(foot));
     assert_eq!(enter(&mut a), None);
     assert!(words(&mut a).contains("What do you want?"));
+
+    // Another one: `a`, from any of them, and the vendor. Esc leads back as from everywhere.
+    choose(&mut a, "Accounts");
+    assert_eq!(key(&mut a, KeyCode::Char('a')), None);
+    let said = words(&mut a);
+    assert!(said.contains("Add an account"), "{said}");
+    assert!(said.contains("Switch off paid usage at the vendor."));
+    assert_eq!(enter(&mut a), sign_in(ProviderKind::Claude, None));
+    press(&mut a, &[KeyCode::Down]);
+    assert_eq!(enter(&mut a), sign_in(vendor, None));
+    press(&mut a, &[KeyCode::Down; 5]);
+    assert_eq!(enter(&mut a), sign_in(ProviderKind::Agy, None));
+    // Space and `x` are for accounts.
+    assert_eq!(key(&mut a, SPACE), None);
+    assert_eq!(key(&mut a, KeyCode::Char('x')), None);
+    press(&mut a, &[KeyCode::Left]);
+    assert_eq!(lifted(&mut a, (80, 24)), "ChatGPT 1", "out of it");
 
     // An account that lost its sign-in is asked for by its name.
     let mut v = at_rest().view();
@@ -1013,123 +1130,267 @@ fn an_account_is_added_and_then_enter_goes_on() {
     v.accounts[0].signed_in = false;
     let mut a = app(v);
     assert!(words(&mut a).contains("ChatGPT 1 is signed out. Enter signs in."));
-    assert_eq!(enter(&mut a), sign_in(Some("codex-1")));
+    assert_eq!(enter(&mut a), sign_in(vendor, Some("codex-1")));
+    click(&mut a, "Accounts");
+    assert_eq!(enter(&mut a), sign_in(vendor, Some("codex-1")));
 }
 
+/// The space bar decides at once: nothing waits to be saved.
 #[test]
-fn the_space_bar_selects_and_enter_makes_it_so() {
+fn the_space_bar_turns_an_account_on_and_off_at_once() {
     let mut v = no_goal(&[]);
     v.others = vec![here("codex-1"), here("claude-1")];
-    let mut a = app(v.clone());
+    let mut a = app(v);
     assert_eq!(enter(&mut a), None);
-    assert!(words(&mut a).contains("Select an account first, with the space bar."));
-    press(&mut a, &[SPACE, KeyCode::Down, SPACE, SPACE]);
-    let said = words(&mut a);
-    assert!(
-        said.contains("[x] Claude 1 [ ] ChatGPT 1 on this Mac"),
-        "{said}"
-    );
-    // A look that comes meanwhile changes no box.
-    a.show(v);
-    assert_eq!(enter(&mut a), choice(&[("claude-1", true)]));
-    a.leave_accounts();
-    let mut v = no_goal(&[]);
-    v.accounts = vec![Account {
-        selected: true,
-        ..here("claude-1")
-    }];
-    v.others = vec![here("codex-1")];
-    a.show(v);
-    assert!(words(&mut a).contains("What do you want?"));
+    let first = "Turn on an account that is signed in first, with the space bar.";
+    assert!(page(&mut a, (80, 24)).contains(first));
+    press(&mut a, &[KeyCode::Right, KeyCode::Left]);
+    let act = key(&mut a, SPACE);
+    assert_eq!(act, turn("claude-1", true));
+    // The switch shows it, and there is nothing to wait for.
+    carried_out(&mut a, act);
+    let said = page(&mut a, (80, 24));
+    assert!(said.contains("Claude 1 on ChatGPT 1 off"), "{said}");
+    assert!(said.contains("enter go on space turn off now"), "{said}");
+    let act = key(&mut a, SPACE);
+    assert_eq!(act, turn("claude-1", false));
+    carried_out(&mut a, act);
+    assert!(page(&mut a, (80, 24)).contains("Claude 1 off ChatGPT 1 off"));
+    assert_eq!(enter(&mut a), None, "one has to be on");
 
-    // From the panel: Esc leaves everything as it was.
+    // One that is signed out can be turned off and on too. It alone does not lead on.
+    let mut v = no_goal(&["claude-1", "claude-2"]);
+    v.accounts[0].signed_in = false;
+    let mut a = app(v);
     choose(&mut a, "Accounts");
-    press(&mut a, &[SPACE]);
-    assert!(words(&mut a).contains("[ ] Claude 1"));
-    assert_eq!(enter(&mut a), None, "one has to be selected");
-    press(&mut a, &[KeyCode::Esc]);
-    assert!(words(&mut a).contains("What do you want?"));
-    choose(&mut a, "Accounts");
-    assert!(words(&mut a).contains("[x] Claude 1"));
-    press(&mut a, &[SPACE, KeyCode::Down, SPACE]);
-    let other = choice(&[("claude-1", false), ("codex-1", true)]);
-    assert_eq!(enter(&mut a), other);
+    assert!(page(&mut a, (80, 24)).contains("Claude 1 paused Claude 2 on"));
+    let act = key(&mut a, SPACE);
+    assert_eq!(act, turn("claude-1", false));
+    carried_out(&mut a, act);
+    assert!(page(&mut a, (80, 24)).contains("Claude 1 off Claude 2 on"));
+    assert_eq!(key(&mut a, SPACE), turn("claude-1", true));
 }
 
 /// With agents at work on it, the owner says what becomes of them.
 #[test]
-fn an_account_can_be_taken_out_during_work() {
+fn an_account_can_be_turned_off_during_work() {
     let mut h = at_rest();
     h.task("t1", "running", "One.");
     h.task("t2", "running", "Two.");
     h.session("w8", Some("t1"), "claude-1");
     h.session("w9", Some("t2"), "codex-1");
     let v = h.view();
-    let take_out = |a: &mut App| {
+    let off = |stop| {
+        let account = "claude-1".to_string();
+        Some(Do::Select {
+            account,
+            is_on: false,
+            stop,
+        })
+    };
+    let asks = |a: &mut App| {
         choose(a, "Accounts");
-        press(a, &[SPACE]);
-        assert_eq!(enter(a), None);
+        assert_eq!(key(a, SPACE), None);
+        let said = page(a, (80, 24));
+        assert!(said.contains("Turn Claude 1 off?"), "{said}");
     };
-    let boxes = BTreeMap::from([("claude-1".to_string(), false)]);
-    let select = |stop| {
-        let boxes = boxes.clone();
-        Some(Do::Select { boxes, stop })
-    };
+    for (down, answer) in [(0, off(false)), (1, off(true)), (2, None), (5, None)] {
+        let mut a = app(v.clone());
+        asks(&mut a);
+        press(&mut a, &vec![KeyCode::Down; down]);
+        assert_eq!(enter(&mut a), answer);
+        let said = page(&mut a, (80, 24));
+        assert!(!said.contains("Turn Claude 1 off?"), "{said}");
+        assert!(said.contains("Claude 1 on"), "{said}");
+    }
     let mut a = app(v.clone());
-    take_out(&mut a);
-    let said = in_front(&mut a);
-    let says = "1 worker is at work with Claude 1. What they have done is kept either way. Let \
-        them finish Stop them now, in every project Go back";
-    assert!(said.contains(says), "{said}");
-    assert_eq!(enter(&mut a), select(false));
-    a.leave_accounts();
-    take_out(&mut a);
-    press(&mut a, &[KeyCode::Down]);
-    assert_eq!(enter(&mut a), select(true));
-    a.leave_accounts();
-    // Going back keeps the boxes.
-    take_out(&mut a);
-    press(&mut a, &[KeyCode::Down; 2]);
-    assert_eq!(enter(&mut a), None);
-    assert!(words(&mut a).contains("[ ] Claude 1"));
+    asks(&mut a);
+    let said = rows(&mut a, (110, 32)).join(" ");
+    for part in [
+        "1 worker is at work on it.",
+        "This counts in every project.",
+        "The work is kept either way.",
+        "Let them finish",
+        "Stop them now",
+        "Leave it on",
+    ] {
+        assert!(said.contains(part), "{said}");
+    }
+    assert_eq!(esc(&mut a), None);
+    assert!(page(&mut a, (80, 24)).contains("Claude 1 on"));
 
-    // They end while the owner reads the question: it is gone, and the boxes are not.
+    // They end while the owner reads the question: it is gone, and nothing was changed.
     let mut ended = v.clone();
     ended.sessions.retain(|s| s.account != "claude-1");
-    press(&mut a, &[KeyCode::Enter]);
-    assert!(in_front(&mut a).contains("1 worker is at work"));
-    a.show(ended);
-    let said = words(&mut a);
-    assert!(
-        said.contains("[ ] Claude 1") && !said.contains("At work"),
-        "{said}"
-    );
-    a.show(v.clone());
-
+    key(&mut a, SPACE);
+    a.show(ended.clone());
+    let said = page(&mut a, (80, 24));
+    assert!(said.contains("Claude 1 on"), "{said}");
+    assert!(!said.contains("Turn Claude 1 off?"), "{said}");
     // Nobody is asked when nobody is at work on it.
-    let mut other = v.clone();
-    other.sessions.retain(|s| s.account != "claude-1");
-    a.show(other);
-    assert_eq!(enter(&mut a), select(false));
+    assert_eq!(key(&mut a, SPACE), off(false));
     // The keeper counts too.
     h.session("w10", None, "claude-1");
     let mut a = app(h.view());
-    take_out(&mut a);
-    let said = in_front(&mut a);
-    let both = "The keeper and 1 worker are at work with Claude 1.";
+    asks(&mut a);
+    let said = page(&mut a, (40, 12));
+    let both = "Keeper and 1 worker are at work on it.";
     assert!(said.contains(both), "{said}");
 }
 
-/// An account that is found above the chosen row does not take its place under the finger.
+/// Removing asks first, with the answer that changes nothing chosen.
+#[test]
+fn an_account_is_removed_after_a_question() {
+    const X: KeyCode = KeyCode::Char('x');
+    let mut h = at_rest();
+    h.task("t1", "running", "One.");
+    h.session("w8", Some("t1"), "claude-1");
+    let v = h.view();
+    let remove = |id: &str| Some(Do::Remove(id.to_string()));
+    let mut a = app(v.clone());
+    choose(&mut a, "Accounts");
+    press(&mut a, &[KeyCode::Right]);
+    assert_eq!(key(&mut a, X), None);
+    // Its words are broken into the lines of the tile, between those beside it.
+    let inside = |a: &mut App| page(a, (40, 12));
+    let said = inside(&mut a);
+    let asks = "Remove ChatGPT 1? hx signs it out and forgets it. What runs on it stops in every \
+                project. The work is kept. Your account at the vendor stays as it is.";
+    assert!(said.contains(asks), "{said}");
+    // Those of other goals are not known here.
+    assert!(!said.contains("at work"), "{said}");
+    assert_eq!(enter(&mut a), None, "Keep it");
+    assert!(!inside(&mut a).contains("Remove ChatGPT 1?"));
+    key(&mut a, X);
+    assert_eq!(esc(&mut a), None);
+    assert!(!inside(&mut a).contains("Remove ChatGPT 1?"));
+    key(&mut a, X);
+    press(&mut a, &[KeyCode::Down]);
+    assert_eq!(enter(&mut a), remove("codex-1"));
+
+    // Those at work stop, which is said before.
+    press(&mut a, &[KeyCode::Left]);
+    assert_eq!(key(&mut a, X), None);
+    let said = page(&mut a, (40, 12));
+    let stops =
+        "1 worker is at work on it. What runs on it stops in every project. The work is kept.";
+    assert!(said.contains(stops), "{said}");
+    press(&mut a, &[KeyCode::Right]);
+    let act = enter(&mut a);
+    assert_eq!(act, remove("claude-1"));
+    // Meanwhile its tile says what is done, and it cannot be changed.
+    a.begin(&act.unwrap());
+    let said = page(&mut a, (60, 24));
+    let going = "Being removed 5 hours not known yet What runs on it ends first.";
+    assert!(said.contains(going), "{said}");
+    for code in [SPACE, X, KeyCode::Enter] {
+        assert_eq!(key(&mut a, code), None);
+    }
+    // All else goes on.
+    press(&mut a, &[KeyCode::Right]);
+    assert_eq!(lifted(&mut a, (80, 24)), "ChatGPT 1");
+    assert_eq!(key(&mut a, SPACE), turn("codex-1", false));
+    click(&mut a, "Chat");
+    a.paste("Use commas");
+    assert_eq!(enter(&mut a), Some(Do::Say("Use commas".to_string())));
+    a.end(None);
+    let mut thinks = v.clone();
+    thinks.sessions.push(v.sessions[0].clone());
+    thinks.sessions.last_mut().unwrap().state = SessionState::Started;
+    a.show(thinks);
+    assert_eq!(esc(&mut a), Some(Do::Interrupt));
+    click(&mut a, "Accounts");
+    // It is on record as begun, then gone.
+    let mut going = v.clone();
+    let mut one = going.accounts.remove(0);
+    (one.selected, one.removal) = (false, Some(Removal::Begun));
+    going.others.push(one.clone());
+    a.show(going.clone());
+    assert!(page(&mut a, (80, 24)).contains("Being removed"));
+    let why = "Claude 1 is not removed yet: Its tool could not sign it out.";
+    a.removed("claude-1", Some(why.to_string()));
+    let said = page(&mut a, (80, 24));
+    assert!(said.contains("Not removed yet"), "{said}");
+    assert!(said.contains(why), "{said}");
+    // It serves nothing until then: only `x`, which tries again without a question.
+    press(&mut a, &[KeyCode::Right, KeyCode::Left]);
+    let said = page(&mut a, (80, 24));
+    assert!(said.contains("arrows choose x tries again a add"), "{said}");
+    assert_eq!(key(&mut a, SPACE), None);
+    assert_eq!(enter(&mut a), None);
+    assert_eq!(key(&mut a, X), remove("claude-1"));
+    going.others.clear();
+    a.show(going);
+    assert!(!page(&mut a, (80, 24)).contains("Claude 1"));
+
+    // The sign-in of this Mac stays.
+    let mut v = no_goal(&["claude-1"]);
+    v.others = vec![here("codex-1")];
+    let mut a = app(v);
+    choose(&mut a, "Accounts");
+    press(&mut a, &[KeyCode::Right]);
+    let said = page(&mut a, (80, 24));
+    assert!(said.contains("Can be turned off, not removed."), "{said}");
+    assert_eq!(key(&mut a, X), None);
+    let said = page(&mut a, (80, 24));
+    assert!(!said.contains("Remove ChatGPT 1?"), "{said}");
+    assert!(
+        said.contains("It can be turned off, not removed."),
+        "{said}"
+    );
+}
+
+/// The last account can be turned off or removed during a goal: the owner still reads the talk,
+/// writes and stops.
+#[test]
+fn the_parts_stay_when_no_account_is_on() {
+    let mut h = at_rest();
+    h.task("t1", "running", "One.");
+    h.session("w8", Some("t1"), "claude-1");
+    let mut v = h.view();
+    v.accounts.truncate(1);
+    let mut a = app(v.clone());
+    choose(&mut a, "Accounts");
+    key(&mut a, SPACE);
+    let act = enter(&mut a);
+    carried_out(&mut a, act);
+    let mut off = v.clone();
+    off.others = take(&mut off.accounts);
+    off.others[0].selected = false;
+    let mut removed = v.clone();
+    removed.accounts.clear();
+    for view in [off, removed] {
+        choose(&mut a, "Accounts");
+        a.show(view.clone());
+        let said = page(&mut a, (80, 24));
+        assert!(said.starts_with("Chat Workers 1 "), "{said}");
+        assert!(said.contains("esc back"), "{said}");
+        press(&mut a, &[KeyCode::Esc]);
+        assert!(words(&mut a).contains("1 worker is on it."));
+        a.show(view.clone());
+        a.paste("Go on");
+        assert_eq!(enter(&mut a), Some(Do::Say("Go on".to_string())));
+        a.end(None);
+        click(&mut a, "Accounts");
+        press(&mut a, &[KeyCode::Tab]);
+        assert!(settings(&mut a).contains(&"Stop".to_string()));
+        // A window that opens now begins with the talk too.
+        let mut rest = view;
+        rest.sessions.pop();
+        assert!(words(&mut app(rest)).contains("No account is on."));
+    }
+}
+
+/// An account that is found above what is chosen does not take its place under the finger.
 #[test]
 fn accounts_that_are_found_come_first() {
     let mut found = no_goal(&[]);
     found.others = vec![here("claude-1")];
     let mut a = app(no_goal(&[]));
     a.show_looking(true);
-    words(&mut a);
+    page(&mut a, (80, 24));
     a.show(found.clone());
-    assert!(words(&mut a).contains("space select"), "the first row");
+    assert_eq!(lifted(&mut a, (80, 24)), "Claude 1", "the first one");
     let mut a = app(no_goal(&[]));
     press(&mut a, &[KeyCode::Down]);
     a.show(found);
@@ -1144,15 +1405,15 @@ fn accounts_from_the_panel_lead_back_even_when_all_are_signed_out() {
     v.accounts.iter_mut().for_each(|a| a.signed_in = false);
     let mut a = app(v);
     choose(&mut a, "Accounts");
-    assert!(words(&mut a).contains("Which accounts may I use?"));
+    assert!(page(&mut a, (80, 24)).contains("Signed out"));
     let sign_in = Do::SignIn {
         vendor: ProviderKind::Claude,
         account: Some("claude-1".into()),
     };
     assert_eq!(enter(&mut a), Some(sign_in));
     // One that is not wanted needs no sign-in.
-    press(&mut a, &[SPACE]);
-    assert_eq!(enter(&mut a), None);
+    let act = key(&mut a, SPACE);
+    assert_eq!(act, turn("claude-1", false));
     press(&mut a, &[KeyCode::Esc]);
     assert!(words(&mut a).contains("Claude 1 is signed out."));
 }
@@ -1222,7 +1483,7 @@ fn the_owner_says_who_the_keeper_is() {
     open(&mut a);
     press(&mut a, &[right, KeyCode::Esc]);
     assert!(words(&mut a).contains("Keeper: Claude, old, high."));
-    // An account that is not selected any more is still said to be the one.
+    // An account that is not on any more is still said to be the one.
     v.keeper = Some("claude-9".to_string());
     a.show(v);
     open(&mut a);
@@ -1237,9 +1498,9 @@ fn an_old_use_is_not_shown() {
     (limits.used, limits.resets_at) = (Some(0.9), over);
     let mut a = app(v.clone());
     choose(&mut a, "Accounts");
-    let said = words(&mut a);
-    assert!(said.contains("[x] Claude 1 connected not known"), "{said}");
-    assert!(!said.contains(['%', '█', '▀', '▄']), "{said}");
+    let said = page(&mut a, (80, 24));
+    assert!(said.contains("5 hours not known yet"), "{said}");
+    assert!(!said.contains(['%', '▀', '▄']), "{said}");
     // The other limit goes on.
     let window = |used, resets_at| Window { used, resets_at };
     v.accounts[0].limits.windows = [
@@ -1249,9 +1510,9 @@ fn an_old_use_is_not_shown() {
     .into();
     a.show(v);
     let said = words(&mut a);
-    let row = "[x] Claude 1 connected 5 hours Week not known";
-    assert!(said.contains(row), "{said}");
-    assert!(said.contains(" 50 %") && !said.contains("90 %"), "{said}");
+    assert!(said.contains("5 hours not known yet"), "{said}");
+    assert!(said.contains("Week 50 % used"), "{said}");
+    assert!(!said.contains("90 %"), "{said}");
 }
 
 /// Whose an account is and how much of it is used, as its tool says it.
@@ -1269,18 +1530,16 @@ fn the_accounts_in_sight_are_asked_about_themselves() {
     a.now += TimeDelta::hours(1);
     assert!(a.to_ask().is_empty(), "they are being asked");
     let said = words(&mut a);
-    assert!(
-        said.contains("[ ] ChatGPT 1") && said.contains("asking…"),
-        "{said}"
-    );
+    assert!(said.contains("checking…"), "{said}");
 
     a.show_address("claude-1", Some("me@home.example".into()));
     a.show_address("codex-1", None);
     let said = words(&mut a);
     // An hx from before noted one limit and not which: it is there once, and it says so.
-    assert!(said.contains("5h or week"), "{said}");
+    assert!(said.contains("5h or week 50 % used"), "{said}");
+    assert!(said.contains("not known which"), "{said}");
     assert!(said.contains("me@home.example"), "{said}");
-    assert!(said.contains("not known") && !said.contains("asking…"));
+    assert!(said.contains("not known yet") && !said.contains("checking…"));
     let low = rows(&mut a, (60, 20)).join("\n");
     assert_eq!(low.matches("50 %").count(), 1, "{low}");
     assert!(a.to_ask().is_empty());
@@ -1294,27 +1553,21 @@ fn the_accounts_in_sight_are_asked_about_themselves() {
     assert!(!words(&mut a).contains("me@home.example"));
 }
 
-/// What stands in bold on lifted ground, under the names of the parts: what is chosen.
+/// The name in the tile that is raised: what is chosen.
 fn lifted(a: &mut App, (w, h): (u16, u16)) -> String {
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
     term.draw(|f| a.draw(f)).unwrap();
     let buf = term.backend().buffer();
     let is_chosen = |x, y| {
         let cell = &buf[(x, y)];
-        cell.bg == LIFT && cell.modifier.contains(Modifier::BOLD)
+        cell.bg == RAISED && cell.modifier.contains(Modifier::BOLD)
     };
     let row = |y| {
-        (0..w).map(move |x| {
-            if is_chosen(x, y) {
-                buf[(x, y)].symbol()
-            } else {
-                " "
-            }
-        })
+        let cells = (0..w).filter(|x| is_chosen(*x, y));
+        cells.map(|x| buf[(x, y)].symbol()).collect::<String>()
     };
-    let all: Vec<String> = (1..h).map(|y| row(y).collect()).collect();
-    let words = all.iter().flat_map(|r| r.split_whitespace());
-    words.collect::<Vec<_>>().join(" ")
+    let first = (1..h).map(row).find(|r| !r.trim().is_empty());
+    first.unwrap_or_default().trim().to_string()
 }
 
 fn scene(name: &str) -> App {
@@ -1322,70 +1575,66 @@ fn scene(name: &str) -> App {
     all.find(|(n, _)| *n == name).unwrap().1
 }
 
-/// Every arrow leads through the accounts and what can be added, in every form of the page, and the
-/// chosen one is always in sight.
+/// The arrows lead from tile to tile as they stand, in every form of the page and for any number of
+/// accounts, and the chosen one is always in sight.
 #[test]
 fn moving_through_the_accounts_shows_each() {
-    let mut a = scene("accounts-odd");
-    let said = words(&mut a);
-    let two_hours = clock(a.now + TimeDelta::minutes(130), a.now);
-    let starts = if two_hours.contains(' ') { "on" } else { "at" };
-    let again = format!("again {starts} {two_hours}");
-    assert!(said.contains(&again), "{said}");
-    assert!(!said.contains("Switch off paid"), "it is in use");
-    let adds = ["+ Claude", "+ ChatGPT", "+ Antigravity"];
-    let odd = [
-        "[x] Claude 1",
-        "[x] Claude 2",
-        "[x] ChatGPT 1",
-        "[x] ChatGPT 2",
-        "[ ] Antigravity 1",
-        "[ ] Antigravity 2",
-    ];
-    let many = [&odd[..4], &["[x] Antigravity 1"]].concat();
-    let ways = [
-        (KeyCode::Down, KeyCode::Up),
-        (KeyCode::Right, KeyCode::Left),
-    ];
-    for (name, there) in [("accounts-odd", &odd[..]), ("accounts-many", &many)] {
-        for (next, back) in ways {
-            let mut a = scene(name);
-            let names = [there, &adds].concat();
-            for name in &names {
-                for size in &SIZES[..SIZES.len() - 1] {
-                    let chosen = lifted(&mut a, *size);
-                    assert!(chosen.starts_with(name), "{name} at {size:?}: {chosen}");
-                }
-                press(&mut a, &[next]);
-            }
-            for name in names.iter().rev() {
-                assert!(lifted(&mut a, (80, 24)).starts_with(name), "{name}");
-                press(&mut a, &[back]);
-            }
-        }
-    }
-    // Far more than there is room for.
     let ids: Vec<String> = (1..=20).map(|n| format!("claude-{n}")).collect();
-    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-    let mut a = app(no_goal(&ids));
-    choose(&mut a, "Accounts");
-    for n in 1..=20 {
-        for size in &SIZES[..SIZES.len() - 1] {
-            let chosen = lifted(&mut a, *size);
-            let name = format!("[x] Claude {n}");
-            assert!(chosen.starts_with(&name), "{name} at {size:?}: {chosen}");
+    let name = |i: usize, all: usize| match i == all {
+        true => "Add an account".to_string(),
+        false => format!("Claude {}", i + 1),
+    };
+    for size in &SIZES[..SIZES.len() - 1] {
+        let across = match size.0 {
+            76.. => 3,
+            50.. => 2,
+            _ => 1,
+        };
+        for all in 1..=20 {
+            let ids: Vec<&str> = ids[..all].iter().map(String::as_str).collect();
+            let mut a = app(no_goal(&ids));
+            choose(&mut a, "Accounts");
+            let is_at = |a: &mut App, i: usize| {
+                let chosen = lifted(a, *size);
+                assert_eq!(chosen, name(i, all), "{all} at {size:?}");
+            };
+            for i in 0..=all {
+                is_at(&mut a, i);
+                press(&mut a, &[KeyCode::Right]);
+            }
+            for i in (0..all).rev() {
+                press(&mut a, &[KeyCode::Left]);
+                is_at(&mut a, i);
+            }
+            press(&mut a, &[KeyCode::Left]);
+            is_at(&mut a, 0);
+            // Down to the last row, which may be shorter than the others, and up again.
+            let mut at = 0;
+            while at / across < all / across {
+                press(&mut a, &[KeyCode::Down]);
+                at = (at + across).min(all);
+                is_at(&mut a, at);
+            }
+            while at >= across {
+                press(&mut a, &[KeyCode::Up]);
+                at -= across;
+                is_at(&mut a, at);
+            }
         }
-        press(&mut a, &[KeyCode::Down]);
     }
     // In a small window what is said about it scrolls, and the next one begins at its start.
-    let mut a = scene("accounts-add");
+    let mut a = scene("accounts-odd");
     let start = rows(&mut a, (40, 12));
     press(&mut a, &[KeyCode::PageDown]);
     assert_ne!(rows(&mut a, (40, 12)), start);
-    press(&mut a, &[KeyCode::Up]);
-    assert!(rows(&mut a, (40, 12))
-        .join(" ")
-        .contains("Add a Claude account"));
+    press(&mut a, &[KeyCode::Down, KeyCode::Up]);
+    assert_eq!(rows(&mut a, (40, 12)), start);
+}
+
+/// How often a number stands on the screen in large signs with `USED` after it.
+fn large_ones(all: &[String]) -> usize {
+    let used = "█▄█ ▄▄▀ █▄▄ █▄▀";
+    all.iter().map(|r| r.matches(used).count()).sum()
 }
 
 /// The owner: "show all usages at once".
@@ -1394,41 +1643,80 @@ fn how_much_is_used_of_every_account_is_in_sight_at_once() {
     let five = [61, 20, 53, 0, 9, 82, 76, 100, 36];
     let eight = [44, 92, 27, 68, 5, 12];
     for (name, numbers, least) in [
-        ("accounts-many", five.to_vec(), (60, 20)),
+        ("accounts-many", five.to_vec(), (60, 24)),
         ("accounts-eight", [&five[..], &eight].concat(), (80, 24)),
     ] {
         let mut a = scene(name);
-        for size in [(110, 32), (80, 24), least] {
+        for size in [(80, 24), least] {
             let all = rows(&mut a, size).join("\n");
             for n in &numbers {
-                assert!(all.contains(&format!(" {n} %")), "{n} at {size:?}: {all}");
+                assert!(
+                    all.contains(&format!(" {n} % used")),
+                    "{n} at {size:?}: {all}"
+                );
             }
-            assert!(all.contains("not known"), "{all}");
+            assert!(all.contains("not known yet"), "{all}");
         }
-        // Here the digits are three lines high: each number has its own three lines of signs.
+        // Here the first number of each is large. One is not known, and one is a red field.
         let all = rows(&mut a, (160, 44));
-        let signs = |r: &String| r.matches('%').count();
-        assert_eq!(all.iter().map(signs).sum::<usize>(), numbers.len());
-        assert!(all.iter().any(|r| r.contains("█▀▀ ▄█")), "61: {all:#?}");
+        let accounts = if name == "accounts-many" { 5 } else { 8 };
+        let large = large_ones(&all);
+        assert_eq!(large, accounts - 1, "{all:#?}");
+        let small = all.iter().map(|r| r.matches(" % used").count());
+        assert_eq!(small.sum::<usize>(), accounts);
+    }
+    // A week that is nearly used up weighs as much as the 5 hours: it has their dots.
+    let mut a = scene("accounts-eight");
+    for size in [(160, 44), (80, 24)] {
+        let all = rows(&mut a, size);
+        let under = |words: &str| {
+            let y = all.iter().position(|r| r.contains(words)).unwrap();
+            let end = all[y].split(words).next().unwrap().chars().count();
+            let end = all[y + 1].chars().take(end + 1).last();
+            end.unwrap()
+        };
+        assert_ne!(under("92 % used"), '•', "{size:?}: {all:#?}");
+        assert_eq!(under("53 % used"), '•', "{size:?}: {all:#?}");
     }
 }
 
-/// A limit that starts again after midnight still says at what time, also where only one of the two
-/// has room.
+/// The owner: "understand in a ms if 10% means 10% left or 10% used".
 #[test]
-fn a_limit_that_starts_again_within_a_day_says_the_time() {
+fn every_number_says_that_it_is_used() {
+    for (name, mut a) in scenes() {
+        let is_ours = |name: &str| name.starts_with("accounts") || name.starts_with("work");
+        if !is_ours(name) {
+            continue;
+        }
+        for size in SIZES {
+            let all = rows(&mut a, size);
+            // Beside the talk in little room the heading says it for all of them.
+            let has_heading = all.iter().any(|r| r.trim_end().ends_with("│ Used"));
+            for row in &all {
+                let signs = row.matches('%').count();
+                let used = row.matches("% used").count();
+                let is_said = signs == used || has_heading && row.contains(" week ");
+                assert!(is_said, "{name} at {size:?}: {row}");
+            }
+        }
+    }
+}
+
+/// Within a day a limit says how long that is, also a week and after midnight: neither its day nor a
+/// time alone would tell. One that is used up says until when.
+#[test]
+fn a_limit_that_starts_again_within_a_day_says_how_long_that_is() {
     let mut a = scene("accounts-many");
-    for size in [(110, 32), (80, 24)] {
+    for size in [(160, 44), (110, 32), (80, 24)] {
         let all = rows(&mut a, size);
-        // What is said about the chosen one comes after the fields.
-        let fields = all
-            .iter()
-            .skip(5)
-            .take_while(|r| !r.starts_with("Claude 1  "));
-        let words = fields.flat_map(|r| r.split_whitespace());
-        let times = words.filter(|w| w.len() == 5 && w.as_bytes()[2] == b':');
-        // Four of 5 hours, and a week with 22 hours left.
-        assert_eq!(times.count(), 5, "{size:?}: {all:#?}");
+        let words = all.iter().flat_map(|r| r.split_whitespace());
+        let times = words.map(|w| w.trim_end_matches(','));
+        let times = times.filter(|w| w.len() == 5 && w.as_bytes()[2] == b':');
+        assert_eq!(times.count(), 1, "{size:?}: {all:#?}");
+        let all = all.join(" ");
+        for left in ["resets in 45m", "resets in 22h", "Used up until "] {
+            assert!(all.contains(left), "{size:?}: {all}");
+        }
     }
 }
 
@@ -1442,64 +1730,78 @@ fn all_that_is_said_about_an_account_can_be_reached() {
     let (used, resets_at) = (0.42, None);
     let opus = ("opus".to_string(), Window { used, resets_at });
     one.limits.windows.extend([opus]);
+    let until = Utc::now() + TimeDelta::hours(3);
+    let mut shut = |model: &str, why: &str| {
+        let why = why.to_string();
+        let of = one.limits.closed.entry(model.to_string());
+        of.or_insert(Closed { until, why });
+    };
+    shut("sonnet", "limit reached");
+    shut("", FAILED_LAST);
     let mut a = app(View {
         accounts: vec![one],
         ..View::default()
     });
     choose(&mut a, "Accounts");
     all.insert("one-model", a);
+    let notes = [
+        "Switch off paid usage at the vendor.",
+        "Agents have full access to this Mac.",
+    ];
     for (name, says) in [
         (
             "accounts-odd",
-            vec!["me@home.example", "again in", "1 worker"],
+            vec!["me@home.example", "resets in", "1 worker"],
         ),
         ("accounts-full", vec!["Used up until", "me@work.example"]),
-        ("accounts-unnamed", vec!["not which limit it is.", "78 %"]),
-        ("accounts-out", vec!["Signed out. Enter signs in."]),
+        ("accounts-unnamed", vec!["78 % used", "not known which"]),
+        ("accounts-out", vec!["Signed out", "sign in"]),
         (
             "accounts-paid",
-            vec![
-                "Paid extra usage is on. Switch it off in its settings; I check again.",
-                "hx cannot do that for you.",
-                "Nothing asks you first.",
-            ],
+            [&["Paid usage is on", "Switch it off in the"], &notes[..]].concat(),
         ),
         (
-            "accounts-add",
-            vec!["hx cannot do that for you.", "Nothing asks you first."],
+            "accounts-here",
+            [&["Can be turned off, not removed."], &notes[..]].concat(),
         ),
-        ("one-model", vec!["opus: 42 %"]),
+        ("accounts-going", vec!["Not removed yet", "x tries again."]),
+        ("accounts-add", notes.to_vec()),
+        (
+            "one-model",
+            vec![
+                "opus: 42 % used.",
+                "Used up with sonnet until",
+                "Not used until",
+                "failed.",
+            ],
+        ),
     ] {
         let a = all.get_mut(name).unwrap();
-        let wheel = |a: &mut App, kind| {
-            a.mouse(MouseEvent {
-                kind,
-                column: 0,
-                row: 0,
-                modifiers: KeyModifiers::NONE,
-            });
-        };
         for size in &SIZES[..SIZES.len() - 1] {
             let mut seen: Vec<String> = Vec::new();
             for _ in 0..12 {
-                // Without the keys and the bar at the right, a sentence can be read over its lines.
+                // Without the arrows and the bar at the right, a sentence can be read over its lines.
                 let lines = rows(a, *size);
-                for line in &lines[..lines.len() - 1] {
-                    let line = line.trim_end_matches(['┃', '│', ' ']);
+                for line in &lines {
+                    let line = line.trim_matches(['┃', '│', '·', ' ']);
                     let line: Vec<&str> = line.split_whitespace().collect();
                     let line = line.join(" ");
                     if !line.contains(" choose ") && !seen.contains(&line) {
                         seen.push(line);
                     }
                 }
-                wheel(a, MouseEventKind::ScrollDown);
+                press(a, &[KeyCode::PageDown]);
             }
-            (0..12).for_each(|_| wheel(a, MouseEventKind::ScrollUp));
+            press(a, &[KeyCode::Home]);
             let seen = seen.join(" ").replace("  ", " ");
             for words in &says {
+                // Large signs are no words, and the time stands in another form there.
                 let is_there = match *words {
-                    "again in" => seen.contains("again at") || seen.contains("starts"),
-                    "78 %" => seen.contains("78 %") || seen.contains("unclear which"),
+                    "78 % used" => seen.contains(words) || large_ones(&rows(a, *size)) > 0,
+                    "Used up until" => seen.contains(words),
+                    "not known which" => {
+                        seen.contains(words) || seen.contains("It is not known which limit")
+                    }
                     words => seen.contains(words),
                 };
                 assert!(is_there, "{name} at {size:?}: no {words:?} in {seen}");
@@ -1508,11 +1810,10 @@ fn all_that_is_said_about_an_account_can_be_reached() {
     }
 }
 
-/// A first press chooses, a second one does it, and a box needs only one. The keys at the foot can
-/// be pressed too.
+/// A press on a tile chooses it. The switch, the keys and the answers do what they say at once.
 #[test]
 fn the_accounts_can_be_used_with_the_mouse_alone() {
-    let mut v = no_goal(&["claude-1"]);
+    let mut v = no_goal(&["claude-1", "claude-2"]);
     v.others = vec![here("codex-1")];
     let mut a = app(v.clone());
     press(&mut a, &[KeyCode::Tab]);
@@ -1520,46 +1821,69 @@ fn the_accounts_can_be_used_with_the_mouse_alone() {
     click(&mut a, "Accounts");
     assert!(words(&mut a).contains("Which accounts may I use?"));
 
-    // On the name, beside the box, or anywhere else in its column.
-    assert_eq!(click_after(&mut a, "[ ] ChatGPT 1", 6), None);
-    let said = words(&mut a);
-    assert!(said.contains("ChatGPT 1 not selected"), "{said}");
-    assert!(said.contains("[ ] ChatGPT 1"), "{said}");
-    click_after(&mut a, "[ ] ChatGPT 1", 6);
-    assert!(words(&mut a).contains("[x] ChatGPT 1"));
-    click(&mut a, "[x] Claude 1");
-    let said = words(&mut a);
-    assert!(said.contains("[ ] Claude 1"), "{said}");
-    assert!(said.contains("Claude 1 not selected"), "{said}");
-    click(&mut a, "space select");
-    assert!(words(&mut a).contains("[x] Claude 1"));
-    assert_eq!(click(&mut a, "enter next"), choice(&[("codex-1", true)]));
+    // On the name, or anywhere else in its tile.
+    assert_eq!(click(&mut a, "ChatGPT 1"), None);
+    assert_eq!(lifted(&mut a, (80, 24)), "ChatGPT 1");
+    assert_eq!(click_after(&mut a, "Claude 2", 5), None);
+    assert_eq!(lifted(&mut a, (80, 24)), "Claude 2");
+    // The switch of one that is not chosen, the key beside it, and the key at the foot.
+    let act = click(&mut a, " off");
+    assert_eq!(act, turn("codex-1", true));
+    carried_out(&mut a, act);
+    assert_eq!(lifted(&mut a, (80, 24)), "ChatGPT 1");
+    let act = click(&mut a, "space");
+    assert_eq!(act, turn("codex-1", false));
+    carried_out(&mut a, act);
+    assert_eq!(click(&mut a, "space turn on now"), turn("codex-1", true));
+    assert_eq!(click(&mut a, " on"), turn("claude-1", false));
 
-    let vendor = ProviderKind::Agy;
-    let account = None;
-    assert_eq!(click(&mut a, "+ Antigravity"), None);
-    let sign_in = Some(Do::SignIn { vendor, account });
-    assert_eq!(click(&mut a, "+ Antigravity"), sign_in);
+    // The free tile, and in it a vendor.
+    assert_eq!(click(&mut a, "+ Add an account"), None);
+    let sign_in = |vendor| {
+        let account = None;
+        Some(Do::SignIn { vendor, account })
+    };
+    assert_eq!(click(&mut a, "+ ChatGPT"), sign_in(ProviderKind::Codex));
+    click(&mut a, "Claude 1");
+    assert_eq!(click(&mut a, "a add"), None);
+    let opens = click(&mut a, "enter opens its sign-in");
+    assert_eq!(opens, sign_in(ProviderKind::Claude));
+
+    // The question before it is removed. What is behind it cannot be pressed.
+    click(&mut a, "Claude 2");
+    assert_eq!(click(&mut a, "x remove"), None);
+    assert_eq!(click(&mut a, "ChatGPT 1"), None);
+    assert!(words(&mut a).contains("Remove Claude 2?"));
+    assert_eq!(click(&mut a, "Keep it"), None);
+    assert!(!words(&mut a).contains("Remove Claude 2?"));
+    click(&mut a, "x remove");
+    let remove = Some(Do::Remove("claude-2".to_string()));
+    assert_eq!(click(&mut a, "Remove it"), remove);
     click(&mut a, "esc back");
     assert!(words(&mut a).contains("What do you want?"));
 
-    // The question about those at work, which stands in front of all the rest.
+    // The question about those at work.
     let mut h = at_rest();
     h.task("t1", "running", "One.");
     h.session("w8", Some("t1"), "claude-1");
     let mut a = app(h.view());
     click(&mut a, "Accounts");
-    click(&mut a, "[x] Claude 1");
-    assert!(words(&mut a).contains("Not saved yet"));
-    assert_eq!(click(&mut a, "enter save"), None);
-    assert_eq!(click(&mut a, "Chat"), None, "it is behind the question");
-    assert_eq!(click(&mut a, "Stop them now"), None);
-    let boxes = BTreeMap::from([("claude-1".to_string(), false)]);
-    let stop = Some(Do::Select { boxes, stop: true });
-    assert_eq!(click(&mut a, "Stop them now"), stop);
+    assert_eq!(click(&mut a, " on"), None);
+    assert_eq!(click(&mut a, "Chat "), None, "it is behind the question");
+    let stop = Do::Select {
+        account: "claude-1".to_string(),
+        is_on: false,
+        stop: true,
+    };
+    assert_eq!(click(&mut a, "Stop them now"), Some(stop));
+
+    // Without any account a press on a vendor opens its sign-in.
+    let mut a = app(no_goal(&[]));
+    assert_eq!(click(&mut a, "Antigravity"), sign_in(ProviderKind::Agy));
 }
 
-/// Beside the talk one limit on a line, its number in the colour of how much is used.
+/// Beside the talk each account has its limits under its name, each number in the colour of how much
+/// is used.
 #[test]
 fn the_sidebar_has_a_line_of_dots_for_each_limit() {
     let side = |name: &str, (w, h): (u16, u16)| {
@@ -1569,30 +1893,40 @@ fn the_sidebar_has_a_line_of_dots_for_each_limit() {
         let buf = term.backend().buffer().clone();
         let row = |y| (w - 36..w).map(|x| buf[(x, y)].symbol()).collect();
         let side: Vec<String> = (0..h).map(row).collect();
-        let text = side.join(" ");
+        // Which of the dots are lit is only a colour.
+        let text = side.join(" ").replace(['●', '•'], " ");
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         (buf, side, text)
     };
-    let (buf, all, text) = side("work-many", (140, 42));
-    let used = "5 hours Claude 1 ●●●●●●···· 61 % Claude 2 not known ChatGPT 1 ·········· 0 % \
-                ChatGPT 2 ●●●●●●●●·· 82 % Antigravity 1 ●●●●●●●●●● 100 % Week Claude 1 \
-                ●●········ 20 % Claude 2 ●●●●●····· 53 %";
+    let (buf, all, text) = side("work-many", (160, 44));
+    let used =
+        "Claude 1 5 hours 61 % used Week 20 % used Claude 2 5 hours not known Week 53 % used \
+                ChatGPT 1 5 hours 0 % used Week 9 % used ChatGPT 2 off 5 hours 82 % used Week 76 % \
+                used Antigravity 1 5 hours Used up until ";
     assert!(text.contains(used), "{text}");
     let tone = |words: &str| {
         let y = all.iter().position(|r| r.contains(words)).unwrap();
         let x = all[y].split(words).next().unwrap().chars().count();
-        buf[(104 + x as u16, y as u16)].fg
+        buf[(124 + x as u16, y as u16)].fg
     };
-    for (words, used) in [("61 %", 0.61), ("82 %", 0.82), ("100 %", 1.0)] {
+    for (words, used) in [("61 %", 0.61), ("53 %", 0.53), ("36 %", 0.36)] {
         assert_eq!(tone(words), heat_ink(used), "{words}");
     }
+    assert_ne!(
+        tone("82 %"),
+        heat_ink(0.82),
+        "one that is off has no colour"
+    );
 
-    let (_, _, text) = side("work-odd", (140, 42));
-    let odd = "5 hours or week ChatGPT 1 ●●●●●●●●·· 78 % No numbers ChatGPT 2 signed out";
+    let (_, _, text) = side("work-odd", (160, 44));
+    let odd = "ChatGPT 1 5h or week 78 % used ChatGPT 2 signed out Antigravity 1 paid usage is on \
+               Antigravity 2 off";
     assert!(text.contains(odd), "{text}");
-    // In a low window only the numbers, one account on a line.
+    assert!(!text.contains("Antigravity 3"), "it is on its way out");
+    // Where there is little room, one account on a line.
     let (_, _, text) = side("work-eight", (120, 30));
-    let low = "Used 5h week Claude 1 61 % 20 % Claude 2 – 53 % ChatGPT 1 0 % 9 %";
+    let low = "Used Claude 1 5h 61 % week 20 % Claude 2 5h – week 53 % Claude 3 5h 44 % week 92 % \
+               ChatGPT 1 5h 0 % week 9 %";
     assert!(text.contains(low), "{text}");
 }
 
@@ -2320,13 +2654,14 @@ fn nothing_is_lost_on_the_way_between_the_parts() {
     a.paste(" you");
     assert_eq!(a.composer.text(), "hi you");
     assert!(words(&mut a).contains("› Do it"));
-    // Boxes wait, and it is said that they do not count yet.
+    // A question that is left without an answer changes nothing.
     click(&mut a, "Accounts");
-    press(&mut a, &[SPACE, KeyCode::Tab, KeyCode::BackTab]);
-    let said = words(&mut a);
-    assert!(said.contains("[ ] Claude 1"), "{said}");
+    press(&mut a, &[KeyCode::Right]);
+    key(&mut a, SPACE);
+    assert!(words(&mut a).contains("Turn ChatGPT 1 off?"));
+    assert_eq!(esc(&mut a), None);
+    assert!(!words(&mut a).contains("Turn ChatGPT 1 off?"));
     click(&mut a, "Chat");
-    assert!(words(&mut a).contains("The accounts are not saved yet."));
 
     // While a message is on its way Stop waits, and the settings stay open.
     let act = enter(&mut a).unwrap();
@@ -2376,7 +2711,10 @@ fn a_task_that_never_began_and_a_dashboard_that_is_down_say_why() {
     assert!(said.contains("1 instrument set, 1 task stopped"), "{said}");
     more(&mut a);
     assert!(words(&mut a).contains("● Task t1 stopped ⎿ Not needed."));
-    assert!(words(&mut a).contains("Claude 1 61 %"), "without a sidebar");
+    assert!(
+        words(&mut a).contains("Claude 1 5h 61 % used"),
+        "without a sidebar"
+    );
     click(&mut a, "Workers");
     assert!(words(&mut a).contains("Stopped before it began. Not needed."));
     click(&mut a, "Settings");

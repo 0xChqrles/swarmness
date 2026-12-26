@@ -2,11 +2,12 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Utc;
+pub use hx_adapters::remove_tree_force;
 use serde::Serialize;
 use thiserror::Error;
 
@@ -65,26 +66,6 @@ pub fn truncate_str_chars(s: &str, max_bytes: usize) -> &str {
         idx -= 1;
     }
     &s[..idx]
-}
-
-/// Deletes a folder, also when files or folders in it are read-only.
-pub fn remove_tree_force(root: &Path) -> Result<()> {
-    if !root.exists() {
-        return Ok(());
-    }
-    open_folders(root)?;
-    Ok(fs::remove_dir_all(root)?)
-}
-
-/// What is in a folder can be deleted once the folder itself is writable.
-fn open_folders(root: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(root)?.is_dir() {
-        fs::set_permissions(root, fs::Permissions::from_mode(0o755))?;
-        for entry in fs::read_dir(root)? {
-            open_folders(&entry?.path())?;
-        }
-    }
-    Ok(())
 }
 
 /// A temporary folder that is gone when this value is.

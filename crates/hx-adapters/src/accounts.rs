@@ -10,7 +10,8 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::Duration;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use fs2::FileExt;
@@ -24,6 +25,7 @@ use crate::claude::{extract_version_token, ClaudeAdapter, ClaudeAdapterConfig};
 use crate::codex::{ask_app_server, CodexAdapter, CodexAdapterConfig};
 use crate::env::{is_forbidden_api_key_var, AllowListEnvBuilder, EnvConfig};
 use crate::error::{AdapterError, Result};
+use crate::folders::remove_tree_force;
 use crate::types::{
     LimitWhat, NormalEventKind, ParsedStream, ProviderKind, QuotaProbeRow, PAID_USAGE,
 };
@@ -43,6 +45,10 @@ pub const LIMIT_REACHED: &str = "limit reached";
 /// How long a tool may take to answer a question about itself, and then to end.
 const ANSWER: Duration = Duration::from_secs(30);
 const END: Duration = Duration::from_secs(2);
+
+/// How long what runs on an account that is removed may take to end, in all goals together.
+const THEIR_END: Duration = Duration::from_secs(120);
+const QUIET: Duration = Duration::from_secs(1);
 
 /// From this part on a window counts as used up; the vendors round.
 const USED_UP: f64 = 0.995;
@@ -67,7 +73,20 @@ pub struct Account {
     /// It was taken out of use, and what runs on it, in any goal, ends at once.
     #[serde(default)]
     pub stop: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removal: Option<Removal>,
     pub limits: Limits,
+}
+
+/// How far an account is on its way out. An hx from before does not know this: to it such an account
+/// is not selected and signed out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Removal {
+    /// It is not used any more, and its tool may still be signed in.
+    Begun,
+    /// Only its record is left, so that no id is given twice: old goals name accounts by their id.
+    Done,
 }
 
 /// Every account of an earlier hx was in use.
@@ -477,8 +496,15 @@ fn shortened(words: &str) -> String {
     words.trim().chars().take(500).collect()
 }
 
-/// All accounts on record, also those that are not selected. Claude first, then by number.
+/// All accounts, also those that are not selected. Claude first, then by number.
 pub fn load(root: &Path) -> Result<Vec<Account>> {
+    let mut all = on_record(root)?;
+    all.retain(|a| a.removal != Some(Removal::Done));
+    Ok(all)
+}
+
+/// The same with those that were removed.
+fn on_record(root: &Path) -> Result<Vec<Account>> {
     let entries = match fs::read_dir(root.join("accounts")) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         entries => entries?,
@@ -506,6 +532,15 @@ fn read_account(root: &Path, id: &str) -> Result<Account> {
         )));
     }
     Ok(account)
+}
+
+/// One that is not on its way out.
+fn present_account(root: &Path, id: &str) -> Result<Account> {
+    let account = read_account(root, id)?;
+    match account.removal {
+        None => Ok(account),
+        Some(_) => Err(AdapterError::Plain("That account was removed.".to_string())),
+    }
 }
 
 /// Runs `change` alone, over all goals: between a reading and the writing after it nobody else writes.
@@ -602,6 +637,7 @@ fn present(id: String, vendor: ProviderKind) -> Account {
         already_here: true,
         selected: false,
         stop: false,
+        removal: None,
         limits: Limits::default(),
     }
 }
@@ -612,23 +648,104 @@ fn is_here(tool: &Path, vendor: ProviderKind) -> bool {
     is_signed_in(tool, &account, Path::new("/")).unwrap_or(false)
 }
 
-/// Which accounts hx may use from now on. One that is not named stays as it is. What runs on one
-/// that is taken out of use finishes, or ends at once with `stop`.
-pub fn select(root: &Path, choice: &BTreeMap<String, bool>, stop: bool) -> Result<()> {
+/// Whether hx may use an account from now on. What runs on one that is taken out of use finishes, or
+/// ends at once with `stop`.
+pub fn select(root: &Path, id: &str, selected: bool, stop: bool) -> Result<()> {
     locked(root, || {
-        for (id, selected) in choice {
-            let account = read_account(root, id)?;
-            write_account(
-                root,
-                &Account {
-                    selected: *selected,
-                    stop: stop && !selected,
-                    ..account
-                },
-            )?;
-        }
-        Ok(())
+        let account = Account {
+            selected,
+            stop: stop && !selected,
+            ..present_account(root, id)?
+        };
+        write_account(root, &account)
     })
+}
+
+/// Signs an account out with its own tool and forgets it. Before that it is taken out of use, and what
+/// runs on it ends in every goal; `is_at_work` says whether something still does. When a step fails
+/// the account stays out of use, and the next call begins again.
+pub fn remove(root: &Path, id: &str, is_at_work: impl Fn() -> bool) -> Result<()> {
+    let plain = |words: &str| AdapterError::Plain(words.to_string());
+    let own = account_folder(root, id);
+    let account = locked(root, || {
+        let account = read_account(root, id)?;
+        if account.already_here {
+            return Err(plain(
+                "The sign-in of this Mac can be turned off, not removed.",
+            ));
+        }
+        // A sign-in that was still under way can bring the folder of one that is gone back.
+        let is_gone = account.removal == Some(Removal::Done) && !own.exists();
+        let account = Account {
+            signed_in: false,
+            selected: false,
+            stop: true,
+            removal: Some(if is_gone {
+                Removal::Done
+            } else {
+                Removal::Begun
+            }),
+            ..account
+        };
+        write_account(root, &account)?;
+        let is_it = |who: &str| Want::read(who).is_some_and(|w| w.account.as_deref() == Some(id));
+        let keeper = keeper_choice(root)?.and_then(|choice| choice.who);
+        if keeper.is_some_and(|who| is_it(&who)) {
+            let anyone = KeeperChoice {
+                who: None,
+                at: Utc::now(),
+            };
+            write_json(&root.join("keeper.json"), &anyone)?;
+        }
+        Ok(account)
+    })?;
+    if account.removal == Some(Removal::Done) {
+        return Ok(());
+    }
+    let start = Instant::now();
+    let mut quiet_since = start;
+    // One that was just being started is on record a moment later.
+    while quiet_since.elapsed() < QUIET {
+        if is_at_work() {
+            quiet_since = Instant::now();
+        }
+        if start.elapsed() > THEIR_END {
+            return Err(plain("Its agents have not ended yet."));
+        }
+        sleep(Duration::from_millis(100));
+    }
+    if !sign_out(root, &account)? {
+        return Err(plain("Its tool could not sign it out."));
+    }
+    // The id is that of an account, so this is a folder in `accounts/`.
+    remove_tree_force(&own)?;
+    let left = Account {
+        signed_in_at: None,
+        removal: Some(Removal::Done),
+        limits: Limits::default(),
+        ..account
+    };
+    locked(root, || write_account(root, &left))
+}
+
+/// `true` when the tool is signed out: it says so afterwards, and either its logout went well or its
+/// status was a clear no. A tool that is broken gives neither.
+fn sign_out(root: &Path, account: &Account) -> Result<bool> {
+    let tool = installed(account.vendor)?;
+    let folder = account_folder(root, &account.id);
+    make_folder(&folder)?;
+    let mut logout = Command::new(&tool);
+    logout.current_dir(&folder).args(match account.vendor {
+        ProviderKind::Claude => ["auth", "logout"].as_slice(),
+        ProviderKind::Codex | ProviderKind::Agy => ["logout"].as_slice(),
+    });
+    // Nothing else in the owner's terminal may lead it to another sign-in.
+    let ended = ask_tool(&mut logout, account, &folder);
+    let status = ask_status(&tool, account, root)?;
+    let went_well = ended.is_ok_and(|out| out.status.success());
+    let json: Option<Value> = serde_json::from_slice(&status.stdout).ok();
+    let is_clear = json.is_some_and(|answer| answer["loggedIn"] == false);
+    Ok(!says_signed_in(&status) && (went_well || is_clear))
 }
 
 /// A call is the owner's yes. `id` is an account that is there; without one a new account is made.
@@ -643,7 +760,10 @@ pub fn connect(root: &Path, vendor: ProviderKind, id: Option<&str>) -> Result<Co
         Some(id) => id.to_string(),
         None => new_id(root, vendor),
     };
-    let already_here = read_account(root, &id).is_ok_and(|known| known.already_here);
+    let already_here = match read_account(root, &id) {
+        Ok(_) => present_account(root, &id)?.already_here,
+        Err(_) => false,
+    };
     let account = Account {
         id,
         vendor,
@@ -652,6 +772,7 @@ pub fn connect(root: &Path, vendor: ProviderKind, id: Option<&str>) -> Result<Co
         already_here,
         selected: true,
         stop: false,
+        removal: None,
         limits: Limits::default(),
     };
     let folder = account_folder(root, &account.id);
@@ -664,17 +785,11 @@ pub fn connect(root: &Path, vendor: ProviderKind, id: Option<&str>) -> Result<Co
         }
     }
 
-    let mut login = Command::new(&tool);
+    let mut login = own_command(&tool, &account, &folder)?;
     match vendor {
         ProviderKind::Claude => login.args(["auth", "login"]),
         ProviderKind::Codex | ProviderKind::Agy => login.arg("login"),
     };
-    for (name, _) in env::vars_os() {
-        if is_forbidden_api_key_var(&name.to_string_lossy()) {
-            login.env_remove(name);
-        }
-    }
-    login.envs(account_env(&account, &folder, &real_home()?));
 
     Ok(Connecting {
         login,
@@ -682,6 +797,18 @@ pub fn connect(root: &Path, vendor: ProviderKind, id: Option<&str>) -> Result<Co
         tool,
         root: root.to_path_buf(),
     })
+}
+
+/// The tool as the owner would start it, without an API key, for this account and no other.
+fn own_command(tool: &Path, account: &Account, folder: &Path) -> Result<Command> {
+    let mut command = Command::new(tool);
+    for (name, _) in env::vars_os() {
+        if is_forbidden_api_key_var(&name.to_string_lossy()) {
+            command.env_remove(name);
+        }
+    }
+    command.envs(account_env(account, folder, &real_home()?));
+    Ok(command)
 }
 
 /// `keeper.json`: who the owner wants as the keeper, in every project.
@@ -826,10 +953,13 @@ impl Connecting {
                 "The sign-in did not finish. Enter tries again.".to_string(),
             ));
         }
-        locked(&root, || {
+        let id = account.id.clone();
+        let done = locked(&root, || {
             // A new sign-in does not open a limit again.
-            let known = read_account(&root, &account.id).ok();
-            let limits = known.map(|known| known.limits).unwrap_or_default();
+            let limits = match read_account(&root, &account.id) {
+                Ok(_) => present_account(&root, &account.id)?.limits,
+                Err(_) => Limits::default(),
+            };
             let account = Account {
                 signed_in_at: Some(Utc::now()),
                 limits,
@@ -837,7 +967,14 @@ impl Connecting {
             };
             write_account(&root, &account)?;
             Ok(account)
-        })
+        });
+        // It was removed while the owner signed in: no sign-in stays behind. If that fails it is
+        // shown again as one that is not removed yet.
+        let left = read_account(&root, &id);
+        if left.is_ok_and(|a| a.removal == Some(Removal::Done)) {
+            let _ = remove(&root, &id, || false);
+        }
+        done
     }
 }
 
@@ -1059,7 +1196,7 @@ impl Tools for RealTools {
     }
 
     fn to_stop(&self) -> Result<Vec<String>> {
-        let all = load(&self.root)?.into_iter();
+        let all = on_record(&self.root)?.into_iter();
         Ok(all.filter(|a| a.stop).map(|a| a.id).collect())
     }
 
@@ -1136,7 +1273,10 @@ impl Tools for RealTools {
         locked(&self.root, || {
             let mut account = read_account(&self.root, id)?;
             how(&mut account);
-            write_account(&self.root, &account)?;
+            // Of one that is gone nothing is noted any more, and nobody has to know.
+            if account.removal != Some(Removal::Done) {
+                write_account(&self.root, &account)?;
+            }
             Ok(account)
         })
     }
