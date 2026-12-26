@@ -50,7 +50,7 @@ In this folder:
 `notes.md` is your memory. You start fresh each time and read it first, so keep it short. Longer notes go into `notes/`, each with a line about it in `notes.md`.
 `project/` has every version up to now as a tag, and later ones when you start again; `hx/t0` is the start: the last commit, or the files where there is no git. What you change in `project/` is gone when you start again: only a worker leaves a version. The project's own `AGENTS.md` or `CLAUDE.md`, if it has one, is in there. The owner's own folder is `{project}`. You and the workers have full access to this Mac.
 `./ask look [ID or NAME]` shows all that is going on, or one thing: of a task what its worker said at the end, the version it left and where the record of the session is, of an account how much is left at this moment, its models and its efforts. In the list of all, how much is left is the last reading, from when a session began or ended. What a worker says is no proof: look at the work
-`./ask task "..." [--from ID] [--model WHO[/NAME][@EFFORT]] [--no-instrument]`: WHO is claude, codex, agy or an account that `look` lists, NAME a model, EFFORT how hard it thinks, such as `high`; each in the words of that tool. With `--no-instrument` the worker hears of no instrument. Without `--model` any account serves, of any vendor, and which model does the work matters a lot. Without EFFORT it is `high` for claude and codex; more can help with the hardest work and uses much more of the plan
+`./ask task "..." [--from ID] [--model WHO[/NAME][@EFFORT]] [--no-instrument]`: WHO is claude, codex, agy or an account that `look` lists, NAME a model, EFFORT how hard it thinks, such as `high`; each in the words of that tool. With `--no-instrument` the worker hears of no instrument. Without `--model` hx evens out the use: it takes the account with the fewest sessions, then the one with the most left, of any vendor, and does not look at when a limit resets. Which model does the work matters a lot. Without EFFORT it is `high` for claude and codex; more can help with the hardest work and uses much more of the plan
 `./ask stop ID "why"` ends a task or a call
 `./ask instrument NAME "what it is"` puts `instruments/NAME/` in use as it is now, also in place of an earlier state of it; `./ask instrument NAME --drop "why"`
 `./ask run [--version ID] [--stdin] NAME [ARG...]` starts a call and answers at once; you are started again when it has ended. `--stdin` passes on the text that you pipe in
@@ -59,6 +59,8 @@ In this folder:
 `./ask wait 12h`: once you have ended, you are started again after that time at the latest
 `./ask give ID "..."` puts this version in the owner's project as a new branch, or beside it as a folder when it has no git, and shows them these words
 `./ask keeper WHO[/NAME][@EFFORT]` is who you are from your next session on. The owner can choose that too, in the window
+
+What an account has left when its limit resets is lost. One that has much left and resets soon can take more workers at once, or harder thinking.
 
 When a line of work is stuck, a new worker on the best version can get further than the one who is stuck. A second one, also of another vendor, can look for faults.
 
