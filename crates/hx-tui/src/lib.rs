@@ -10,6 +10,6 @@ mod fx;
 mod kit;
 mod terminal;
 mod text;
-mod theme;
+pub mod theme;
 
 pub use text::is_clean;

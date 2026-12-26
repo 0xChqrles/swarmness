@@ -10,8 +10,9 @@ use ratatui::style::Color;
 //   SIGNAL    something waits for the owner
 //   STOP      stopped, frozen, refused, over a limit
 //   SURPRISE  a result nobody expected
-// In the window of `hx` each vendor also has one, on the names and the bars of its accounts, and
-// the lines of a change and the code in a text have those that they have everywhere.
+// In the window of `hx` each vendor also has one, on the names of its accounts. How much of a limit
+// is used has three: ROOM, then SIGNAL and STOP as it fills up. The lines of a change and the code
+// in a text have those that they have everywhere.
 // What is normal has no colour. Every colour also has a sign or a word, so nothing depends on
 // seeing it.
 // ---------------------------------------------------------------------------
@@ -35,6 +36,9 @@ pub const GAIN: Color = Color::Rgb(158, 214, 72);
 pub const SIGNAL: Color = Color::Rgb(255, 92, 26);
 /// Stopped, refused, over a limit.
 pub const STOP: Color = Color::Rgb(255, 48, 64);
+
+/// A limit with room left.
+pub const ROOM: Color = Color::Rgb(96, 172, 100);
 
 /// The accounts of each vendor.
 pub const CLAUDE: Color = Color::Rgb(222, 128, 94);

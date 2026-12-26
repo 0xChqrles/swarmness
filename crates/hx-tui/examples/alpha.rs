@@ -159,6 +159,23 @@ pub fn account(id: &str, used: Option<f64>) -> Account {
     }
 }
 
+/// Its 5 hours start again in two hours, and its week in three days.
+pub fn with_times(mut a: Account) -> Account {
+    let from_now = |minutes| Some(Utc::now() + TimeDelta::minutes(minutes));
+    for (name, minutes) in [(FIVE_HOURS, 130), (WEEK, 3 * 24 * 60 + 5)] {
+        if let Some(window) = a.limits.windows.get_mut(name) {
+            window.resets_at = from_now(minutes);
+        }
+    }
+    a
+}
+
+/// As an hx from before noted it: one limit, and not which.
+pub fn unnamed(mut a: Account) -> Account {
+    a.limits.windows.clear();
+    a
+}
+
 /// The sign-in that a tool had on this Mac before hx, not selected yet.
 pub fn here(id: &str) -> Account {
     Account {
@@ -348,11 +365,11 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     );
     all.push(("accounts", a));
     // What the tools said about them.
-    let mut near = account("claude-2", Some(0.93));
+    let mut near = with_times(account("claude-2", Some(0.93)));
     near.selected = false;
     let mut view = no_goal(vec![
-        account("claude-1", Some(0.5)),
-        account("codex-1", Some(0.78)),
+        with_times(account("claude-1", Some(0.5))),
+        with_times(account("codex-1", Some(0.78))),
     ]);
     view.others = vec![near, here("agy-1")];
     let mut a = app(view);
@@ -410,6 +427,39 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     press(&mut a, &[KeyCode::Tab; 3]);
     press(&mut a, &[KeyCode::Char(' '), KeyCode::Enter]);
     all.push(("leaving", a));
+    // Every state that an account can be in, during work.
+    let until = Utc::now() + TimeDelta::minutes(130);
+    let mut view = h.view();
+    let full = closed(with_times(account("claude-2", Some(1.0))), until);
+    view.accounts = vec![
+        with_times(account("claude-1", Some(0.61))),
+        full,
+        unnamed(account("codex-1", Some(0.78))),
+        out.clone(),
+    ];
+    view.accounts[3].id = "codex-2".to_string();
+    view.others = vec![paid(account("agy-1", None)), here("agy-2")];
+    view.others[0].selected = false;
+    let addresses = ["me@home.example", "me@work.example", "me@home.example"];
+    for (name, keys) in [
+        ("accounts-many", &[][..]),
+        ("accounts-full", &[KeyCode::Down]),
+        ("accounts-unnamed", &[KeyCode::Down; 2]),
+        ("accounts-out", &[KeyCode::Down; 3]),
+        ("accounts-paid", &[KeyCode::Down; 4]),
+        ("accounts-add", &[KeyCode::Down; 7]),
+    ] {
+        let mut a = app(view.clone());
+        press(&mut a, &[KeyCode::Tab; 3]);
+        press(&mut a, keys);
+        for (account, address) in a.to_ask().iter().zip(addresses) {
+            a.show_address(&account.id, Some(address.to_string()));
+        }
+        all.push((name, a));
+    }
+    let mut a = app(view);
+    a.to_ask();
+    all.push(("work-many", a));
     h.session("w4", None, "claude-1");
     h.stream("w4", &steps());
     all.push(("folded", app(h.view())));
