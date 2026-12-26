@@ -493,7 +493,7 @@ fn connect(place: &Place, add: &[&str]) -> Window {
         "this Mac's own sign-in",
         "space turn on now",
         "80 % left",
-        "No 5-hour limit",
+        "no limit",
     ]);
     w.types(" ");
     w.sees(&["Claude 1 on", "enter go on", "space turn off now"]);

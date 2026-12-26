@@ -43,7 +43,9 @@ const PLUS: [&str; 5] = [
 ];
 /// With so many percent left a week is nearly used up (PROPOSED).
 const NEAR: u32 = 15;
-const NO_FIVE_HOURS: &str = "No 5-hour limit";
+const NO_LIMIT: &str = "no limit";
+/// The large sign for that, as high as the numbers.
+const ENDLESS: [&str; 3] = [" ▄▄▄   ▄▄▄ ", "█   ▀▄▀   █", "▀▄▄▄▀ ▀▄▄▄▀"];
 const STAYS: &str = "Can be turned off, not removed.";
 
 // ------------------------------------------------------------------------------- what is known
@@ -692,8 +694,9 @@ impl Tile<'_> {
                 self.first(name, Some(&limit), a.selected, "not known which");
             }
             Limits::Week(week) => {
-                self.first("Week", week.as_ref(), a.selected, asks);
-                self.left(form.week, NO_FIVE_HOURS, ink(theme::QUIET));
+                let is_over = week.as_ref().is_some_and(Limit::is_used_up);
+                self.no_limit("5 hours", a.selected && !is_over);
+                self.week(week.as_ref(), a.selected, asks);
             }
             Limits::Both([five, week]) => {
                 // While the week is used up the 5 hours do not count.
@@ -771,7 +774,7 @@ impl Tile<'_> {
         let when = match limit {
             Some(_) if is_unclear && form.is_large => String::new(),
             Some(_) if is_unclear => asks.to_string(),
-            Some(limit) => limit.resets(name == "Week"),
+            Some(limit) => limit.resets(false),
             None => String::new(),
         };
         let label = if is_on { theme::INK } else { theme::SOFT };
@@ -816,6 +819,26 @@ impl Tile<'_> {
             let at = self.row(form.dots + y);
             draw_lines(self.buf, at, &[Line::from(dots.row(y))]);
         }
+    }
+
+    /// A limit that the plan does not have, in the place of the first one: nothing to count, no dots.
+    fn no_limit(&mut self, name: &str, is_on: bool) {
+        let form = self.form;
+        let (label, tone) = match is_on {
+            true => (theme::INK, heat_ink(0.0)),
+            false => (theme::SOFT, theme::GREY),
+        };
+        self.left(form.label, name, bold(label));
+        if !form.is_large {
+            return self.right(form.label, NO_LIMIT, bold(tone));
+        }
+        for (y, words) in (form.label + 1..).zip(ENDLESS) {
+            self.left(y, words, ink(tone));
+        }
+        let after = width(ENDLESS[0]) as u16 + 2;
+        let after = column(self.row(form.label + 3), after, self.inside.width);
+        let soft = mix(tone, theme::RAISED, 0.42);
+        line(self.buf, after, 0, NO_LIMIT, bold(soft));
     }
 
     /// The week: one quiet line, and its dots under it. When little of it is left it weighs as much
@@ -1576,11 +1599,22 @@ fn with_limits(app: &App, a: &Account, wide: usize, has_limits: bool) -> Vec<Lin
         return lines;
     }
     let limits = limits_of(app, a);
-    // The limit that counts first has the large dots: the week only where the plan has no 5 hours.
-    let has_two = matches!(limits, Limits::Both(_));
     let limits = match limits {
         Limits::One(limit) => vec![("5h or week", Some(limit), a.selected)],
-        Limits::Week(week) => vec![("Week", week, a.selected)],
+        Limits::Week(week) => {
+            let is_over = week.as_ref().is_some_and(Limit::is_used_up);
+            let tone = match a.selected && !is_over {
+                true => heat_ink(0.0),
+                false => theme::GREY,
+            };
+            let label = Span::styled("5 hours", ink(theme::SOFT));
+            lines.push(two_ends(
+                vec![label],
+                Span::styled(NO_LIMIT, ink(tone)),
+                wide,
+            ));
+            vec![("Week", week, a.selected)]
+        }
         Limits::Both([five, week]) => {
             let is_over = week.as_ref().is_some_and(Limit::is_used_up);
             vec![
@@ -1610,7 +1644,7 @@ fn with_limits(app: &App, a: &Account, wide: usize, has_limits: bool) -> Vec<Lin
                 Line::from([label].into_iter().chain(cells).collect::<Vec<_>>())
             }
             Some(limit) => {
-                let is_small = has_two && name == "Week";
+                let is_small = name == "Week";
                 let dots = Dots::new(Some(&limit), is_on, is_small, app.depth);
                 let dots = dots.fill((wide - first - 11) as u16, 1);
                 let tone = limit.tone(is_on);
