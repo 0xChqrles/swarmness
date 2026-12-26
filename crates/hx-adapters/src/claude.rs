@@ -20,7 +20,7 @@ use crate::env::{AllowListEnvBuilder, EnvConfig};
 use crate::error::{AdapterError, Result};
 use crate::types::{
     LegStartSpec, LimitWhat, NormalEvent, NormalEventKind, ParsedStream, PreflightOutcome,
-    QuotaProbeRow, SessionHandle, TokenCounts, ToolPhase,
+    ProviderKind, QuotaProbeRow, SessionHandle, TokenCounts, ToolPhase,
 };
 
 /// Default Claude retry watchdog cap (300,000 ms = 5 minutes).
@@ -179,6 +179,8 @@ impl ClaudeAdapter {
             "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS",
             cfg.max_concurrent_subagents.to_string(),
         );
+        // Else the tool ends its helpers 10 minutes after the last turn, and their work is lost.
+        builder.insert("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "0");
         builder.build("claude")
     }
 
@@ -300,6 +302,27 @@ pub fn extract_version_token(version_stdout: &str) -> String {
     trimmed.to_string()
 }
 
+/// The model that a line names, and one that the tool says took its place. What a helper runs on is not that of the session.
+pub(crate) fn models_in(line: &Value) -> [Option<&str>; 2] {
+    let is_there = |field: &str| line.get(field).is_some_and(|v| !v.is_null());
+    let is_of_helper = is_there("parent_tool_use_id") || is_there("agent_id");
+    if is_of_helper || line["scope"] == "local" {
+        return [None, None];
+    }
+    match (line["type"].as_str(), line["subtype"].as_str()) {
+        (Some("system"), Some("init")) => [line["model"].as_str(), None],
+        (Some("system"), Some("model_refusal_fallback")) => {
+            ["original_model", "fallback_model"].map(|field| line[field].as_str())
+        }
+        (Some("assistant"), _) => {
+            let name = line["message"]["model"].as_str();
+            // `<synthetic>`: the words are the tool's own.
+            [name.filter(|name| !name.starts_with('<')), None]
+        }
+        _ => [None, None],
+    }
+}
+
 /// Parses Claude's `stream-json` raw stdout + stderr into a normalised stream.
 ///
 /// Every `NormalEvent.ts` is stamped using `clock.now()`; vendor timestamps are never trusted.
@@ -334,6 +357,7 @@ pub fn parse_claude_stream(
             }
         };
 
+        parsed.models.take(ProviderKind::Claude, &val);
         let event_type = val.get("type").and_then(Value::as_str).unwrap_or("");
         match event_type {
             "system" => {

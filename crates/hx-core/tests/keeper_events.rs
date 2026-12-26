@@ -582,3 +582,26 @@ fn the_talk_goes_on_from_where_the_owner_went_back() {
         assert!(h.l.append("message.said", by, message(more)).is_err());
     }
 }
+
+/// A session of an hx from before 2026-12-27: no effort was given, and nothing is known of its model.
+#[test]
+fn a_session_on_an_old_record_can_be_read() {
+    let mut h = Home::new();
+    h.l.append("session.changed", "runner", session(json!({})))
+        .unwrap();
+    let old = sessions(&h.l).unwrap().remove(0);
+    assert_eq!((&old.effort, old.asked_effort()), (&None, None));
+    assert_eq!((old.answered, old.in_place_of), (None, None));
+
+    let more =
+        json!({"effort": "high", "is_usual_effort": true, "answered": "b-1", "in_place_of": "a-1"});
+    h.l.append("session.changed", "runner", session(more))
+        .unwrap();
+    let new = sessions(&h.l).unwrap().remove(0);
+    assert_eq!(
+        (new.effort.as_deref(), new.asked_effort()),
+        (Some("high"), None)
+    );
+    assert_eq!(new.answered.as_deref(), Some("b-1"));
+    assert_eq!(new.in_place_of.as_deref(), Some("a-1"));
+}

@@ -462,7 +462,7 @@ impl Talk<'_> {
                 Ok(message) if is_it(&message) => return Ok(message),
                 Ok(_) => continue,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    format!("timed out after {}ms", self.timeout.as_millis())
+                    format!("timed out after {:?}", self.timeout)
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => "gave no answer".to_string(),
             };

@@ -1181,6 +1181,14 @@ fn the_owner_says_who_the_keeper_is() {
     // The smaller one cannot think that hard. The other account of the tool keeps the model.
     press(&mut a, &[KeyCode::Up, right]);
     assert!(words(&mut a).contains("Model ‹ Small 5 › Effort The usual one"));
+    // Which one that is, where the model has it.
+    press(&mut a, &[left]);
+    let said = words(&mut a);
+    assert!(
+        said.contains("Model ‹ Big 5 › Effort The usual one, high"),
+        "{said}"
+    );
+    press(&mut a, &[right]);
     press(
         &mut a,
         &[left, down, left, KeyCode::Up, KeyCode::Up, right, right],
@@ -2375,4 +2383,87 @@ fn a_task_that_never_began_and_a_dashboard_that_is_down_say_why() {
     assert!(words(&mut a).contains(trouble));
     let narrow = rows(&mut a, (72, 24));
     assert!(narrow[0].contains("Dashboard"), "{}", narrow[0]);
+}
+
+/// One plain line where another model answered, and nothing elsewhere.
+#[test]
+fn another_model_is_said_where_it_answered() {
+    let mut h = at_rest();
+    h.task("t1", "running", "Write it.");
+    let session = |id: &str, more: serde_json::Value| {
+        let mut data = json!({"id": id, "role": "worker", "task": "t1", "account": "claude-1",
+            "tool_version": "1", "state": "started"});
+        for (field, value) in more.as_object().unwrap() {
+            data[field] = value.clone();
+        }
+        data
+    };
+    let words_of = "big-4-8 answered in place of big-5-6.";
+    let init = json!({"type": "system", "subtype": "init", "model": "big-5-6"});
+    let other = json!({"type": "system", "subtype": "model_refusal_fallback",
+        "original_model": "big-5-6", "fallback_model": "big-4-8"});
+    let seen = |h: &Home| {
+        let mut a = app(h.view());
+        let talk = words(&mut a);
+        click(&mut a, "Workers");
+        (talk, words(&mut a))
+    };
+
+    // An hx from before gave no effort, and none is shown.
+    h.add(
+        "session.changed",
+        "runner",
+        session("w2", json!({"model": "big"})),
+    );
+    h.session("w3", None, "claude-1");
+    for id in ["w2", "w3"] {
+        h.stream(id, &[init.clone(), says("a", "I begin.", 10, 0)]);
+    }
+    let (talk, workers) = seen(&h);
+    assert!(
+        workers.contains("Claude 1 big ") && !workers.contains("high"),
+        "{workers}"
+    );
+    assert!(!talk.contains("in place of") && !workers.contains("in place of"));
+
+    // While they are at work, their streams say it.
+    h.stream("w2", &[init.clone(), other.clone()]);
+    let (talk, workers) = seen(&h);
+    assert!(workers.contains(words_of), "{workers}");
+    assert!(!talk.contains("in place of"), "{talk}");
+    h.stream("w3", &[init, other, says("a", "I go on.", 10, 0)]);
+    let (talk, _) = seen(&h);
+    assert_eq!(talk.matches(words_of).count(), 1, "{talk}");
+    let line = format!("● At work ⎿ {words_of} I go on.");
+    assert!(talk.contains(&line), "{talk}");
+    // Also when it never began with the one that was named.
+    let named = session("w2", json!({"model": "big-5-6"}));
+    h.add("session.changed", "runner", named);
+    h.stream(
+        "w2",
+        &[json!({"type": "system", "subtype": "init", "model": "big-4-8"})],
+    );
+    let (_, workers) = seen(&h);
+    assert!(workers.contains(words_of), "{workers}");
+
+    // Later it is on record.
+    h.stream("w2", &[]);
+    let on_record = json!({"model": "big", "effort": "high", "is_usual_effort": true,
+        "answered": "big-4-8", "in_place_of": "big-5-6"});
+    h.add("session.changed", "runner", session("w2", on_record));
+    let (_, workers) = seen(&h);
+    assert!(workers.contains("Claude 1 big high"), "{workers}");
+    assert!(workers.contains(words_of), "{workers}");
+
+    // One keeper after the other had another model: still one line, and it is said once.
+    for id in ["w3", "w4", "w5"] {
+        let on_record =
+            json!({"why": "t1 is done", "answered": "big-4-8", "in_place_of": "big-5-6"});
+        h.session(id, None, "claude-1");
+        h.stream(id, &[says("a", "I go on.", 10, 0)]);
+        h.session_ended(id, "keeper", "claude-1", on_record);
+    }
+    let (talk, _) = seen(&h);
+    assert_eq!(talk.matches(words_of).count(), 1, "{talk}");
+    assert_eq!(talk.matches("● Worked for").count(), 1, "{talk}");
 }

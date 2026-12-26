@@ -25,11 +25,18 @@ hx starts the vendors' own programs, unmodified: `claude`, `codex` and `agy` (An
 
 | | Command | Environment added |
 |---|---|---|
-| `claude` | `-p PROMPT --output-format stream-json --verbose --permission-mode bypassPermissions --permission-prompts none --session-id UUID`, `--model`, `--effort` | `CLAUDE_CONFIG_DIR`: the account's folder. `CLAUDE_CODE_RETRY_WATCHDOG=1` and its cap of 5 minutes: a short wait passes in the tool, a long one ends the session. `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=1` |
+| `claude` | `-p PROMPT --output-format stream-json --verbose --permission-mode bypassPermissions --permission-prompts none --session-id UUID`, `--model`, `--effort` | `CLAUDE_CONFIG_DIR`: the account's folder. `CLAUDE_CODE_RETRY_WATCHDOG=1` and its cap of 5 minutes on the wait for a plan limit: a short one passes in the tool, a long one ends the session. `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=1`. `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0`: else the tool ends its helpers 10 minutes after the last turn, their work is lost, and the exit code can be 0 ([V](https://code.claude.com/docs/en/headless#background-tasks-at-exit)) |
 | `codex` | `exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -c agents.max_threads=1`, `--model`, `-c model_reasoning_effort="X"`, `-- PROMPT` | `CODEX_HOME`: the account's folder |
 | `agy` | `-p PROMPT --output-format stream-json --no-server --dangerously-skip-permissions`, `--model`, `--effort` | `HOME`: the account's folder. `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, seen only in user reports and in the program. `CARGO_HOME`, `RUSTUP_HOME` and `GIT_CONFIG_GLOBAL` point to the real home |
 
 For the sign-in that a tool has on this Mac anyway, the variable for the account's folder is not set. Standard input is closed, and what the tool prints goes to two files, `stdout.jsonl` and `stderr.txt`, which are kept.
+
+**Effort.** When nobody named one, `claude` and `codex` get `high`, on every account, also on the one that the tool has on this Mac anyway: there it goes before what the owner saved in the tool. What the keeper or the owner names always wins. By themselves the tools take `medium` for the newest models of Claude, and `low` for the first ones in the list of Codex [V].
+
+- A model that does not have the level gets the highest one below it, from its tool: [Claude's documentation](https://code.claude.com/docs/en/model-config#adjust-effort-level) says so, and [the source of Codex](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/session/model_catalog_settings.rs) does it with the list of models that its server sent. In the list inside Codex 0.177.4 every model has `high`. To a model that knows no effort, such as Haiku 4.5 or Sonnet 4.5, Claude Code sends none, so that the request does not fail ([V](https://code.claude.com/docs/en/env-vars), at `CLAUDE_CODE_ALWAYS_ENABLE_EFFORT`; not tried). hx shows what it passed all the same.
+- For a model whose usual level is higher, such as Opus 4.7 with `xhigh`, this is less than the tool would take.
+- `CLAUDE_CODE_EFFORT_LEVEL` in the owner's own settings of the tool goes before all of this [V], and hx does not see it.
+- `agy` gets none: the effort can be a part of the model's name there, and whether the two can clash was not tried. By themselves its models take `high` or `medium` [V].
 
 **Models.** hx knows no names. In `agy` every model that `agy models` lists can be named, those of other vendors too. They have a separate limit [V], which hx does not show: when it is used up, only that model is closed. Some advanced ones need telemetry on [V]: hx never switches it on. `agy` rejected very long sessions with a bare 429 while the plan had room [R].
 
@@ -51,6 +58,20 @@ All three become the same five events: `text`, `tool`, `usage`, `limit` and `end
 | | a bare `RESOURCE_EXHAUSTED (code 429)` | `limit`, unknown |
 | | a notice on standard error that a tool call was refused | a refused `tool` |
 | | `result`, with `status` and `usage` | `usage` for the whole session, then `end` |
+
+### Which model answered
+
+A vendor can let another model answer than the one that was named. hx reads what the tool says about it (`Models` in `hx-adapters/src/types.rs`), puts it on record and shows it. It repeats and forbids nothing. It sees no change that the tool does not admit.
+
+| Tool | What is read |
+|---|---|
+| `claude` | the `model` of `system/init`; `original_model` and `fallback_model` of `system/model_refusal_fallback`; the `message.model` of each answer, unless it is `<synthetic>`. A line of a helper does not count: one with `parent_tool_use_id` or `agent_id`, or a fallback whose `scope` is `local`. Without a `scope` it is that of the session |
+| `codex` | `item.completed` with an item of the type `error` and the message `model rerouted: A -> B (WHY)`. Without a change its stream names no model |
+| `agy` | nothing: its names for one model differ from place to place |
+
+**Documented** and not observed: the [types of Claude's messages](https://code.claude.com/docs/en/agent-sdk/typescript) and [its words on another model](https://code.claude.com/docs/en/model-config#automatic-model-fallback), and [the source of Codex](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/exec/src/event_processor_with_jsonl_output.rs), read on 2026-12-26. A field that is missing or has another shape says nothing.
+
+Two names are one model when they differ only by a date at the end or by what stands in brackets. A name without a number, such as that of a family, leaves the choice to the tool: what it picks is no other model. What the tool itself calls a change is one, whatever the names are.
 
 ### The stream of `agy`
 
@@ -103,6 +124,7 @@ hx starts no session on an account whose vendor says that usage beyond the plan 
 - `steps`: the model's words, commands with their output, files read, changed and written, and any other tool with its name and the one argument that says most. A step is `Running`, `Done` or `Failed`. Steps are only appended; one that is there keeps its place and changes its content and state. Thinking is no step.
 - What a tool does not say stays open: Codex and Antigravity do not say how a file was changed. A file that Codex deleted is the tool `Deleted` with its path. For Claude the change is that of the request, until the tool answers with the lines around it.
 - `tokens`: `new` is input that did not come from the cache, what was written to the cache, and output; `cached` is what was read from it. Claude repeats the usage of a message on each of its lines: it counts once. The total in the last line of Claude or Antigravity takes the place of the sum, unless it is zero.
+- `models`: which model answered ([above](#which-model-answered)), so that the window can say a change while the session is at work.
 - The lines of a helper that Claude started (`parent_tool_use_id`) are left out.
 - A text, an output or a change is cut to its first 64 KiB, so that a window that is open for days stays small.
 - A line that is no JSON or that no rule knows changes nothing.

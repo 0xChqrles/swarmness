@@ -233,8 +233,18 @@ pub struct Session {
     pub task: Option<String>,
     pub account: String,
     pub model: Option<String>,
+    /// The one that the tool was given. An hx from before 2026-12-27 gave none when nobody named one.
     #[serde(default)]
     pub effort: Option<String>,
+    /// Nobody named that effort: it is the one that hx gives then.
+    #[serde(default)]
+    pub is_usual_effort: bool,
+    /// The model that answered, when the tool said it.
+    #[serde(default)]
+    pub answered: Option<String>,
+    /// The one that should have, when `answered` is another.
+    #[serde(default)]
+    pub in_place_of: Option<String>,
     pub tool_version: String,
     /// What woke the keeper.
     pub why: Option<String>,
@@ -252,6 +262,13 @@ pub struct Session {
     pub started_at: DateTime<Utc>,
     #[serde(skip_serializing)]
     pub ended_at: Option<DateTime<Utc>>,
+}
+
+impl Session {
+    /// The effort that somebody asked for.
+    pub fn asked_effort(&self) -> Option<&str> {
+        self.effort.as_deref().filter(|_| !self.is_usual_effort)
+    }
 }
 
 /// One entry of the history: an instrument was put in use as it was then, or taken out of use.

@@ -6,8 +6,10 @@ use std::{fmt, fs};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::error::{AdapterError, Result};
+use crate::{claude, codex};
 
 /// Official vendor tools / providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -297,6 +299,57 @@ impl NormalEvent {
     }
 }
 
+/// Which model answers in a session, as its tool says it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Models {
+    /// The one that it began with.
+    pub first: Option<String>,
+    /// Another one that answered after that, the last if there were several.
+    pub other: Option<String>,
+}
+
+/// The most that is kept of the name of a model: it comes from a stream.
+const NAME_CHARS: usize = 100;
+
+impl Models {
+    /// Takes in one line of the raw stream. Most say nothing about it.
+    pub fn take(&mut self, vendor: ProviderKind, line: &Value) {
+        let [named, other] = match vendor {
+            ProviderKind::Claude => claude::models_in(line),
+            ProviderKind::Codex => codex::models_in(line),
+            // Its names for one model differ from place to place.
+            ProviderKind::Agy => [None, None],
+        };
+        let kept = |name: &str| name.chars().take(NAME_CHARS).collect::<String>();
+        match (&self.first, named) {
+            (None, named) => self.first = named.map(kept),
+            (Some(first), Some(named)) if !is_same_model(first, named) => {
+                self.other = Some(kept(named));
+            }
+            _ => {}
+        }
+        self.other = other.map(kept).or(self.other.take());
+    }
+}
+
+/// Whether both can name one model. A name without a number, such as that of a family, leaves the
+/// choice to the tool. One may have a date at its end, or the size of its window in brackets.
+pub fn is_same_model(a: &str, b: &str) -> bool {
+    let bare = |name: &str| {
+        let name = name.split('[').next().unwrap_or_default();
+        name.trim().to_ascii_lowercase()
+    };
+    let (a, b) = (bare(a), bare(b));
+    let is_open = |name: &str| !name.bytes().any(|b| b.is_ascii_digit());
+    let is_dated = |long: &str, short: &str| {
+        let date = long.strip_prefix(short).unwrap_or_default();
+        date.starts_with("-20")
+            && date.len() >= "-20260101".len()
+            && date.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+    };
+    a == b || is_open(&a) || is_open(&b) || is_dated(&a, &b) || is_dated(&b, &a)
+}
+
 /// Result of parsing a raw vendor stream into normalised events.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ParsedStream {
@@ -310,6 +363,8 @@ pub struct ParsedStream {
     /// The tool's own words for its last error, also when no rule knows them (a wrong model name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub models: Models,
     /// Inline quota readings observed inside the stream (e.g. `rate_limit_event`, `system/api_retry`).
     pub quota_samples: Vec<QuotaProbeRow>,
 }

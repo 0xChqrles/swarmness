@@ -21,7 +21,7 @@ The engine does this about once a second:
 
 **The folder of a task** goes when the task is over and what was in it is kept as a version. What git ignores and repositories inside it are not in a version and go with the folder; the worker is told so at its start. When keeping failed, the folder stays and the session says why. When the goal is closed, the keeper's copy of the project goes too; its notes and its instruments stay.
 
-A session has its folder `sessions/<id>/` with the prompt, the process group and the raw stream.
+A session has its folder `sessions/<id>/` with the prompt, the process group and the raw stream, `raw/stdout.jsonl`. When a session on a task was cut off, the next worker is told where that file is, for each session on the task before it: it can read what was done and tried. This works with every account and vendor.
 
 **After a crash** no session is taken over. A process group is ended if its leader has the start time that was noted. The work in its folder is kept as a version, the session ends as `lost`, and its task is open. A call without an end is ended as `cut off: hx broke off` and not started again. The services are ended and start again.
 
@@ -48,13 +48,13 @@ A session has a program `./ask`. It writes `outbox/<id>.json` and waits for `inb
 
 | Request | Who | What it does |
 |---|---|---|
-| `look [ID or NAME]` | all | the state in plain text; with an id all about a task, a version, a call or a set; with a name all about an instrument: its files, its data, its service, its history and its last 50 calls |
+| `look [ID or NAME]` | all | the state in plain text; with an id all about a task, a version, a call or a set; with a name all about an instrument: its files, its data, its service, its history and its last 50 calls. Of each session of a task it says the account, the model and the effort it was started with, [which model answered](tools.md#which-model-answered) if the tool said so, and where its raw stream is. Last words that were cut say so. With an account it lists the models and efforts that its tool offers ([below](#requests-that-take-long)) |
 | `task "..." [--from ID] [--model claude\|codex\|agy\|ACCOUNT[/NAME][@EFFORT]] [--no-instrument]` | keeper | opens a task. Without `--from` it starts from `t0`, and is refused as soon as there is another version. The answer says what the task waits for, if no account is open for it |
 | `stop ID "why"` | keeper; a worker only for a call | ends a task and keeps its work, or ends a call |
 | `instrument NAME "what it is"` | keeper, worker | puts `instruments/NAME/` of the keeper's folder in use as it is now ([instruments](instruments.md#instruments)) |
 | `instrument NAME --drop "why"` | keeper, worker | takes it out of use. Its calls go on |
 | `run [--version ID] [--stdin] NAME [ARG...]` | keeper, worker | starts a call and answers at once with its ID ([calls](instruments.md#calls)). What stands after the name goes to the program as it is. `--stdin` passes on what `./ask` reads there; it has to be said, because the standard input of an agent may never end |
-| `wait c7` | keeper, worker | answers when that call has ended, with what `look c7` says. No time limit |
+| `wait c7` | keeper, worker | answers when that call has ended, with what `look c7` says. hx sets no time limit, but the tool around the command has one: `claude` ends or moves away a command after at most 10 minutes [V]. The agents are told to start the wait again then: the call goes on |
 | `wake "..."` | a program of an instrument | wakes the keeper ([below](#what-wakes-the-keeper)). It prints nothing |
 | `say "..."` | keeper | a message to the owner |
 | `give ID "..."` | keeper | puts a version in the owner's project as a new branch, or as a folder beside it without git, and shows the words. It ends nothing, and can be asked again |
@@ -67,7 +67,13 @@ A program of an instrument has `look` and `wake`, and no more. A worker whose ta
 
 While hx holds a request, it stays in `outbox/` under its new name, `<id>.json.taken`. By this file `./ask` knows that the answer will come, however long it takes: a second try could start a call twice.
 
-Every answer to the keeper ends with what the owner has written meanwhile. The answer to a `wait c7` that comes later may find nobody who reads it, so the next answer says it again. It is woken for that once more all the same: hx does not know what it did with it.
+### Requests that take long
+
+`wait c7` is answered when the call has ended. `look ACCOUNT` asks the tool of that account, without a model call, and a tool may take 30 seconds. A thread of its own does that, so the engine and every other request go on. A tool that does not answer is said not to: "its tool did not say which models it has: ...". One who has ended meanwhile gets no answer. The engine does not wait for the tool when it ends: the tool sees its input closed and ends by itself. One that hangs for good would stay.
+
+### What the owner wrote meanwhile
+
+Every answer to the keeper ends with what the owner has written meanwhile. An answer that comes later, to `wait c7` or `look ACCOUNT`, may find nobody who reads it, so the next answer says it again. It is woken for that once more all the same: hx does not know what it did with it.
 
 ## The owner
 

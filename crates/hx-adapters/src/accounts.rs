@@ -253,6 +253,16 @@ impl Want {
     }
 }
 
+/// How hard a session thinks when nobody said it. Left alone, these tools take `low` or `medium` for
+/// many models. A model without this level gets the nearest one below it from its tool. In `agy` the
+/// effort can be a part of the model's name.
+pub fn usual_effort(vendor: ProviderKind) -> Option<&'static str> {
+    match vendor {
+        ProviderKind::Claude | ProviderKind::Codex => Some("high"),
+        ProviderKind::Agy => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pick {
     Use(String),
@@ -1031,6 +1041,8 @@ pub trait Tools: Send + Sync {
     fn to_stop(&self) -> Result<Vec<String>>;
     fn keeper_choice(&self) -> Result<Option<KeeperChoice>>;
     fn adapter(&self, a: &Account, effort: Option<&str>) -> Result<Box<dyn Adapter>>;
+    /// What its tool offers. It can take half a minute to say it.
+    fn models(&self, a: &Account) -> Result<Vec<Model>>;
     /// Changes what is on record of an account, and returns it as it is then.
     fn change(&self, id: &str, how: &mut dyn FnMut(&mut Account)) -> Result<Account>;
 }
@@ -1114,6 +1126,10 @@ impl Tools for RealTools {
                 ..Default::default()
             })),
         })
+    }
+
+    fn models(&self, a: &Account) -> Result<Vec<Model>> {
+        models(&self.root, a)
     }
 
     fn change(&self, id: &str, how: &mut dyn FnMut(&mut Account)) -> Result<Account> {

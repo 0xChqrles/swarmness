@@ -109,6 +109,13 @@ impl KeeperLoop {
         now: DateTime<Utc>,
     ) -> Result<()> {
         for request in ask::take_requests(desk) {
+            if let Ask::Look { id: Some(id) } = &request.ask {
+                // When the accounts cannot be read, `look` says so.
+                if let Ok(Some(account)) = self.find_account(records, id, true) {
+                    self.ask_models(desk, request.id, account, String::new(), now);
+                    continue;
+                }
+            }
             let done = match request.ask {
                 Ask::Look { id } => self.look(records, id.as_deref(), true, now),
                 Ask::Wake { text } => {

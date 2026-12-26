@@ -11,11 +11,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Local, Utc};
-use hx_adapters::accounts::{pick, Account, Pick, Want, FIVE_HOURS};
+use hx_adapters::accounts::{pick, Account, Model, Pick, Want, FIVE_HOURS};
+use hx_adapters::AdapterError;
 use hx_core::keeper::{
     calls, in_use, instruments, messages, next_id, sessions, talk, tasks, versions, wakes, Call,
-    Instrument, InstrumentState, Message, Role, SessionState, Task, TaskState, Version, Who,
-    FAILED,
+    Instrument, InstrumentState, Message, Role, Session, SessionState, Task, TaskState, Version,
+    Who, FAILED,
 };
 use hx_core::Ledger;
 use serde::{Deserialize, Serialize};
@@ -127,7 +128,7 @@ impl Reply {
 // --- the side of the session -------------------------------------------------------------------
 
 const USAGE: [(&str, &str); 10] = [
-    ("look", "ask look [ID]"),
+    ("look", "ask look [ID or NAME]"),
     (
         "task",
         "ask task \"...\" [--from ID] [--model claude|codex|agy|ACCOUNT[/NAME][@EFFORT]] [--no-instrument]",
@@ -453,6 +454,12 @@ impl KeeperLoop {
                 false => "that is for the keeper; you have look",
             }));
         }
+        if let Ask::Look { id: Some(id) } = &ask {
+            if let Some(account) = self.find_account(records, id, has_all)? {
+                self.look_at_account(records, session, request, account, now)?;
+                return Ok(None);
+            }
+        }
         let done = match ask {
             Ask::Look { id } => self.look(records, id.as_deref(), has_all, now),
             Ask::Task {
@@ -486,6 +493,61 @@ impl KeeperLoop {
             Ask::Wake { .. } => Err(refused("wake is for the programs of an instrument")),
         };
         done.map(Some)
+    }
+
+    /// `id` as an account, unless an instrument has that name.
+    pub(crate) fn find_account(
+        &self,
+        records: &Records,
+        id: &str,
+        has_all: bool,
+    ) -> Result<Option<Account>> {
+        let mut found = self.config.tools.accounts()?.into_iter();
+        let found = found.find(|a| a.id == id);
+        let is_taken = has_all && instruments(records.ledger())?.iter().any(|o| o.name == id);
+        Ok(found.filter(|_| !is_taken))
+    }
+
+    /// The answer comes later, with what the owner has said up to now. It is said again with the
+    /// next one, because nobody may be there to read this one.
+    fn look_at_account(
+        &self,
+        records: &Records,
+        session: &str,
+        request: &str,
+        account: Account,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let Some(live) = self.live.get(session) else {
+            return Ok(());
+        };
+        let more = match live.session.role {
+            Role::Keeper => self.new_words(&messages(records.ledger())?),
+            Role::Worker => String::new(),
+        };
+        self.ask_models(&live.folder, request.to_string(), account, more, now);
+        Ok(())
+    }
+
+    /// Answers with what an account offers, and with `more` behind it. Its tool may take half a
+    /// minute to say it: hx goes on meanwhile.
+    pub(crate) fn ask_models(
+        &self,
+        folder: &Path,
+        request: String,
+        account: Account,
+        more: String,
+        now: DateTime<Utc>,
+    ) {
+        let (tools, folder) = (self.config.tools.clone(), folder.to_path_buf());
+        std::thread::spawn(move || {
+            let models = model_lines(tools.models(&account));
+            let text = format!("account\n{}{models}{more}", account_lines(&account, now));
+            // Else the one who asked has ended, and its folder may be gone.
+            if taken_file(&folder, &request).exists() {
+                let _ = send_reply(&folder, &Reply::new(request, Ok(text)));
+            }
+        });
     }
 
     /// Sends an answer to a session. Only a ledger that cannot be read is an error. When it is late
@@ -705,7 +767,7 @@ impl KeeperLoop {
         match sets.last() {
             Some(set) if set.id == id => Ok(look_at_set(records, set, now)),
             Some(_) => self.look_at_instrument(records, &sets, now),
-            None => look_at(l, id, has_all),
+            None => self.look_at(records, id, has_all),
         }
     }
 
@@ -738,9 +800,8 @@ impl KeeperLoop {
         let sessions = sessions(l)?;
         for task in &tasks(l)? {
             let (id, text) = (&task.id, line(&task.text));
-            let is_its = |s: &&hx_core::keeper::Session| {
-                s.task.as_ref() == Some(id) && s.state == SessionState::Started
-            };
+            let is_its =
+                |s: &&Session| s.task.as_ref() == Some(id) && s.state == SessionState::Started;
             match (task.state, sessions.iter().rev().find(is_its)) {
                 (TaskState::Ended, _) => {
                     let said = task.why.as_ref().or(task.said.as_ref());
@@ -817,6 +878,53 @@ impl KeeperLoop {
         Ok(out.trim_end().to_string())
     }
 
+    /// A task, or a version.
+    fn look_at(&self, records: &Records, id: &str, has_all: bool) -> Result<String> {
+        let l = records.ledger();
+        let of_task = |v: &Version| v.task == id || v.id == id;
+        let mut mine = versions(l)?;
+        mine.retain(of_task);
+        let calls = calls(l)?;
+        let mut out = String::new();
+        if let Some(task) = tasks(l)?.into_iter().find(|t| t.id == id) {
+            let state = match task.state {
+                TaskState::Open => "open",
+                TaskState::Running => "running",
+                TaskState::Ended => "ended",
+                TaskState::Stopped => "stopped",
+            };
+            out += &format!("{id}, from {}, {state}\n{}\n", task.from, task.text);
+            if let Some(why) = &task.why {
+                out += &format!("why it is {state}: {why}\n");
+            }
+            if let Some(said) = &task.said {
+                out += &format!("its last words: {said}\n");
+            }
+            let its = |s: &Session| s.task.as_deref() == Some(id);
+            for session in sessions(l)?.into_iter().filter(its) {
+                let live = self.live.get(&session.id).map(|live| live.as_it_is());
+                out += &session_line(&live.unwrap_or(session.clone()));
+                if let Some(record) = self.record_of(records, &session.id) {
+                    out += &format!("  its record: {}\n", record.display());
+                }
+            }
+        } else if mine.is_empty() {
+            return Err(refused(&format!("there is no {id}")));
+        }
+        for version in &mine {
+            let from = version.from.as_deref().unwrap_or("the project");
+            out += &format!("version {}, from {from}\n", version.id);
+            if !version.left_out.is_empty() {
+                out += &format!("  left out: {}\n", version.left_out.join(", "));
+            }
+            let had_it = |c: &&Call| has_all && c.version.as_ref() == Some(&version.id);
+            for c in calls.iter().filter(had_it) {
+                out += &format!("  {}  {}: {}\n", c.id, c.instrument, c.result());
+            }
+        }
+        Ok(out.trim_end().to_string())
+    }
+
     /// `None` when an account is open for it.
     fn waits_for(&self, task: &Task, accounts: &[Account], now: DateTime<Utc>) -> Option<String> {
         let wanted = task.model.as_deref();
@@ -859,43 +967,6 @@ pub(crate) fn named_version(l: &Ledger, id: &str) -> Result<Version> {
 fn last_version(l: &Ledger, task: &str) -> Result<Option<Version>> {
     let all = versions(l)?.into_iter().rev();
     Ok(all.into_iter().find(|v| v.task == task))
-}
-
-fn look_at(l: &Ledger, id: &str, has_all: bool) -> Result<String> {
-    let of_task = |v: &Version| v.task == id || v.id == id;
-    let mut mine = versions(l)?;
-    mine.retain(of_task);
-    let calls = calls(l)?;
-    let mut out = String::new();
-    if let Some(task) = tasks(l)?.into_iter().find(|t| t.id == id) {
-        let state = match task.state {
-            TaskState::Open => "open",
-            TaskState::Running => "running",
-            TaskState::Ended => "ended",
-            TaskState::Stopped => "stopped",
-        };
-        out += &format!("{id}, from {}, {state}\n{}\n", task.from, task.text);
-        if let Some(why) = &task.why {
-            out += &format!("why it is {state}: {why}\n");
-        }
-        if let Some(said) = &task.said {
-            out += &format!("its last words: {said}\n");
-        }
-    } else if mine.is_empty() {
-        return Err(refused(&format!("there is no {id}")));
-    }
-    for version in &mine {
-        let from = version.from.as_deref().unwrap_or("the project");
-        out += &format!("version {}, from {from}\n", version.id);
-        if !version.left_out.is_empty() {
-            out += &format!("  left out: {}\n", version.left_out.join(", "));
-        }
-        let had_it = |c: &&Call| has_all && c.version.as_ref() == Some(&version.id);
-        for c in calls.iter().filter(had_it) {
-            out += &format!("  {}  {}: {}\n", c.id, c.instrument, c.result());
-        }
-    }
-    Ok(out.trim_end().to_string())
 }
 
 fn state_of(set: &Instrument) -> &'static str {
@@ -1004,6 +1075,49 @@ fn account_lines(account: &Account, now: DateTime<Utc>) -> String {
         used => used,
     };
     format!("  {id}  {used}\n{lines}")
+}
+
+/// Each model by the name that a task takes, with its efforts.
+fn model_lines(models: std::result::Result<Vec<Model>, AdapterError>) -> String {
+    let models = match models {
+        Ok(models) => models,
+        Err(e) => {
+            let why = match e {
+                AdapterError::Plain(why)
+                | AdapterError::ProbeFailed(why)
+                | AdapterError::SpawnFailed(why) => why,
+                e => e.to_string(),
+            };
+            let why = line(&why);
+            return format!("its tool did not say which models it has: {why}");
+        }
+    };
+    let lines = models.into_iter().map(|m| {
+        let shown = Some(m.shown).filter(|shown| *shown != m.name);
+        let shown = shown.map(|s| format!(" ({s})")).unwrap_or_default();
+        let efforts = match m.efforts.join(", ") {
+            none if none.is_empty() => none,
+            efforts => format!(": {efforts}"),
+        };
+        format!("\n  {}{shown}{efforts}", m.name)
+    });
+    format!("models, and their efforts{}", lines.collect::<String>())
+}
+
+/// `session w2 on claude-1, started with model big, effort high; big-5 answered in place of big-6`
+fn session_line(s: &Session) -> String {
+    let model = s.model.as_ref().map(|m| format!("model {m}"));
+    let model = model.unwrap_or("no model named".to_string());
+    let effort = s.effort.as_ref().map(|e| format!(", effort {e}"));
+    let answered = s.answered.as_ref().map(|m| format!("; {m} answered"));
+    let of = s.in_place_of.as_ref().map(|m| format!(" in place of {m}"));
+    let more = [effort, answered, of].into_iter().flatten();
+    format!(
+        "session {} on {}, started with {model}{}\n",
+        s.id,
+        s.account,
+        more.collect::<String>()
+    )
 }
 
 /// The time of day, with the day when it is not today.

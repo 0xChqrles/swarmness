@@ -17,9 +17,13 @@ use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Utc};
 use hx_adapters::accounts::{
-    after, how_it_ended, note_limits, pick, Account, KeeperChoice, Pick, Tools, Want,
+    after, how_it_ended, note_limits, pick, place, usual_effort, Account, KeeperChoice, Pick,
+    Tools, Want, VENDORS,
 };
-use hx_adapters::types::{LegStartSpec, NormalEventKind, ParsedStream, SessionHandle};
+use hx_adapters::activity::Activity;
+use hx_adapters::types::{
+    is_same_model, LegStartSpec, Models, NormalEventKind, ParsedStream, SessionHandle,
+};
 use hx_adapters::{is_process_group_alive, stop_process_group, Adapter};
 use hx_core::keeper::{
     calls, instruments_in_use, messages, next_id, sessions, talk, tasks, versions, wakes,
@@ -247,6 +251,13 @@ impl KeeperLoop {
             end_leftover(&self.session_dir(records, &session.id));
             session.state = SessionState::Ended;
             session.end = Some(SessionEnd::Lost);
+            let raw = self.record_of(records, &session.id).map(fs::read);
+            if let (Some(Ok(raw)), Some((vendor, _))) = (raw, place(&session.account)) {
+                let mut seen = Activity::new(VENDORS[vendor]);
+                let raw = String::from_utf8_lossy(&raw);
+                raw.lines().for_each(|line| seen.take(line));
+                note_who_answered(&mut session, &seen.models);
+            }
             if let Some(task) = &session.task {
                 self.end_rest(&self.config.work.join(task));
                 session.words = self.keep(records, task, None).err().map(|e| not_kept(&e));
@@ -382,6 +393,7 @@ impl KeeperLoop {
         let parsed = live.adapter.events(&live.handle).unwrap_or_default();
 
         let mut session = live.session;
+        note_who_answered(&mut session, &parsed.models);
         let mut words = Vec::new();
         let mut resets_at = None;
         let mut answer = None;
@@ -814,11 +826,17 @@ impl KeeperLoop {
         }
         let ledger = records.ledger();
         let cut_off = versions(ledger)?.iter().any(|v| v.task == task.id);
+        // All of them: the last one may have done nothing before its limit.
+        let before = sessions(ledger)?.into_iter();
+        let before = before.filter(|s| s.task.as_ref() == Some(&task.id));
+        let before: Vec<_> = before
+            .filter_map(|s| self.record_of(records, &s.id))
+            .collect();
         let mut sets = instruments_in_use(ledger)?;
         sets.retain(|_| !task.no_instrument);
         let place = |set: Instrument| (instrument_dir(records, &set.id), set);
         let instruments: Vec<_> = sets.into_iter().map(place).collect();
-        Ok(worker_prompt(&task.text, cut_off, &instruments))
+        Ok(worker_prompt(&task.text, cut_off, &before, &instruments))
     }
 
     /// The folder of the keeper, with a new copy of the project, and its prompt.
@@ -872,6 +890,12 @@ impl KeeperLoop {
         records.home_dir().join("sessions").join(id)
     }
 
+    /// What the tool of a session has printed, if it was started.
+    pub(crate) fn record_of(&self, records: &Records, id: &str) -> Option<PathBuf> {
+        let record = self.session_dir(records, id).join("raw/stdout.jsonl");
+        record.is_file().then_some(record)
+    }
+
     pub(crate) fn keeper_dir(&self) -> PathBuf {
         self.config.work.join("keeper")
     }
@@ -881,6 +905,14 @@ impl KeeperLoop {
 type Launched = (Box<dyn Adapter>, SessionHandle, PathBuf);
 
 impl Live {
+    /// The session, with the model that has answered in it up to now.
+    pub(crate) fn as_it_is(&self) -> Session {
+        let mut session = self.session.clone();
+        let parsed = self.adapter.events(&self.handle).unwrap_or_default();
+        note_who_answered(&mut session, &parsed.models);
+        session
+    }
+
     fn is_silent(&self, mono: StdDuration, how_long: StdDuration) -> bool {
         mono.saturating_sub(self.grew_at) >= how_long
     }
@@ -892,13 +924,18 @@ fn new_session(
     account: String,
     want: Option<Want>,
 ) -> Result<Session> {
+    let named = want.as_ref().and_then(|w| w.effort.clone());
+    let usual = place(&account).and_then(|(vendor, _)| usual_effort(VENDORS[vendor]));
     Ok(Session {
         id: next_id(records.ledger(), "w")?,
         role,
         task: None,
         account,
-        model: want.as_ref().and_then(|w| w.model.clone()),
-        effort: want.and_then(|w| w.effort),
+        model: want.and_then(|w| w.model),
+        is_usual_effort: named.is_none() && usual.is_some(),
+        effort: named.or(usual.map(str::to_string)),
+        answered: None,
+        in_place_of: None,
         tool_version: "unknown".to_string(),
         why: None,
         state: SessionState::Started,
@@ -912,12 +949,26 @@ fn new_session(
     })
 }
 
+/// Puts on record which model answered, and whether it was another one than it should have been.
+pub fn note_who_answered(session: &mut Session, models: &Models) {
+    let Some(first) = &models.first else { return };
+    let last = models.other.as_ref().unwrap_or(first);
+    let asked = session.model.as_ref().filter(|m| !is_same_model(m, last));
+    let is_other = models.other.is_some() || asked.is_some();
+    // The name of a family says less than the model that began.
+    let named = asked.filter(|m| !is_same_model(m, first)).or(Some(first));
+    session.in_place_of = named.filter(|_| is_other).cloned();
+    session.answered = Some(last.clone());
+}
+
 /// When a keeper failed as the one that it was asked to be, that is not asked for again: the owner
 /// would wait for one more failure each time.
 fn forget_who_failed(session: &mut Session) {
     let named = session.next_keeper.as_deref().and_then(Want::read);
     let was_it = |w: Want| {
-        w.fits(&session.account) && w.model == session.model && w.effort == session.effort
+        w.fits(&session.account)
+            && w.model == session.model
+            && w.effort.as_deref() == session.asked_effort()
     };
     if session.end == Some(SessionEnd::Failed) && named.is_some_and(was_it) {
         (session.next_keeper, session.named_at) = (None, None);
@@ -950,8 +1001,9 @@ pub fn wake_reason(
         }
         _ => return Ok(Some(format!("{why}; your last session was cut off"))),
     }
+    let effort = last.asked_effort().map(|e| format!("@{e}"));
+    let effort = effort.unwrap_or_default();
     let model = last.model.map(|m| format!("/{m}")).unwrap_or_default();
-    let effort = last.effort.map(|e| format!("@{e}")).unwrap_or_default();
     let who = format!("{}{model}{effort}", last.account);
     let words = last.words.unwrap_or_default().replace('\n', " ");
     Ok(Some(format!(
@@ -983,7 +1035,7 @@ pub fn who_is_next(last: Option<&Session>, choice: Option<&KeeperChoice>) -> Opt
 /// What a session closes on its account when it ends like this.
 fn what_it_closes(session: &Session, end: SessionEnd) -> String {
     let model = session.model.as_deref().unwrap_or_default();
-    match &session.effort {
+    match session.asked_effort() {
         Some(effort) if end == SessionEnd::Failed => format!("{model}@{effort}"),
         _ => model.to_string(),
     }
@@ -1142,12 +1194,21 @@ pub(crate) fn last_of_owner(messages: &[Message]) -> Option<String> {
 fn last_words(parsed: &ParsedStream) -> Option<String> {
     let mut events = parsed.events.iter().rev();
     events.find_map(|e| match &e.kind {
-        NormalEventKind::Text { text, .. } if !text.trim().is_empty() => {
-            Some(truncate_str_chars(text.trim(), SAID_MAX_BYTES).to_string())
-        }
+        NormalEventKind::Text { text, .. } if !text.trim().is_empty() => Some(as_kept(text.trim())),
         _ => None,
     })
 }
+
+/// What a record holds of the last words of a session. Some are longer, and then it says so.
+fn as_kept(said: &str) -> String {
+    if said.len() <= SAID_MAX_BYTES {
+        return said.to_string();
+    }
+    let room = SAID_MAX_BYTES - WAS_CUT.len();
+    format!("{}{WAS_CUT}", truncate_str_chars(said, room))
+}
+
+const WAS_CUT: &str = "\n[cut here by hx: all of it is in the record of the session]";
 
 fn not_kept(e: &BenchError) -> String {
     format!("its work could not be kept: {e}")
