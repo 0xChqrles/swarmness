@@ -502,7 +502,12 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     press(&mut a, &[KeyCode::Esc, KeyCode::Esc]);
     all.push(("back", a));
     let mut a = app(view.clone());
-    press(&mut a, &[KeyCode::Esc, KeyCode::Esc, KeyCode::Enter]);
+    let back = [KeyCode::Esc, KeyCode::Esc, KeyCode::Up, KeyCode::Enter];
+    press(&mut a, &back);
+    all.push(("back-sure", a));
+    let mut a = app(view.clone());
+    press(&mut a, &back);
+    press(&mut a, &[KeyCode::Enter]);
     all.push(("reword", a));
     view.instruments[0].at = ago(4, 0);
     all.push(("question", app(view.clone())));

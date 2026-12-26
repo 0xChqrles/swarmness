@@ -729,7 +729,9 @@ fn the_owner_stops_the_keeper_and_says_it_in_other_words() {
         "esc esc go back",
     ]);
     w.types("\x1b\x1b");
-    w.sees(&["Go back to", "› Write a poem about the sea. The goal"]);
+    w.sees(&["Go back to", "The goal › (current)"]);
+    w.types("\x1b[A\r");
+    w.sees(&["To before you said this:", "› 1. Go back"]);
     w.types("\r");
     w.sees(&["enter go on from here", "shift+enter new line"]);
     assert!(w.screen.lock().unwrap().tells_keys_apart);
