@@ -11,8 +11,10 @@ use std::path::Path;
 use std::process::Command;
 
 use chrono::{Local, TimeDelta, Utc};
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use example::{account, app, closed, cut_off, here, models, paid, press, scenes, Home};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use example::{
+    account, app, closed, cut_off, did, does, here, models, paid, press, says, scenes, Home,
+};
 use hx_adapters::accounts::{Account, FAILED_LAST};
 use hx_adapters::ProviderKind;
 use hx_bench::ask::clock;
@@ -83,14 +85,48 @@ fn in_front(app: &mut App) -> String {
     words.collect::<Vec<_>>().join(" ")
 }
 
-/// Chooses a row of the panel by its words.
+/// Presses and releases the mouse on these words.
+fn click(app: &mut App, words: &str) -> Option<Do> {
+    let all = rows(app, (80, 24));
+    let place = |(y, r): (usize, &String)| Some((y, r[..r.find(words)?].chars().count()));
+    let (y, x) = all.iter().enumerate().find_map(place).unwrap();
+    let mut mouse = |kind| {
+        app.mouse(MouseEvent {
+            kind,
+            column: x as u16,
+            row: y as u16,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    let done = mouse(MouseEventKind::Down(MouseButton::Left));
+    done.or(mouse(MouseEventKind::Up(MouseButton::Left)))
+}
+
+/// Chooses a row of the panel, or once there is a goal a part of the window or a setting.
 fn choose(app: &mut App, item: &str) -> Option<Do> {
-    press(app, &[KeyCode::Tab]);
-    let menu = panel_rows(app);
+    let menu = if !words(app).starts_with("Chat ") {
+        press(app, &[KeyCode::Tab]);
+        panel_rows(app)
+    } else {
+        if ["Accounts", "Instruments"].contains(&item) {
+            return click(app, item);
+        }
+        click(app, "Settings");
+        settings(app)
+    };
     let at = menu.iter().position(|r| r.starts_with(item));
     let at = at.unwrap_or_else(|| panic!("no {item} in {menu:#?}"));
     press(app, &vec![KeyCode::Down; at]);
     app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+}
+
+/// The rows of the settings.
+fn settings(app: &mut App) -> Vec<String> {
+    let all = rows(app, (80, 24))
+        .into_iter()
+        .map(|r| r.trim().to_string());
+    let rows = all.skip_while(|r| !r.starts_with("Keeper "));
+    rows.take_while(|r| !r.is_empty()).collect()
 }
 
 fn no_goal(ids: &[&str]) -> View {
@@ -276,19 +312,25 @@ fn the_last_result_stands_alone() {
     };
     h.task("t1", "running", "Begin.");
     h.session("w3", Some("t1"), "codex-1");
-    assert_eq!(line_after(&h, "1 worker is on it."), "");
+    let task = "● Begin. ChatGPT 1";
+    let line_after = |h: &Home, sentence: &str| {
+        let line = line_after(h, sentence);
+        line.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(line_after(&h, "1 worker is on it."), task);
+    assert_eq!(line_after(&h, "ChatGPT 1"), "Claude 1 61 %");
     h.call("c1", Some("t1.1"), Some("ended"), "It reads well.");
     let last = "Last result, t1.1: It reads well.";
-    assert_eq!(line_after(&h, "1 worker is on it."), last);
-    // A long one is whole.
+    assert_eq!(line_after(&h, "ChatGPT 1"), last);
+    // A long one is whole where there is room beside the talk.
     let long = "recall 0.912 (was 0.874), precision 0.88 (was 0.91): better on the first, worse \
         on the second";
     h.call("c2", Some("t1.2"), Some("ended"), long);
-    let said = words(&mut app(h.view()));
-    assert!(
-        said.contains(&format!("Last result, t1.2: {long}")),
-        "{said}"
-    );
+    let wide = rows(&mut app(h.view()), (120, 36));
+    let side = wide.iter().filter_map(|r| r.split_once('│'));
+    let said: Vec<&str> = side.flat_map(|(_, r)| r.split_whitespace()).collect();
+    let last = format!("Last result, t1.2: {long}");
+    assert!(said.join(" ").contains(&last), "{said:?}");
     // One that somebody ended is no result; one that failed is. One without a version is not shown.
     let failed = Some("failed, exit code 3");
     h.call("c3", Some("t2.1"), failed, "no such file");
@@ -297,7 +339,7 @@ fn the_last_result_stands_alone() {
     h.call("c6", None, Some("ended"), "queued");
     h.call("c7", Some("t2.1"), None, "");
     let last = "Last result, t2.1: failed, exit code 3: no such file";
-    assert_eq!(line_after(&h, "1 worker is on it."), last);
+    assert_eq!(line_after(&h, "ChatGPT 1"), last);
 }
 
 #[test]
@@ -398,35 +440,36 @@ fn each_screen_says_what_the_specification_says() {
         ),
         (
             "talk-thinking",
-            "The keeper is thinking. The goal Show that every even number",
+            "Chat Workers Instruments Accounts Settings › Show that every even number",
         ),
-        ("talk", " Before I build anything:"),
-        (
-            "work",
-            "2 workers are on it. Last result, t1.1: 41 of 44 checks pass ●",
-        ),
+        ("talk-thinking", "The keeper is thinking. "),
+        ("talk", "● Before I build anything:"),
+        ("work", "2 workers are on it. ● Write dates"),
         (
             "work",
             "● Write dates and prices the way the page shows them. Claude 1 ●",
         ),
         (
             "work",
-            "○ Look at the old pages with the new button on them. The keeper, ",
+            "○ Look at the old pages with the new button on them. Last result, t1.1: 41 of 44 \
+             checks pass",
         ),
         (
-            "dropped",
-            "No instrument: the keeper decides by itself. It counted one list twice.",
+            "steps",
+            "- rows.py reads each order twice ● Running ./ask task \"Read each order once.\"",
+        ),
+        ("steps", "The keeper is thinking: "),
+        ("steps", ", 24.5k tokens"),
+        ("workers", "● t3 Give an empty list its own file"),
+        ("workers", "ChatGPT 1 "),
+        ("workers", "● Running python -m pytest checks/empty.py"),
+        (
+            "settings",
+            "Keeper any account, with its usual model Stop End this",
         ),
         ("dropped", "Not in use any more: It counted one list twice."),
-        ("page", ": Shows the checks. Page: http://localhost:4711"),
-        (
-            "two",
-            "Instruments: bench, page. Page: http://localhost:4711",
-        ),
-        (
-            "page-trouble",
-            "Another program uses the address of the page",
-        ),
+        ("page", "Settings http://localhost:4711"),
+        ("page-trouble", "Settings Dashboard is down"),
         ("history", "Instruments bench "),
         (
             "history",
@@ -446,19 +489,14 @@ fn each_screen_says_what_the_specification_says() {
     ] {
         assert!(said[scene].contains(text), "{scene}: {}", said[scene]);
     }
-    // The keeper's question is whole on a small screen, under what it did afterwards.
+    // The keeper's question is whole on a small screen, above what it did afterwards.
     let question = &said["question"];
-    let after = question.split_once("Instrument bench, ").unwrap().1;
-    assert!(after.contains("I take plain numbers."), "{question}");
-    // Several after the question take one line each.
+    let (before, _) = question.split_once("Instrument bench: ").unwrap();
+    assert!(before.contains("I take plain numbers."), "{question}");
     let many = &said["many"];
-    let lines = many.matches("Instrument ").count();
-    assert!(lines == 6 && many.contains("The keeper, "), "{many}");
-    assert!(!said["page-trouble"].contains("Page:"));
-    let since = "Instrument bench, since ";
-    assert!(said["work"].contains(since), "{}", said["work"]);
+    assert_eq!(many.matches("Instrument ").count(), 6, "{many}");
     for scene in ["work", "stopped"] {
-        assert!(!said[scene].contains("Page:"), "none is online");
+        assert!(!said[scene].contains("localhost"), "none is online");
     }
     assert!(
         !said["work"].contains("More."),
@@ -496,15 +534,20 @@ fn the_long_and_the_odd_stay_on_the_screen() {
         let far = rows(&mut far, *size).join("\n");
         assert!(far.contains("+  Antigravity"), "the chosen row: {far}");
         let work = rows(&mut work, *size).join("\n");
-        assert!(work.contains("The keeper, ") && work.contains(" more"));
+        assert!(work.contains("more"), "{work}");
     }
 
-    // It scrolls to its end and no further.
-    press(&mut talk, &[KeyCode::PageDown; 300]);
+    // It scrolls to its start and no further.
     let end = rows(&mut talk, (80, 24));
-    assert!(end.join("\n").contains("goal goal"), "{end:#?}");
-    press(&mut talk, &[KeyCode::PageUp]);
-    assert_ne!(rows(&mut talk, (80, 24)), end);
+    assert!(end.join("\n").contains("line 199"), "{end:#?}");
+    for _ in 0..300 {
+        press(&mut talk, &[KeyCode::PageUp]);
+        rows(&mut talk, (80, 24));
+    }
+    let start = rows(&mut talk, (80, 24));
+    assert!(start.join("\n").contains("› goal goal"), "{start:#?}");
+    press(&mut talk, &[KeyCode::PageDown]);
+    assert_ne!(rows(&mut talk, (80, 24)), start);
     // What is typed is long too: its end is in sight.
     work.composer.insert(&"many words ".repeat(300));
     work.composer.insert("the end");
@@ -659,11 +702,11 @@ fn the_history_shows_the_files_and_what_changed() {
     press(&mut a, &[KeyCode::Down; 3]);
     assert_eq!(enter(&mut a), Some(Do::Read("o2".into())));
     a.show_papers("It was wrong.".to_string());
-    assert!(words(&mut a).starts_with("It was wrong."));
+    assert!(words(&mut a).contains("Settings It was wrong."));
     press(&mut a, &[KeyCode::Esc]);
     assert_eq!(enter(&mut a), Some(Do::Read("o2".into())));
     press(&mut a, &[KeyCode::Esc]);
-    assert!(words(&mut a).contains("menu"));
+    assert!(words(&mut a).contains("› Do it"));
 }
 
 #[test]
@@ -705,15 +748,12 @@ fn typing_talks_to_the_keeper() {
         "make it seven\nand quick\n",
         "no paste sends"
     );
-    let said = Do::Say("make it seven\nand quick".into());
+    // Also from another part of the window.
+    let said = Do::Say("make it seven\nand quick\nand red!".into());
     press(&mut a, &[KeyCode::Tab]);
-    a.paste("lost");
-    press(&mut a, &[KeyCode::Char('x'), KeyCode::Esc]);
-    assert_eq!(
-        enter(&mut a),
-        Some(said),
-        "not a yes, and the panel does not type"
-    );
+    a.paste("and red");
+    press(&mut a, &[KeyCode::Tab, KeyCode::Char('!')]);
+    assert_eq!(enter(&mut a), Some(said), "words, and not a yes");
 
     let mut a = app(no_goal(&["claude-1"]));
     assert_eq!(enter(&mut a), None);
@@ -769,68 +809,74 @@ fn up_and_down_move_in_the_text_and_then_in_what_was_said() {
     press(&mut a, &[KeyCode::Up, KeyCode::Up, KeyCode::Char('!')]);
     assert_eq!(a.composer.text(), "one!\ntwo\nthree");
     press(&mut a, &[KeyCode::Down; 2]);
-    assert!(words(&mut a).contains(" line 0."), "nothing has scrolled");
-    press(&mut a, &[KeyCode::Down; 2]);
-    assert!(!words(&mut a).contains(" line 0."));
+    assert!(words(&mut a).contains(" line 59."), "nothing has scrolled");
+    press(&mut a, &[KeyCode::Up; 2]);
+    press(&mut a, &[KeyCode::Up; 9]);
+    assert!(!words(&mut a).contains(" line 59."));
+    // What comes meanwhile does not move what is read.
+    let read = |a: &mut App| {
+        let all = rows(a, (80, 24));
+        all.into_iter()
+            .filter_map(|r| r.split_once(" line ").map(|(_, r)| r[..9].to_string()))
+            .collect::<Vec<_>>()
+    };
+    let before = read(&mut a);
+    h.message("n2", "keeper", "And one more.", None);
+    a.show(h.view());
+    assert_eq!(read(&mut a), before);
+    // What is sent brings the end back.
+    enter(&mut a);
+    assert!(words(&mut a).contains("And one more."));
 }
 
 #[test]
-fn the_panel_has_what_can_be_done_now() {
-    let panel = |view: View| {
+fn the_settings_have_what_can_be_done_now() {
+    let shown = |view: View| {
         let mut a = app(view);
-        press(&mut a, &[KeyCode::Tab]);
-        panel_rows(&mut a).join(" ")
+        press(&mut a, &[KeyCode::BackTab]);
+        let rows = settings(&mut a).join(" ");
+        rows.split_whitespace().collect::<Vec<_>>().join(" ")
     };
-    let h = at_rest();
-    let fresh = panel(h.view());
-    let all = "Go back Stop Accounts Keeper End this, start something new Leave, work goes on";
-    assert!(fresh.starts_with(all), "{fresh}");
-    let mut full = at_rest();
-    full.instrument("o1", "page", "in_use", "Counts.");
-    let all = "Go back Stop Instrument Accounts Keeper End this, start something new Leave";
-    let shown = panel(full.view());
-    assert!(shown.starts_with(all), "{shown}");
-    full.instrument("o2", "bench", "in_use", "Counts.");
-    full.page("o3");
-    let all = "Go back Stop Instruments Page Accounts Keeper End this, start something new Leave";
-    let shown = panel(full.view());
-    assert!(shown.starts_with(all), "{shown}");
-    assert_eq!(
-        choose(&mut app(full.view()), "Page"),
-        Some(Do::OpenPage(4711))
-    );
-    let mut v = h.view();
+    let mut h = at_rest();
+    let first = "Keeper any account, with its usual model Stop";
+    let last = "End this, start something new Leave, work goes on";
+    assert_eq!(shown(h.view()), format!("{first} {last}"));
+    let quiet = h.view();
+    h.page("o3");
+    let page = "Open the dashboard http://localhost:4711";
+    assert_eq!(shown(h.view()), format!("{first} {page} {last}"));
+    let open = Some(Do::OpenPage(4711));
+    assert_eq!(choose(&mut app(h.view()), "Open the dashboard"), open);
+    assert_eq!(click(&mut app(h.view()), "http://localhost:4711"), open);
+    let mut v = quiet.clone();
     v.stopped = true;
-    let stopped = panel(v);
+    let stopped = shown(v);
     assert!(stopped.contains("Go on") && !stopped.contains("work goes on"));
-    let none = panel(no_goal(&["claude-1"]));
-    assert!(!none.contains("Stop") && !none.contains("new") && none.contains("Leave"));
+    let mut none = app(no_goal(&["claude-1"]));
+    press(&mut none, &[KeyCode::Tab]);
+    let none = panel_rows(&mut none);
+    assert_eq!(none, ["Go back", "Accounts", "Keeper", "Leave"]);
 
-    let mut a = app(h.view());
+    let mut a = app(quiet.clone());
     assert_eq!(choose(&mut a, "Stop"), Some(Do::Stop));
-    assert_eq!(choose(&mut a, "Go back"), None);
     assert_eq!(choose(&mut a, "Leave"), Some(Do::Leave));
+    // One click chooses, and a second one does it.
+    click(&mut a, "Settings");
+    assert_eq!(click(&mut a, "Stop"), None);
+    assert_eq!(click(&mut a, "Stop"), Some(Do::Stop));
     assert_eq!(choose(&mut a, "End this"), Some(Do::End));
 
     // What is chosen stays chosen when rows appear above it, and nothing takes its place.
-    press(&mut a, &[KeyCode::Tab]);
+    press(&mut a, &[KeyCode::BackTab]);
     press(&mut a, &[KeyCode::Down; 9]);
-    a.show(full.view());
+    a.show(h.view());
     assert_eq!(enter(&mut a), Some(Do::Leave));
-    press(&mut a, &[KeyCode::Tab, KeyCode::Down]);
-    let mut stopped = full.view();
+    press(&mut a, &[KeyCode::Up; 9]);
+    press(&mut a, &[KeyCode::Down]);
+    let mut stopped = h.view();
     stopped.stopped = true;
     a.show(stopped);
     assert_eq!(enter(&mut a), None, "not Go on in the place of Stop");
-    // The second instrument only changes the word of its row.
-    let mut two = at_rest();
-    two.instrument("o1", "bench", "in_use", "Counts.");
-    let mut a = app(two.view());
-    press(&mut a, &[KeyCode::Tab, KeyCode::Down, KeyCode::Down]);
-    two.instrument("o2", "queue", "in_use", "One at a time.");
-    a.show(two.view());
-    assert_eq!(enter(&mut a), None);
-    assert!(words(&mut a).starts_with("Instruments queue "));
     let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
     assert_eq!(a.key(ctrl_c), Some(Do::Leave));
 }
@@ -1144,7 +1190,7 @@ fn esc_stops_the_keeper_and_twice_goes_back() {
     assert_eq!(esc(&mut a), None);
     a.end(None);
     let said = words(&mut a);
-    assert!(said.starts_with("Go back to The keeper forgets what came after it."));
+    assert!(said.contains("Settings Go back to The keeper forgets what came after it."));
     assert!(said.contains("Red. The goal Do it"), "{said}");
     press(&mut a, &[KeyCode::Down, KeyCode::Up, KeyCode::Enter]);
     assert_eq!(a.composer.text(), "Red.\nBright.");
@@ -1202,10 +1248,10 @@ fn going_back_does_not_get_in_the_way_of_a_message() {
     a.paste("Third.");
     let act = enter(&mut a).unwrap();
     a.begin(&act);
-    // Esc counts as soon as that is done, and the menu does not open over it.
+    // Esc counts as soon as that is done.
     assert_eq!(esc(&mut a), None);
     assert_eq!(a.waiting(), None);
-    press(&mut a, &[KeyCode::Tab, KeyCode::Char('x')]);
+    press(&mut a, &[KeyCode::Char('x')]);
     assert_eq!(a.composer.text(), "x");
     a.composer = Default::default();
     esc(&mut a);
@@ -1271,16 +1317,12 @@ fn what_was_said_can_be_read_again() {
     let said = words(&mut app(h.view()));
     let mut from = 0;
     for part in [
+        "› Do it",
+        "● Which of the two?",
+        "› The first.",
+        "Instrument bench: Counts.",
+        "Instrument bench: Not in use any more: It was wrong.",
         "I go on in a moment.",
-        "Instrument bench, ",
-        "Not in use any more: It was wrong.",
-        "Instrument bench, ",
-        "Counts.",
-        "You, ",
-        "The first.",
-        "The keeper, ",
-        "Which of the two?",
-        "The goal Do it",
     ] {
         let at = said[from..].find(part);
         from += at.unwrap_or_else(|| panic!("no {part} after {from} in {said}"));
@@ -1351,4 +1393,378 @@ fn the_start_is_named_with_what_is_not_in_it() {
     std::fs::create_dir(shop.join("own")).unwrap();
     let own = start_line(&shop.join("own"));
     assert!(own.starts_with("In own. No commit here"), "{own}");
+}
+
+#[test]
+fn what_the_keeper_does_stands_in_the_talk() {
+    let mut h = at_rest();
+    h.session("w2", None, "claude-1");
+    let run = does("1", "Bash", json!({"command": "make all"}));
+    let read = |id: &str, path: &str| does(id, "Read", json!({"file_path": path}));
+    let output = "one\ntwo\nthree\nfour\nfive\nsix";
+    let mut lines = vec![says("a", "I build it.", 1_500, 0), run];
+    h.stream("w2", &lines);
+    let mut a = app(h.view());
+    let said = words(&mut a);
+    assert!(said.contains("● I build it. ● Running make all"), "{said}");
+    assert!(said.contains(", 1.5k tokens"), "{said}");
+
+    // It is read as it grows, and what was read one after the other is one step.
+    lines.extend([
+        did("1", output, false, json!(null)),
+        read("2", "/a/one.rs"),
+        did("2", "", false, json!(null)),
+        read("3", "/a/two.rs"),
+    ]);
+    h.stream("w2", &lines);
+    a.look();
+    let said = words(&mut a);
+    let ran = "● Ran make all ⎿ one two three … 3 more lines (ctrl+o) ● Reading /a/two.rs";
+    assert!(said.contains(ran), "{said}");
+    let ctrl_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+    a.key(ctrl_o);
+    assert!(words(&mut a).contains("one two three four five six ●"));
+    a.key(ctrl_o);
+
+    // What it told the owner stands where it said it, and not as a command.
+    let tell = json!({"command": "./ask say \"Half of it is there.\""});
+    lines.extend([
+        did("3", "", false, json!(null)),
+        does("4", "Bash", tell),
+        did("4", "", false, json!(null)),
+        does("5", "Bash", json!({"command": "false"})),
+        did("5", "It broke.", true, json!(null)),
+        does(
+            "6",
+            "Write",
+            json!({"file_path": "/a/three.rs", "content": "x\ny\n"}),
+        ),
+    ]);
+    h.stream("w2", &lines);
+    h.message("n1", "keeper", "Half of it is there.", None);
+    h.session_ended("w2", "keeper", "claude-1", json!({"end": "interrupted"}));
+    a.show(h.view());
+    a.look();
+    let said = words(&mut a);
+    let after = "⎿ /a/one.rs, /a/two.rs ● Half of it is there. ● Ran false ⎿ It \
+        broke. ● Wrote /a/three.rs 2 lines ⎿ Cut off. Claude 1 worked for 0s, 1.5k tokens. You \
+        stopped it.";
+    assert!(said.contains(after), "{said}");
+    assert!(!said.contains("ask say"), "{said}");
+}
+
+#[test]
+fn what_the_owner_took_back_is_gone() {
+    let mut h = at_rest();
+    h.message("n1", "owner", "Red.", None);
+    h.session("w2", None, "claude-1");
+    h.stream("w2", &[says("a", "I paint it red.", 10, 0)]);
+    h.session_ended("w2", "keeper", "claude-1", json!({}));
+    let said = words(&mut app(h.view()));
+    assert!(said.contains("› Red. ● I paint it red."), "{said}");
+    let instead = json!({"id": "n2", "who": "owner", "text": "Blue.", "instead_of": "n1"});
+    h.add("message.said", "owner", instead);
+    let said = words(&mut app(h.view()));
+    assert!(
+        said.contains("› Blue.") && !said.to_lowercase().contains("red"),
+        "{said}"
+    );
+}
+
+#[test]
+fn the_mouse_opens_scrolls_and_copies() {
+    let mut h = at_rest();
+    h.task("t1", "running", "Begin.");
+    h.session("w2", Some("t1"), "codex-1");
+    h.message("n1", "keeper", "Which of the two?", None);
+    let mut a = app(h.view());
+    assert_eq!(click(&mut a, "Which"), None, "a click copies nothing");
+    let all = rows(&mut a, (80, 24));
+    let y = all.iter().position(|r| r.contains("Which of")).unwrap() as u16;
+    let x = all[y as usize].chars().position(|c| c == 'W').unwrap() as u16;
+    let mut mouse = |kind, column| {
+        let modifiers = KeyModifiers::NONE;
+        a.mouse(MouseEvent {
+            kind,
+            column,
+            row: y,
+            modifiers,
+        })
+    };
+    mouse(MouseEventKind::Down(MouseButton::Left), x + 7);
+    mouse(MouseEventKind::Drag(MouseButton::Left), x);
+    let copied = mouse(MouseEventKind::Up(MouseButton::Left), x);
+    assert_eq!(copied, Some(Do::Copy("Which of".into())));
+    assert_eq!(click(&mut a, "Workers"), None);
+    let said = words(&mut a);
+    assert!(
+        said.contains("● t1 Begin. ChatGPT 1") && said.contains("› Begin."),
+        "{said}"
+    );
+    press(&mut a, &[KeyCode::Esc]);
+    assert!(words(&mut a).contains("● Which of the two?"));
+}
+
+/// The owner writes while the keeper works, and takes it back.
+#[test]
+fn a_step_stands_after_what_was_there_before_it() {
+    let mut h = at_rest();
+    h.session("w2", None, "claude-1");
+    let mut lines = vec![says("a", "I begin.", 10, 0)];
+    h.stream("w2", &lines);
+    let mut a = app(h.view());
+    let later = |a: &mut App, h: &Home| {
+        a.show(h.view());
+        a.now = Utc::now();
+        a.look();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    // The records count in milliseconds.
+    later(&mut a, &h);
+    h.message("n1", "owner", "Make it red.", None);
+    later(&mut a, &h);
+    // A command beside the words for the owner is shown.
+    let both = "./ask say \"Red it is.\" && paint red";
+    lines.push(does("1", "Bash", json!({"command": both})));
+    lines.push(did("1", "", false, json!(null)));
+    h.message("n2", "keeper", "Red it is.", None);
+    h.stream("w2", &lines);
+    later(&mut a, &h);
+    let said = words(&mut a);
+    let order =
+        "● I begin. › Make it red. ● Ran ./ask say \"Red it is.\" && paint red ● Red it is.";
+    assert!(said.contains(order), "{said}");
+
+    h.session_ended("w2", "keeper", "claude-1", json!({"end": "interrupted"}));
+    let instead = json!({"id": "n3", "who": "owner", "text": "Blue.", "instead_of": "n1"});
+    h.add("message.said", "owner", instead);
+    later(&mut a, &h);
+    let said = words(&mut a);
+    assert!(said.contains("● I begin. › Blue."), "{said}");
+    assert!(!said.to_lowercase().contains("red"), "{said}");
+    // A window that did not see it happen shows nothing that may be taken back.
+    let said = words(&mut app(h.view()));
+    assert!(
+        said.contains("› Do it") && said.contains("› Blue."),
+        "{said}"
+    );
+    assert!(!said.to_lowercase().contains("red"), "{said}");
+}
+
+/// The ways in which a keeper tells something are many, and some are not known.
+#[test]
+fn words_stand_where_they_were_said() {
+    let mut h = at_rest();
+    h.session("w2", None, "claude-1");
+    let run = |id: &str, line: &str| does(id, "Bash", json!({"command": line}));
+    let lines = [
+        run("1", "./ask say \"It's one.\" && false"),
+        did("1", "no", true, json!(null)),
+        run("2", "python3 tell.py"),
+        did("2", "", false, json!(null)),
+        run("3", "cd project; ../ask say 'Three.'"),
+        did("3", "", false, json!(null)),
+        run("4", "./ask say \"Never told.\" && true"),
+        did("4", "no goal", true, json!(null)),
+        run("5", "true five"),
+        did("5", "", false, json!(null)),
+        run("6", "./ask say \"$(cat six)\""),
+        did("6", "", false, json!(null)),
+        run("7", "true seven"),
+        did("7", "", false, json!(null)),
+    ];
+    h.stream("w2", &lines);
+    for (id, text) in [
+        ("n1", "It's one."),
+        ("n2", "Two."),
+        ("n3", "Three."),
+        ("n6", "Six."),
+    ] {
+        h.message(id, "keeper", text, None);
+    }
+    let said = rows(&mut app(h.view()), (100, 80)).join(" ");
+    let mut from = 0;
+    let order = [
+        "● It's one.",
+        "tell.py",
+        "● Two.",
+        "../ask say",
+        "● Three.",
+        "Never told",
+        "true five",
+        "● Six.",
+        "true seven",
+    ];
+    for part in order {
+        let at = said[from..].find(part);
+        from += at.unwrap_or_else(|| panic!("{part} is not in its place: {said}"));
+    }
+}
+
+/// The window was away while one keeper ended and the next began.
+#[test]
+fn what_is_read_late_does_not_stand_last() {
+    let mut h = at_rest();
+    h.session("w2", None, "claude-1");
+    h.stream("w2", &[says("a", "I begin.", 10, 0)]);
+    let mut a = app(h.view());
+    let wait = || std::thread::sleep(std::time::Duration::from_millis(5));
+    let both = [says("a", "I begin.", 10, 0), says("b", "Old work.", 10, 0)];
+    h.stream("w2", &both);
+    h.session_ended("w2", "keeper", "claude-1", json!({"end": "ended"}));
+    wait();
+    h.session("w3", None, "claude-1");
+    h.stream("w3", &[says("c", "New work.", 10, 0)]);
+    wait();
+    a.show(h.view());
+    a.now = Utc::now();
+    a.look();
+    let said = words(&mut a);
+    let place = |part: &str| said.find(part).unwrap_or_else(|| panic!("{part}: {said}"));
+    assert!(place("I begin.") < place("Old work."), "{said}");
+    assert!(place("Old work.") < place("New work."), "{said}");
+}
+
+#[test]
+fn a_change_that_failed_is_said_to_have_failed() {
+    let mut h = at_rest();
+    h.session("w2", None, "claude-1");
+    let edit = json!({"file_path": "/a/b.rs", "old_string": "x", "new_string": "y"});
+    let lines = [
+        does("1", "Edit", edit),
+        did("1", "not found", true, json!(null)),
+        does("2", "Read", json!({"file_path": "/a/c.rs"})),
+        did("2", "no such file", true, json!(null)),
+        says("b", "Hm.\n```\nname     passed\nbench    41\n```", 1, 0),
+    ];
+    h.stream("w2", &lines);
+    let mut a = app(h.view());
+    let said = words(&mut a);
+    let failed = "● Edited /a/b.rs ⎿ It failed. ● Read /a/c.rs ⎿ It failed. ● Hm.";
+    assert!(said.contains(failed), "{said}");
+    let columns = rows(&mut a, (80, 24)).join("\n");
+    assert!(columns.contains("name     passed"), "{columns}");
+}
+
+#[test]
+fn all_of_a_step_opens_where_it_stands() {
+    let mut h = at_rest();
+    h.session("w2", None, "claude-1");
+    let mut lines = Vec::new();
+    for i in 0..30 {
+        let id = i.to_string();
+        lines.push(does(&id, "Bash", json!({"command": format!("run {i}.")})));
+        let output: Vec<String> = (0..20).map(|n| format!("{i}-{n}")).collect();
+        lines.push(did(&id, &output.join("\n"), false, json!(null)));
+    }
+    h.stream("w2", &lines);
+    let mut a = app(h.view());
+    let ctrl_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+    words(&mut a);
+    press(&mut a, &[KeyCode::Up; 60]);
+    let before = words(&mut a);
+    let first = before.split("Ran run ").nth(1).unwrap();
+    let first = format!("Ran run {}", first.split_whitespace().next().unwrap());
+    a.key(ctrl_o);
+    let after = words(&mut a);
+    assert!(
+        after.contains(&first) && !after.contains("more lines"),
+        "{first}: {after}"
+    );
+    a.key(ctrl_o);
+    assert!(words(&mut a).contains(&first));
+    // Also from the middle of a long one, where none begins.
+    a.key(ctrl_o);
+    press(&mut a, &[KeyCode::PageUp]);
+    let rows_before = rows(&mut a, (100, 12)).join(" ");
+    let inside = rows_before.split_whitespace().find_map(|w| {
+        let (step, line) = w.split_once('-')?;
+        line.parse::<u32>().ok()?;
+        step.parse::<u32>().ok()
+    });
+    a.key(ctrl_o);
+    let after = rows(&mut a, (100, 12)).join(" ");
+    let step = inside.expect("a line of an output");
+    let near = (step..=step + 1).any(|n| after.contains(&format!("Ran run {n}.")));
+    assert!(near, "{step}: {rows_before} / {after}");
+    // End leads to the end, as the sign says.
+    assert!(words(&mut a).contains("below, end"));
+    press(&mut a, &[KeyCode::End]);
+    assert!(words(&mut a).contains("Ran run 29."));
+}
+
+#[test]
+fn nothing_is_lost_on_the_way_between_the_parts() {
+    let mut h = at_rest();
+    h.task("t1", "running", "Begin.");
+    h.session("w2", Some("t1"), "codex-1");
+    h.page("o1");
+    // What is typed or pasted elsewhere goes to the keeper.
+    let mut a = app(h.view());
+    click(&mut a, "Workers");
+    press(&mut a, &[KeyCode::Char('h'), KeyCode::Char('i')]);
+    click(&mut a, "Settings");
+    a.paste(" you");
+    assert_eq!(a.composer.text(), "hi you");
+    assert!(words(&mut a).contains("› Do it"));
+    // Boxes wait, and it is said that they do not count yet.
+    click(&mut a, "Accounts");
+    press(&mut a, &[SPACE, KeyCode::Tab, KeyCode::BackTab]);
+    let said = words(&mut a);
+    assert!(said.contains("[ ] Claude 1"), "{said}");
+    click(&mut a, "Chat");
+    assert!(words(&mut a).contains("The accounts are not saved yet."));
+
+    // While a message is on its way Stop waits, and the settings stay open.
+    let act = enter(&mut a).unwrap();
+    a.begin(&act);
+    click(&mut a, "Settings");
+    assert_eq!(click(&mut a, "Stop"), None);
+    assert_eq!(click(&mut a, "Stop"), None);
+    assert!(words(&mut a).contains("Open the dashboard"));
+    // To look around does not wait.
+    press(&mut a, &[KeyCode::Esc]);
+    assert!(words(&mut a).contains("› Do it"));
+    a.end(None);
+
+    // A keeper that is not saved is not dropped without a word.
+    choose(&mut a, "Keeper");
+    press(&mut a, &[KeyCode::Right]);
+    click(&mut a, "Chat");
+    assert!(words(&mut a).contains("The keeper was not changed."));
+
+    // The goal ends while another part is in front: the field is ready for the next.
+    click(&mut a, "Workers");
+    a.show(no_goal(&["claude-1"]));
+    assert!(words(&mut a).contains("What do you want?"));
+    let mouse = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 10,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    };
+    a.mouse(mouse);
+    press(&mut a, &[KeyCode::Char('x')]);
+    assert_eq!(a.composer.text(), "x");
+}
+
+#[test]
+fn a_task_that_never_began_and_a_dashboard_that_is_down_say_why() {
+    let mut h = at_rest();
+    let task = json!({"id": "t1", "state": "stopped", "text": "Begin.", "from": "t0",
+        "why": "Not needed."});
+    h.add("task.changed", "runner", task);
+    h.page("o1");
+    let mut v = h.view();
+    let trouble = "Another program uses the address of the page, http://localhost:4711.";
+    v.page_trouble = Some(trouble.to_string());
+    let mut a = app(v);
+    assert!(words(&mut a).contains("● Task t1 stopped ⎿ Not needed."));
+    assert!(words(&mut a).contains("Claude 1 61 %"), "without a sidebar");
+    click(&mut a, "Workers");
+    assert!(words(&mut a).contains("Stopped before it began. Not needed."));
+    click(&mut a, "Settings");
+    assert!(words(&mut a).contains(trouble));
+    let narrow = rows(&mut a, (72, 24));
+    assert!(narrow[0].contains("Dashboard"), "{}", narrow[0]);
 }

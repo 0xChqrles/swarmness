@@ -3,6 +3,7 @@
 //! environment builder, quota sampling & D32 pacing, and D33 failure-class state machine.
 
 pub mod accounts;
+pub mod activity;
 pub mod adapter;
 pub mod agy;
 pub mod agy_isolation;

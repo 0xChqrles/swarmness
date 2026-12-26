@@ -1,6 +1,5 @@
 //! Which of the four screens is shown, its one sentence, and how each is drawn.
 
-use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
@@ -15,21 +14,28 @@ use hx_core::keeper::{
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
 
+use super::chat::{self, lasted, many, marked};
 use super::data::View;
-use super::{place_of, AccountRow, App, By, Front, KeeperRow, KEEPER_ROWS, LEAVING};
+use super::{
+    place_of, AccountRow, App, At, By, Front, Item, KeeperRow, Tab, KEEPER_ROWS, LEAVING, TABS,
+};
 use crate::fx;
 use crate::kit::{
     self, bold, clear, column, editor, hint, ink, inset, level, lift, line, paragraph, right, row,
     scrollbar, spans,
 };
-use crate::text::{count, cut, width, wrap};
+use crate::text::{clean, count, cut, width, wrap};
 use crate::theme;
 
 /// Smallest window that still shows something useful, as for `hx tui`.
 const LEAST: (u16, u16) = (40, 12);
 /// Text wider than this is hard to read.
 const WIDEST: u16 = 72;
+/// The sidebar, and the narrowest window that has room for it.
+const SIDE: u16 = 38;
+const WITH_SIDE: u16 = 104;
 
 const ACCESS: &str = "Agents work under your own user, with full access to this Mac and the \
     network. Nothing asks you first.";
@@ -292,7 +298,7 @@ fn last_result(v: &View) -> Option<String> {
     Some(format!("Last result, {version}: {}", last.result()))
 }
 
-fn first_line(text: &str) -> &str {
+pub(super) fn first_line(text: &str) -> &str {
     text.trim().lines().next().unwrap_or_default()
 }
 
@@ -315,27 +321,21 @@ fn given(v: &View) -> Option<String> {
     Some(format!("in the folder {folder}"))
 }
 
-fn instrument_line(v: &View, now: DateTime<Utc>) -> String {
-    let first = |o: &Instrument| short(first_line(&o.text));
-    match in_use(&v.instruments)[..] {
-        [] => {
-            let why = v.instruments.last().map(|o| format!(" {}.", first(o)));
-            let why = why.unwrap_or_default();
-            format!("No instrument: the keeper decides by itself.{why}")
-        }
-        [o] => {
-            let since = clock(o.at, now);
-            format!("Instrument {}, since {since}: {}.", o.name, first(o))
-        }
-        ref all => {
-            let names: Vec<&str> = all.iter().map(|o| o.name.as_str()).collect();
-            format!("Instruments: {}.", names.join(", "))
-        }
+/// `None` while one is in use: the history says the rest.
+fn no_instrument(v: &View) -> Option<String> {
+    if !in_use(&v.instruments).is_empty() {
+        return None;
     }
+    let why = v
+        .instruments
+        .last()
+        .map(|o| format!(" {}.", short(first_line(&o.text))));
+    let why = why.unwrap_or_default();
+    Some(format!("The keeper decides by itself, without one.{why}"))
 }
 
 /// One entry of the history, without its name.
-fn what_was_set(o: &Instrument) -> String {
+pub(super) fn what_was_set(o: &Instrument) -> String {
     let first = first_line(&o.text);
     match o.state {
         InstrumentState::InUse => first.to_string(),
@@ -418,7 +418,7 @@ fn tone_of(vendor: ProviderKind) -> Color {
 }
 
 /// The colour of an account by its id.
-fn tone_of_id(id: &str) -> Color {
+pub(super) fn tone_of_id(id: &str) -> Color {
     let tool = id.split('-').next();
     let vendor = VENDORS.into_iter().find(|v| Some(v.as_str()) == tool);
     vendor.map_or(theme::INK, tone_of)
@@ -463,6 +463,7 @@ impl Text {
 }
 
 pub(super) fn draw(app: &mut App, buf: &mut Buffer) {
+    app.places.clear();
     let area = buf.area;
     clear(buf, area, theme::BG);
     if area.width < LEAST.0 || area.height < LEAST.1 {
@@ -470,35 +471,15 @@ pub(super) fn draw(app: &mut App, buf: &mut Buffer) {
         line(buf, area, 0, &text, ink(theme::MUTE));
         return fx::finish(buf, app.depth);
     }
-    let w = (area.width - 4).min(WIDEST);
-    // A large window has air above the text, a small one has none to give.
-    let (top, foot) = match area.height {
-        0..=29 => (1, 1),
-        h => (h / 6, 2),
-    };
-    let page = column(area, (area.width - w) / 2, w);
-    let page = level(page, top, area.height - top - foot);
-    match (&app.front, app.screen()) {
-        (Front::History(chosen), _) => history(app, buf, page, *chosen),
-        (Front::Papers(..), _) => papers(app, buf, page),
-        (Front::Back(chosen), _) => go_back(app, buf, page, chosen),
-        (Front::Keeper(row, want), _) => keeper(app, buf, page, *row, want.as_ref()),
-        (_, None) => {
-            let words = app.fault.as_deref().unwrap_or_default();
-            paragraph(buf, page, 0, 0, words, ink(theme::INK));
-        }
-        (_, Some(Screen::Accounts)) => accounts(app, buf, page),
-        (_, Some(Screen::Goal)) => goal(app, buf, page),
-        (_, Some(Screen::Talk)) => work(app, buf, page, None),
-        (_, Some(Screen::Work)) => {
-            let instrument = instrument_line(&app.view, app.now);
-            work(app, buf, page, Some(&instrument));
-        }
+    if app.has_parts() {
+        parts(app, buf, area);
+    } else {
+        one_page(app, buf, area);
     }
     match app.front {
         Front::Menu(chosen) => {
             let items = app.menu_items();
-            let words: Vec<_> = items.iter().map(|item| item.words(app)).collect();
+            let words: Vec<_> = items.iter().map(|item| item.words()).collect();
             panel(buf, area, "", &words, place_of(chosen, &items));
         }
         Front::Leaving(chosen) => {
@@ -515,6 +496,29 @@ pub(super) fn draw(app: &mut App, buf: &mut Buffer) {
         _ => {}
     }
     fx::finish(buf, app.depth);
+}
+
+/// The screens before there is a goal: one question each.
+fn one_page(app: &mut App, buf: &mut Buffer, area: Rect) {
+    let w = (area.width - 4).min(WIDEST);
+    // A large window has air above the text, a small one has none to give.
+    let (top, foot) = match area.height {
+        0..=29 => (1, 1),
+        h => (h / 6, 2),
+    };
+    let page = column(area, (area.width - w) / 2, w);
+    let page = level(page, top, area.height - top - foot);
+    match (&app.front, app.screen()) {
+        (Front::Keeper(row, want), _) => keeper(app, buf, page, *row, want.as_ref()),
+        (_, None) => {
+            let words = app.fault.as_deref().unwrap_or_default();
+            paragraph(buf, page, 0, 0, words, ink(theme::INK));
+        }
+        (_, Some(Screen::Accounts)) => accounts(app, buf, page),
+        (_, Some(Screen::Goal)) => goal(app, buf, page),
+        // They have parts, and never come here.
+        (_, Some(Screen::Talk | Screen::Work)) => {}
+    }
 }
 
 /// The last line of a page: what just happened, else what the keys do. A long message grows
@@ -557,37 +561,6 @@ fn air(room: Rect) -> u16 {
     u16::from(room.height >= 10)
 }
 
-/// The field at the foot of the page, where it stays, and the keys under it. Returns the room
-/// above.
-fn write_below(app: &mut App, buf: &mut Buffer, page: Rect) -> Rect {
-    let is_typing = !app.composer.text().trim().is_empty();
-    let is_thinking = keeper_at_work(&app.view).is_some();
-    let mut keys = Vec::new();
-    if app.rewording.is_some() {
-        keys.extend([("enter", "go on from here"), ("esc", "leave it")]);
-        keys.push((app.new_line, "new line"));
-    } else {
-        if is_typing {
-            keys.push(("enter", "send"));
-        }
-        if is_thinking {
-            keys.push(("esc", "stop"));
-        }
-        if is_typing {
-            keys.push((app.new_line, "new line"));
-        }
-        keys.push(("tab", "menu"));
-        if !is_thinking {
-            keys.push(("esc esc", "go back"));
-        }
-    }
-    let room = footer(app, buf, page, &keys);
-    let high = field_height(app, room);
-    let at = level(room, room.height - high, high);
-    field(app, buf, at);
-    level(room, 0, room.height - high - 1)
-}
-
 /// The middle of a page, which scrolls when it does not fit.
 fn scrolled(app: &mut App, buf: &mut Buffer, area: Rect, text: &Text) {
     let at = app.scroll.fit(text.lines.len(), area.height);
@@ -597,28 +570,6 @@ fn scrolled(app: &mut App, buf: &mut Buffer, area: Rect, text: &Text) {
         ..area
     };
     scrollbar(buf, with_gap, at, text.lines.len());
-}
-
-fn say_standing(buf: &mut Buffer, area: Rect, standing: &Standing) -> Rect {
-    let tone = match standing.mood {
-        Mood::Blocked => theme::STOP,
-        _ => theme::INK,
-    };
-    let mut text = Text::new(area);
-    text.say(&standing.says, bold(tone));
-    let under = text.draw(buf, area, 0);
-    if standing.asks.is_empty() {
-        return under;
-    }
-    let ask = ink(theme::MUTE);
-    let last = text.lines.last().map_or(0, |l| width(&l.0) as u16 + 1);
-    if last + width(standing.asks) as u16 <= area.width {
-        let beside = level(area, text.height() - 1, 1);
-        line(buf, column(beside, last, area.width), 0, standing.asks, ask);
-        return under;
-    }
-    line(buf, under, 0, standing.asks, ask);
-    level(under, 1, under.height)
 }
 
 fn goal(app: &mut App, buf: &mut Buffer, page: Rect) {
@@ -636,144 +587,590 @@ fn goal(app: &mut App, buf: &mut Buffer, page: Rect) {
     field(app, buf, level(under, 0, high));
     let mut start = Text::new(page);
     start.say(&app.start, ink(theme::FAINT));
-    start.say(&keeper_line(&app.view), ink(theme::FAINT));
+    let keeper = format!("Keeper: {}. Tab changes it.", keeper_words(&app.view));
+    start.say(&keeper, ink(theme::FAINT));
     start.draw(buf, level(under, high + 1, under.height), 0);
 }
 
-/// How the goal stands, the tasks, and under them all that was said.
-fn work(app: &mut App, buf: &mut Buffer, page: Rect, instrument: Option<&str>) {
-    let room = write_below(app, buf, page);
-    let room = pinned(app, buf, room, instrument);
-    let gap = air(room);
-    turning(app, buf, room);
-    let mut room = say_standing(buf, room, &standing(&app.view, app.now));
-    if let Some(result) = last_result(&app.view) {
-        let mut text = Text::new(room);
-        text.say(&result, ink(theme::MUTE));
-        // It is short; only a very small window has no room for it and for what was said.
-        let high = text.height().min(room.height / 2);
-        text.draw(buf, level(room, 0, high), 0);
-        room = level(room, high, room.height);
-    }
-    let (said, newest) = all_said(app, room);
-    let room = level(room, gap, room.height);
-    let room = task_list(app, buf, room, gap, newest);
-    scrolled(app, buf, room, &said);
-}
-
-/// What the keeper and the owner said, the newest first, with the goal at the end. The number is
-/// how many lines it takes to see the keeper's newest words whole.
-///
-/// While the owner puts something in other words, only what stays is shown.
-fn all_said(app: &App, area: Rect) -> (Text, u16) {
-    let (v, now) = (&app.view, app.now);
-    let from = app.rewording.as_ref().map(|r| r.of.as_str());
-    let stays = |m: &&Message| from != Some(GOAL) && Some(m.id.as_str()) != from;
-    let messages = v.messages.iter().take_while(stays).map(|m| match m.who {
-        Who::Keeper => (m.at, KEEPER.to_string(), Some(&m.text)),
-        Who::Owner => (m.at, "You".to_string(), Some(&m.text)),
-    });
-    // One line in all, so that several hide no question. The panel has the whole text.
-    let instruments = v.instruments.iter().map(|o| {
-        let since = clock(o.at, now);
-        let words = format!("Instrument {}, {since}: {}", o.name, what_was_set(o));
-        (o.at, cut(&words, area.width as usize), None)
-    });
-    let mut all: Vec<_> = messages.chain(instruments).collect();
-    all.sort_by_key(|(at, ..)| Reverse(*at));
-
-    let mut text = Text::new(area);
-    let mut newest = 0;
-    let mut all = all.into_iter().peekable();
-    while let Some((at, who, words)) = all.next() {
-        if let Some(words) = words {
-            // What may ask something of the owner stands out.
-            let is_keeper = who == KEEPER;
-            let tone = if is_keeper { theme::INK } else { theme::MUTE };
-            text.say(&format!("{who}, {}", clock(at, now)), ink(theme::FAINT));
-            text.say(words.trim(), ink(tone));
-            if is_keeper && newest == 0 {
-                newest = text.height();
-            }
+/// The names of the parts at the top, where the dashboard is, and under them the part in front.
+fn parts(app: &mut App, buf: &mut Buffer, area: Rect) {
+    let top = row(area, 0);
+    let mut x = 2;
+    for tab in TABS {
+        let mut words = tab.words().to_string();
+        let workers = app.view.sessions.iter().filter(|s| s.role == Role::Worker);
+        let workers = workers.filter(|s| is_live(s) && app.view.running).count();
+        if tab == Tab::Workers && workers > 0 {
+            words += &format!(" {workers}");
+        }
+        let at = column(top, x, width(&words) as u16 + 2);
+        let style = if tab == app.tab() {
+            lift(buf, at);
+            bold(theme::INK)
         } else {
-            text.say(&who, ink(theme::FAINT));
-        }
-        let is_next_to_another = all.peek().is_some_and(|(.., next)| next.is_none());
-        if words.is_some() || !is_next_to_another {
-            text.say("", ink(theme::MUTE));
+            ink(theme::FAINT)
+        };
+        line(buf, inset(at, 1), 0, &words, style);
+        app.places.push((at, At::Tab(tab)));
+        x += at.width;
+    }
+    if let Some(port) = app.view.port {
+        let (words, tone) = match app.view.page_trouble {
+            Some(_) => ("Dashboard is down".to_string(), theme::STOP),
+            None => (address(port), theme::CODE),
+        };
+        let fits = |words: &str| x + width(words) as u16 + 4 <= area.width;
+        let words = if fits(&words) {
+            words
+        } else {
+            "Dashboard".to_string()
+        };
+        let wide = width(&words) as u16;
+        if x + wide + 4 <= area.width {
+            let at = column(top, area.width - wide - 2, wide);
+            line(buf, at, 0, &words, ink(tone));
+            app.places.push((at, At::Page(port)));
         }
     }
-    text.say("The goal", ink(theme::FAINT));
-    let goal = v.goal.as_deref().unwrap_or_default();
-    text.say(goal.trim(), ink(theme::MUTE));
-    (text, newest)
+    let air = u16::from(area.height >= 20);
+    let body = level(area, 1 + air, area.height);
+    let body = level(body, 0, body.height - air);
+    // Lists and settings are read best in a narrow column.
+    let page = column(body, 3, (area.width - 6).min(WIDEST));
+    match (app.tab(), app.front.clone()) {
+        (_, Front::Back(chosen)) => go_back(app, buf, page, &chosen),
+        (_, Front::Papers(..)) => papers(app, buf, column(body, 3, area.width - 6)),
+        (_, Front::Keeper(row, want)) => keeper(app, buf, page, row, want.as_ref()),
+        (Tab::Instruments, Front::History(chosen)) => history(app, buf, page, chosen),
+        (Tab::Settings, Front::Settings(chosen)) => settings(app, buf, page, chosen),
+        (Tab::Accounts, _) => accounts(app, buf, page),
+        (Tab::Workers, _) => workers(app, buf, body),
+        _ => {
+            let side = if area.width >= WITH_SIDE { SIDE } else { 0 };
+            let main = column(body, 0, area.width - side);
+            if side > 0 {
+                let at = column(body, area.width - side, side);
+                sidebar(app, buf, at);
+            }
+            talk(app, buf, inset(main, 3), side > 0);
+        }
+    }
 }
 
-/// What the owner can always find at one place, above the field. Returns the room above.
-fn pinned(app: &App, buf: &mut Buffer, room: Rect, instrument: Option<&str>) -> Rect {
-    let page = app.view.port.map(|port| {
-        let trouble = app.view.page_trouble.clone();
-        trouble.unwrap_or_else(|| format!("Page: {}", address(port)))
-    });
-    let lines: Vec<&str> = instrument.into_iter().chain(page.as_deref()).collect();
+/// The talk, how the goal stands, and the field.
+fn talk(app: &mut App, buf: &mut Buffer, area: Rect, has_side: bool) {
+    let keys = keys_of_talk(app);
+    let room = footer(app, buf, area, &keys);
+    let high = field_height(app, room);
+    let at = level(room, room.height - high, high);
+    field(app, buf, at);
+    let mut room = level(room, 0, room.height - high);
+    if let Some(rewording) = &app.rewording {
+        let words = chat::going_back(&app.view, &rewording.of, app.now);
+        let words = format!("{words} The keeper forgets what came after it.");
+        let mut text = Text::new(room);
+        text.say(&words, ink(theme::MUTE));
+        let high = text.height();
+        text.draw(buf, level(room, room.height.saturating_sub(high), high), 0);
+        room = level(room, 0, room.height.saturating_sub(high));
+    }
+    let most = usize::from(room.height / 2).max(1);
+    let lines = standing_lines(app, usize::from(room.width), most, has_side);
+    let gap = air(room);
     let high = lines.len() as u16;
-    if high == 0 || room.height < high + 7 {
-        return room;
-    }
-    for (y, words) in (0..).zip(lines) {
-        line(buf, room, room.height - high + y, words, ink(theme::FAINT));
-    }
-    level(room, 0, room.height - high - air(room))
+    let at = level(room, room.height.saturating_sub(high + gap), high);
+    draw_lines(buf, at, &lines);
+    let room = level(room, 0, room.height.saturating_sub(high + 2 * gap));
+    let lines = app.talk_lines(usize::from(room.width));
+    tail(app, buf, room, &lines);
+    app.places.push((room, At::Text));
 }
 
-/// The tasks at work, then those that wait. They take at most half of the room, and in a small
-/// window less, so that the first `newest` lines under them are in sight.
-fn task_list(app: &App, buf: &mut Buffer, area: Rect, gap: u16, newest: u16) -> Rect {
-    let of = |state| app.view.tasks.iter().filter(move |t| t.state == state);
-    let all: Vec<&Task> = of(TaskState::Running).chain(of(TaskState::Open)).collect();
-    if all.is_empty() {
-        return area;
+/// The end of a text that grows, or as far above it as the owner went.
+fn tail(app: &mut App, buf: &mut Buffer, area: Rect, lines: &[Line<'static>]) {
+    if let Some(start) = app.kept_place() {
+        app.tail.lines = lines.len();
+        app.tail.back = lines.len().saturating_sub(start + usize::from(area.height));
     }
-    let left = area.height.saturating_sub(gap + newest);
-    let most = left.min(area.height / 2).max(2) as usize;
+    let skip = app.tail.fit(lines.len(), usize::from(area.height));
+    app.seen = (area, skip);
+    draw_lines(buf, area, &lines[skip..]);
+    if let Some((from, to)) = app.marked() {
+        mark(buf, area, skip, from, to);
+    }
+    if app.tail.back > 0 && !area.is_empty() {
+        let words = format!(" {} below, end ", count(app.tail.back, "line"));
+        let at = level(area, area.height - 1, 1);
+        let wide = width(&words) as u16;
+        let at = column(at, area.width.saturating_sub(wide), wide);
+        lift(buf, at);
+        line(buf, at, 0, &words, ink(theme::MUTE));
+    }
+}
+
+fn draw_lines(buf: &mut Buffer, area: Rect, lines: &[Line<'static>]) {
+    for (y, line) in (area.y..area.bottom()).zip(lines) {
+        if line.style.bg.is_some() {
+            buf.set_style(
+                Rect {
+                    y,
+                    height: 1,
+                    ..area
+                },
+                line.style,
+            );
+        }
+        buf.set_line(area.x, y, line, area.width);
+    }
+}
+
+/// What the owner marks with the mouse, from one place to another in the lines of the text.
+fn mark(buf: &mut Buffer, area: Rect, skip: usize, from: (usize, u16), to: (usize, u16)) {
+    for y in 0..area.height {
+        let line = skip + usize::from(y);
+        for x in 0..area.width {
+            if from <= (line, x) && (line, x) <= to {
+                buf[(area.x + x, area.y + y)].set_bg(theme::HAIR);
+            }
+        }
+    }
+}
+
+/// How the goal stands, in at most `most` lines: the sentence is the last to go. Without a sidebar
+/// the tasks and the last result stand here.
+fn standing_lines(app: &App, wide: usize, most: usize, has_side: bool) -> Vec<Line<'static>> {
+    let v = &app.view;
+    let standing = standing(v, app.now);
+    let tone = match standing.mood {
+        Mood::Blocked => bold(theme::STOP),
+        _ => bold(theme::INK),
+    };
+    let mut words = vec![(standing.says.clone(), tone)];
+    if !standing.asks.is_empty() {
+        words.push((format!(" {}", standing.asks), ink(theme::MUTE)));
+    }
+    if let Some(does) = keeper_does(app) {
+        words.push((format!(" {does}"), ink(theme::FAINT)));
+    }
+    let mut lines = match turning(app) {
+        Some((turns, tone)) => marked(&format!("{turns} "), ink(tone), flow(&words, wide - 2)),
+        None => flow(&words, wide),
+    };
+    if !has_side {
+        let used = v.accounts.iter().filter_map(|a| {
+            let used = used_now(a, app.now)? * 100.0;
+            Some(format!("{} {used:.0} %", account_name(&a.id)))
+        });
+        let used = used.collect::<Vec<_>>().join("   ");
+        let under = last_result(v).into_iter();
+        let under: Vec<String> = under.chain(Some(used).filter(|u| !u.is_empty())).collect();
+        let left = most.saturating_sub(lines.len() + under.len());
+        lines.extend(task_lines(app, wide, left));
+        let faint = |words: &String| Line::styled(cut(words, wide), ink(theme::FAINT));
+        lines.extend(under.iter().map(faint));
+    }
+    lines.truncate(most);
+    lines
+}
+
+/// Since when the keeper is at it, and what that has cost so far.
+fn keeper_does(app: &App) -> Option<String> {
+    let session = keeper_at_work(&app.view)?;
+    let is_worker = |s: &Session| s.role == Role::Worker && is_live(s);
+    let words = so_far(app, session);
+    Some(match app.view.sessions.iter().any(is_worker) {
+        true => format!("The keeper is thinking: {words}"),
+        false => words,
+    })
+}
+
+fn so_far(app: &App, session: &Session) -> String {
+    let words = lasted(app.now - session.started_at);
+    let tokens = app.streams.of(session).map_or(0, |a| a.tokens.new);
+    match tokens {
+        0 => words,
+        n => format!("{words}, {} tokens", many(n)),
+    }
+}
+
+/// Words of several styles as lines, broken at spaces.
+fn flow(words: &[(String, Style)], wide: usize) -> Vec<Line<'static>> {
+    let mut lines = vec![Line::default()];
+    for (text, style) in words {
+        for word in clean(text).split_inclusive(' ') {
+            let last = lines.last_mut().expect("a line");
+            let is_full = last.width() + width(word.trim_end()) > wide;
+            if is_full && last.width() > 0 {
+                lines.push(Line::default());
+            }
+            let last = lines.last_mut().expect("a line");
+            let word = if last.width() == 0 {
+                word.trim_start()
+            } else {
+                word
+            };
+            last.push_span(Span::styled(word.to_string(), *style));
+        }
+    }
+    lines
+}
+
+/// The tasks at work, then those that wait.
+fn open_tasks(v: &View) -> Vec<&Task> {
+    let of = |state| v.tasks.iter().filter(move |t| t.state == state);
+    of(TaskState::Running).chain(of(TaskState::Open)).collect()
+}
+
+fn worker_of<'a>(v: &'a View, task: &Task) -> Option<&'a Session> {
+    let its = |s: &&Session| s.task.as_ref() == Some(&task.id) && is_live(s);
+    v.sessions.iter().find(its)
+}
+
+/// The mark of a task: at work, waiting, done or stopped.
+fn task_mark(v: &View, task: &Task) -> Span<'static> {
+    let tone = worker_of(v, task).map(|s| tone_of_id(&s.account));
+    match task.state {
+        TaskState::Running => Span::styled("● ", ink(tone.unwrap_or(theme::MUTE))),
+        TaskState::Open => Span::styled("○ ", ink(theme::FAINT)),
+        TaskState::Ended => Span::styled("✓ ", ink(theme::FAINT)),
+        TaskState::Stopped => Span::styled("× ", ink(theme::FAINT)),
+    }
+}
+
+fn task_lines(app: &App, wide: usize, most: usize) -> Vec<Line<'static>> {
+    let all = open_tasks(&app.view);
     let shown = if all.len() > most {
-        most - 1
+        most.saturating_sub(1)
     } else {
         all.len()
     };
-    let mut y = 0;
+    let mut lines = Vec::new();
     for task in &all[..shown] {
-        let (mark, tone) = match task.state {
-            TaskState::Running => ("●", theme::INK),
-            _ => ("○", theme::MUTE),
-        };
-        let its = |s: &&Session| s.task.as_ref() == Some(&task.id) && is_live(s);
-        let account = app.view.sessions.iter().find(its).map(|s| &s.account);
-        let name = account.map(|id| account_name(id)).unwrap_or_default();
-        let dot = account.map_or(tone, |id| tone_of_id(id));
         // Who is on it stands at the right, where there is room.
-        let name = if area.width < 60 { "" } else { &name };
-        let left = area.width - width(name) as u16 - 2 * u16::from(!name.is_empty());
-        let first = first_line(&task.text);
-        spans(
-            buf,
-            column(area, 0, left),
-            y,
-            &[(mark, ink(dot)), (" ", ink(tone)), (first, ink(tone))],
-        );
-        right(buf, area, y, name, ink(theme::mix(theme::BG, dot, 0.65)));
-        y += 1;
+        let session = worker_of(&app.view, task).filter(|_| wide >= 56);
+        let name = session
+            .map(|s| account_name(&s.account))
+            .unwrap_or_default();
+        let left = wide - 2 - width(&name) - 2 * usize::from(!name.is_empty());
+        let first = cut(first_line(&task.text), left);
+        let gap = " ".repeat(wide - 2 - width(&first) - width(&name));
+        lines.push(Line::from(vec![
+            task_mark(&app.view, task),
+            Span::styled(first, ink(theme::MUTE)),
+            Span::raw(gap),
+            Span::styled(
+                name,
+                ink(session.map_or(theme::INK, |s| tone_of_id(&s.account))),
+            ),
+        ]));
     }
-    if shown < all.len() && y < area.height {
+    if shown < all.len() && most > 0 {
         let more = format!("  and {} more", all.len() - shown);
-        line(buf, area, y, &more, ink(theme::FAINT));
-        y += 1;
+        lines.push(Line::styled(more, ink(theme::FAINT)));
     }
-    level(area, y + gap, area.height)
+    lines
+}
+
+/// Beside the talk: who is at work and on what, how much of the accounts is used, the last result.
+fn sidebar(app: &mut App, buf: &mut Buffer, area: Rect) {
+    for y in area.y..area.bottom() {
+        buf[(area.x, y)].set_symbol("│").set_fg(theme::HAIR);
+    }
+    let area = column(area, 2, area.width - 4);
+    let wide = usize::from(area.width);
+    let v = &app.view;
+    let head = |words: &str| Line::styled(words.to_string(), ink(theme::FAINT));
+    let mut lines: Vec<(Line, Option<At>)> = Vec::new();
+
+    lines.push((head("Keeper"), None));
+    let keeper = v.sessions.iter().rev().find(|s| s.role == Role::Keeper);
+    let who = match keeper {
+        Some(s) => {
+            let model = s
+                .model
+                .as_deref()
+                .map(|m| format!(" {m}"))
+                .unwrap_or_default();
+            let effort = s
+                .effort
+                .as_deref()
+                .map(|e| format!(" {e}"))
+                .unwrap_or_default();
+            Line::from(vec![
+                Span::styled(account_name(&s.account), bold(tone_of_id(&s.account))),
+                Span::styled(format!("{model}{effort}"), ink(theme::MUTE)),
+            ])
+        }
+        None => Line::styled("Starts in a moment", ink(theme::MUTE)),
+    };
+    lines.push((who, None));
+    if let Some(session) = keeper_at_work(v) {
+        lines.push((Line::styled(so_far(app, session), ink(theme::MUTE)), None));
+    }
+    lines.push((Line::default(), None));
+
+    // The accounts keep their room, and the workers take what is left.
+    let used: Vec<&Account> = v.accounts.iter().collect();
+    let result = last_result(v).map(|r| {
+        let mut rows = wrap(&r, wide);
+        rows.truncate(4);
+        rows
+    });
+    let below = used.len() + 2 + result.as_ref().map_or(0, |r| r.len() + 1);
+    let room = usize::from(area.height).saturating_sub(lines.len() + below + 2);
+    let tasks = open_tasks(v);
+    lines.push((head("Workers"), Some(At::Tab(Tab::Workers))));
+    if tasks.is_empty() {
+        lines.push((Line::styled("None at work", ink(theme::MUTE)), None));
+    }
+    let mut left = room;
+    for (i, task) in tasks.iter().enumerate() {
+        let its = At::Task(task.id.clone());
+        let session = worker_of(v, task);
+        let high = 1 + usize::from(session.is_some());
+        if left <= high && i + 1 < tasks.len() {
+            let more = format!("and {} more", tasks.len() - i);
+            lines.push((
+                Line::styled(more, ink(theme::FAINT)),
+                Some(At::Tab(Tab::Workers)),
+            ));
+            break;
+        }
+        left = left.saturating_sub(high);
+        let first = cut(first_line(&task.text), wide - 2);
+        let tone = if session.is_some() {
+            theme::INK
+        } else {
+            theme::MUTE
+        };
+        let words = Span::styled(first, ink(tone));
+        lines.push((
+            Line::from(vec![task_mark(v, task), words]),
+            Some(its.clone()),
+        ));
+        if let Some(session) = session {
+            let does = chat::doing(v, &app.streams, session);
+            let does = does.unwrap_or_else(|| account_name(&session.account));
+            let does = format!("  {}", cut(&does, wide - 2));
+            lines.push((Line::styled(does, ink(theme::FAINT)), Some(its)));
+        }
+    }
+    lines.push((Line::default(), None));
+
+    lines.push((head("Used"), Some(At::Tab(Tab::Accounts))));
+    let first_account = lines.len();
+    lines.extend(
+        used.iter()
+            .map(|_| (Line::default(), Some(At::Tab(Tab::Accounts)))),
+    );
+    if let Some(rows) = result {
+        lines.push((Line::default(), None));
+        let rows = rows.into_iter();
+        lines.extend(rows.map(|r| (Line::styled(r, ink(theme::MUTE)), None)));
+    }
+
+    let drawn: Vec<Line> = lines.iter().map(|(l, _)| l.clone()).collect();
+    draw_lines(buf, area, &drawn);
+    for (i, account) in used.iter().enumerate() {
+        let at = row(area, (first_account + i) as u16);
+        if at.is_empty() {
+            break;
+        }
+        let tone = tone_of(account.vendor);
+        line(buf, at, 0, &account_name(&account.id), ink(tone));
+        match (trouble_of(account), used_now(account, app.now)) {
+            (Some(trouble), _) => {
+                right(buf, at, 0, &cut(trouble, wide - 15), ink(theme::STOP));
+            }
+            (None, Some(used)) => {
+                usage(buf, at, used, tone, 10);
+            }
+            _ => {}
+        }
+    }
+    let places = lines.into_iter().enumerate();
+    let places = places.filter_map(|(y, (_, at))| Some((row(area, y as u16), at?)));
+    app.places.extend(places);
+}
+
+fn keys_of_talk(app: &App) -> Vec<(&'static str, &'static str)> {
+    let is_typing = !app.composer.text().trim().is_empty();
+    let is_thinking = keeper_at_work(&app.view).is_some();
+    let mut keys = Vec::new();
+    if app.rewording.is_some() {
+        keys.extend([("enter", "go on from here"), ("esc", "leave it")]);
+        keys.push((app.new_line, "new line"));
+        return keys;
+    }
+    if is_typing {
+        keys.push(("enter", "send"));
+    }
+    if is_thinking {
+        keys.push(("esc", "stop"));
+    }
+    if is_typing {
+        keys.push((app.new_line, "new line"));
+    }
+    if !is_thinking {
+        keys.push(("esc esc", "go back"));
+    }
+    keys.push(("tab", "next page"));
+    keys.push(match app.is_whole {
+        true => ("ctrl+o", "less"),
+        false => ("ctrl+o", "more"),
+    });
+    keys
+}
+
+/// Every task, and what the worker of the chosen one was asked and does.
+fn workers(app: &mut App, buf: &mut Buffer, body: Rect) {
+    let area = inset(body, 3);
+    let ids = app.follow_tasks();
+    let mut keys = vec![("↑ ↓", "choose"), ("page up", "scroll"), ("esc", "back")];
+    if ids.is_empty() {
+        keys.drain(..2);
+    }
+    let room = footer(app, buf, area, &keys);
+    if ids.is_empty() {
+        line(buf, room, 0, "No worker yet.", bold(theme::INK));
+        let words = "The keeper starts them when there is work to give out.";
+        line(buf, room, 1, words, ink(theme::FAINT));
+        return;
+    }
+    let is_wide = room.width >= 96;
+    let (list, right_of) = match is_wide {
+        true => (column(room, 0, 38), column(room, 41, room.width)),
+        false => {
+            let high = (ids.len() as u16).min(room.height / 3).max(1);
+            (level(room, 0, high), level(room, high + 1, room.height))
+        }
+    };
+    let chosen = app.task.index();
+    let skip = (chosen + 1).saturating_sub(usize::from(list.height));
+    for (y, id) in ids
+        .iter()
+        .skip(skip)
+        .take(usize::from(list.height))
+        .enumerate()
+    {
+        let Some(task) = app.view.tasks.iter().find(|t| t.id == *id) else {
+            continue;
+        };
+        let at = beside(row(list, y as u16));
+        let is_chosen = y + skip == chosen;
+        let style = if is_chosen {
+            lift(buf, at);
+            bold(theme::INK)
+        } else {
+            ink(theme::MUTE)
+        };
+        let inside = inset(at, 1);
+        let mark = task_mark(&app.view, task);
+        let words = format!("{} {}", task.id, first_line(&task.text));
+        spans(buf, inside, 0, &[(&mark.content, mark.style)]);
+        let rest = column(inside, 2, inside.width);
+        line(buf, rest, 0, &cut(&words, usize::from(rest.width)), style);
+        app.places.push((at, At::Task(id.clone())));
+    }
+    if is_wide {
+        for y in room.y..room.bottom() {
+            buf[(right_of.x - 2, y)].set_symbol("│").set_fg(theme::HAIR);
+        }
+    }
+    let right_of = match app.view.tasks.iter().find(|t| t.id == ids[chosen]) {
+        Some(task) => {
+            who_is_on(app, buf, right_of, task);
+            level(right_of, 1, right_of.height)
+        }
+        None => right_of,
+    };
+    let lines = app.task_lines(&ids[chosen], usize::from(right_of.width));
+    tail(app, buf, right_of, &lines);
+    app.places.push((right_of, At::Text));
+}
+
+/// `Claude 1  opus high  3m 05s, 24.5k tokens` above what a worker does.
+fn who_is_on(app: &App, buf: &mut Buffer, area: Rect, task: &Task) {
+    let mut its = app.view.sessions.iter().rev();
+    let Some(session) = its.find(|s| s.task.as_ref() == Some(&task.id)) else {
+        let why = task.why.as_deref().unwrap_or_default();
+        let words = match task.state {
+            TaskState::Stopped => format!("Stopped before it began. {}", first_line(why)),
+            _ => "It waits for an account.".to_string(),
+        };
+        let words = cut(&words, usize::from(area.width));
+        line(buf, area, 0, &words, ink(theme::FAINT));
+        return;
+    };
+    let name = account_name(&session.account);
+    let model = [&session.model, &session.effort].into_iter().flatten();
+    let model: String = model.map(|m| format!("  {m}")).collect();
+    let does = match is_live(session) && app.view.running {
+        true => format!("  {}", so_far(app, session)),
+        false => String::new(),
+    };
+    let parts = [
+        (name.as_str(), bold(tone_of_id(&session.account))),
+        (&model, ink(theme::MUTE)),
+        (&does, ink(theme::FAINT)),
+    ];
+    spans(buf, area, 0, &parts);
+}
+
+/// What can be set and done about this goal.
+fn settings(app: &mut App, buf: &mut Buffer, page: Rect, chosen: Item) {
+    let room = footer(
+        app,
+        buf,
+        page,
+        &[("↑ ↓", "choose"), ("enter", "do it"), ("esc", "back")],
+    );
+    line(buf, room, 0, "Settings", bold(theme::INK));
+    let list = level(room, 1 + air(room), room.height);
+    let items = app.settings();
+    let at = place_of(chosen, &items);
+    for (y, item) in (0..).zip(&items) {
+        let place = beside(row(list, y));
+        if place.is_empty() {
+            break;
+        }
+        let is_chosen = usize::from(y) == at;
+        if is_chosen {
+            lift(buf, place);
+        }
+        let style = if is_chosen {
+            bold(theme::INK)
+        } else {
+            ink(theme::MUTE)
+        };
+        let inside = inset(place, 1);
+        let words = item.words();
+        line(buf, inside, 0, words, style);
+        let value = match item {
+            Item::Keeper => keeper_words(&app.view),
+            Item::Page => app.view.port.map(address).unwrap_or_default(),
+            _ => String::new(),
+        };
+        let left = inside.width.saturating_sub(width(words) as u16 + 3);
+        right(
+            buf,
+            inside,
+            0,
+            &cut(&value, usize::from(left)),
+            ink(theme::FAINT),
+        );
+        app.places.push((place, At::Item(*item)));
+    }
+    if let Some(trouble) = &app.view.page_trouble {
+        let mut text = Text::new(page);
+        text.say(trouble, ink(theme::STOP));
+        let under = items.len() as u16 + air(room).max(1);
+        text.draw(buf, level(list, under, list.height), 0);
+    }
 }
 
 /// One line of the list of accounts.
-enum Line<'a> {
+enum Place<'a> {
     Air,
     Head(&'static str),
     Row(usize, &'a AccountRow),
@@ -795,7 +1192,8 @@ fn accounts(app: &mut App, buf: &mut Buffer, page: Rect) {
     match &rows[chosen] {
         AccountRow::There(a) if !app.is_selected(a) || a.signed_in => {
             if app.can_go_on() {
-                keys.push(("enter", "next"));
+                let has_goal = app.view.goal.is_some();
+                keys.push(("enter", if has_goal { "save" } else { "next" }));
             }
         }
         _ => keys.push(("enter", "sign in")),
@@ -819,7 +1217,7 @@ fn accounts(app: &mut App, buf: &mut Buffer, page: Rect) {
     let mut lines = Vec::new();
     let first_add = rows.len() - VENDORS.len();
     if first_add > 0 || app.looks {
-        lines.push(Line::Head(match app.looks {
+        lines.push(Place::Head(match app.looks {
             true => "Looking for your accounts on this Mac",
             false => "Your accounts",
         }));
@@ -827,11 +1225,11 @@ fn accounts(app: &mut App, buf: &mut Buffer, page: Rect) {
     for (i, item) in rows.iter().enumerate() {
         if i == first_add {
             if gap > 0 && !lines.is_empty() {
-                lines.push(Line::Air);
+                lines.push(Place::Air);
             }
-            lines.push(Line::Head("Add an account"));
+            lines.push(Place::Head("Add an account"));
         }
-        lines.push(Line::Row(i, item));
+        lines.push(Place::Row(i, item));
     }
 
     // In a small window the note scrolls and the list keeps half of the room.
@@ -839,7 +1237,7 @@ fn accounts(app: &mut App, buf: &mut Buffer, page: Rect) {
     let most = room.height.saturating_sub(note.height() + top + 3 * gap);
     let half = (room.height / 2).min(room.height.saturating_sub(top + 1));
     let list = level(room, top + gap, all.min(most.max(half)));
-    let is_chosen = |l: &Line| matches!(l, Line::Row(i, _) if *i == chosen);
+    let is_chosen = |l: &Place| matches!(l, Place::Row(i, _) if *i == chosen);
     let place = lines.iter().position(is_chosen).unwrap_or(0) as u16;
     let skip = (place + 1).saturating_sub(list.height);
     for (y, l) in lines.iter().skip(skip as usize).enumerate() {
@@ -848,11 +1246,11 @@ fn accounts(app: &mut App, buf: &mut Buffer, page: Rect) {
             break;
         }
         match l {
-            Line::Air => {}
-            Line::Head(words) => {
+            Place::Air => {}
+            Place::Head(words) => {
                 line(buf, at, 0, words, ink(theme::FAINT));
             }
-            Line::Row(i, item) => account_row(app, buf, beside(at), item, *i == chosen),
+            Place::Row(i, item) => account_row(app, buf, beside(at), item, *i == chosen),
         }
     }
     let under = level(room, top + list.height + 2 * gap, room.height);
@@ -895,7 +1293,10 @@ fn account_row(app: &App, buf: &mut Buffer, at: Rect, item: &AccountRow, is_chos
             right(buf, inside, 0, trouble, ink(theme::STOP));
             width(trouble) as u16
         }
-        (None, Some(used)) => usage(buf, inside, used, tone),
+        (None, Some(used)) => {
+            let long = if inside.width < 56 { 0 } else { 12 };
+            usage(buf, inside, used, tone, long)
+        }
         (None, None) if is_asked => {
             right(buf, inside, 0, "...", ink(theme::FAINT));
             3
@@ -919,7 +1320,7 @@ fn account_row(app: &App, buf: &mut Buffer, at: Rect, item: &AccountRow, is_chos
 }
 
 /// A bar in the colour of the vendor, and the part in words. Returns the cells it takes.
-fn usage(buf: &mut Buffer, area: Rect, used: f64, tone: Color) -> u16 {
+fn usage(buf: &mut Buffer, area: Rect, used: f64, tone: Color, long: u16) -> u16 {
     let part = match used {
         used if used >= 0.9 => ink(theme::STOP),
         used if used >= 0.75 => ink(theme::SIGNAL),
@@ -927,22 +1328,20 @@ fn usage(buf: &mut Buffer, area: Rect, used: f64, tone: Color) -> u16 {
     };
     let words = format!("{:.0} %", used * 100.0);
     right(buf, area, 0, &words, part);
-    let long = if area.width < 56 { 0 } else { 12 };
     let at = column(area, area.width - PART_WIDTH - long, long);
     kit::bar(buf, at, used, None, tone);
     PART_WIDTH + long
 }
 
-/// `Keeper: Claude, opus, high.`
-fn keeper_line(v: &View) -> String {
-    let who = match v.keeper.as_deref().and_then(Want::read) {
+/// `Claude, opus, high`
+fn keeper_words(v: &View) -> String {
+    match v.keeper.as_deref().and_then(Want::read) {
         None => "any account, with its usual model".to_string(),
         Some(want) => {
             let parts = [Some(who_words(&want)), want.model, want.effort];
             parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
         }
-    };
-    format!("Keeper: {who}. Tab changes it.")
+    }
 }
 
 fn who_words(want: &Want) -> String {
@@ -1043,23 +1442,13 @@ fn beside(area: Rect) -> Rect {
 }
 
 /// Beside the sentence, while the keeper or a worker is at work: the window is alive.
-fn turning(app: &App, buf: &mut Buffer, room: Rect) {
+fn turning(app: &App) -> Option<(&'static str, Color)> {
     let mut live = app.view.sessions.iter().rev().filter(|s| is_live(s));
-    let Some(last) = live
-        .next()
-        .filter(|_| app.view.running && !app.view.stopped)
-    else {
-        return;
-    };
+    let last = live.next();
+    let last = last.filter(|_| app.view.running && !app.view.stopped)?;
     let session = keeper_at_work(&app.view).unwrap_or(last);
     let step = app.now.timestamp_millis().unsigned_abs() / 100 % TURNS.len() as u64;
-    let at = Rect {
-        x: room.x - 2,
-        width: 1,
-        ..room
-    };
-    let tone = ink(tone_of_id(&session.account));
-    line(buf, at, 0, TURNS[step as usize], tone);
+    Some((TURNS[step as usize], tone_of_id(&session.account)))
 }
 
 /// What the owner said, to go back to.
@@ -1106,10 +1495,21 @@ fn go_back(app: &App, buf: &mut Buffer, page: Rect, chosen: &str) {
 }
 
 fn history(app: &App, buf: &mut Buffer, page: Rect, chosen: usize) {
-    let room = footer(app, buf, page, &[("enter", "look"), ("esc", "back")]);
+    let mut keys = vec![("↑ ↓", "choose"), ("enter", "look"), ("esc", "back")];
+    match app.view.instruments.len() {
+        0 => drop(keys.drain(..2)),
+        1 => drop(keys.remove(0)),
+        _ => {}
+    }
+    let room = footer(app, buf, page, &keys);
     let title = app.instruments_word();
     line(buf, room, 0, title, bold(theme::INK));
-    let list = level(room, 1 + air(room), room.height);
+    let mut now = Text::new(page);
+    if let Some(words) = no_instrument(&app.view) {
+        now.say(&words, ink(theme::FAINT));
+    }
+    now.draw(buf, level(room, 1, room.height), 0);
+    let list = level(room, 1 + now.height() + air(room), room.height);
     let skip = (chosen as u16 + 1).saturating_sub(list.height);
     for (i, o) in app.view.instruments.iter().rev().enumerate() {
         let Some(at) = (i as u16).checked_sub(skip).map(|y| row(list, y)) else {

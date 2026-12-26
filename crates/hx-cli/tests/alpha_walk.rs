@@ -16,7 +16,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hx_bench::morning::{is_supervisor_running, open_verified_ledger};
-use hx_core::keeper::{calls, sessions, versions, SessionEnd, SessionState, GOAL};
+use hx_core::keeper::{
+    calls, in_use, instruments, sessions, versions, SessionEnd, SessionState, GOAL,
+};
 use hx_core::Ledger;
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
 use rustix::termios::{tcsetwinsize, Winsize};
@@ -221,8 +223,28 @@ impl Window {
         self.keys.write_all(keys.as_bytes()).unwrap();
     }
 
-    /// Opens the panel and takes the entry with this name.
+    /// Presses the mouse on these words.
+    fn clicks(&mut self, words: &str) {
+        let screen = self.sees(&[words]);
+        let place = |(y, l): (usize, &str)| Some((y, l[..l.find(words)?].chars().count()));
+        let (y, x) = screen.lines().enumerate().find_map(place).unwrap();
+        let (x, y) = (x + 1, y + 1);
+        self.types(&format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m"));
+    }
+
+    /// Takes this row of the settings, or of the panel while there is no goal.
     fn chooses(&mut self, entry: &str) {
+        let is_open = self.text().trim_start().starts_with("Chat ");
+        if is_open {
+            self.clicks("Settings");
+            let all = self.sees(&["enter do it", entry]);
+            let mut rows = all.lines().map(str::trim);
+            let mut rows = rows.by_ref().skip_while(|l| !l.starts_with("Keeper "));
+            let row = rows.position(|l| l.starts_with(entry)).unwrap();
+            self.types(&"\x1b[B".repeat(row));
+            self.types("\r");
+            return;
+        }
         // While it carries something out, the window takes no key and says so in this place.
         self.sees(&["tab menu"]);
         self.types("\t");
@@ -570,8 +592,7 @@ fn a_feature_arrives_as_a_branch() {
     w.types("A comma is fine.\r");
     w.sees(&["Sent."]);
     let done = "It is on branch hx/add-an-export-of-the.";
-    let screen = w.sees(&[done, "Both checks pass."]);
-    assert!(screen.contains("Instrument checks, since "), "{screen}");
+    w.sees(&[done, "Both checks pass."]);
 
     assert_eq!(
         place.results("t1.1"),
@@ -655,19 +676,16 @@ fn a_text_needs_no_instrument() {
     w.types("\r");
     w.sees(&["Keeper: Claude, big, low."]);
     say_goal(&mut w, "text");
-    let none = "No instrument: the keeper decides by itself.";
     w.sees(&[
-        none,
         "It is in the folder shop-write-a-short-story-about.",
         "tell me what she says",
     ]);
     // The keeper goes on after it gave something.
     w.types("She wants a cat in it.\r");
-    let screen = w.sees(&[
-        none,
-        "It is in the folder shop-write-a-short-story-about-2.",
-    ]);
+    let screen = w.sees(&["It is in the folder shop-write-a-short-story-about-2."]);
     assert!(!screen.contains("Last result"), "{screen}");
+    w.clicks("Instruments");
+    w.sees(&["The keeper decides by itself, without one."]);
     let story = |folder: &str| fs::read_to_string(place.top().join(folder).join("story.txt"));
     assert!(!story("shop-write-a-short-story-about")
         .unwrap()
@@ -690,7 +708,13 @@ fn a_text_needs_no_instrument() {
 fn the_owner_stops_the_keeper_and_says_it_in_other_words() {
     let place = Place::new("back");
     let mut w = walk(&place, "back", &[]);
-    w.sees(&["The keeper is thinking.", "esc stop"]);
+    // What it does is there while it does it.
+    w.sees(&[
+        "● Ran ls ⎿ sea.txt ● Edited sea.txt +1 −1 ⎿ - grey + blue",
+        "The keeper is thinking.",
+        ", 1.2k tokens",
+        "esc stop",
+    ]);
     w.types("\x1b");
     w.sees(&[
         "I stopped thinking. Tell me how to go on.",
@@ -704,7 +728,7 @@ fn the_owner_stops_the_keeper_and_says_it_in_other_words() {
     w.types("\x1b[13;2uIt has to rhyme.\r");
     w.sees(&[
         "It rhymes now.",
-        "The goal Write a poem about the sea. It has to rhyme.",
+        "› Write a poem about the sea. It has to rhyme.",
     ]);
     let mut all = place.with_ledger(sessions);
     all.retain(|s| s.task.is_none());
@@ -718,17 +742,20 @@ fn a_call_and_a_queue_wake_the_keeper_and_a_page_shows_it() {
     let place = Place::new("scarce");
     let mut w = walk(&place, "scarce", &["ChatGPT"]);
     // The worker has gone, and its call goes on until the owner has switched the machine on.
-    w.sees(&[
-        "An instrument is at work.",
-        "Instruments: bench, page, queue.",
-    ]);
+    let used = || {
+        let all = place.with_ledger(instruments);
+        let used = in_use(&all).into_iter().map(|o| o.name.clone());
+        used.collect::<Vec<_>>().join(" ")
+    };
+    w.sees(&["An instrument is at work."]);
+    assert_eq!(used(), "bench page queue");
     assert!(place.is_kept_awake());
     fs::write(place.top().join("home/machine-is-on"), "").unwrap();
     let screen = w.sees(&[
         "It is in the folder",
         "Last result, t1.1: 42 steps in 12.5 s",
-        "Instruments: bench, page.",
     ]);
+    assert_eq!(used(), "bench page");
     let result = "42 steps in 12.5 s";
     assert_eq!(place.results("t1.1"), [("o1".into(), result.into())]);
     // Nothing but the page is left: the Mac may go to sleep.
@@ -739,7 +766,7 @@ fn a_call_and_a_queue_wake_the_keeper_and_a_page_shows_it() {
     // It goes with Stop, after its own last words, and is back at the same address.
     w.chooses("Stop");
     w.sees(&["Stopped. Enter goes on."]);
-    w.sees_no_more("Page:");
+    w.sees_no_more("localhost");
     place.until("the engine has ended", || {
         !is_supervisor_running(&place.home())
     });
@@ -751,7 +778,7 @@ fn a_call_and_a_queue_wake_the_keeper_and_a_page_shows_it() {
     let closed = || fs::read_to_string(&closed).unwrap();
     assert_eq!(closed(), "the page is closed\n");
     w.chooses("Go on");
-    w.sees(&[&format!("Page: http://localhost:{port}")]);
+    w.sees(&[&format!("http://localhost:{port}")]);
     place.until("the page is back", || page() == "Results: t1.1\n");
     ends_it(&place, w);
     assert_eq!(page(), "");
@@ -764,7 +791,7 @@ fn a_goal_goes_on_after_a_restart_of_the_mac() {
     let mut place = Place::new("scarce");
     place.root = USUAL;
     let w = walk(&place, "scarce", &["ChatGPT"]);
-    let port = port_on(&w.sees(&["An instrument is at work.", "Page: http://localhost:"]));
+    let port = port_on(&w.sees(&["An instrument is at work.", "http://localhost:"]));
     w.leaves();
     place.restart();
     assert_eq!(place.page(&port), "");
@@ -809,10 +836,7 @@ fn a_goal_goes_on_after_a_restart_of_the_mac() {
 fn what_goes_wrong_costs_no_work() {
     let place = Place::new("mishaps");
     let mut w = walk(&place, "mishaps", &["Claude", "ChatGPT", "Antigravity"]);
-    w.sees(&[
-        "It is in the folder shop-raise-the-number-in-n.",
-        "Instrument number, since ",
-    ]);
+    w.sees(&["It is in the folder shop-raise-the-number-in-n."]);
 
     // A limit behind a refused tool: the task goes on with the other account of the model.
     let ends = place.ends("t1");
@@ -841,14 +865,14 @@ fn what_goes_wrong_costs_no_work() {
         [("o2".into(), "5 of 6".into())]
     );
 
-    w.chooses("Instrument");
+    w.clicks("Instruments");
     w.sees(&["The number in n, out of 6."]);
     w.types("\r");
     w.sees(&["What changed since ", "+echo \"$n of 6\""]);
     w.types("\x1b");
     w.sees(&["look", "back"]);
     w.types("\x1b");
-    w.sees(&["The keeper, "]);
+    w.sees(&["tab next page"]);
     ends_it(&place, w);
 }
 

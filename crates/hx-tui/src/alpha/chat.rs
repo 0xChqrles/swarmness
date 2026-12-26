@@ -1,0 +1,1120 @@
+//! The talk with the keeper, and what it and the workers do, as lines.
+//!
+//! What a session does is read from the raw stream of its tool, which hx keeps for each of them.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Read;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, TimeDelta, Utc};
+use hx_adapters::accounts::VENDORS;
+use hx_adapters::activity::{Activity, Changed, Step, StepState, Tokens, What};
+use hx_adapters::ProviderKind;
+use hx_bench::ask::clock;
+use hx_core::keeper::{Instrument, Message, Role, Session, SessionEnd, SessionState, Task, Who};
+use hx_core::keeper::{TaskState, GOAL};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthChar;
+
+use super::data::View;
+use super::screens::{account_name, first_line, tone_of_id, what_was_set};
+use crate::kit::ink;
+use crate::text::{clean, count, cut, fold, wrap};
+use crate::theme;
+
+/// Of how many sessions of the keeper the talk shows what they did, the last ones. Of those before
+/// them it has only what was said.
+const SESSIONS: usize = 5;
+/// The same for a task that is looked at.
+const SESSIONS_OF_TASK: usize = 3;
+/// The most that is shown at once of what a step printed, of a command and of a change.
+const OUTPUT_LINES: usize = 3;
+const FAILED_LINES: usize = 6;
+const COMMAND_LINES: usize = 3;
+const CHANGE_LINES: usize = 12;
+
+const TEXT: Color = theme::INK;
+
+// --- what the keeper does ------------------------------------------------------------------------
+
+/// The raw streams of the sessions that are in sight, read as they grow.
+#[derive(Default)]
+pub struct Streams {
+    home: Option<PathBuf>,
+    open: BTreeMap<String, Stream>,
+}
+
+struct Stream {
+    file: Option<File>,
+    /// The start of a line that is not whole yet.
+    rest: Vec<u8>,
+    activity: Activity,
+    /// When each step was first seen. `None`: it was there before we looked.
+    seen: Vec<Option<DateTime<Utc>>>,
+    /// When we looked first.
+    since: Option<DateTime<Utc>>,
+    is_whole: bool,
+}
+
+impl Streams {
+    /// Reads what is new: of the last keepers, of the workers at work and of the task in front.
+    pub fn look(&mut self, v: &View, task: Option<&str>, now: DateTime<Utc>) {
+        if self.home != v.home {
+            (self.home, self.open) = (v.home.clone(), BTreeMap::new());
+        }
+        let Some(home) = &self.home else { return };
+        let keepers: Vec<&Session> = keepers(v).collect();
+        let its: Vec<&Session> = match task {
+            Some(task) => sessions_of(v, task).collect(),
+            None => Vec::new(),
+        };
+        let live = |s: &&Session| s.role == Role::Worker && s.state == SessionState::Started;
+        let mut wanted = keepers[keepers.len().saturating_sub(SESSIONS)..].to_vec();
+        wanted.extend(&its[its.len().saturating_sub(SESSIONS_OF_TASK)..]);
+        wanted.extend(v.sessions.iter().filter(live));
+        self.open.retain(|id, _| wanted.iter().any(|s| s.id == *id));
+        for session in wanted {
+            let stream = self
+                .open
+                .entry(session.id.clone())
+                .or_insert_with(|| Stream {
+                    file: None,
+                    rest: Vec::new(),
+                    activity: Activity::new(vendor_of(&session.account)),
+                    seen: Vec::new(),
+                    since: None,
+                    is_whole: false,
+                });
+            if !stream.is_whole {
+                let folder = home.join("sessions").join(&session.id);
+                stream.read(&folder.join("raw/stdout.jsonl"));
+                let at = stream.since.map(|_| now);
+                stream.seen.resize(stream.activity.steps.len(), at);
+                stream.since.get_or_insert(now);
+                stream.is_whole = session.state == SessionState::Ended;
+            }
+        }
+    }
+
+    pub(super) fn of(&self, session: &Session) -> Option<&Activity> {
+        self.open.get(&session.id).map(|s| &s.activity)
+    }
+
+    fn since(&self, session: &Session) -> Option<DateTime<Utc>> {
+        self.open.get(&session.id)?.since
+    }
+
+    fn seen(&self, session: &Session, step: usize) -> Option<DateTime<Utc>> {
+        *self.open.get(&session.id)?.seen.get(step)?
+    }
+}
+
+impl Stream {
+    fn read(&mut self, path: &Path) {
+        if self.file.is_none() {
+            self.file = File::open(path).ok();
+        }
+        // What cannot be read now is read the next time.
+        let Some(file) = &mut self.file else { return };
+        let _ = file.read_to_end(&mut self.rest);
+        let Some(end) = self.rest.iter().rposition(|b| *b == b'\n') else {
+            return;
+        };
+        for line in self.rest[..end].split(|b| *b == b'\n') {
+            self.activity.take(&String::from_utf8_lossy(line));
+        }
+        self.rest.drain(..=end);
+    }
+}
+
+fn keepers(v: &View) -> impl Iterator<Item = &Session> {
+    v.sessions.iter().filter(|s| s.role == Role::Keeper)
+}
+
+fn sessions_of<'a>(v: &'a View, task: &'a str) -> impl Iterator<Item = &'a Session> {
+    let its = move |s: &&Session| s.task.as_deref() == Some(task);
+    v.sessions.iter().filter(its)
+}
+
+fn vendor_of(account: &str) -> ProviderKind {
+    let tool = account.split('-').next();
+    let vendor = VENDORS.into_iter().find(|v| Some(v.as_str()) == tool);
+    vendor.unwrap_or(ProviderKind::Claude)
+}
+
+// --- the talk ------------------------------------------------------------------------------------
+
+/// One thing in the talk.
+pub(super) struct Entry<'a> {
+    pub id: String,
+    /// It still goes on.
+    pub is_now: bool,
+    what: Thing<'a>,
+}
+
+impl Entry<'_> {
+    /// Whether this is what the owner said there: the id of a message, or [`GOAL`].
+    pub fn is(&self, of: &str) -> bool {
+        self.id.split(' ').next() == Some(of)
+    }
+
+    /// One line in all: several of them stand together.
+    pub fn is_short(&self) -> bool {
+        matches!(self.what, Thing::Instrument(_))
+    }
+}
+
+enum Thing<'a> {
+    /// What the owner wants, or the keeper wants from a worker.
+    Goal(&'a str),
+    Said(&'a Message),
+    Woken(String),
+    Step(&'a Step, &'a str),
+    /// Several files that were read one after the other.
+    Read(Vec<&'a str>, bool),
+    Over(&'a Session, Tokens),
+    /// A task that is over, and who was on it if anybody was.
+    Worker(&'a Task, Option<&'a Session>),
+    Instrument(&'a Instrument),
+}
+
+/// The talk in its order.
+pub(super) fn entries<'a>(v: &'a View, streams: &'a Streams) -> Vec<Entry<'a>> {
+    let mut all: Vec<(DateTime<Utc>, Entry)> = Vec::new();
+    let goal_at = v.goal_at.unwrap_or(DateTime::UNIX_EPOCH);
+    all.push((
+        goal_at,
+        Entry {
+            is_now: false,
+            id: format!("{GOAL} {}", goal_at.timestamp_micros()),
+            what: Thing::Goal(v.goal.as_deref().unwrap_or_default()),
+        },
+    ));
+    let said = |m: &'a Message| Entry {
+        is_now: false,
+        id: m.id.clone(),
+        what: Thing::Said(m),
+    };
+    for m in v.messages.iter().filter(|m| m.who == Who::Owner) {
+        all.push((m.at, said(m)));
+    }
+
+    let sessions: Vec<&Session> = keepers(v).collect();
+    let words: Vec<&Message> = v.messages.iter().filter(|m| m.who == Who::Keeper).collect();
+    let mut words = &words[..];
+    for (i, session) in sessions.iter().enumerate() {
+        let until = sessions.get(i + 1).map(|next| next.started_at);
+        let is_later = |m: &&Message| until.is_some_and(|until| m.at >= until);
+        let own = words.iter().position(is_later).unwrap_or(words.len());
+        let (mut its, later) = words.split_at(own);
+        words = later;
+        // The owner went back to before a part of it: what it did after that is gone.
+        let forgotten = v.forgotten.iter().filter(|(from, to)| {
+            session.started_at < *to && session.ended_at.is_none_or(|end| *from < end)
+        });
+        let forgotten = forgotten.map(|(from, _)| *from).min();
+        // A step comes after what was there when it was seen, or else after what was said before.
+        let mut at = session.started_at;
+        let activity = streams.of(session);
+        let is_over = session.state == SessionState::Ended;
+        if let Some(why) = woken_by(session).filter(|_| activity.is_some() && !is_forgotten(v, at))
+        {
+            let woken = Entry {
+                id: format!("{} woken", session.id),
+                is_now: false,
+                what: Thing::Woken(why),
+            };
+            all.push((at, woken));
+        }
+        let steps = activity.map_or(&[][..], |a| &a.steps);
+        for did in steps_of(session, steps, is_over) {
+            let seen = streams.seen(session, did.step);
+            let is_gone = match (forgotten, seen) {
+                (None, _) => false,
+                (Some(from), Some(seen)) => seen >= from,
+                // What was there before that stays, and what stands before words that stay.
+                (Some(from), None) => {
+                    let was_there = streams.since(session).is_some_and(|since| since < from);
+                    !was_there && its.first().is_none_or(|m| m.at >= from)
+                }
+            };
+            // The window may have looked again only long after the session was over.
+            let end = session.ended_at.or(until);
+            let seen = seen.map(|seen| end.map_or(seen, |end| seen.min(end)));
+            at = at.max(seen.unwrap_or(at));
+            // The words are on record. Those before them were told in a way that is not known.
+            let told = did.told(its);
+            let (before, those) = its[..told.end].split_at(told.start);
+            its = &its[told.end..];
+            for m in before {
+                at = at.max(m.at);
+                all.push((at, said(m)));
+            }
+            if let Some(entry) = did.entry.filter(|_| !is_gone) {
+                all.push((at, entry));
+            }
+            for m in those {
+                at = at.max(m.at);
+                all.push((at, said(m)));
+            }
+        }
+        for m in its {
+            at = at.max(m.at);
+            all.push((at, said(m)));
+        }
+        if let Some(activity) = activity.filter(|_| is_over && forgotten.is_none()) {
+            let over = Entry {
+                id: format!("{} over", session.id),
+                is_now: false,
+                what: Thing::Over(session, activity.tokens),
+            };
+            all.push((session.ended_at.unwrap_or(at).max(at), over));
+        }
+    }
+    let is_over = |t: &&Task| matches!(t.state, TaskState::Ended | TaskState::Stopped);
+    for task in v.tasks.iter().filter(is_over) {
+        let session = sessions_of(v, &task.id).last();
+        let by = session.map_or("nobody", |s| &s.id);
+        let entry = Entry {
+            is_now: false,
+            id: format!("{} {by} over", task.id),
+            what: Thing::Worker(task, session),
+        };
+        let ended = session.and_then(|s| s.ended_at);
+        all.push((ended.unwrap_or(task.at), entry));
+    }
+    for o in &v.instruments {
+        let id = format!("{} {}", o.id, o.at.timestamp_micros());
+        let what = Thing::Instrument(o);
+        all.push((
+            o.at,
+            Entry {
+                id,
+                what,
+                is_now: false,
+            },
+        ));
+    }
+    all.sort_by_key(|(at, _)| *at);
+    all.into_iter().map(|(_, entry)| entry).collect()
+}
+
+/// What a worker was asked, and what it did.
+pub(super) fn entries_of<'a>(v: &'a View, streams: &'a Streams, task: &'a Task) -> Vec<Entry<'a>> {
+    let goal = Entry {
+        id: format!("{} asked", task.id),
+        is_now: false,
+        what: Thing::Goal(&task.text),
+    };
+    let mut all = vec![goal];
+    for session in sessions_of(v, &task.id) {
+        let is_over = session.state == SessionState::Ended;
+        let activity = streams.of(session);
+        let steps = activity.map_or(&[][..], |a| &a.steps);
+        let did = steps_of(session, steps, is_over).into_iter();
+        all.extend(did.filter_map(|did| did.entry));
+        if is_over {
+            let tokens = activity.map(|a| a.tokens).unwrap_or_default();
+            all.push(Entry {
+                id: format!("{} over", session.id),
+                is_now: false,
+                what: Thing::Over(session, tokens),
+            });
+        }
+    }
+    all
+}
+
+/// What a session does right now, in a few words.
+pub(super) fn doing(v: &View, streams: &Streams, session: &Session) -> Option<String> {
+    let step = streams.of(session)?.steps.last()?;
+    let page = Page {
+        width: 200,
+        is_whole: false,
+        view: v,
+    };
+    let is_now = step.state == StepState::Running;
+    let (head, verb) = page.head(step, is_now);
+    Some(match &step.what {
+        What::Said(text) => first_line(text).to_string(),
+        // The end of a path says most, and there is little room.
+        What::Read { path } | What::Edit { path, .. } | What::Write { path, .. } => {
+            let name = Path::new(path).file_name().unwrap_or_default();
+            format!("{verb} {}", clean(&name.to_string_lossy()))
+        }
+        _ => head,
+    })
+}
+
+/// The owner went back to before this.
+fn is_forgotten(v: &View, at: DateTime<Utc>) -> bool {
+    v.forgotten.iter().any(|(from, to)| *from <= at && at < *to)
+}
+
+/// What woke the keeper, when it was not the owner.
+fn woken_by(session: &Session) -> Option<String> {
+    let own = |part: &&str| {
+        let known = ["the goal is new", "the owner ", "your last session"];
+        !known.iter().any(|k| part.starts_with(k))
+    };
+    let why = session.why.as_deref()?.split("; ").filter(own);
+    Some(why.collect::<Vec<_>>().join("; ")).filter(|w| !w.is_empty())
+}
+
+/// What stands in the talk for one step, or for several that belong together.
+struct Did<'a> {
+    /// The place of the first one.
+    step: usize,
+    entry: Option<Entry<'a>>,
+    /// How often the keeper told the owner something in it.
+    says: usize,
+    /// The commands in which it did.
+    line: &'a str,
+    is_failed: bool,
+}
+
+impl Did<'_> {
+    /// Which of the words that wait were told in it.
+    fn told(&self, words: &[&Message]) -> Range<usize> {
+        if self.says == 0 {
+            return 0..0;
+        }
+        let letters = |text: &str| -> String {
+            let all = text.chars().filter(|c| c.is_alphanumeric());
+            all.take(LETTERS).collect()
+        };
+        // Marks and spaces can be written in many ways for a shell.
+        let line: String = self.line.chars().filter(|c| c.is_alphanumeric()).collect();
+        let is_in = |m: &&Message| {
+            let words = letters(&m.text);
+            !words.is_empty() && line.contains(&words)
+        };
+        match words.iter().position(is_in) {
+            Some(first) => first..(first + self.says).min(words.len()),
+            // It failed before it told anything.
+            None if self.is_failed => 0..0,
+            None => 0..self.says.min(words.len()),
+        }
+    }
+}
+
+/// So many letters tell one message from another.
+const LETTERS: usize = 60;
+
+fn steps_of<'a>(session: &'a Session, steps: &'a [Step], is_over: bool) -> Vec<Did<'a>> {
+    let is_running = |s: &Step| s.state == StepState::Running && !is_over;
+    let mut all = Vec::new();
+    let mut i = 0;
+    while let Some(step) = steps.get(i) {
+        let first = i;
+        let mut is_now = is_running(step);
+        let is_failed = step.state == StepState::Failed;
+        let (mut says, mut line, mut is_hidden) = (0, "", false);
+        i += 1;
+        let what = match &step.what {
+            What::Read { path } => {
+                let mut paths = vec![path.as_str()];
+                let mut is_failed = step.state == StepState::Failed;
+                while let Some(next @ Step { what, .. }) = steps.get(i) {
+                    let What::Read { path } = what else { break };
+                    paths.push(path);
+                    is_failed &= next.state == StepState::Failed;
+                    is_now |= is_running(next);
+                    i += 1;
+                }
+                // The next one may belong to them.
+                is_now |= i == steps.len() && !is_over;
+                Thing::Read(paths, is_failed)
+            }
+            What::Command { line: whole, .. } => {
+                let commands = commands(whole);
+                line = whole.as_str();
+                says = commands.iter().filter(|c| is_say(c)).count();
+                // What it does beside that is shown.
+                is_hidden = says > 0 && says == commands.len() && !is_failed;
+                Thing::Step(step, &session.account)
+            }
+            _ => Thing::Step(step, &session.account),
+        };
+        let entry = Entry {
+            id: format!("{} {first}", session.id),
+            is_now,
+            what,
+        };
+        all.push(Did {
+            step: first,
+            entry: (!is_hidden).then_some(entry),
+            says,
+            line,
+            is_failed,
+        });
+    }
+    all
+}
+
+/// The commands of a line for the shell, one by one. Good enough to find `./ask say` among them.
+fn commands(line: &str) -> Vec<&str> {
+    let mut all = Vec::new();
+    let (mut start, mut quote, mut is_escaped) = (0, None, false);
+    let mut before = ' ';
+    for (i, c) in line.char_indices() {
+        match (quote, c) {
+            _ if is_escaped => is_escaped = false,
+            (Some('"') | None, '\\') => is_escaped = true,
+            (Some(q), c) if c == q => quote = None,
+            (None, '"' | '\'') => quote = Some(c),
+            // Not the one of `2>&1`.
+            (None, '\n' | ';' | '|' | '&') if before != '>' => {
+                all.push(&line[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        before = c;
+    }
+    all.push(&line[start..]);
+    all.retain(|c| !c.trim().is_empty());
+    all
+}
+
+fn is_say(command: &str) -> bool {
+    let mut words = command.split_whitespace();
+    // `./ask` from the folder of the keeper, and another path from elsewhere.
+    let program = words.next().and_then(|w| w.rsplit('/').next());
+    program == Some("ask") && matches!(words.next(), Some("say" | "give"))
+}
+
+// --- how it is written ---------------------------------------------------------------------------
+
+/// How much is shown, and for whom.
+pub(super) struct Page<'a> {
+    pub width: usize,
+    /// Everything that a step printed, and not only its first lines.
+    pub is_whole: bool,
+    pub view: &'a View,
+}
+
+impl Page<'_> {
+    /// An entry with a line of air above it.
+    pub fn lines(&self, entry: &Entry) -> Vec<Line<'static>> {
+        let is_running = entry.is_now;
+        let mut lines = vec![Line::default()];
+        let faint = ink(theme::FAINT);
+        match &entry.what {
+            Thing::Goal(goal) => lines.extend(self.owner(goal)),
+            Thing::Said(m) if m.who == Who::Owner => lines.extend(self.owner(&m.text)),
+            Thing::Said(m) => {
+                let by = keepers(self.view).filter(|s| s.started_at <= m.at).last();
+                let tone = by.map_or(TEXT, |s| tone_of_id(&s.account));
+                lines.extend(marked("● ", ink(tone), prose(&m.text, self.width - 2)));
+            }
+            Thing::Woken(why) => lines.extend(self.note(&format!("Woken: {why}"), faint)),
+            Thing::Step(step, account) => lines.extend(self.step(step, account, is_running)),
+            Thing::Read(paths, failed) => lines.extend(self.read(paths, *failed, is_running)),
+            Thing::Over(session, tokens) => lines.extend(self.over(session, *tokens)),
+            Thing::Worker(task, session) => lines.extend(self.worker(task, *session)),
+            Thing::Instrument(o) => {
+                let words = format!("Instrument {}: {}", o.name, what_was_set(o));
+                lines.push(Line::styled(cut(&words, self.width), faint));
+            }
+        }
+        lines
+    }
+
+    /// The words of the one who asks stand on a surface of their own.
+    fn owner(&self, text: &str) -> Vec<Line<'static>> {
+        let rows = wrap(text.trim(), self.width.saturating_sub(3));
+        let rows = rows.into_iter().map(|r| Line::styled(r, ink(TEXT)));
+        let mut rows = marked("› ", ink(theme::MUTE), rows.collect());
+        for row in &mut rows {
+            row.style = Style::default().bg(theme::LIFT);
+        }
+        rows
+    }
+
+    fn note(&self, words: &str, style: Style) -> Vec<Line<'static>> {
+        let rows = wrap(words, self.width);
+        rows.into_iter().map(|r| Line::styled(r, style)).collect()
+    }
+
+    fn step(&self, step: &Step, account: &str, is_running: bool) -> Vec<Line<'static>> {
+        let is_failed = step.state == StepState::Failed;
+        let mark = match step.state {
+            StepState::Failed => ink(theme::STOP),
+            _ => ink(theme::FAINT),
+        };
+        if let What::Said(text) = &step.what {
+            return marked("● ", ink(theme::FAINT), prose(text, self.width - 2));
+        }
+        let (head, verb) = self.head(step, is_running);
+        let mut head = wrap(&head, self.width - 2);
+        let most = if self.is_whole {
+            usize::MAX
+        } else {
+            COMMAND_LINES
+        };
+        if head.len() > most {
+            head.truncate(most);
+            let last = head.last_mut().expect("a line");
+            *last = cut(&format!("{last} …"), self.width - 2);
+        }
+        let mut rows: Vec<Line> = head.into_iter().map(Line::from).collect();
+        // The verb stands out, and the numbers of a change stand behind the file.
+        if let Some(rest) = rows[0].to_string().strip_prefix(verb) {
+            rows[0] = Line::from(vec![
+                Span::styled(clean(verb), strong()),
+                Span::raw(rest.to_string()),
+            ]);
+        }
+        let under = match &step.what {
+            What::Command { output, .. } | What::Other { output, .. } => {
+                self.output(output, is_failed)
+            }
+            // Nothing was changed or written.
+            What::Edit { .. } | What::Write { .. } if is_failed => Vec::new(),
+            What::Edit { change, .. } => {
+                let of = |f: fn(&Changed) -> bool| change.iter().filter(|c| f(c)).count();
+                let (come, gone) = (
+                    of(|c| matches!(c, Changed::In(_))),
+                    of(|c| matches!(c, Changed::Out(_))),
+                );
+                if come + gone > 0 {
+                    let words = format!("  +{come} −{gone}");
+                    let last = rows.last_mut().expect("a line");
+                    last.push_span(Span::styled(words, ink(theme::FAINT)));
+                }
+                self.change(change)
+            }
+            What::Write { text, .. } => {
+                let text = text.as_deref().unwrap_or_default();
+                if !text.is_empty() {
+                    let words = format!("  {}", count(text.lines().count(), "line"));
+                    let last = rows.last_mut().expect("a line");
+                    last.push_span(Span::styled(words, ink(theme::FAINT)));
+                }
+                match self.is_whole {
+                    true => self.output(text, false),
+                    false => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        };
+        let mut lines = marked("● ", mark, rows);
+        if is_failed && under.is_empty() {
+            lines.extend(marked(
+                "  ⎿ ",
+                ink(theme::FAINT),
+                vec![failed("It failed.")],
+            ));
+        }
+        lines.extend(marked("  ⎿ ", ink(theme::FAINT), under));
+        if step.state == StepState::Running && !is_running {
+            lines.push(Line::styled("  ⎿ Cut off.", ink(theme::FAINT)));
+        }
+        // What goes on has the colour of its account.
+        if is_running {
+            lines[0].spans[0].style = ink(tone_of_id(account));
+        }
+        lines
+    }
+
+    /// What a step is, in one line, and the word that it begins with.
+    fn head<'a>(&self, step: &'a Step, is_running: bool) -> (String, &'a str) {
+        let (done, doing, about) = match &step.what {
+            What::Said(text) => ("Said", "Saying", first_line(text).to_string()),
+            What::Command { line, .. } => ("Ran", "Running", line.trim().to_string()),
+            What::Read { path } => ("Read", "Reading", self.short(path)),
+            What::Edit { path, .. } => ("Edited", "Editing", self.short(path)),
+            What::Write { path, .. } => ("Wrote", "Writing", self.short(path)),
+            What::Other { name, about, .. } => (name.as_str(), name.as_str(), about.clone()),
+        };
+        let verb = if is_running { doing } else { done };
+        (format!("{verb} {}", clean(&about)), verb)
+    }
+
+    fn read(&self, paths: &[&str], is_failed: bool, is_running: bool) -> Vec<Line<'static>> {
+        let verb = if is_running { "Reading" } else { "Read" };
+        let mark = if is_failed { theme::STOP } else { theme::FAINT };
+        let mut names: Vec<String> = paths.iter().map(|p| self.short(p)).collect();
+        names.dedup();
+        let what = match &names[..] {
+            [one] => one.clone(),
+            _ if is_running => names.last().cloned().unwrap_or_default(),
+            all => count(all.len(), "file"),
+        };
+        let head = vec![
+            Span::styled(verb, strong()),
+            Span::raw(format!(" {}", cut(&what, self.width.saturating_sub(12)))),
+        ];
+        let mut lines = marked("● ", ink(mark), vec![Line::from(head)]);
+        if is_failed && !is_running {
+            lines.extend(marked(
+                "  ⎿ ",
+                ink(theme::FAINT),
+                vec![failed("It failed.")],
+            ));
+        } else if names.len() > 1 && !is_running {
+            let all = names.join(", ");
+            let rows = match self.is_whole {
+                true => wrap(&all, self.width - 4),
+                false => vec![cut(&all, self.width - 4)],
+            };
+            let faint = ink(theme::FAINT);
+            let rows = rows.into_iter().map(|r| Line::styled(r, faint)).collect();
+            lines.extend(marked("  ⎿ ", faint, rows));
+        }
+        lines
+    }
+
+    /// The first lines of what a step printed. Of one that failed the last, which say why.
+    fn output(&self, output: &str, is_failed: bool) -> Vec<Line<'static>> {
+        let output = plain(output);
+        let all: Vec<&str> = output.trim_end().lines().collect();
+        let all = match all.iter().position(|l| !l.trim().is_empty()) {
+            Some(first) => &all[first..],
+            None => return Vec::new(),
+        };
+        let style = if is_failed {
+            ink(theme::STOP)
+        } else {
+            ink(theme::FAINT)
+        };
+        let width = self.width - 4;
+        if self.is_whole {
+            let rows = all.iter().flat_map(|l| fold(l, width));
+            return rows.map(|r| Line::styled(r, style)).collect();
+        }
+        let most = if is_failed {
+            FAILED_LINES
+        } else {
+            OUTPUT_LINES
+        };
+        // One line more is shorter than to say that there is one.
+        let most = if all.len() == most + 1 {
+            most + 1
+        } else {
+            most
+        };
+        let left = all.len().saturating_sub(most);
+        let shown = if is_failed {
+            &all[left..]
+        } else {
+            &all[..all.len() - left]
+        };
+        let mut rows: Vec<Line> = shown
+            .iter()
+            .map(|l| Line::styled(cut(l, width), style))
+            .collect();
+        if left > 0 {
+            let more = Line::styled(more(left), ink(theme::FAINT));
+            rows.insert(if is_failed { 0 } else { rows.len() }, more);
+        }
+        rows
+    }
+
+    fn change(&self, change: &[Changed]) -> Vec<Line<'static>> {
+        // Empty lines around a change say nothing.
+        let is_blank = |c: &Changed| matches!(c, Changed::Same(l) if l.trim().is_empty());
+        let start = change.iter().take_while(|c| is_blank(c)).count();
+        let end = change.iter().rev().take_while(|c| is_blank(c)).count();
+        let change = &change[start..(change.len() - end).max(start)];
+        let width = self.width - 4;
+        let most = if self.is_whole {
+            usize::MAX
+        } else {
+            CHANGE_LINES
+        };
+        let left = change.len().saturating_sub(most);
+        let shown = &change[..change.len() - left];
+        let mut rows: Vec<Line> = Vec::new();
+        for c in shown {
+            let (line, tone) = match c {
+                Changed::Same(l) => (format!("  {l}"), theme::FAINT),
+                Changed::Out(l) => (format!("- {l}"), theme::OUT),
+                Changed::In(l) => (format!("+ {l}"), theme::IN),
+                Changed::Gap => ("⋯".to_string(), theme::FAINT),
+            };
+            let its = match self.is_whole {
+                true => fold(&line, width),
+                false => vec![cut(&line, width)],
+            };
+            rows.extend(its.into_iter().map(|l| Line::styled(l, ink(tone))));
+        }
+        if left > 0 {
+            rows.push(Line::styled(more(left), ink(theme::FAINT)));
+        }
+        rows
+    }
+
+    fn over(&self, session: &Session, tokens: Tokens) -> Vec<Line<'static>> {
+        let name = account_name(&session.account);
+        let took = session.ended_at.map(|end| end - session.started_at);
+        let took = took.map_or(String::new(), |t| format!(" for {}", lasted(t)));
+        let mut words = format!("{name} worked{took}");
+        if tokens != Tokens::default() {
+            words += &format!(", {} tokens", many(tokens.new));
+            if tokens.cached > 0 {
+                words += &format!(" and {} from its cache", many(tokens.cached));
+            }
+        }
+        words.push('.');
+        let mut lines = self.note(&words, ink(theme::FAINT));
+        let own = session.words.as_deref().map(first_line).unwrap_or_default();
+        let why = match session.end {
+            Some(SessionEnd::Interrupted) => "You stopped it.".to_string(),
+            Some(SessionEnd::Failed) if own.is_empty() => "It failed.".to_string(),
+            Some(SessionEnd::Failed) => format!("It failed: {own}"),
+            Some(SessionEnd::Limit) => "The account is used up.".to_string(),
+            Some(SessionEnd::SignedOut) => "The account is signed out.".to_string(),
+            _ => return lines,
+        };
+        let rows = wrap(&why, self.width);
+        lines.extend(rows.into_iter().map(|r| Line::styled(r, ink(theme::STOP))));
+        lines
+    }
+
+    fn worker(&self, task: &Task, session: Option<&Session>) -> Vec<Line<'static>> {
+        let (account, tone) = match session {
+            Some(s) => (account_name(&s.account), tone_of_id(&s.account)),
+            None => (String::new(), theme::FAINT),
+        };
+        let (did, words) = match task.state {
+            TaskState::Stopped => ("stopped", task.why.as_deref()),
+            _ => ("done", task.said.as_deref().or(task.why.as_deref())),
+        };
+        let head = Line::from(vec![
+            Span::styled(format!("Task {} {did}", task.id), strong()),
+            Span::styled(format!("  {account}"), ink(theme::FAINT)),
+        ]);
+        let mut lines = marked("● ", ink(tone), vec![head]);
+        let words = words.unwrap_or_default().trim();
+        let words = match self.is_whole && !words.is_empty() {
+            true => prose(words, self.width - 4),
+            false => self.output(words, false),
+        };
+        lines.extend(marked("  ⎿ ", ink(theme::FAINT), words));
+        lines
+    }
+
+    /// A path as the owner would say it.
+    fn short(&self, path: &str) -> String {
+        let own = self.view.home.as_deref().and_then(keeper_folder);
+        let path = Path::new(path);
+        let short = own.and_then(|own| path.strip_prefix(own).ok());
+        if let Some(short) = short {
+            return clean(&short.to_string_lossy());
+        }
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        match home.and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
+            Some(short) => clean(&format!("~/{}", short.to_string_lossy())),
+            None => clean(&path.to_string_lossy()),
+        }
+    }
+}
+
+/// Where the keeper of the goal in this home works: `work/shop/1/keeper` beside `goals/shop/1`.
+fn keeper_folder(home: &Path) -> Option<PathBuf> {
+    let number = home.file_name()?;
+    let goal = home.parent()?;
+    let root = goal.parent()?.parent()?;
+    let work = root.join("work").join(goal.file_name()?).join(number);
+    Some(work.join("keeper"))
+}
+
+fn more(lines: usize) -> String {
+    format!("… {}{MORE}", count(lines, "more line"))
+}
+
+const MORE: &str = " (ctrl+o)";
+
+/// Whether this line says that there is more.
+pub(super) fn is_cut(line: &Line) -> bool {
+    line.spans.last().is_some_and(|s| s.content.ends_with(MORE))
+}
+
+fn failed(words: &str) -> Line<'static> {
+    Line::styled(words.to_string(), ink(theme::STOP))
+}
+
+pub(super) fn strong() -> Style {
+    Style::default().add_modifier(Modifier::BOLD)
+}
+
+/// The first line begins with `mark`, and the others stand under its words.
+pub(super) fn marked(mark: &str, style: Style, rows: Vec<Line<'static>>) -> Vec<Line<'static>> {
+    let room = " ".repeat(crate::text::width(mark));
+    let rows = rows.into_iter().enumerate().map(|(i, mut row)| {
+        let begin = match i {
+            0 => Span::styled(mark.to_string(), style),
+            _ => Span::raw(room.clone()),
+        };
+        // The style of a whole line is for its words.
+        let own = std::mem::take(&mut row.style);
+        for span in &mut row.spans {
+            span.style = own.patch(span.style);
+        }
+        row.spans.insert(0, begin);
+        row
+    });
+    rows.collect()
+}
+
+/// What a program printed, without its colours, and of a line that it wrote over only the last.
+fn plain(output: &str) -> String {
+    let mut text = String::with_capacity(output.len());
+    let mut chars = output.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            text.push(c);
+            continue;
+        }
+        match chars.next() {
+            // Up to the letter that ends it.
+            Some('[') => while chars.next().is_some_and(|c| !('@'..='~').contains(&c)) {},
+            Some(']') => {
+                let end = chars.by_ref().find(|c| ['\u{7}', '\u{1b}'].contains(c));
+                if end == Some('\u{1b}') {
+                    chars.next_if_eq(&'\\');
+                }
+            }
+            // The letters that are used, such as `ESC ( B`.
+            Some('(' | ')' | '*' | '+' | '#' | '%') => {
+                chars.next();
+            }
+            _ => {}
+        }
+    }
+    let last = |line: &str| {
+        let line = line.trim_end_matches('\r');
+        line.rsplit('\r').next().unwrap_or_default().to_string()
+    };
+    text.split('\n').map(last).collect::<Vec<_>>().join("\n")
+}
+
+/// `42s`, `3m 05s`, `2h 10m`.
+pub(super) fn lasted(time: TimeDelta) -> String {
+    let s = time.num_seconds().max(0);
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m {:02}s", s / 60, s % 60),
+        _ => format!("{}h {:02}m", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// `950`, `21.5k`, `1.2M`.
+pub(super) fn many(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1000..=999_949 => format!("{:.1}k", n as f64 / 1e3),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    }
+}
+
+/// The words of a model: headings, lists, code and what stands out in them.
+fn prose(text: &str, width: usize) -> Vec<Line<'static>> {
+    let code = ink(theme::CODE);
+    let mut lines = Vec::new();
+    let mut is_code = false;
+    let text = clean(text.trim());
+    for line in text.split('\n') {
+        if line.trim_start().starts_with("```") {
+            is_code = !is_code;
+            continue;
+        }
+        if is_code {
+            let rows = fold(line, width.saturating_sub(2));
+            lines.extend(
+                rows.into_iter()
+                    .map(|r| Line::styled(format!("  {r}"), code)),
+            );
+            continue;
+        }
+        let begin = line.trim_start();
+        let level = begin.chars().take_while(|c| *c == '#').count();
+        if (1..=6).contains(&level) && begin[level..].starts_with(' ') {
+            let rows = wrap(begin[level..].trim(), width);
+            lines.extend(rows.into_iter().map(|r| Line::styled(r, strong())));
+            continue;
+        }
+        lines.extend(rich(line, width));
+    }
+    lines
+}
+
+/// One paragraph, or one point of a list, whose other lines stand under its words.
+fn rich(line: &str, width: usize) -> Vec<Line<'static>> {
+    let indent = line.len() - line.trim_start().len();
+    let words = &line[indent..];
+    let digits = words.chars().take_while(char::is_ascii_digit).count();
+    let point = match words {
+        w if w.starts_with("- ") || w.starts_with("* ") => 2,
+        w if digits > 0 && w[digits..].starts_with(". ") => digits + 2,
+        _ => 0,
+    };
+    let under = if (indent + point) * 2 > width {
+        0
+    } else {
+        indent + point
+    };
+
+    // Each letter with its style, so that a line can be broken anywhere.
+    let mut letters: Vec<(char, Style)> = Vec::new();
+    letters.extend(
+        line[..indent + point]
+            .chars()
+            .map(|c| (c, Style::default())),
+    );
+    let mut rest = &words[point..];
+    while let Some(c) = rest.chars().next() {
+        let marks: [(&str, Style); 2] = [("**", strong()), ("`", ink(theme::CODE))];
+        let found = marks.iter().find_map(|(mark, style)| {
+            let inside = rest.strip_prefix(mark)?;
+            let end = inside.find(mark).filter(|end| *end > 0)?;
+            // `n ** 2` and `src/**/a` are no bold words.
+            let is_free = |c: char| !c.is_alphanumeric() && c != '/';
+            let is_word = letters.last().is_none_or(|(c, _)| is_free(*c))
+                && inside[..end].trim() == &inside[..end];
+            if *mark == "**" && !is_word {
+                return None;
+            }
+            Some((&inside[..end], &inside[end + mark.len()..], *style))
+        });
+        if let Some((inside, after, style)) = found {
+            letters.extend(inside.chars().map(|c| (c, style)));
+            rest = after;
+        } else {
+            letters.push((c, Style::default()));
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+
+    let wide = |some: &[(char, Style)]| -> usize {
+        some.iter().map(|(c, _)| c.width().unwrap_or(0)).sum()
+    };
+    let mut rows = Vec::new();
+    let mut start = 0;
+    loop {
+        let room = width
+            .saturating_sub(if rows.is_empty() { 0 } else { under })
+            .max(1);
+        let mut end = start;
+        while end < letters.len() && wide(&letters[start..=end]) <= room {
+            end += 1;
+        }
+        let is_last = end == letters.len();
+        let mut next = end;
+        if !is_last {
+            // Broken at a space where there is one, but not within the mark of a point.
+            let least = if rows.is_empty() { under } else { 0 };
+            let space = (start + least + 1..=end)
+                .rev()
+                .find(|i| letters[*i].0 == ' ');
+            if let Some(space) = space {
+                (end, next) = (space, space + 1);
+            } else if end == start {
+                (end, next) = (start + 1, start + 1);
+            }
+        }
+        let mut row = Line::default();
+        if !rows.is_empty() && under > 0 {
+            row.push_span(Span::raw(" ".repeat(under)));
+        }
+        for (c, style) in &letters[start..end] {
+            match row.spans.last_mut() {
+                Some(last) if last.style == *style => last.content.to_mut().push(*c),
+                _ => row.push_span(Span::styled(c.to_string(), *style)),
+            }
+        }
+        rows.push(row);
+        start = next;
+        if is_last || start >= letters.len() {
+            return rows;
+        }
+    }
+}
+
+/// `You go back to what you said at 14:02.`
+pub(super) fn going_back(v: &View, to: &str, now: DateTime<Utc>) -> String {
+    let there = v.messages.iter().find(|m| m.id == to);
+    match there {
+        Some(m) => format!("Instead of what you said at {}.", clock(m.at, now)),
+        None => "The goal in other words.".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text(lines: &[Line]) -> Vec<String> {
+        lines.iter().map(|l| l.to_string()).collect()
+    }
+
+    #[test]
+    fn prose_keeps_its_lists_and_code() {
+        let said = "# Done\n- the **first** point is long\n12. `a b`\n```\nlet x;\n```\nEnd";
+        let lines = prose(said, 16);
+        let rows = [
+            "Done",
+            "- the first",
+            "  point is long",
+            "12. a b",
+            "  let x;",
+            "End",
+        ];
+        assert_eq!(text(&lines), rows);
+        assert_eq!(lines[1].spans[1].style, strong());
+        assert_eq!(lines[3].spans[1].style, ink(theme::CODE));
+        let said = "n ** 2 + m ** 2, src/**/*.rs, tests/**/*.rs";
+        assert_eq!(text(&prose(said, 60)), [said]);
+        assert_eq!(
+            text(&prose("```\na    b\nabc    d\n```", 6)),
+            ["  a   ", "   b", "  abc ", "     d"]
+        );
+        // A mark without its other half is a letter, and a long word is cut.
+        assert_eq!(
+            text(&prose("2 * 3 ** 4 ` 日本日本", 7)),
+            ["2 * 3", "** 4 `", "日本日", "本"]
+        );
+    }
+
+    #[test]
+    fn what_a_program_printed_is_only_text() {
+        let output = "\u{1b}[31mred\u{1b}[0m\r\n10 %\r100 %\n\u{1b}]0;title\u{7}end";
+        assert_eq!(plain(output), "red\n100 %\nend");
+        assert_eq!(
+            plain("\u{1b}(B\u{1b}[mPassed \u{1b}]8;;x\u{1b}\\link"),
+            "Passed link"
+        );
+    }
+
+    #[test]
+    fn numbers_are_short() {
+        assert_eq!([950, 21_460, 999_999].map(many), ["950", "21.5k", "1.0M"]);
+        let times = [42, 185, 7800].map(|s| lasted(TimeDelta::seconds(s)));
+        assert_eq!(times, ["42s", "3m 05s", "2h 10m"]);
+    }
+
+    #[test]
+    fn telling_the_owner_is_no_step_of_its_own() {
+        let says = |line: &str| {
+            let all = commands(line);
+            (all.iter().filter(|c| is_say(c)).count(), all.len())
+        };
+        assert_eq!(
+            says("./ask say \"One; \\\"two\\\" && three.\" 2>&1"),
+            (1, 1)
+        );
+        assert_eq!(says("cd /a && ask say x"), (1, 2));
+        assert_eq!(says("../ask say x; /a/b/ask give t1.1 x"), (2, 2));
+        assert_eq!(says("task say x; ask task x"), (0, 2));
+        assert_eq!(
+            says("./ask say \"a\nb\"\n./ask give t1.1 'It is there.'"),
+            (2, 2)
+        );
+        assert_eq!(says("./ask task \"ask say\"; echo 'ask say x'"), (0, 2));
+    }
+}

@@ -118,6 +118,8 @@ pub struct Talk {
     /// When the owner said it, if they have put it in other words since the start.
     pub goal_at: Option<DateTime<Utc>>,
     pub messages: Vec<Message>,
+    /// From when to when the talk went a way that the owner has taken back.
+    pub forgotten: Vec<(DateTime<Utc>, DateTime<Utc>)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -433,6 +435,7 @@ fn follow(goal: String, said: Vec<Message>, since: DateTime<Utc>) -> (Talk, Opti
         goal,
         goal_at: None,
         messages: Vec::new(),
+        forgotten: Vec::new(),
     };
     let mut back: Option<WentBack> = None;
     for m in said {
@@ -454,6 +457,7 @@ fn follow(goal: String, said: Vec<Message>, since: DateTime<Utc>) -> (Talk, Opti
         };
         if let Some((keep, to)) = to {
             talk.messages.truncate(keep);
+            talk.forgotten.push((to.at, m.at));
             if m.at > since {
                 back = Some(back.map_or(to, |b| b.min(to)));
             }

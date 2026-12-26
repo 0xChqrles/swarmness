@@ -3,20 +3,24 @@
 //! [`data`] reads, [`screens`] says which screen is shown and draws it. Here is what keys do, and
 //! the loop. Whatever may take a while runs on a thread of its own, so the window always answers.
 
+pub mod chat;
 pub mod data;
 pub mod screens;
 
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Write};
 use std::mem::take;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeDelta, Utc};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use hx_adapters::accounts::{
     self, choose_keeper, connect, find_present, shown, Account, KeeperChoice, Model, Want, VENDORS,
 };
@@ -26,10 +30,13 @@ use hx_bench::goal::start_goal;
 use hx_bench::owner_decisions::OwnerDecision;
 use hx_bench::services::address;
 use hx_bench::supervisor::{send_owner_command, OwnerCommand};
-use hx_core::keeper::{Who, GOAL};
+use hx_core::keeper::{TaskState, Who, GOAL};
+use ratatui::layout::{Position, Rect};
+use ratatui::text::Line;
 use ratatui::Frame;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
+use self::chat::Streams;
 use self::data::View;
 use self::screens::{account_name, on_accounts, screen_of, standing, Offers, Screen};
 use crate::actions::TuiResult;
@@ -98,13 +105,15 @@ pub enum Do {
     OpenPage(u16),
     /// Ends this goal.
     End,
+    /// Puts words where the owner can paste them from.
+    Copy(String),
 }
 
 /// What stands in front of the screen.
 #[derive(Debug, Clone, PartialEq)]
 enum Front {
     Nothing,
-    /// The panel of Tab, and what is chosen in it: its rows come and go.
+    /// The panel of Tab while there is no goal, and what is chosen in it.
     Menu(Item),
     /// Agents are at work on accounts that are to be taken out: what becomes of them.
     Leaving(Leaving),
@@ -117,6 +126,83 @@ enum Front {
     History(usize),
     /// The files of the chosen one.
     Papers(String, usize),
+    /// The tasks, and what their workers do.
+    Workers,
+    /// What can be set and done, and what is chosen in it.
+    Settings(Item),
+}
+
+/// The parts of the window once there is a goal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Chat,
+    Workers,
+    Instruments,
+    Accounts,
+    Settings,
+}
+
+const TABS: [Tab; 5] = [
+    Tab::Chat,
+    Tab::Workers,
+    Tab::Instruments,
+    Tab::Accounts,
+    Tab::Settings,
+];
+
+impl Tab {
+    fn words(self) -> &'static str {
+        match self {
+            Self::Chat => "Chat",
+            Self::Workers => "Workers",
+            Self::Instruments => "Instruments",
+            Self::Accounts => "Accounts",
+            Self::Settings => "Settings",
+        }
+    }
+}
+
+/// What is at a place of the window, for the mouse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum At {
+    Tab(Tab),
+    Task(String),
+    Item(Item),
+    Page(u16),
+    /// Text that can be marked and copied.
+    Text,
+}
+
+/// Where an entry begins among the lines, and whether it has more to show.
+struct Start {
+    id: String,
+    line: usize,
+    is_cut: bool,
+}
+
+/// A text that grows at its end. The owner sees the end, until they go up in it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Tail {
+    /// How many lines are below the ones in sight.
+    back: usize,
+    lines: usize,
+}
+
+impl Tail {
+    fn by(&mut self, up: isize) {
+        self.back = self.back.saturating_add_signed(up);
+    }
+
+    /// How many lines are above those in sight. What comes meanwhile moves nothing that is read.
+    fn fit(&mut self, lines: usize, room: usize) -> usize {
+        if self.back > 0 {
+            self.back += lines.saturating_sub(self.lines);
+        }
+        self.lines = lines;
+        let most = lines.saturating_sub(room);
+        self.back = self.back.min(most);
+        most - self.back
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,7 +210,6 @@ enum Item {
     Back,
     Stop,
     GoOn,
-    Instruments,
     Page,
     Accounts,
     Keeper,
@@ -134,13 +219,12 @@ enum Item {
 }
 
 impl Item {
-    fn words(self, app: &App) -> &'static str {
+    fn words(self) -> &'static str {
         match self {
             Self::Back => "Go back",
             Self::Stop => "Stop",
             Self::GoOn => "Go on",
-            Self::Instruments => app.instruments_word(),
-            Self::Page => "Page",
+            Self::Page => "Open the dashboard",
             Self::Accounts => "Accounts",
             Self::Keeper => "Keeper",
             Self::SomethingNew => "End this, start something new",
@@ -254,6 +338,25 @@ pub struct App {
     /// By the id of the account.
     asked: BTreeMap<String, Asked>,
     scroll: Scroll,
+    /// What the keeper does, as its tool tells it.
+    streams: Streams,
+    /// All that the steps printed is shown, and not only the first lines.
+    is_whole: bool,
+    /// The lines of what is over, by the id of the entry, and for which width they are.
+    lines: BTreeMap<String, Vec<Line<'static>>>,
+    lines_for: (usize, bool),
+    tail: Tail,
+    starts: Vec<Start>,
+    /// The entry that stays in sight on the next frame.
+    keep: Option<String>,
+    /// The task that is looked at.
+    task: Cursor,
+    /// What is where, on the last frame.
+    places: Vec<(Rect, At)>,
+    /// Where the text is that can be marked, and how many of its lines are above it.
+    seen: (Rect, usize),
+    /// From where to where the owner marks something, by line and column of the text.
+    mark: Option<((usize, u16), (usize, u16))>,
     /// Where the work would start.
     start: String,
     busy: Option<&'static str>,
@@ -289,6 +392,17 @@ impl App {
             models: BTreeMap::new(),
             asked: BTreeMap::new(),
             scroll: Scroll::default(),
+            streams: Streams::default(),
+            is_whole: false,
+            lines: BTreeMap::new(),
+            lines_for: (0, false),
+            tail: Tail::default(),
+            starts: Vec::new(),
+            keep: None,
+            task: Cursor::default(),
+            places: Vec::new(),
+            seen: (Rect::default(), 0),
+            mark: None,
             start: String::new(),
             busy: None,
             note: None,
@@ -305,11 +419,26 @@ impl App {
             (app.screen(), said)
         };
         let before = in_front(self);
+        if self.view.home != view.home {
+            self.lines.clear();
+            self.tail = Tail::default();
+        }
         self.view = view;
         self.has_view = true;
         self.fault = None;
         if screen_of(&self.view) == Screen::Accounts {
             self.at_accounts = Some(By::Hx);
+        }
+        let is_part = matches!(
+            self.front,
+            Front::Workers
+                | Front::History(_)
+                | Front::Papers(..)
+                | Front::Settings(_)
+                | Front::Back(_)
+        );
+        if is_part && !self.has_parts() {
+            self.front = Front::Nothing;
         }
         // Those that were asked about have ended meanwhile.
         if matches!(self.front, Front::Leaving(_)) && !self.somebody_leaves() {
@@ -352,15 +481,18 @@ impl App {
 
     /// The accounts in sight whose tools have to be asked now. They count as asked then.
     pub fn to_ask(&mut self) -> Vec<Account> {
-        if self.screen() != Some(Screen::Accounts) {
-            return Vec::new();
-        }
+        let all: Vec<&Account> = match self.screen() {
+            Some(Screen::Accounts) => self.all_accounts().collect(),
+            // How much is used stands beside the talk.
+            Some(Screen::Talk | Screen::Work) => self.view.accounts.iter().collect(),
+            _ => return Vec::new(),
+        };
         let now = self.now;
         let is_due = |a: &&Account| match self.asked.get(&a.id) {
             None => true,
             Some(asked) => asked.done_at.is_some_and(|at| at + ASK_AGAIN <= now),
         };
-        let due = self.all_accounts().filter(|a| a.signed_in).filter(is_due);
+        let due = all.into_iter().filter(|a| a.signed_in).filter(is_due);
         let due: Vec<Account> = due.cloned().collect();
         for account in &due {
             self.asked.entry(account.id.clone()).or_default().done_at = None;
@@ -458,7 +590,226 @@ impl App {
         })
     }
 
-    pub fn draw(&mut self, frame: &mut Frame) {
+    /// Whether the window has parts: the goal is on its way.
+    fn has_parts(&self) -> bool {
+        self.view.goal.is_some() && self.has_view && self.at_accounts != Some(By::Hx)
+    }
+
+    fn tab(&self) -> Tab {
+        match self.front {
+            _ if self.at_accounts.is_some() => Tab::Accounts,
+            Front::Workers => Tab::Workers,
+            Front::History(_) | Front::Papers(..) => Tab::Instruments,
+            Front::Settings(_) | Front::Keeper(..) => Tab::Settings,
+            _ => Tab::Chat,
+        }
+    }
+
+    fn open(&mut self, tab: Tab) {
+        // Boxes that are not saved are still there when the owner comes back.
+        if self.at_accounts.take().is_some() && tab != Tab::Accounts && !self.new_boxes().is_empty()
+        {
+            self.say("The accounts are not saved yet.".to_string(), true);
+        }
+        if let Front::Keeper(_, want) = &self.front {
+            if *want != self.view.keeper.as_deref().and_then(Want::read) {
+                self.say("The keeper was not changed.".to_string(), true);
+            }
+        }
+        (self.scroll, self.tail, self.mark) = (Scroll::default(), Tail::default(), None);
+        self.front = match tab {
+            Tab::Chat => Front::Nothing,
+            Tab::Workers => Front::Workers,
+            Tab::Instruments => Front::History(0),
+            Tab::Accounts => {
+                self.at_accounts = Some(By::Owner);
+                self.chosen = Cursor::default();
+                Front::Nothing
+            }
+            Tab::Settings => Front::Settings(self.settings()[0]),
+        };
+    }
+
+    /// The part after this one, or before it.
+    fn turn_tab(&mut self, by: isize) {
+        let at = TABS.iter().position(|t| *t == self.tab()).unwrap_or(0);
+        let at = (at as isize + by).rem_euclid(TABS.len() as isize);
+        self.open(TABS[at as usize]);
+    }
+
+    /// Reads what the agents have done since the last time.
+    pub fn look(&mut self) {
+        let is_there = self.front == Front::Workers;
+        if is_there {
+            self.follow_tasks();
+        }
+        let task = self.task.id().filter(|_| is_there);
+        self.streams.look(&self.view, task, self.now);
+    }
+
+    /// The talk as lines of this width.
+    fn talk_lines(&mut self, width: usize) -> Vec<Line<'static>> {
+        let mut entries = chat::entries(&self.view, &self.streams);
+        // While the owner puts something in other words, only what stays is shown.
+        if let Some(rewording) = &self.rewording {
+            let from = entries.iter().position(|e| e.is(&rewording.of));
+            entries.truncate(from.unwrap_or(entries.len()));
+        }
+        let kept = (&mut self.lines, &mut self.lines_for);
+        let (lines, starts) = lines_of(&entries, &self.view, width, self.is_whole, kept);
+        self.starts = starts;
+        lines
+    }
+
+    fn task_lines(&mut self, id: &str, width: usize) -> Vec<Line<'static>> {
+        let Some(task) = self.view.tasks.iter().find(|t| t.id == id) else {
+            return Vec::new();
+        };
+        let entries = chat::entries_of(&self.view, &self.streams, task);
+        let kept = (&mut self.lines, &mut self.lines_for);
+        let (lines, starts) = lines_of(&entries, &self.view, width, self.is_whole, kept);
+        self.starts = starts;
+        lines
+    }
+
+    /// The ids of the tasks: at work, waiting, and then those that are over, the newest first.
+    fn follow_tasks(&mut self) -> Vec<String> {
+        let rank = |t: &hx_core::keeper::Task| match t.state {
+            TaskState::Running => 0,
+            TaskState::Open => 1,
+            _ => 2,
+        };
+        let (mut all, mut over): (Vec<_>, Vec<_>) =
+            self.view.tasks.iter().partition(|t| rank(t) < 2);
+        all.sort_by_key(|t| rank(t));
+        over.reverse();
+        all.extend(over);
+        let ids: Vec<String> = all.into_iter().map(|t| t.id.clone()).collect();
+        self.task.follow(&ids);
+        ids
+    }
+
+    /// Before the steps fold or unfold: the first one in sight that has more to show stays there,
+    /// or else the first one that begins there. At the end the end stays.
+    fn keep_place(&mut self) {
+        let (area, above) = self.seen;
+        let end = above + usize::from(area.height);
+        let in_sight = || {
+            let starts = self.starts.iter();
+            starts.filter(move |s| (above..end).contains(&s.line))
+        };
+        // In the middle of a long one none begins.
+        let around = || self.starts.iter().rev().find(|s| s.line <= above);
+        let place = in_sight().find(|s| s.is_cut).or(in_sight().next());
+        let place = place.or_else(around);
+        let id = place.map(|s| s.id.clone());
+        self.keep = id.filter(|_| self.tail.back > 0);
+    }
+
+    /// Where that one begins now.
+    fn kept_place(&mut self) -> Option<usize> {
+        let id = self.keep.take()?;
+        let mut starts = self.starts.iter();
+        starts.find(|s| s.id == id).map(|s| s.line)
+    }
+
+    /// What the owner marks, from its first place to its last.
+    fn marked(&self) -> Option<((usize, u16), (usize, u16))> {
+        self.mark.map(|(a, b)| (a.min(b), a.max(b)))
+    }
+
+    /// The mouse: the wheel scrolls, a click opens, and what is marked is copied.
+    pub fn mouse(&mut self, mouse: MouseEvent) -> Option<Do> {
+        let at = Position::new(mouse.column, mouse.row);
+        let (area, above) = self.seen;
+        let place = || {
+            let within = |at: u16, from: u16, to: u16| {
+                let last = to.saturating_sub(1);
+                at.min(last).saturating_sub(from)
+            };
+            let x = within(at.x, area.x, area.right());
+            let y = within(at.y, area.y, area.bottom());
+            (above + usize::from(y), x)
+        };
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.wheel(3),
+            MouseEventKind::ScrollDown => self.wheel(-3),
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.mark = None;
+                if matches!(self.front, Front::Leaving(_)) {
+                    return None;
+                }
+                let hit = self.places.iter().find(|(there, _)| there.contains(at));
+                match hit.map(|(_, what)| what.clone())? {
+                    At::Tab(tab) => self.open(tab),
+                    At::Task(id) => {
+                        if self.front != Front::Workers {
+                            self.open(Tab::Workers);
+                        }
+                        self.task.select(id);
+                        self.tail = Tail::default();
+                    }
+                    At::Item(item) if self.front == Front::Settings(item) => {
+                        if self.busy.is_some() {
+                            return None;
+                        }
+                        return self.choose(item);
+                    }
+                    At::Item(item) => self.front = Front::Settings(item),
+                    At::Page(port) => return Some(Do::OpenPage(port)),
+                    At::Text => self.mark = Some((place(), place())),
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let to = place();
+                if let Some(mark) = &mut self.mark {
+                    mark.1 = to;
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let is_click = self.mark.is_some_and(|(from, to)| from == to);
+                if is_click {
+                    self.mark = None;
+                }
+                let words = self.marked_words()?;
+                self.say("Copied.".to_string(), true);
+                return Some(Do::Copy(words));
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn marked_words(&mut self) -> Option<String> {
+        let (from, to) = self.marked()?;
+        let width = usize::from(self.seen.0.width);
+        let task = self.task.id().unwrap_or_default().to_string();
+        let lines = match self.front {
+            Front::Workers => self.task_lines(&task, width),
+            _ => self.talk_lines(width),
+        };
+        let lines = lines
+            .iter()
+            .enumerate()
+            .skip(from.0)
+            .take(to.0 + 1 - from.0);
+        let words = lines.map(|(y, line)| {
+            let start = if y == from.0 { from.1 } else { 0 };
+            let end = if y == to.0 { to.1 + 1 } else { u16::MAX };
+            between(&line.to_string(), start.into(), end.into())
+        });
+        let words: Vec<String> = words.collect();
+        Some(words.join("\n")).filter(|w| !w.trim().is_empty())
+    }
+
+    fn wheel(&mut self, up: isize) {
+        match self.front {
+            Front::Nothing | Front::Workers if self.at_accounts.is_none() => self.tail.by(up),
+            _ => self.scroll.by(-up),
+        }
+    }
+
+    fn before_drawing(&mut self) {
         if self.note_ends.is_some_and(|t| t <= self.now) {
             (self.note, self.note_ends) = (None, None);
         }
@@ -466,6 +817,10 @@ impl App {
         if does != self.in_sight.0 {
             self.in_sight = (does, self.now);
         }
+    }
+
+    pub fn draw(&mut self, frame: &mut Frame) {
+        self.before_drawing();
         screens::draw(self, frame.buffer_mut());
     }
 
@@ -483,32 +838,33 @@ impl App {
         }
     }
 
+    /// What the settings hold.
+    fn settings(&self) -> Vec<Item> {
+        let mut items = vec![Item::Keeper];
+        items.push(if self.view.stopped {
+            Item::GoOn
+        } else {
+            Item::Stop
+        });
+        if self.view.port.is_some() {
+            items.push(Item::Page);
+        }
+        items.push(Item::SomethingNew);
+        items.push(if self.view.stopped {
+            Item::Leave
+        } else {
+            Item::LeaveAtWork
+        });
+        items
+    }
+
     fn menu_items(&self) -> Vec<Item> {
         let mut items = vec![Item::Back];
-        let has_goal = self.view.goal.is_some();
-        if has_goal {
-            let stopped = self.view.stopped;
-            items.push(if stopped { Item::GoOn } else { Item::Stop });
-            if !self.view.instruments.is_empty() {
-                items.push(Item::Instruments);
-            }
-            if self.view.port.is_some() {
-                items.push(Item::Page);
-            }
-        }
         if self.at_accounts.is_none() {
             items.push(Item::Accounts);
             items.push(Item::Keeper);
         }
-        if has_goal {
-            items.push(Item::SomethingNew);
-        }
-        let is_at_work = has_goal && !self.view.stopped;
-        items.push(if is_at_work {
-            Item::LeaveAtWork
-        } else {
-            Item::Leave
-        });
+        items.push(Item::Leave);
         items
     }
 
@@ -606,6 +962,7 @@ impl App {
     }
 
     pub fn paste(&mut self, text: &str) {
+        self.go_to_field();
         if self.front != Front::Nothing || !self.has_field() {
             return;
         }
@@ -616,6 +973,17 @@ impl App {
                  here."
             );
             self.say(words, false);
+        }
+    }
+
+    /// Typing always talks to the keeper, also where the field is not in sight.
+    fn go_to_field(&mut self) {
+        let is_read = matches!(
+            self.front,
+            Front::Workers | Front::History(_) | Front::Papers(..) | Front::Settings(_)
+        );
+        if is_read {
+            self.open(Tab::Chat);
         }
     }
 
@@ -642,6 +1010,24 @@ impl App {
         if is_ctrl && key.code == KeyCode::Char('c') {
             return Some(Do::Leave);
         }
+        self.mark = None;
+        if self.has_parts() && !matches!(self.front, Front::Leaving(_)) {
+            match key.code {
+                KeyCode::Tab => self.turn_tab(1),
+                KeyCode::BackTab => self.turn_tab(-1),
+                KeyCode::Char(c) if c != ' ' && !is_ctrl => {
+                    self.go_to_field();
+                    return self.key_here(key);
+                }
+                _ => return self.key_here(key),
+            }
+            return None;
+        }
+        self.key_here(key)
+    }
+
+    fn key_here(&mut self, key: KeyEvent) -> Option<Do> {
+        let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         // One decision at a time, but the owner can go on writing.
         let is_enter = key.code == KeyCode::Enter && key.modifiers.is_empty();
         let is_esc = key.code == KeyCode::Esc;
@@ -649,6 +1035,9 @@ impl App {
         let looks_back = match self.front {
             Front::Back(_) => true,
             Front::Nothing => is_esc && self.has_talk(),
+            Front::Workers | Front::History(_) | Front::Papers(..) | Front::Settings(_) => {
+                !is_enter
+            }
             _ => false,
         };
         let decides =
@@ -660,7 +1049,17 @@ impl App {
         if self.front == Front::Nothing && is_esc && self.has_talk() {
             return self.esc(since);
         }
+        if is_ctrl && key.code == KeyCode::Char('o') {
+            self.is_whole = !self.is_whole;
+            self.keep_place();
+            return None;
+        }
         match self.front.clone() {
+            Front::Workers => {
+                self.workers_key(key.code);
+                None
+            }
+            Front::Settings(chosen) => self.settings_key(key.code, chosen),
             Front::Menu(chosen) => self.menu_key(key.code, chosen),
             Front::Leaving(chosen) => self.leaving_key(key.code, chosen),
             Front::Keeper(row, want) => self.keeper_key(key.code, row, want),
@@ -715,7 +1114,7 @@ impl App {
                 let (of, _, text) = prompts[at];
                 let (of, text) = (of.to_string(), Composer::with(text));
                 self.front = Front::Nothing;
-                self.scroll = Scroll::default();
+                self.tail = Tail::default();
                 let before = std::mem::replace(&mut self.composer, text);
                 let before = before.text().to_string();
                 self.rewording = Some(Rewording { of, before });
@@ -723,6 +1122,43 @@ impl App {
             _ => {}
         }
         None
+    }
+
+    fn workers_key(&mut self, code: KeyCode) {
+        let ids = self.follow_tasks();
+        match code {
+            KeyCode::Up => self.task.step(&ids, -1),
+            KeyCode::Down => self.task.step(&ids, 1),
+            KeyCode::Esc => return self.open(Tab::Chat),
+            _ => return self.tail_key(code),
+        }
+        self.tail = Tail::default();
+    }
+
+    fn settings_key(&mut self, code: KeyCode, chosen: Item) -> Option<Do> {
+        let items = self.settings();
+        let at = place_of(chosen, &items);
+        match code {
+            KeyCode::Up => self.front = Front::Settings(items[at.saturating_sub(1)]),
+            KeyCode::Down => self.front = Front::Settings(items[(at + 1).min(items.len() - 1)]),
+            KeyCode::Esc => self.open(Tab::Chat),
+            // Nothing takes the place of a row that has just gone.
+            KeyCode::Enter if items.contains(&chosen) => return self.choose(chosen),
+            _ => {}
+        }
+        None
+    }
+
+    fn tail_key(&mut self, code: KeyCode) {
+        let page = isize::from(self.seen.0.height.max(3) as i16 - 2);
+        match code {
+            KeyCode::Up => self.tail.by(1),
+            KeyCode::Down => self.tail.by(-1),
+            KeyCode::PageUp => self.tail.by(page),
+            KeyCode::PageDown => self.tail.by(-page),
+            KeyCode::End => self.tail.back = 0,
+            _ => {}
+        }
     }
 
     fn menu_key(&mut self, code: KeyCode, chosen: Item) -> Option<Do> {
@@ -759,11 +1195,14 @@ impl App {
     fn choose(&mut self, item: Item) -> Option<Do> {
         match item {
             Item::Back => None,
-            Item::Stop => Some(Do::Stop),
-            Item::GoOn => Some(Do::GoOn),
-            Item::Instruments => {
-                self.front = Front::History(0);
-                None
+            // The chat says what came of it.
+            Item::Stop | Item::GoOn => {
+                self.front = Front::Nothing;
+                Some(if item == Item::Stop {
+                    Do::Stop
+                } else {
+                    Do::GoOn
+                })
             }
             Item::Page => self.view.port.map(Do::OpenPage),
             Item::Accounts => {
@@ -777,7 +1216,10 @@ impl App {
                 self.front = Front::Keeper(KeeperRow::Account, set);
                 Some(Do::AskModels)
             }
-            Item::SomethingNew => Some(Do::End),
+            Item::SomethingNew => {
+                self.front = Front::Nothing;
+                Some(Do::End)
+            }
             Item::Leave | Item::LeaveAtWork => Some(Do::Leave),
         }
     }
@@ -795,10 +1237,11 @@ impl App {
             (Some(screen), KeyCode::Enter) if key.modifiers.is_empty() => {
                 return self.enter(screen);
             }
+            (_, KeyCode::End) if self.tail.back > 0 => self.tail.back = 0,
             _ if self.composer.key(key) => {}
             (_, KeyCode::Up) if self.composer.step_line(self.box_width, false) => {}
             (_, KeyCode::Down) if self.composer.step_line(self.box_width, true) => {}
-            (_, code) => self.scroll_key(code),
+            (_, code) => self.tail_key(code),
         }
         None
     }
@@ -807,6 +1250,7 @@ impl App {
         let typed = self.composer.text().trim().to_string();
         if !typed.is_empty() {
             self.composer = Composer::default();
+            self.tail = Tail::default();
             self.sent = typed.clone();
             self.sent_rewording = self.rewording.take();
             return Some(match (screen, &self.sent_rewording) {
@@ -906,14 +1350,18 @@ impl App {
 
     fn keeper_key(&mut self, code: KeyCode, row: KeeperRow, want: Option<Want>) -> Option<Do> {
         let at = row as usize;
+        let back = match self.has_parts() {
+            true => Front::Settings(Item::Keeper),
+            false => Front::Nothing,
+        };
         self.front = match code {
             KeyCode::Up => Front::Keeper(KEEPER_ROWS[at.saturating_sub(1)], want),
             KeyCode::Down => Front::Keeper(KEEPER_ROWS[(at + 1).min(2)], want),
             KeyCode::Left => Front::Keeper(row, self.turn(row, want, -1)),
             KeyCode::Right => Front::Keeper(row, self.turn(row, want, 1)),
-            KeyCode::Esc => Front::Nothing,
+            KeyCode::Esc => back,
             KeyCode::Enter => {
-                self.front = Front::Nothing;
+                self.front = back;
                 return Some(Do::Keeper(want.map(|want| want.words())));
             }
             _ => return None,
@@ -927,6 +1375,8 @@ impl App {
             KeyCode::Down => self.scroll.by(1),
             KeyCode::PageUp => self.scroll.by(-10),
             KeyCode::PageDown => self.scroll.by(10),
+            KeyCode::Home => self.scroll.at = 0,
+            KeyCode::End => self.scroll.at = self.scroll.max,
             _ => {}
         }
     }
@@ -1022,8 +1472,6 @@ pub fn run_window(w: Window) -> TuiResult<()> {
     app.show_looking(true);
     look_here(&w, &tell);
     let mut guard = Guard::enter()?;
-    // The mouse stays with the terminal, so that a path on the screen can be copied.
-    guard.toggle_mouse()?;
     if tells_keys_apart() {
         app.new_line = "shift+enter";
     }
@@ -1041,11 +1489,18 @@ pub fn run_window(w: Window) -> TuiResult<()> {
         if let Some(act) = app.waiting() {
             outside.start(&mut app, act);
         }
+        app.look();
         guard.screen.draw(|f| app.draw(f))?;
         if !event::poll(Duration::from_millis(100))? {
             continue;
         }
-        let act = match event::read()? {
+        let mut event = event::read()?;
+        // Each small movement of the mouse is an event, and says nothing.
+        let is_moved = |e: &Event| matches!(e, Event::Mouse(m) if m.kind == MouseEventKind::Moved);
+        while is_moved(&event) && event::poll(Duration::ZERO)? {
+            event = event::read()?;
+        }
+        let act = match event {
             Event::Key(key) if key.modifiers.contains(KeyModifiers::CONTROL) => match key.code {
                 KeyCode::Char('z') => {
                     guard.suspend()?;
@@ -1058,6 +1513,7 @@ pub fn run_window(w: Window) -> TuiResult<()> {
                 _ => app.key(key),
             },
             Event::Key(key) => app.key(key),
+            Event::Mouse(mouse) => app.mouse(mouse),
             Event::Paste(text) => {
                 app.paste(&text);
                 None
@@ -1080,11 +1536,91 @@ pub fn run_window(w: Window) -> TuiResult<()> {
                 }
                 let _ = outside.look.send(());
             }
+            Some(Do::Copy(words)) => {
+                std::thread::spawn(move || copy(&words));
+            }
+            // Beside what is on its way: it changes nothing here.
+            Some(Do::OpenPage(port)) => {
+                std::thread::spawn(move || {
+                    Command::new("/usr/bin/open").arg(address(port)).output()
+                });
+            }
             Some(Do::AskModels) => outside.ask_models(&mut app),
             Some(act) => outside.start(&mut app, act),
         }
     }
     Ok(())
+}
+
+/// To where every other program of the Mac pastes from.
+fn copy(words: &str) -> io::Result<()> {
+    let mut program = Command::new("/usr/bin/pbcopy");
+    let mut child = program.stdin(Stdio::piped()).spawn()?;
+    if let Some(mut to) = child.stdin.take() {
+        to.write_all(words.as_bytes())?;
+    }
+    child.wait().map(|_| ())
+}
+
+type Kept<'a> = (
+    &'a mut BTreeMap<String, Vec<Line<'static>>>,
+    &'a mut (usize, bool),
+);
+
+/// The entries as lines, and where each begins. The lines of what is over are kept: a talk can be
+/// long.
+fn lines_of(
+    entries: &[chat::Entry],
+    view: &View,
+    width: usize,
+    is_whole: bool,
+    (kept, kept_for): Kept,
+) -> (Vec<Line<'static>>, Vec<Start>) {
+    if *kept_for != (width, is_whole) {
+        kept.clear();
+        *kept_for = (width, is_whole);
+    }
+    let page = chat::Page {
+        // Narrower than this nothing can be read anyway.
+        width: width.max(20),
+        is_whole,
+        view,
+    };
+    let (mut lines, mut starts) = (Vec::new(), Vec::new());
+    let mut was_short = false;
+    for entry in entries {
+        let now;
+        let its = if entry.is_now {
+            now = page.lines(entry);
+            &now
+        } else {
+            let its = kept.entry(entry.id.clone());
+            its.or_insert_with(|| page.lines(entry))
+        };
+        // Each begins with a line of air.
+        let skip = usize::from(was_short && entry.is_short());
+        starts.push(Start {
+            id: entry.id.clone(),
+            line: lines.len(),
+            is_cut: its.iter().any(chat::is_cut),
+        });
+        lines.extend_from_slice(&its[skip..]);
+        was_short = entry.is_short();
+    }
+    (lines, starts)
+}
+
+/// The part of a line between two columns.
+fn between(line: &str, from: usize, to: usize) -> String {
+    let mut x = 0;
+    let mut words = String::new();
+    for c in line.chars() {
+        if (from..to).contains(&x) {
+            words.push(c);
+        }
+        x += crate::text::width(c.encode_utf8(&mut [0; 4]));
+    }
+    words.trim_end().to_string()
 }
 
 /// The loop's side of the threads.
@@ -1301,11 +1837,6 @@ fn carry_out(root: &Path, project: &Path, view: &View, act: Do) -> Result<Outcom
             let words = data::papers(home, &view.instruments, &id);
             words.map(Outcome::Papers).map_err(|e| whole_line(&e))
         }
-        Do::OpenPage(port) => {
-            let mut open = std::process::Command::new("/usr/bin/open");
-            let done = open.arg(address(port)).output();
-            done.map(|_| Outcome::Seen).map_err(|e| whole_line(&e))
-        }
         Do::End => {
             send(home, decide(OwnerDecision::End))?;
             Ok(Outcome::Seen)
@@ -1314,6 +1845,8 @@ fn carry_out(root: &Path, project: &Path, view: &View, act: Do) -> Result<Outcom
         | Do::SignIn { .. }
         | Do::Select { .. }
         | Do::AskModels
+        | Do::Copy(_)
+        | Do::OpenPage(_)
         | Do::Keeper(_)
         | Do::Start(_) => Ok(Outcome::Seen),
     }

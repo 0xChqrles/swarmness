@@ -10,7 +10,8 @@ use ratatui::style::Color;
 //   SIGNAL    something waits for the owner
 //   STOP      stopped, frozen, refused, over a limit
 //   SURPRISE  a result nobody expected
-// In the window of `hx` each vendor also has one, on the names and the bars of its accounts.
+// In the window of `hx` each vendor also has one, on the names and the bars of its accounts, and
+// the lines of a change and the code in a text have those that they have everywhere.
 // What is normal has no colour. Every colour also has a sign or a word, so nothing depends on
 // seeing it.
 // ---------------------------------------------------------------------------
@@ -41,6 +42,12 @@ pub const STOP: Color = Color::Rgb(255, 48, 64);
 pub const CLAUDE: Color = Color::Rgb(222, 128, 94);
 pub const CHATGPT: Color = Color::Rgb(56, 190, 150);
 pub const GEMINI: Color = Color::Rgb(104, 156, 255);
+
+/// Lines that come into a file, lines that go, and code within a text. They can be read on a light
+/// background too.
+pub const IN: Color = Color::Rgb(70, 160, 90);
+pub const OUT: Color = Color::Rgb(205, 85, 90);
+pub const CODE: Color = Color::Rgb(125, 140, 215);
 
 const HEAT: [(u8, u8, u8); 7] = [
     (38, 70, 235),
