@@ -4,6 +4,7 @@
 //! The test plays every agent: a session is a sleeping process, and it ends when the test says how.
 //! Everything else is real: git, the programs of the instruments, and the one behind `./ask`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -131,6 +132,8 @@ impl Adapter for Player {
 struct FakeTools {
     /// The accounts for which usage beyond the plan is on.
     paid: Mutex<Vec<String>>,
+    /// How much of the 5 hours is used, for an account whose tool says it.
+    used: Mutex<BTreeMap<String, f64>>,
     accounts: Mutex<Vec<Account>>,
     choice: Mutex<Option<KeeperChoice>>,
     /// What the last adapter was made with.
@@ -158,19 +161,22 @@ impl Tools for FakeTools {
 
     fn adapter(&self, a: &Account, effort: Option<&str>) -> Result<Box<dyn Adapter>, AdapterError> {
         *self.effort.lock().unwrap() = effort.map(str::to_string);
-        let row = QuotaProbeRow {
+        let row = |window: &str, used_fraction| QuotaProbeRow {
             provider: a.vendor.to_string(),
-            window: PAID_USAGE.to_string(),
-            used_fraction: None,
+            window: window.to_string(),
+            used_fraction,
             resets_at: None,
             window_duration_secs: None,
             source: "test".to_string(),
             observed_at: self.clock.now(),
         };
         let is_paid = self.paid.lock().unwrap().contains(&a.id);
+        let used = self.used.lock().unwrap().get(&a.id).copied();
+        let used = used.map(|used| row(FIVE_HOURS, Some(used)));
+        let paid = is_paid.then(|| row(PAID_USAGE, None));
         Ok(Box::new(Player {
             vendor: a.vendor,
-            limits: is_paid.then_some(row).into_iter().collect(),
+            limits: paid.into_iter().chain(used).collect(),
             clock: self.clock.clone(),
         }))
     }
@@ -270,6 +276,7 @@ impl Rig {
         };
         let tools = Arc::new(FakeTools {
             paid: Mutex::default(),
+            used: Mutex::default(),
             choice: Mutex::default(),
             effort: Mutex::default(),
             is_slow: Mutex::default(),
@@ -810,6 +817,32 @@ fn each_reason_wakes_the_keeper_until_a_session_has_ended_with_it() {
 }
 
 #[test]
+fn what_a_whole_session_has_read_is_no_news_for_the_next_one() {
+    let mut r = Records::new();
+    let mut session = json!({"id": "w1", "role": "keeper", "account": "claude-1",
+        "tool_version": "1", "state": "started"});
+    r.owner("n1", "Use blue.");
+    r.add("session.changed", "runner", session.clone());
+    for n in 1..=2 {
+        r.task(&format!("t{n}"), "ended");
+        r.call(&format!("c{n}"), json!({"end": "ended", "line": "ok"}));
+        r.wake(&format!("k{n}"), Some(&format!("c{n}")), "half");
+    }
+    session["state"] = json!("ended");
+    session["end"] = json!("ended");
+    session["seen"] = json!(["t1", "c1", "k1"]);
+    r.add("session.changed", "runner", session);
+    let new = "t2 ended; c2 (queue) says: half; c2 (bench) ended: ok";
+    assert_eq!(r.why().unwrap(), new);
+    // Its notes are gone with the talk, and what they said of it too.
+    let back = json!({"id": "n2", "who": "owner", "text": "Use red.", "instead_of": "n1"});
+    r.add("message.said", "owner", back);
+    let why = r.why().unwrap();
+    assert!(why.contains("; t1 ended; t2 ended; "), "{why}");
+    assert!(why.contains("; c1 (bench) ended: ok; "), "{why}");
+}
+
+#[test]
 fn many_calls_and_many_wakes_are_told_in_a_few_words() {
     let mut r = Records::new();
     r.keeper("w1", "ended", json!({}));
@@ -953,6 +986,34 @@ fn with_nothing_planned_it_is_woken_once_more_and_not_again() {
     r.task("t1", "ended");
     r.keeper("w3", "ended", json!({"why": "t1 ended"}));
     assert_eq!(r.why().unwrap(), NOTHING);
+
+    // A look at what was over before is nothing new.
+    r.keeper("w4", "ended", json!({"why": NOTHING, "seen": ["t1"]}));
+    assert_eq!(r.why(), None);
+}
+
+/// It is not woken for an end that it has read, and still the goal does not stand still after it.
+#[test]
+fn a_keeper_that_went_on_with_nothing_planned_is_woken_again() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.open(&[]);
+    r.tick();
+    for _ in 0..2 {
+        let keeper = r.keeper().unwrap();
+        assert_eq!(keeper.why.as_deref(), Some(NOTHING));
+        r.instrument(&keeper, "bench", &[("run", "#!/bin/sh\necho 5\n")]);
+        let id = r.runs(&keeper, &["bench"]);
+        r.ended(&id);
+        r.client(&keeper, &["look", &id], "");
+        r.end(&keeper, "");
+        r.tick();
+    }
+    let keeper = r.keeper().unwrap();
+    assert_eq!(keeper.why.as_deref(), Some(NOTHING));
+    r.client(&keeper, &["look", "c1"], "");
+    r.end(&keeper, "");
+    r.pass(3);
+    assert!(r.keeper().is_none());
 }
 
 #[test]
@@ -1527,7 +1588,8 @@ fn look_lists_what_an_account_offers_and_holds_up_nobody() {
     });
     assert_eq!(
         models,
-        "account\n  claude-1  not known how much is used\nmodels, and their efforts\n  \
+        "account\n  claude-1  not known how much is used\n  its tool did not say how much is used now: \
+         a number here is the last reading\nmodels, and their efforts\n  \
          big (Big 5): low, high\n  old\nThe owner wrote: \"Use blue.\""
     );
     let words = "\nits tool did not say which models it has: codex app-server timed out after 30s";
@@ -2092,9 +2154,11 @@ fn a_worker_has_the_instruments_and_nothing_else_of_the_keeper() {
         &["say", "Hello."],
         &["wait", "3d"],
         &["keeper", "claude-1"],
+        &["instrument", "bench", "--drop", "Not needed."],
     ] {
         let said = r.is_refused(&worker, line);
-        let has = "you have look, run, wait c7, stop c7 and instrument";
+        let has = "you have look, run, wait c7, stop c7 for a call of yours, and instrument \
+                   without --drop";
         assert_eq!(said, format!("that is for the keeper; {has}"));
     }
     assert!(r.asks(&worker, &["look"]).contains("running\n  t1  "));
@@ -2103,13 +2167,146 @@ fn a_worker_has_the_instruments_and_nothing_else_of_the_keeper() {
     r.owner_says("Secret.");
     assert!(!r.asks(&worker, &["look"]).contains("Secret."));
 
-    // It builds an instrument, calls it, ends the call, and takes it out of use.
+    // It builds an instrument, calls it, and ends the call.
     r.instrument(&worker, "bench", &[("run", LONG)]);
     r.runs(&worker, &["bench"]);
     let said = r.asks(&worker, &["stop", "c1", "too slow"]);
     assert_eq!(said, "c1 is stopped");
-    r.asks(&worker, &["instrument", "bench", "--drop", "Not needed."]);
-    assert_eq!(instruments_in_use(r.l()).unwrap(), []);
+}
+
+/// The keeper waits for its own calls, and would never hear that somebody else ended one.
+#[test]
+fn a_worker_ends_no_call_of_another_and_the_keeper_hears_what_it_put_in_use() {
+    let mut r = Rig::new(&FOUR);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.instrument(&keeper, "bench", &[("run", LONG)]);
+    r.runs(&keeper, &["bench"]);
+    r.asks(&keeper, &["task", "First."]);
+    r.asks(&keeper, &["task", "Second."]);
+    r.end(&keeper, "");
+    let [first, second] = ["t1", "t2"].map(|t| r.worker(t).unwrap());
+    r.runs(&first, &["bench"]);
+    for (id, whose) in [("c1", "the keeper"), ("c2", "t1")] {
+        assert_eq!(
+            r.is_refused(&second, &["stop", id, "It is in the way."]),
+            format!("{id} is a call of {whose}: only the keeper can stop it")
+        );
+    }
+
+    // A new set is no reason by itself, and is told with the next one.
+    r.instrument(&second, "bench", &[]);
+    r.pass(3);
+    assert!(r.keeper().is_none());
+    let look = r.asks(&second, &["look"]);
+    assert!(look.contains("\n  bench  o2, since "), "{look}");
+    assert!(look.contains(" by t2: It helps.\n"), "{look}");
+    let look = r.asks(&second, &["look", "bench"]);
+    assert!(look.starts_with("bench, o2, put in use "), "{look}");
+    assert_eq!(look.matches(" by t2").count(), 2, "{look}");
+    r.end(&first, "Done.");
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let why = "t1 ended; t2 put bench in use as o2";
+    assert_eq!(keeper.why.as_deref(), Some(why));
+    for id in ["c1", "c2"] {
+        assert_eq!(
+            r.asks(&keeper, &["stop", id, "Enough."]),
+            format!("{id} is stopped")
+        );
+    }
+    r.asks(&keeper, &["instrument", "bench", "--drop", "Enough."]);
+    r.end(&keeper, "");
+    r.pass(3);
+    assert!(r.keeper().is_none());
+}
+
+/// What the keeper has read to its end is told once. An answer that came late may have had no reader.
+#[test]
+fn the_keeper_is_not_woken_for_an_end_that_it_has_read() {
+    let mut r = Rig::new(&FOUR);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let (go, half) = (r.top().join("go"), r.top().join("half"));
+    let then = format!("ask wake half; touch '{}'; echo 5", half.display());
+    r.instrument(&keeper, "bench", &[("run", &once(&go, &then))]);
+    r.asks(&keeper, &["task", "First."]);
+    r.asks(&keeper, &["task", "Second."]);
+    let first = r.worker("t1").unwrap();
+    r.runs(&first, &["bench"]);
+    r.runs(&keeper, &["bench"]);
+    r.runs(&keeper, &["bench"]);
+    // It is asked before the end and answered after it.
+    let folder = r.folder(&keeper);
+    let mut waits = Command::new(folder.join("ask"));
+    let waits = waits.args(["wait", "c2"]).stdout(Stdio::piped()).spawn();
+    let waits = std::thread::spawn(move || waits.unwrap().wait_with_output().unwrap());
+    r.until("it waits", |_| {
+        let taken = fs::read_dir(folder.join("outbox")).unwrap().flatten();
+        let mut names = taken.map(|e| e.file_name().into_string().unwrap());
+        names.any(|name| name.ends_with(".taken"))
+    });
+    fs::write(&go, "").unwrap();
+    r.until("the wait ends", |_| waits.is_finished());
+    assert!(waits.join().unwrap().stdout.ends_with(b"it printed:\n5\n"));
+    for id in ["c1", "c3"] {
+        r.ended(id);
+    }
+    r.end(&first, "# Report\n\nIt works.");
+    r.client(&keeper, &["look", "t1"], "");
+    // This one is over: the answer comes at once.
+    r.client(&keeper, &["wait", "c3"], "");
+    // The list of all does not count: one line of it may be all that the keeper reads.
+    let all = r.client(&keeper, &["look"], "");
+    let all = String::from_utf8(all.stdout).unwrap();
+    assert!(all.contains("\n  c2  bench: 5\n"), "{all}");
+    r.end(&keeper, "");
+    let next = r.keeper().unwrap();
+    let why = next.why.clone().unwrap();
+    let mut why: Vec<&str> = why.split("; ").collect();
+    // Which of the two spoke first is chance.
+    why.sort();
+    let left = [
+        "c1 (bench) says: half",
+        "c2 (bench) ended: 5",
+        "c2 (bench) says: half",
+    ];
+    assert_eq!(why, left);
+    r.client(&next, &["look", "c1"], "");
+    r.end(&next, "");
+    r.pass(3);
+    assert!(r.keeper().is_none());
+}
+
+#[test]
+fn an_answer_that_nobody_printed_or_a_session_that_was_cut_off_loses_no_news() {
+    let mut r = Rig::new(&FOUR);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.instrument(&keeper, "bench", &[("run", "#!/bin/sh\necho 5\n")]);
+    r.asks(&keeper, &["task", "First."]);
+    r.asks(&keeper, &["task", "Second."]);
+    r.end(&keeper, "");
+    let first = r.worker("t1").unwrap();
+    r.instrument(&first, "bench", &[]);
+    r.end(&first, "Done.");
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.runs(&keeper, &["bench"]);
+    r.ended("c1");
+    // Printed, but this one is cut off.
+    assert!(r.client(&keeper, &["look", "c1"], "").status.success());
+    r.end_as(&keeper, limit(r.clock.now() + Duration::hours(3)));
+    let next = r.keeper().unwrap();
+    let why = "t1 ended; c1 (bench) ended: 5; t1 put bench in use as o2";
+    assert_eq!(next.why, Some(again(why)));
+    // The tool broke the command off: the answer stays where it is.
+    r.runs(&next, &["bench"]);
+    r.ended("c2");
+    assert!(r.sends(&next, &["look", "c2"]).exists());
+    r.end(&next, "");
+    let last = r.keeper().unwrap();
+    assert_eq!(last.why.as_deref(), Some("c2 (bench) ended: 5"));
 }
 
 #[test]
@@ -2603,6 +2800,83 @@ fn a_look_shows_the_last_calls_and_how_many_there_were_before() {
 }
 
 #[test]
+fn a_look_shows_the_last_tasks_and_what_their_workers_said() {
+    let mut r = Rig::new(&FOUR);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let open = |r: &mut Rig| {
+        let said = r.asks(
+            &keeper,
+            &["task", "Names: A is B.\nWrite it.", "--from", "t0"],
+        );
+        let id = said.split(' ').next().unwrap().to_string();
+        r.until("it is at work", |r| r.worker(&id).is_some());
+        r.worker(&id).unwrap()
+    };
+    // The first one ends last.
+    let first = open(&mut r);
+    for n in 2..=22 {
+        let worker = open(&mut r);
+        r.end(&worker, &format!("## Result\n\nIt is {n}."));
+    }
+    let silent = open(&mut r);
+    r.end_as(&silent, Played::default());
+    r.end(&first, &format!("Done.\n{}", "word ".repeat(100)));
+    let look = r.asks(&keeper, &["look"]);
+    let (_, ended) = look.split_once("\nended\n").unwrap();
+    let lines: Vec<&str> = ended.lines().collect();
+    assert!(lines[0].starts_with("  t1  Done. word word "), "{ended}");
+    assert!(
+        lines[0].ends_with(" ...") && lines[0].len() < 220,
+        "{ended}"
+    );
+    assert_eq!(
+        lines[1],
+        "  t23  said nothing; its task was: Names: A is B."
+    );
+    assert_eq!(lines[2], "  t22  ## Result It is 22.");
+    assert_eq!((lines.len(), lines[20]), (21, "  and 3 before"), "{ended}");
+    // Each of them is still there by its ID.
+    let look = r.asks(&keeper, &["look", "t2"]);
+    assert!(
+        look.contains("its last words: ## Result\n\nIt is 2.\n"),
+        "{look}"
+    );
+}
+
+/// The end of the task and of every call counts as read after it.
+#[test]
+fn a_look_at_a_task_shows_all_that_its_worker_did() {
+    let mut r = Rig::new(&FOUR);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.instrument(&keeper, "bench", &[("run", "#!/bin/sh\necho 5\n")]);
+    r.asks(&keeper, &["task", "First."]);
+    let worker = r.worker("t1").unwrap();
+    r.instrument(&worker, "bench", &[]);
+    let id = r.runs(&worker, &["--version", ".", "bench"]);
+    r.ended(&id);
+    // More than a look at the instrument shows.
+    for _ in 0..51 {
+        r.runs(&worker, &["bench"]);
+    }
+    r.ended("c52");
+    r.until("all have ended", |r| {
+        calls(r.l()).unwrap().iter().all(|c| c.end.is_some())
+    });
+    r.end(&worker, "Done.");
+    let look = r.client(&keeper, &["look", "t1"], "");
+    let look = String::from_utf8(look.stdout).unwrap();
+    let start = "\nput bench in use as o2: It helps.\ncalls\n  c52  bench: 5\n";
+    assert!(look.contains(start), "{look}");
+    let end = "\n  c2  bench: 5\nversion t1.1, from t0\n  c1  bench: 5\n";
+    assert!(look.contains(end), "{look}");
+    r.end(&keeper, "");
+    let why = format!("{NOTHING}; t1 put bench in use as o2");
+    assert_eq!(r.keeper().unwrap().why, Some(why));
+}
+
+#[test]
 fn what_a_call_leaves_running_is_ended() {
     let mut r = Rig::new(&FOUR);
     r.tick();
@@ -3078,6 +3352,9 @@ fn a_look_says_how_much_of_each_limit_is_used() {
                 used,
                 resets_at: None,
             };
+            if account.id == "agy-1" {
+                account.limits.others = [(WEEK.to_string(), window(0.0))].into();
+            }
             account.limits.windows = match account.id.as_str() {
                 "agy-1" => [(FIVE_HOURS, 0.75), (WEEK, 0.3)]
                     .map(|(name, used)| (name.to_string(), window(used)))
@@ -3090,12 +3367,47 @@ fn a_look_says_how_much_of_each_limit_is_used() {
     }
     let look = r.asks(&keeper, &["look"]);
     for line in [
-        "agy-1  75 % used of 5 hours; 30 % used of the week\n",
+        "agy-1  75 % used of 5 hours; 30 % used of the week\n  \
+         agy-1 for models of other vendors  0 % used of the week\n",
         "codex-1  50 % used\n",
         "claude-1  not known how much is used\n",
     ] {
         assert!(look.contains(line), "{look}");
     }
+    // Those models may be open when the rest is used up.
+    r.close_account("agy-1", "", r.clock.now() + Duration::hours(3));
+    let look = r.asks(&keeper, &["look"]);
+    let (_, agy) = look.split_once("\n  agy-1  closed until ").unwrap();
+    let line = "\n  agy-1 for models of other vendors  0 % used of the week\n";
+    assert!(agy.contains(line), "{look}");
+}
+
+/// The last reading is from the last start or end of a session: with long ones it is old.
+#[test]
+fn a_look_at_an_account_asks_how_much_is_used_now() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.tools.used.lock().unwrap().insert("claude-1".into(), 0.71);
+    let look = r.asks(&keeper, &["look"]);
+    assert!(look.contains("claude-1  not known how much is used\n"));
+    let ask = |r: &mut Rig| {
+        let answer = r.sends(&keeper, &["look", "claude-1"]);
+        r.until("it has an answer", |_| answer.exists());
+        let reply: Reply = serde_json::from_slice(&fs::read(answer).unwrap()).unwrap();
+        reply.text
+    };
+    let used = "account\n  claude-1  71 % used of 5 hours\n";
+    let text = ask(&mut r);
+    assert!(text.starts_with(&format!("{used}models, ")), "{text}");
+    // It is noted for everybody.
+    let look = r.asks(&keeper, &["look"]);
+    assert!(look.contains("claude-1  71 % used of 5 hours\n"), "{look}");
+    // The tool answers, but without a number.
+    r.tools.used.lock().unwrap().clear();
+    let text = ask(&mut r);
+    let old = "  its tool did not say how much is used now: a number here is the last reading\n";
+    assert!(text.starts_with(&format!("{used}{old}models, ")), "{text}");
 }
 
 // --- services -------------------------------------------------------------------------------------

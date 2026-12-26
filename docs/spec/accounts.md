@@ -18,7 +18,7 @@ The owner wants one pool of accounts, used evenly and to the full, that is conne
 
 ## Which account serves
 
-Work goes on until an account says that it is used up, then on another account. Of the open accounts, the one with the fewest running sessions of this goal goes first; then the one with the lowest used part of its fullest window; then the one that has rested longest. What the tool says is kept for each limit by its name, `five_hour` and `week`; one for a single model keeps its own. A session that heard of one limit says nothing about the others. The used part is that of the fullest limit that has not begun again, and 0 when none is known. There is no limit on the sessions of an account, and none is kept free for the keeper (2026-12-26). The owner: "if it infers I want 10 workers on it, then lesgo I guess". The first real goals had three tasks for three accounts, and two of them waited for more than ten minutes. An account that is used up says so itself.
+Work goes on until an account says that it is used up, then on another account. Of the open accounts, the one with the fewest running sessions of this goal goes first; then the one with the lowest used part of its fullest window; then the one that has rested longest. What the tool says is kept for each limit by its name, `five_hour` and `week`; one for a single model keeps its own. A session that heard of one limit says nothing about the others. In `agy` the models of other vendors have limits of their own: they are kept apart (`others`), `./ask look` shows them, and they count neither for this choice nor in the window. The used part is that of the fullest limit that has not begun again, and 0 when none is known. There is no limit on the sessions of an account, and none is kept free for the keeper (2026-12-26). The owner: "if it infers I want 10 workers on it, then lesgo I guess". The first real goals had three tasks for three accounts, and two of them waited for more than ten minutes. An account that is used up says so itself.
 
 **What is named waits.** A task for `claude/NAME` waits until an account of that vendor is open for that model, one for `claude-2` until that account is open, and tasks after it go on. When only the owner can open it, the keeper and the owner are told ([keeper](keeper.md#what-wakes-the-keeper)). The keeper does not wait: while the one that it named for itself cannot be used, any other account serves, so that the owner is always heard.
 
@@ -26,7 +26,7 @@ Work goes on until an account says that it is used up, then on another account. 
 
 | How it ended | The account |
 |---|---|
-| limit | closed for that model until the reset; without a time, for 10 minutes (PROPOSED) |
+| limit | closed for that model until the reset; without a time, for 10 minutes (PROPOSED). The reset of a limit that was read as full goes before the time in the tool's words, but not in `agy`: there it can be the limit of other models |
 | throttle, failure | closed for that model for 10 minutes (PROPOSED) |
 | signed out | out of use until the owner connects it again; nothing, if they did so after the session began |
 | anything else | as it was |

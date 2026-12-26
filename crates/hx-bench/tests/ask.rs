@@ -246,6 +246,9 @@ fn a_request_goes_out_and_its_answer_is_printed() {
     assert!(request.id.bytes().all(|b| b.is_ascii_digit() || b == b'-'));
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(out.stdout, b"t5, from t0, open\n");
+    // It has been printed: hx sees that by the file.
+    let inbox = tmp.path().join("inbox");
+    assert_eq!(fs::read_dir(inbox).unwrap().count(), 0);
 
     let (_, out) = ask(
         tmp.path(),

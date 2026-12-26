@@ -30,7 +30,7 @@ An instrument is a folder `instruments/NAME/` in the keeper's folder. There are 
 
 NAME has letters, digits, `-` and `_`, does not begin with `-`, and does not look like an ID such as `t3` or `c7`.
 
-**Putting it in use** copies the folder, without `data/`, to `instruments/<o3>/` in the home of the goal. This is the set `o3`. So what runs is what was put in use, while the work on the folder goes on. A link is copied as a link, wherever it leads. The newest set of a name counts, and the others are the history. Calls that run go on with the set they began with. A running service ends, without `stop`, and starts again from the new set.
+**Putting it in use** copies the folder, without `data/`, to `instruments/<o3>/` in the home of the goal. This is the set `o3`. So what runs is what was put in use, while the work on the folder goes on. A link is copied as a link, wherever it leads. The newest set of a name counts, and the others are the history. A worker can do it too, because the keeper may have one build or repair an instrument; the set then says for which task, `look` shows it, and the keeper [hears of it](keeper.md#what-wakes-the-keeper). Only the keeper can take one out of use. Calls that run go on with the set they began with. A running service ends, without `stop`, and starts again from the new set.
 
 ## What a program gets
 
@@ -60,7 +60,7 @@ What hx keeps of a call is in `$HX_CALL/.hx/`: `out`, `err`, `in`, `pid.json`, a
 |---|---|
 | `ended` | exit code 0 |
 | `failed, exit code 3`, `failed, signal 9`, `failed, it could not be started: ...` | any other end. No exit code means more to hx than this |
-| `stopped: WHY` | the keeper or a worker stopped it |
+| `stopped: WHY` | the keeper stopped it, or the worker that had called it |
 | `cut off: hx was stopped`, `cut off: hx broke off` | hx went away while it ran |
 
 **hx never starts a call a second time**: that could do a thing in the world twice. After a stop or a crash what is left of its processes is ended, the call gets its end, and the keeper hears of it and decides. What a program needs to go on later, it can keep in `$HX_DATA`.

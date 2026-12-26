@@ -20,7 +20,7 @@ use crate::env::{AllowListEnvBuilder, EnvConfig};
 use crate::error::{AdapterError, Result};
 use crate::types::{
     LegStartSpec, LimitWhat, NormalEvent, NormalEventKind, ParsedStream, PreflightOutcome,
-    QuotaProbeRow, SessionHandle, TokenCounts, ToolPhase,
+    QuotaProbeRow, SessionHandle, TokenCounts, ToolPhase, OF_OTHERS,
 };
 
 /// Default pinned Antigravity CLI version.
@@ -48,7 +48,7 @@ pub struct AgyAdapterConfig {
     /// Optional parent-environment override for hermetic API-key refusal tests.
     pub parent_env_override: Option<BTreeMap<String, String>>,
     /// Extra CLI arguments (e.g. `--scenario <path>` when driving `hx-stub`).
-    /// Never permitted to contain `acp`, `--bare`, or non-Gemini model overrides.
+    /// Never permitted to contain `acp` or `--bare`.
     pub extra_args: Vec<String>,
     /// Extra environment variables (validated through the API-key guard).
     pub extra_env: BTreeMap<String, String>,
@@ -243,7 +243,8 @@ pub fn ensure_no_forbidden_agy_flags(args: &[String]) -> Result<()> {
 /// Parses `agy usage --json` output (`command.data.groups[].buckets[]`) into `QuotaProbeRow`s
 ///.
 ///
-/// - Reads ONLY buckets of the Gemini pool (non-Gemini vendor pools are skipped).
+/// - The models of other vendors have a pool of their own: its rows begin with [`OF_OTHERS`]. A bucket
+///   that names neither them nor Gemini is skipped.
 /// - Computes `used_fraction = (1.0 - remaining_fraction).clamp(0.0, 1.0)`.
 /// - Maps five-hour and weekly buckets to `"five_hour"` and `"week"`.
 pub fn parse_agy_usage_json(raw_json: &str, now: DateTime<Utc>) -> Result<Vec<QuotaProbeRow>> {
@@ -279,9 +280,6 @@ pub fn parse_agy_usage_json(raw_json: &str, now: DateTime<Utc>) -> Result<Vec<Qu
                 .or_else(|| group.get("pool"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if !is_gemini_pool_name(group_id) && !group_id.is_empty() {
-                continue;
-            }
             if let Some(buckets) = group.get("buckets").and_then(Value::as_array) {
                 for bucket in buckets {
                     if let Some(row) = parse_agy_bucket(bucket, group_id, now) {
@@ -315,10 +313,14 @@ fn parse_agy_bucket(bucket: &Value, group_id: &str, now: DateTime<Utc>) -> Optio
         .or_else(|| obj.get("window"))
         .and_then(Value::as_str)?;
 
-    // Reject non-Gemini buckets even if nested under an unnamed group.
-    if !is_gemini_pool_bucket(group_id, bucket_id) {
+    let names = [group_id, bucket_id].map(str::to_ascii_lowercase);
+    let pool = if names.iter().any(|name| is_of_other_vendor(name)) {
+        OF_OTHERS
+    } else if names.iter().any(|name| name.contains("gemini")) {
+        ""
+    } else {
         return None;
-    }
+    };
 
     let used_fraction = obj
         .get("remaining_fraction")
@@ -347,7 +349,7 @@ fn parse_agy_bucket(bucket: &Value, group_id: &str, now: DateTime<Utc>) -> Optio
 
     Some(QuotaProbeRow {
         provider: "agy".to_string(),
-        window,
+        window: format!("{pool}{window}"),
         used_fraction,
         resets_at,
         window_duration_secs,
@@ -356,7 +358,7 @@ fn parse_agy_bucket(bucket: &Value, group_id: &str, now: DateTime<Utc>) -> Optio
     })
 }
 
-fn contains_non_gemini_vendor(lower: &str) -> bool {
+fn is_of_other_vendor(lower: &str) -> bool {
     for forbidden in [
         "claude",
         "anthropic",
@@ -370,35 +372,13 @@ fn contains_non_gemini_vendor(lower: &str) -> bool {
         "partner",
         "third_party",
         "third-party",
+        "3p",
     ] {
         if lower.contains(forbidden) {
             return true;
         }
     }
     false
-}
-
-fn is_gemini_pool_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if lower.is_empty() {
-        return true;
-    }
-    if contains_non_gemini_vendor(&lower) {
-        return false;
-    }
-    lower.contains("gemini")
-}
-
-/// Explicit Gemini pool allow-list:
-/// Either the group ID or the bucket ID MUST explicitly identify Gemini, and neither may
-/// reference another vendor/model family (`claude`, `opus`, `sonnet`, `haiku`, `codex`, `gpt`, etc.).
-fn is_gemini_pool_bucket(group_id: &str, bucket_id: &str) -> bool {
-    let g = group_id.to_ascii_lowercase();
-    let b = bucket_id.to_ascii_lowercase();
-    if contains_non_gemini_vendor(&g) || contains_non_gemini_vendor(&b) {
-        return false;
-    }
-    g.contains("gemini") || b.contains("gemini")
 }
 
 /// Maps Antigravity bucket IDs to canonical window names.

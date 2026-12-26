@@ -51,10 +51,12 @@ pub(crate) fn find_in_use(l: &Ledger, name: &str) -> Result<Instrument> {
 }
 
 impl KeeperLoop {
-    /// Puts `instruments/NAME` of the keeper in use as it is now. Whatever is in it is not checked.
+    /// Puts `instruments/NAME` of the keeper in use as it is now, for the worker of `task` or for the
+    /// keeper. Whatever is in it is not checked.
     pub(crate) fn use_instrument(
         &self,
         records: &mut Records,
+        task: Option<&str>,
         name: String,
         text: String,
     ) -> Result<String> {
@@ -81,7 +83,15 @@ impl KeeperLoop {
             let port = port_of(records, &name)?;
             said += &format!("; its serve gets the address {}", address(port));
         }
-        set_instrument(records, id, name, InstrumentState::InUse, text)?;
+        let set = Instrument {
+            id,
+            name,
+            state: InstrumentState::InUse,
+            text,
+            task: task.map(String::from),
+            at: DateTime::UNIX_EPOCH,
+        };
+        record(records, "instrument.set", &set)?;
         Ok(said)
     }
 
@@ -93,9 +103,16 @@ impl KeeperLoop {
         why: String,
     ) -> Result<String> {
         find_in_use(records.ledger(), &name)?;
-        let id = next_id(records.ledger(), "o")?;
         let said = format!("{name} is not in use any more");
-        set_instrument(records, id, name, InstrumentState::Dropped, why)?;
+        let set = Instrument {
+            id: next_id(records.ledger(), "o")?,
+            name,
+            state: InstrumentState::Dropped,
+            text: why,
+            task: None,
+            at: DateTime::UNIX_EPOCH,
+        };
+        record(records, "instrument.set", &set)?;
         Ok(said)
     }
 
@@ -137,24 +154,6 @@ impl KeeperLoop {
         }
         Ok(())
     }
-}
-
-fn set_instrument(
-    records: &mut Records,
-    id: String,
-    name: String,
-    state: InstrumentState,
-    text: String,
-) -> Result<()> {
-    let at = DateTime::UNIX_EPOCH;
-    let set = Instrument {
-        id,
-        name,
-        state,
-        text,
-        at,
-    };
-    record(records, "instrument.set", &set)
 }
 
 /// All of a text in one line, as short as a record wants it.

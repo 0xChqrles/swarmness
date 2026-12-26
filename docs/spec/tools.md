@@ -38,7 +38,7 @@ For the sign-in that a tool has on this Mac anyway, the variable for the account
 - `CLAUDE_CODE_EFFORT_LEVEL` in the owner's own settings of the tool goes before all of this [V], and hx does not see it.
 - `agy` gets none: the effort can be a part of the model's name there, and whether the two can clash was not tried. By themselves its models take `high` or `medium` [V].
 
-**Models.** hx knows no names. In `agy` every model that `agy models` lists can be named, those of other vendors too. They have a separate limit [V], which hx does not show: when it is used up, only that model is closed. Some advanced ones need telemetry on [V]: hx never switches it on. `agy` rejected very long sessions with a bare 429 while the plan had room [R].
+**Models.** hx knows no names. In `agy` every model that `agy models` lists can be named, those of other vendors too. They have a separate limit [V]. hx reads it, keeps it apart and shows it to the agents, not yet to the owner. When it is used up, only the model that met it is closed. Some advanced ones need telemetry on [V]: hx never switches it on. `agy` rejected very long sessions with a bare 429 while the plan had room [R].
 
 ## Reading the stream
 
