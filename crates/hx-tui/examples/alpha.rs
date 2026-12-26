@@ -11,7 +11,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use hx_adapters::accounts::{Account, Closed, Limits, Model};
 use hx_adapters::ProviderKind;
-use hx_core::keeper::{Instrument, SessionState, TaskState, GOAL};
+use hx_core::keeper::{Instrument, SessionEnd, SessionState, TaskState, GOAL};
 use hx_core::{record_charter, Ledger};
 use hx_tui::alpha::data::{papers, read_goal, View};
 use hx_tui::alpha::App;
@@ -269,9 +269,24 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     let mut a = app(no_goal(vec![account("claude-1", Some(0.61)), out.clone()]));
     press(
         &mut a,
-        &[KeyCode::Esc, KeyCode::Down, KeyCode::Enter, KeyCode::Down],
+        &[KeyCode::Tab, KeyCode::Down, KeyCode::Enter, KeyCode::Down],
     );
     all.push(("accounts", a));
+    // What the tools said about them.
+    let mut near = account("claude-2", Some(0.93));
+    near.selected = false;
+    let mut view = no_goal(vec![
+        account("claude-1", Some(0.5)),
+        account("codex-1", Some(0.78)),
+    ]);
+    view.others = vec![near, here("agy-1")];
+    let mut a = app(view);
+    press(&mut a, &[KeyCode::Tab, KeyCode::Down, KeyCode::Enter]);
+    let asked = a.to_ask();
+    for (account, address) in asked.iter().zip(["me@home.example", "me@work.example"]) {
+        a.show_address(&account.id, Some(address.to_string()));
+    }
+    all.push(("accounts-asked", a));
     for (name, keys) in [
         ("keeper", &[][..]),
         (
@@ -280,7 +295,7 @@ pub fn scenes() -> Vec<(&'static str, App)> {
         ),
     ] {
         let mut a = app(no_goal(one()));
-        press(&mut a, &[KeyCode::Esc]);
+        press(&mut a, &[KeyCode::Tab]);
         press(&mut a, &[KeyCode::Down, KeyCode::Down, KeyCode::Enter]);
         a.show_models(ProviderKind::Claude, Some(models()));
         press(&mut a, keys);
@@ -294,6 +309,11 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     let mut h = Home::new("Show that every even number above two is a sum of two primes");
     h.session("w1", None, "claude-1");
     all.push(("talk-thinking", app(h.view())));
+    let mut stopped = h.view();
+    stopped.sessions[0].state = SessionState::Ended;
+    stopped.sessions[0].end = Some(SessionEnd::Interrupted);
+    stopped.sessions[0].ended_at = Some(Utc::now());
+    all.push(("talk-interrupted", app(stopped)));
     let words = "Before I build anything: do you want the whole statement, or is every number up \
         to a bound enough for you? The whole one is open, so I would start with steps that a \
         checker can confirm one by one.";
@@ -303,10 +323,10 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     let mut h = at_work();
     all.push(("work", app(h.view())));
     let mut a = app(h.view());
-    press(&mut a, &[KeyCode::Esc, KeyCode::Down]);
+    press(&mut a, &[KeyCode::Tab, KeyCode::Down]);
     all.push(("menu", a));
     let mut a = app(h.view());
-    press(&mut a, &[KeyCode::Esc]);
+    press(&mut a, &[KeyCode::Tab]);
     press(&mut a, &[KeyCode::Down; 3]);
     press(
         &mut a,
@@ -331,6 +351,12 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     }
     view.instruments[0].at = ago(9, 50);
     all.push(("night", app(view.clone())));
+    let mut a = app(view.clone());
+    press(&mut a, &[KeyCode::Esc, KeyCode::Esc]);
+    all.push(("back", a));
+    let mut a = app(view.clone());
+    press(&mut a, &[KeyCode::Esc, KeyCode::Esc, KeyCode::Enter]);
+    all.push(("reword", a));
     view.instruments[0].at = ago(4, 0);
     all.push(("question", app(view.clone())));
     // The keeper put several in use after its question.
@@ -359,7 +385,7 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     );
     all.push(("two", app(h.view())));
     let mut a = app(h.view());
-    press(&mut a, &[KeyCode::Esc]);
+    press(&mut a, &[KeyCode::Tab]);
     press(&mut a, &[KeyCode::Down; 2]);
     press(&mut a, &[KeyCode::Enter]);
     all.push(("history", a));
@@ -368,7 +394,7 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     let view = h.view();
     let words = papers(h.dir.path(), &view.instruments, "o4").expect("papers");
     let mut a = app(view);
-    press(&mut a, &[KeyCode::Esc]);
+    press(&mut a, &[KeyCode::Tab]);
     press(&mut a, &[KeyCode::Down; 2]);
     press(&mut a, &[KeyCode::Enter]);
     a.show_papers(words);

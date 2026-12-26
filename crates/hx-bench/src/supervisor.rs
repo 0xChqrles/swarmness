@@ -149,6 +149,8 @@ pub enum OwnerCommand {
     },
     Drain,
     Stop,
+    /// Stops the keeper of a goal, and nothing else, until the owner writes.
+    Interrupt,
     Ask {
         kind: String,
         statement: String,
@@ -507,6 +509,15 @@ pub fn apply_owner_command(
                 data: None,
             })
         }
+
+        // Only a supervisor has a keeper at work, and it does this itself.
+        OwnerCommand::Interrupt => Ok(ControlResponse {
+            v: 1,
+            id: req_id.to_string(),
+            ok: true,
+            message: "the keeper is not at work".to_string(),
+            data: None,
+        }),
 
         OwnerCommand::Stop => {
             write_stop_file(home_dir)?;
@@ -2599,6 +2610,9 @@ impl<S: AlertSink> Supervisor<S> {
                 },
                 data: Some(json!({"all_groups_gone": clean})),
             });
+        }
+        if matches!(req.command, OwnerCommand::Interrupt) {
+            self.interrupt_keeper(now)?;
         }
         let answer = apply_owner_command(
             &self.config.home_dir,

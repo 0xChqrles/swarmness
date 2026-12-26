@@ -502,7 +502,14 @@ impl Rig {
 
     fn owner_says(&mut self, text: &str) {
         let text = text.to_string();
-        self.owner(OwnerDecision::Say { text }).unwrap();
+        let instead_of = None;
+        self.owner(OwnerDecision::Say { text, instead_of }).unwrap();
+    }
+
+    /// The owner goes back to what they said there, and says this instead.
+    fn owner_goes_back(&mut self, to: &str, text: &str) -> Result<String, String> {
+        let (text, instead_of) = (text.to_string(), Some(to.to_string()));
+        self.owner(OwnerDecision::Say { text, instead_of })
     }
 
     fn close_account(&self, id: &str, model: &str, until: DateTime<Utc>) {
@@ -1337,6 +1344,144 @@ fn the_owner_chooses_the_keeper() {
     choose(&r, None);
     let any = next(&mut r);
     assert_eq!((any.1, any.2), (None, None));
+}
+
+/// Esc in the window: the keeper stops and waits for the owner. Nobody else does.
+#[test]
+fn the_owner_can_stop_the_keeper_alone() {
+    let mut r = Rig::new(&["claude-1", "codex-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.asks(&keeper, &["task", "Write it."]);
+    r.tick();
+    let worker = r.worker("t1").unwrap();
+    let now = r.clock.now();
+    r.sup().interrupt_keeper(now).unwrap();
+    // Not even the end of a worker starts it again.
+    r.tick();
+    r.end(&worker, "Written.");
+    r.tick();
+    assert_eq!(r.task("t1").state, TaskState::Ended);
+    assert_eq!(r.keeper(), None);
+    // With nobody at work there is nothing to stop.
+    r.sup().interrupt_keeper(now).unwrap();
+
+    r.owner_says("Shorter.");
+    r.tick();
+    let why = r.keeper().unwrap().why.unwrap();
+    for part in [
+        "the owner wrote",
+        "t1 ended",
+        "the owner stopped your last session",
+    ] {
+        assert!(why.contains(part), "{why}");
+    }
+}
+
+/// The keeper forgets what came after that point. The workers and their work do not.
+#[test]
+fn the_owner_can_go_back_in_the_talk() {
+    let mut r = Rig::new(&["claude-1", "codex-1"]);
+    let notes = r.work.join("keeper");
+    let read = |file: &str| fs::read_to_string(notes.join(file)).unwrap_or_default();
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.asks(&keeper, &["say", "Which colour?"]);
+    write(&notes, "notes.md", "asked for the colour");
+    write(&notes, "notes/more.md", "red or blue");
+    r.end_keeper();
+    r.owner_says("Red.");
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.asks(&keeper, &["task", "Paint it red."]);
+    r.asks(&keeper, &["say", "Red it is."]);
+    write(&notes, "notes.md", "red");
+    write(&notes, "notes/more.md", "only red");
+    r.tick();
+    let worker = r.worker("t1").unwrap();
+    r.end_keeper();
+    r.owner_says("Is it done?");
+    r.tick();
+    write(&notes, "notes.md", "red, and they ask");
+    let at_work = r.keeper().unwrap();
+
+    // Only to what the owner said, and only while it is part of the talk.
+    assert!(r.owner_goes_back("n1", "Blue.").is_err());
+    assert!(r.owner_goes_back("n9", "Blue.").is_err());
+    r.owner_goes_back("n2", "Blue.").unwrap();
+    assert!(r.owner_goes_back("n4", "Never.").is_err());
+    r.tick();
+    let next = r.keeper().unwrap();
+    assert_ne!(next.id, at_work.id);
+    assert_eq!(read("notes.md"), "asked for the colour");
+    assert_eq!(read("notes/more.md"), "red or blue");
+    let prompt = r.prompt(&next);
+    assert!(
+        prompt.contains("you: Which colour?\nowner: Blue.\n"),
+        "{prompt}"
+    );
+    for gone in ["owner: Red.", "Red it is.", "Is it done?"] {
+        assert!(!prompt.contains(gone), "{prompt}");
+    }
+    assert!(prompt.contains("the owner went back to an earlier point"));
+    // The worker is the same one, and its task is there to look at.
+    assert_eq!(r.worker("t1").unwrap().id, worker.id);
+    assert!(r.asks(&next, &["look"]).contains("t1"));
+
+    // It has happened once: what this one writes stays.
+    write(&notes, "notes.md", "blue");
+    r.tick();
+    assert_eq!(r.keeper().unwrap().id, next.id);
+    r.end_keeper();
+    assert_eq!(read("notes.md"), "blue");
+    r.tick();
+    let why = r.keeper().and_then(|k| k.why).unwrap_or_default();
+    assert!(!why.contains("went back"), "{why}");
+
+    // Once more, to the words that already stood in place of others: not to the notes of the one
+    // that was ended then, which never heard them.
+    r.owner_goes_back("n5", "Green.").unwrap();
+    r.tick();
+    assert_eq!(read("notes.md"), "asked for the colour");
+    assert_eq!(read("notes/more.md"), "red or blue");
+    assert!(r.prompt(&r.keeper().unwrap()).contains("owner: Green."));
+}
+
+/// Also before the start: the goal gets other words, and it is the same goal with the same work.
+#[test]
+fn the_owner_can_put_the_goal_in_other_words() {
+    let mut r = Rig::new(&["claude-1", "codex-1"]);
+    let notes = r.work.join("keeper/notes.md");
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.asks(&keeper, &["task", "Begin."]);
+    fs::write(&notes, "begun").unwrap();
+    r.tick();
+    let now = r.clock.now();
+    r.sup().interrupt_keeper(now).unwrap();
+    r.owner_says("Wait.");
+    r.owner_goes_back(GOAL, "Make it faster.").unwrap();
+    // Twice before anybody hears it, and over a restart of the engine.
+    r.owner_goes_back(GOAL, "Make it smaller.").unwrap();
+    r.start();
+    r.tick();
+    let next = r.keeper().unwrap();
+    let prompt = r.prompt(&next);
+    assert!(prompt.contains("The goal: Make it smaller.\n"), "{prompt}");
+    for gone in ["Make it better.", "Make it faster.", "Wait."] {
+        assert!(!prompt.contains(gone), "{prompt}");
+    }
+    assert_eq!(fs::read_to_string(&notes).unwrap(), "");
+    assert!(matches!(
+        r.task("t1").state,
+        TaskState::Open | TaskState::Running
+    ));
+    // Once more, at once: also the one that has just started goes back.
+    fs::write(&notes, "smaller").unwrap();
+    r.owner_goes_back(GOAL, "Make it red.").unwrap();
+    r.tick();
+    assert_ne!(r.keeper().unwrap().id, next.id);
+    assert_eq!(fs::read_to_string(&notes).unwrap(), "");
 }
 
 #[test]
@@ -2661,7 +2806,12 @@ fn the_owners_decisions_wait_for_no_supervisor() {
         let command = OwnerCommand::Decide { decision };
         send_owner_command(&home, command, Utc::now(), StdDuration::ZERO).unwrap()
     };
-    let say = |text: &str| send(OwnerDecision::Say { text: text.into() });
+    let say = |text: &str| {
+        send(OwnerDecision::Say {
+            text: text.into(),
+            instead_of: None,
+        })
+    };
     assert!(say("Hello.").ok);
     assert!(!say("  ").ok);
     assert!(send(OwnerDecision::End).ok);

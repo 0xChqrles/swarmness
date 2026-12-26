@@ -1233,10 +1233,10 @@ These ids count for themselves. Other records use some of the same letters and s
 
 | Type | Required | Optional | By |
 |---|---|---|---|
-| `message.said` | `id`, `who` (`owner`, `keeper`), `text` | `result` (a version that was given to the owner), and with it `branch` or `folder`: where it is | owner for `who: owner`, else runner |
+| `message.said` | `id`, `who` (`owner`, `keeper`), `text` | `result` (a version that was given to the owner), and with it `branch` or `folder`: where it is; for `who: owner` `instead_of`: the owner went back, and this stands in place of their message with this id, or of the goal (`g1`). What was said after that one is then not part of the talk any more; the records stay | owner for `who: owner`, else runner |
 | `task.changed` | `id`, `state` (`open`, `running`, `ended`, `stopped`), `text`, `from` (a version) | `model`, `no_instrument`, `said` (the worker's last words, at most 4096 bytes), `why` | runner |
 | `version.kept` | `id`, `task`, `commit`, `left_out` (paths) | `from` (absent for `t0`) | runner |
-| `session.changed` | `id`, `role` (`keeper`, `worker`), `account`, `tool_version`, `state` (`started`, `ended`) | `task`, `model`, `effort`, `why` (what woke the keeper), `end` (`ended`, `limit`, `throttle`, `signed_out`, `failed`, `silent`, `stopped`, `lost`), `words` (the tool's own error), `wake_at`, `next_keeper` (who the keeper is from its next session on, in its own words: `claude-2/NAME@high`), `named_at` (when that was said) | runner |
+| `session.changed` | `id`, `role` (`keeper`, `worker`), `account`, `tool_version`, `state` (`started`, `ended`) | `task`, `model`, `effort`, `why` (what woke the keeper), `end` (`ended`, `limit`, `throttle`, `signed_out`, `failed`, `silent`, `stopped`, `interrupted` (the owner stopped the keeper alone), `lost`), `words` (the tool's own error), `wake_at`, `next_keeper` (who the keeper is from its next session on, in its own words: `claude-2/NAME@high`), `named_at` (when that was said) | runner |
 | `instrument.set` | `id`, `name`, `state` (`in_use`, `dropped`), `text` (what it is, or why it is out of use) | | runner |
 | `call.changed` | `id`, `instrument` (its name), `set`, `args` (at most 200 characters) | `task` (whose worker called it; without one the keeper did), `version`, `line`, `end` | runner |
 | `keeper.woken` | `id`, `instrument`, `text` (at most 200 characters) | `call` (without one the service said it) | runner |

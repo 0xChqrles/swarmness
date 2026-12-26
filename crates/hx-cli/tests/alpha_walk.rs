@@ -34,6 +34,10 @@ struct Screen {
     at: (usize, usize),
     /// An escape sequence, or a letter of several bytes, that is not whole yet.
     rest: Vec<u8>,
+    /// What the terminal says when it is asked about itself.
+    answers: Vec<u8>,
+    /// It was told to say when Shift is held with Enter.
+    tells_keys_apart: bool,
 }
 
 impl Screen {
@@ -102,10 +106,16 @@ impl Screen {
                         self.at = (x - 1, y - 1);
                     }
                     b'J' => self.rows = Self::new().rows,
+                    // It can tell Shift and Enter from Enter, as iTerm2 and others can.
+                    b'u' if inside == "?" => self.answers.extend(b"\x1b[?0u"),
+                    b'u' if inside == ">1" => self.tells_keys_apart = true,
+                    b'u' if inside.starts_with('<') => self.tells_keys_apart = false,
+                    b'c' if inside.is_empty() => self.answers.extend(b"\x1b[?62c"),
                     // Back to the screen of the shell, which the other tools use.
                     b'l' if inside == "?1049" => {
                         *self = Self {
                             rest: take(&mut self.rest),
+                            answers: take(&mut self.answers),
                             ..Self::new()
                         }
                     }
@@ -160,10 +170,13 @@ impl Window {
             Arc::new(Mutex::new(Screen::new())),
         );
         let to = screen.clone();
+        let mut back = from.try_clone().unwrap();
         std::thread::spawn(move || {
             let mut bytes = [0; 4096];
             while let Ok(n @ 1..) = from.read(&mut bytes) {
-                to.lock().unwrap().take(&bytes[..n]);
+                let mut screen = to.lock().unwrap();
+                screen.take(&bytes[..n]);
+                let _ = back.write_all(&take(&mut screen.answers));
             }
         });
         Self { keys, screen, hx }
@@ -211,8 +224,8 @@ impl Window {
     /// Opens the panel and takes the entry with this name.
     fn chooses(&mut self, entry: &str) {
         // While it carries something out, the window takes no key and says so in this place.
-        self.sees(&["esc menu"]);
-        self.types("\x1b");
+        self.sees(&["tab menu"]);
+        self.types("\t");
         let panel = self.sees(&["Go back", entry]);
         // The words of the screen behind it stand beside its rows.
         let place = |l: &str| l.find("Go back").map(|at| l[..at].chars().count());
@@ -448,7 +461,12 @@ fn walk(place: &Place, name: &str, add: &[&str]) -> Window {
 /// Selects the account that this Mac has anyway, adds others, and goes on.
 fn connect(place: &Place, add: &[&str]) -> Window {
     let mut w = Window::open(place);
-    w.sees(&["Which accounts may I use?", "[ ] Claude 1 on this Mac"]);
+    // The tool has said how much of it is used.
+    w.sees(&[
+        "Which accounts may I use?",
+        "[ ] Claude 1 on this Mac",
+        "20 %",
+    ]);
     w.types(" ");
     w.sees(&["[x] Claude 1", "enter next"]);
     for account in add {
@@ -664,6 +682,34 @@ fn a_text_needs_no_instrument() {
         s.model.as_deref() == Some("big") && s.effort.as_deref() == Some("low")
     };
     assert!(keepers.iter().all(is_chosen), "{keepers:?}");
+    ends_it(&place, w);
+}
+
+/// Esc stops the keeper, twice goes back, and Shift with Enter is a new line.
+#[test]
+fn the_owner_stops_the_keeper_and_says_it_in_other_words() {
+    let place = Place::new("back");
+    let mut w = walk(&place, "back", &[]);
+    w.sees(&["The keeper is thinking.", "esc stop"]);
+    w.types("\x1b");
+    w.sees(&[
+        "I stopped thinking. Tell me how to go on.",
+        "esc esc go back",
+    ]);
+    w.types("\x1b\x1b");
+    w.sees(&["Go back to", "The goal Write a poem about the sea."]);
+    w.types("\r");
+    w.sees(&["enter go on from here", "shift+enter new line"]);
+    assert!(w.screen.lock().unwrap().tells_keys_apart);
+    w.types("\x1b[13;2uIt has to rhyme.\r");
+    w.sees(&[
+        "It rhymes now.",
+        "The goal Write a poem about the sea. It has to rhyme.",
+    ]);
+    let mut all = place.with_ledger(sessions);
+    all.retain(|s| s.task.is_none());
+    let ends: Vec<_> = all.iter().take(2).map(|s| s.end).collect();
+    assert_eq!(ends[0], Some(SessionEnd::Interrupted));
     ends_it(&place, w);
 }
 

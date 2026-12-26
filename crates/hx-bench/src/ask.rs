@@ -13,11 +13,11 @@ use std::time::{Duration as StdDuration, Instant};
 use chrono::{DateTime, Duration, Local, Utc};
 use hx_adapters::accounts::{pick, Account, Pick, Want};
 use hx_core::keeper::{
-    calls, in_use, instruments, messages, next_id, sessions, tasks, versions, wakes, Call,
+    calls, in_use, instruments, messages, next_id, sessions, talk, tasks, versions, wakes, Call,
     Instrument, InstrumentState, Message, Role, SessionState, Task, TaskState, Version, Who,
-    FAILED, GOAL,
+    FAILED,
 };
-use hx_core::{load_charter, Ledger};
+use hx_core::Ledger;
 use serde::{Deserialize, Serialize};
 
 use crate::bench::BenchService;
@@ -611,7 +611,7 @@ impl KeeperLoop {
     fn give(&self, bench: &mut BenchService, id: &str, text: String) -> Result<String> {
         let id = named_version(bench.ledger(), id)?.id;
         // Named by the goal: what is given later for it stands beside it, with a number.
-        let goal = load_charter(bench.ledger(), GOAL)?.1.goal.statement;
+        let goal = talk(bench.ledger())?.goal;
         let place = self
             .versions
             .hand_over(&id, &self.config.project, &goal)
@@ -631,6 +631,7 @@ impl KeeperLoop {
             result: Some(id),
             branch,
             folder,
+            instead_of: None,
             at: DateTime::UNIX_EPOCH,
         };
         record(bench, "message.said", &message)?;
@@ -845,6 +846,7 @@ fn tell_owner(bench: &mut BenchService, text: String) -> Result<String> {
         result: None,
         branch: None,
         folder: None,
+        instead_of: None,
         at: DateTime::UNIX_EPOCH,
     };
     record(bench, "message.said", &message)?;

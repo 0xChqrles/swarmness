@@ -16,6 +16,7 @@ use serde_json::{Map, Value};
 
 use crate::error::{HxCoreError, Result};
 use crate::ledger::Ledger;
+use crate::load_charter;
 
 /// One home per goal, so the goal has the same id in every ledger.
 pub const GOAL: &str = "g1";
@@ -80,6 +81,8 @@ pub enum SessionEnd {
     Failed,
     Silent,
     Stopped,
+    /// The owner stopped the keeper: it does not start again before they write.
+    Interrupted,
     Lost,
 }
 
@@ -100,8 +103,21 @@ pub struct Message {
     /// Where it is: a branch of the project, or a folder beside it when it has no git.
     pub branch: Option<String>,
     pub folder: Option<PathBuf>,
+    /// The owner went back: this stands in place of their message with this id, or of the goal
+    /// ([`GOAL`]), and what was said after that one is no longer part of the talk.
+    #[serde(default)]
+    pub instead_of: Option<String>,
     #[serde(skip_serializing)]
     pub at: DateTime<Utc>,
+}
+
+/// The goal in the owner's present words, and what was said about it since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Talk {
+    pub goal: String,
+    /// When the owner said it, if they have put it in other words since the start.
+    pub goal_at: Option<DateTime<Utc>>,
+    pub messages: Vec<Message>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,6 +288,9 @@ pub fn validate_keeper_event(event: &str, by: &str, data: &Value) -> Result<()> 
             let m: Message = read(event, row)?;
             is_id(event, "id", is_plain("n", &m.id))?;
             is_id(event, "result", m.result.iter().all(|v| is_version(v)))?;
+            let by_owner = m.who == Who::Owner;
+            let is_there = |of: &String| by_owner && (of == GOAL || is_plain("n", of));
+            is_id(event, "instead_of", m.instead_of.iter().all(is_there))?;
             written_by(event, by, m.who == Who::Owner)
         }
         "task.changed" => {
@@ -373,8 +392,79 @@ pub fn next_id(l: &Ledger, prefix: &str) -> Result<String> {
     Ok(format!("{prefix}{next}"))
 }
 
+/// The talk as it is now, without what the owner went back before.
+pub fn talk(l: &Ledger) -> Result<Talk> {
+    let start = load_charter(l, GOAL)?.1.goal.statement;
+    Ok(follow(
+        start,
+        records(l, "message.said", "n")?,
+        DateTime::UNIX_EPOCH,
+    )
+    .0)
+}
+
 pub fn messages(l: &Ledger) -> Result<Vec<Message>> {
-    records(l, "message.said", "n")
+    Ok(follow(
+        String::new(),
+        records(l, "message.said", "n")?,
+        DateTime::UNIX_EPOCH,
+    )
+    .0
+    .messages)
+}
+
+/// The words that the owner went back to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct WentBack {
+    /// When they were said.
+    pub at: DateTime<Utc>,
+    /// They stood in place of others already: a keeper at work at that moment never heard them.
+    pub is_reworded: bool,
+}
+
+/// To where the owner went back after `since`, the earliest point if they did so more than once.
+/// `None`: they did not.
+pub fn went_back(l: &Ledger, since: DateTime<Utc>) -> Result<Option<WentBack>> {
+    Ok(follow(String::new(), records(l, "message.said", "n")?, since).1)
+}
+
+fn follow(goal: String, said: Vec<Message>, since: DateTime<Utc>) -> (Talk, Option<WentBack>) {
+    let mut talk = Talk {
+        goal,
+        goal_at: None,
+        messages: Vec::new(),
+    };
+    let mut back: Option<WentBack> = None;
+    for m in said {
+        let to = match m.instead_of.as_deref() {
+            Some(GOAL) => {
+                let at = talk.goal_at.unwrap_or(DateTime::UNIX_EPOCH);
+                let is_reworded = talk.goal_at.is_some();
+                Some((0, WentBack { at, is_reworded }))
+            }
+            Some(id) => {
+                let place = talk.messages.iter().position(|o| o.id == id);
+                place.map(|place| {
+                    let there = &talk.messages[place];
+                    let (at, is_reworded) = (there.at, there.instead_of.is_some());
+                    (place, WentBack { at, is_reworded })
+                })
+            }
+            None => None,
+        };
+        if let Some((keep, to)) = to {
+            talk.messages.truncate(keep);
+            if m.at > since {
+                back = Some(back.map_or(to, |b| b.min(to)));
+            }
+        }
+        if m.instead_of.as_deref() == Some(GOAL) {
+            (talk.goal, talk.goal_at) = (m.text, Some(m.at));
+        } else {
+            talk.messages.push(m);
+        }
+    }
+    (talk, back)
 }
 
 pub fn tasks(l: &Ledger) -> Result<Vec<Task>> {

@@ -11,8 +11,8 @@ use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use hx_adapters::accounts::{
-    after, connect, find_present, how_it_ended, load, models, note_limits, pick, select, Account,
-    Closed, Limits, Pick, RealTools, Tools, Want,
+    address, after, connect, find_present, how_it_ended, load, models, note_limits, pick,
+    read_limits, select, Account, Closed, Limits, Pick, RealTools, Tools, Want, VENDORS,
 };
 use hx_adapters::adapter::run_command_with_timeout;
 use hx_adapters::claude::parse_claude_usage;
@@ -726,10 +726,25 @@ fn tools() -> &'static Path {
     TOOLS
         .get_or_init(|| {
             let folder = TempDir::new().unwrap();
-            for (tool, own, status) in [
-                ("claude", "$CLAUDE_CONFIG_DIR", "auth status --json"),
-                ("codex", "$CODEX_HOME", "login status"),
-                ("agy", "$HOME", "login --status"),
+            for (tool, own, status, answer) in [
+                (
+                    "claude",
+                    "$CLAUDE_CONFIG_DIR",
+                    "auth status --json",
+                    r#"{"loggedIn": true, "email": "a@claude.example"}"#,
+                ),
+                (
+                    "codex",
+                    "$CODEX_HOME",
+                    "login status",
+                    "Logged in using ChatGPT",
+                ),
+                (
+                    "agy",
+                    "$HOME",
+                    "login --status",
+                    "Signed in as a@agy.example (Google OAuth).",
+                ),
             ] {
                 // Without an account variable it is the sign-in of this Mac, kept beside the tool.
                 let body = format!(
@@ -738,9 +753,10 @@ if test -z "$own" || test "$own" = "$OWNER_HOME"; then own="${{0%/*}}/{tool}-her
 case "$*" in
   *--version*) echo "1.2.3 (stub)" ;;
   login|"auth login") env > "$own/login"; echo yes > "$own/signed-in" ;;
-  "{status}") test -f "$own/signed-in" ;;
+  "{status}") echo '{answer}'; test -f "$own/signed-in" ;;
   app-server) while read -r line; do case "$line" in
      *'"initialize"'*) hello="$line"; echo '{{"id":0,"result":{{}}}}' ;;
+     *account/read*) echo '{{"id":1,"result":{{"account":{{"type":"chatgpt","email":"a@codex.example"}}}}}}'; exit ;;
      *model/list*) echo '{{"id":1,"result":{{"data":[{{"model":"gpt-9","displayName":"GPT-9","supportedReasoningEfforts":[{{"reasoningEffort":"low"}},{{"reasoningEffort":"max"}}]}},{{"model":"gone","hidden":true}}]}}}}'; exit ;;
      *rateLimits/read*) printf '%s\n' "$hello" '{{"method":"initialized"}}' "$line" | '{stub}' --scenario "$own/scenario.json" "$@"; exit ;;
      esac; done ;;
@@ -943,6 +959,30 @@ fn a_tool_says_which_models_it_has() {
         read(ProviderKind::Agy),
         [model("gemini-9-high", "Gemini 9 (High)", "")]
     );
+}
+
+/// The window shows whose it is to the owner, and nothing of that is on record. What is used is.
+#[test]
+fn a_tool_says_whose_account_it_is() {
+    tools();
+    let root = TempDir::new().unwrap();
+    let root = root.path();
+    for vendor in VENDORS {
+        let account = sign_in(root, vendor, None);
+        let expected = format!("a@{vendor}.example");
+        assert_eq!(address(root, &account).unwrap(), Some(expected));
+        // It is not selected, and asked all the same.
+        select(root, &BTreeMap::from([(account.id.clone(), false)]), true).unwrap();
+        let own = root.join("accounts").join(&account.id);
+        fs::write(own.join("scenario.json"), scenario(vendor, &[])).unwrap();
+        read_limits(root, &account).unwrap();
+        let record = root.join(format!("accounts/{}.json", account.id));
+        let limits = load(root).unwrap().into_iter().find(|a| a.id == account.id);
+        let limits = limits.unwrap().limits;
+        assert_eq!(limits.used, Some(0.25), "{vendor}");
+        assert!(limits.read_at.is_some() && limits.last_start.is_none());
+        assert!(!fs::read_to_string(record).unwrap().contains("example"));
+    }
 }
 
 #[cfg(target_os = "macos")]
