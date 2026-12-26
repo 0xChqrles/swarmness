@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Local, Utc};
-use hx_adapters::accounts::{note_limits, pick, Account, Model, Pick, Want, Window, FIVE_HOURS};
+use hx_adapters::accounts::{
+    note_limits, percent_left, pick, Account, Model, Pick, Want, Window, FIVE_HOURS,
+};
 use hx_adapters::types::{QuotaProbeRow, OF_OTHERS};
 use hx_adapters::AdapterError;
 use hx_core::keeper::{
@@ -582,7 +584,7 @@ impl KeeperLoop {
         Ok(())
     }
 
-    /// Answers with how much of an account is used right now and what it offers, and with `more`
+    /// Answers with how much of an account is left right now and what it offers, and with `more`
     /// behind it. Its tool may take half a minute for each: hx goes on meanwhile.
     pub(crate) fn ask_models(
         &self,
@@ -605,7 +607,7 @@ impl KeeperLoop {
             });
             let is_old = match is_new && noted.is_ok() {
                 true => "",
-                false => "  its tool did not say how much is used now: a number here is the last reading\n",
+                false => "  its tool did not say how much is left now: a number here is the last reading\n",
             };
             let used = account_lines(&noted.unwrap_or(account.clone()), now);
             let models = model_lines(tools.models(&account));
@@ -1169,21 +1171,25 @@ fn account_lines(account: &Account, now: DateTime<Utc>) -> String {
     }
     let others = limits.of_others(now);
     if !others.is_empty() {
-        let used = used_of(others, now);
-        lines += &format!("  {id} for models of other vendors  {used}\n");
+        let left = left_of(others, now);
+        lines += &format!("  {id} for models of other vendors  {left}\n");
     }
     if is_closed {
         return lines;
     }
-    let used = match used_of(limits.known(now), now) {
-        nothing if nothing.is_empty() => "not known how much is used".to_string(),
-        used => used,
+    let left = match left_of(limits.known(now), now) {
+        nothing if nothing.is_empty() => "not known how much is left".to_string(),
+        left => left,
     };
-    format!("  {id}  {used}\n{lines}")
+    let none = match limits.no_five_hours {
+        true => "; no 5-hour limit",
+        false => "",
+    };
+    format!("  {id}  {left}{none}\n{lines}")
 }
 
-/// `40 % used of 5 hours, resets 14:00; 20 % used of the week`
-fn used_of(limits: Vec<(&str, Window)>, now: DateTime<Utc>) -> String {
+/// `60 % left of 5 hours, resets 14:00; 80 % left of the week`
+fn left_of(limits: Vec<(&str, Window)>, now: DateTime<Utc>) -> String {
     let each = limits.into_iter().map(|(name, w)| {
         let of = match name {
             "" => String::new(),
@@ -1192,7 +1198,7 @@ fn used_of(limits: Vec<(&str, Window)>, now: DateTime<Utc>) -> String {
         };
         let resets = w.resets_at.map(|t| format!(", resets {}", clock(t, now)));
         let resets = resets.unwrap_or_default();
-        format!("{:.0} % used{of}{resets}", w.used * 100.0)
+        format!("{} % left{of}{resets}", percent_left(w.used))
     });
     each.collect::<Vec<_>>().join("; ")
 }

@@ -103,6 +103,10 @@ pub struct Limits {
     /// nothing about the account: only the keeper reads them.
     #[serde(default)]
     pub others: BTreeMap<String, Window>,
+    /// A whole answer of the tool gave the week of the plan, and named no 5 hours. An hx from
+    /// before does not know this, and drops it when it notes something.
+    #[serde(default)]
+    pub no_five_hours: bool,
     /// The used part of the fullest of them. An hx from before 2026-12-27 knows only this one, and
     /// drops `windows` when it notes something.
     pub used: Option<f64>,
@@ -138,6 +142,15 @@ impl Window {
     }
 }
 
+/// How many percent are left, for everybody who reads it: a little used is 99, and a little left is 1.
+pub fn percent_left(used: f64) -> u32 {
+    match used {
+        used if used <= 0.0 => 100,
+        used if used >= 1.0 => 0,
+        used => (((1.0 - used) * 100.0).round() as u32).clamp(1, 99),
+    }
+}
+
 impl Limits {
     /// What is known now, by the name of the limit; `""` when only the fullest was noted.
     pub fn known(&self, now: DateTime<Utc>) -> Vec<(&str, Window)> {
@@ -157,6 +170,24 @@ impl Limits {
     pub fn fullest(&self, now: DateTime<Utc>) -> Option<(&str, Window)> {
         let known = self.known(now).into_iter();
         known.max_by(|(_, x), (_, y)| x.used.total_cmp(&y.used))
+    }
+
+    /// Whether the plan has 5 hours at all. Only a whole answer with a number for the week, and with
+    /// nothing else of the plan, says that it has none: a limit by another name could be the 5 hours.
+    /// 5 hours without a number, or that are over, are there.
+    fn note_plan(&mut self, seen: &[QuotaProbeRow], is_all: bool) {
+        let of_plan =
+            |row: &&QuotaProbeRow| row.window != PAID_USAGE && !row.window.starts_with(OF_OTHERS);
+        let of_plan: Vec<_> = seen.iter().filter(of_plan).collect();
+        let is = |row: &QuotaProbeRow, name| name_of_window(&row.window) == name;
+        if of_plan.iter().any(|row| is(row, FIVE_HOURS)) {
+            self.no_five_hours = false;
+        } else if is_all
+            && of_plan.iter().all(|row| is(row, WEEK))
+            && of_plan.iter().any(|row| row.used_fraction.is_some())
+        {
+            self.no_five_hours = true;
+        }
     }
 
     /// Notes what a tool said: `is_all` when it was about every limit. No reading, no change.
@@ -392,6 +423,7 @@ fn windows(seen: &[QuotaProbeRow], now: DateTime<Utc>) -> (Windows, Windows) {
 pub fn note_limits(a: &mut Account, answer: &[QuotaProbeRow], now: DateTime<Utc>) {
     a.limits.read_at = Some(now);
     a.limits.is_paid = answer.iter().any(|row| row.window == PAID_USAGE);
+    a.limits.note_plan(answer, true);
     let (own, others) = windows(answer, now);
     if !others.is_empty() {
         a.limits.others = others;
@@ -409,6 +441,7 @@ pub fn after(
     seen: &[QuotaProbeRow],
     now: DateTime<Utc>,
 ) {
+    a.limits.note_plan(seen, false);
     let (windows, _) = windows(seen, now);
     a.limits.note(windows.clone(), false, now);
 

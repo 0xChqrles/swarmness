@@ -1,9 +1,11 @@
-//! The page of the accounts: a tile for each one, with how much of it is used, and a free tile to add
+//! The page of the accounts: a tile for each one, with how much of it is left, and a free tile to add
 //! another. Also the same limits as the lines beside the talk.
 
 use chrono::{DateTime, TimeDelta, Utc};
 use crossterm::event::KeyCode;
-use hx_adapters::accounts::{shown, Account, Window, FIVE_HOURS, LIMIT_REACHED, VENDORS, WEEK};
+use hx_adapters::accounts::{
+    percent_left, shown, Account, Window, FIVE_HOURS, LIMIT_REACHED, VENDORS, WEEK,
+};
 use hx_bench::ask::clock;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -39,21 +41,25 @@ const PLUS: [&str; 5] = [
     "    ██    ",
     "    ██    ",
 ];
-/// From here on a week is nearly used up (PROPOSED).
-const NEAR: f64 = 0.85;
+/// With so many percent left a week is nearly used up (PROPOSED).
+const NEAR: u32 = 15;
+const NO_FIVE_HOURS: &str = "No 5-hour limit";
 const STAYS: &str = "Can be turned off, not removed.";
 
 // ------------------------------------------------------------------------------- what is known
 
-/// How much of an account is used.
-pub(super) enum Used {
+/// The limits of an account.
+pub(super) enum Limits {
     /// The 5 hours and the week.
     Both([Option<Limit>; 2]),
+    /// The plan has no 5 hours.
+    Week(Option<Limit>),
     /// It is not known of which limit that is.
     One(Limit),
 }
 
 pub(super) struct Limit {
+    /// As it is on record. Whatever is shown is what is left.
     used: f64,
     /// When it starts again, and how long that is from now.
     again: Option<(String, String)>,
@@ -96,8 +102,12 @@ impl Limit {
         }
     }
 
-    fn is_full(&self) -> bool {
-        percent(self.used) >= 100
+    fn left(&self) -> u32 {
+        percent_left(self.used)
+    }
+
+    fn is_used_up(&self) -> bool {
+        self.left() == 0
     }
 
     /// Nothing where nothing is used: then there is nothing to wait for. The week says its day, but
@@ -119,29 +129,21 @@ impl Limit {
     }
 }
 
-/// The number that is written. A little is not nothing.
-fn percent(used: f64) -> usize {
-    match (used * 100.0).round() {
-        _ if used <= 0.0 => 0,
-        n => (n as usize).clamp(1, 999),
-    }
+/// `39 % left`
+fn written(used: f64) -> String {
+    format!("{} % left", percent_left(used))
 }
 
-/// `61 % used`
-pub(super) fn written(used: f64) -> String {
-    format!("{} % used", percent(used))
-}
-
-fn used_of(app: &App, a: &Account) -> Used {
+fn limits_of(app: &App, a: &Account) -> Limits {
     let known = a.limits.known(app.now);
     let of = |name: &str| {
         let (_, window) = known.iter().find(|(n, _)| *n == name)?;
         Some(Limit::new(window, app.now))
     };
-    let both = [FIVE_HOURS, WEEK].map(of);
-    match of("") {
-        Some(limit) if both.iter().all(Option::is_none) => Used::One(limit),
-        _ => Used::Both(both),
+    match ([FIVE_HOURS, WEEK].map(of), of("")) {
+        ([None, None], Some(limit)) => Limits::One(limit),
+        ([None, week], _) if a.limits.no_five_hours => Limits::Week(week),
+        (both, _) => Limits::Both(both),
     }
 }
 
@@ -208,7 +210,7 @@ fn also(app: &App, a: &Account, form: &Form, room: u16) -> Vec<(String, Style)> 
         known.iter().any(|(name, window)| {
             let limit = Limit::new(window, now);
             let time = limit.again.as_ref().map(|(time, _)| time.as_str());
-            [FIVE_HOURS, WEEK].contains(name) && limit.is_full() && time == Some(until)
+            [FIVE_HOURS, WEEK].contains(name) && limit.is_used_up() && time == Some(until)
         })
     };
     for (model, closed) in &a.limits.closed {
@@ -228,7 +230,6 @@ fn also(app: &App, a: &Account, form: &Form, room: u16) -> Vec<(String, Style)> 
         };
         says.push((words, ink(theme::WARN)));
     }
-    let used = used_of(app, a);
     for (name, window) in a.limits.known(now) {
         let limit = Limit::new(&window, now);
         let resets = limit
@@ -256,7 +257,7 @@ fn also(app: &App, a: &Account, form: &Form, room: u16) -> Vec<(String, Style)> 
         };
         says.push((words, quiet));
     }
-    if matches!(used, Used::One(_)) && !form.has_times {
+    if matches!(limits_of(app, a), Limits::One(_)) && !form.has_times {
         says.push(("It is not known which limit that is.".to_string(), quiet));
     }
     let whole = whose(app, a, usize::MAX);
@@ -282,7 +283,7 @@ fn also(app: &App, a: &Account, form: &Form, room: u16) -> Vec<(String, Style)> 
 // ------------------------------------------------------------------------------------- signs
 
 /// Three pixels in each of five rows, the left one first.
-const GLYPHS: [(char, [u8; 5]); 16] = [
+const GLYPHS: [(char, [u8; 5]); 15] = [
     ('0', [7, 5, 5, 5, 7]),
     ('1', [2, 6, 2, 2, 7]),
     ('2', [7, 1, 7, 4, 7]),
@@ -294,11 +295,10 @@ const GLYPHS: [(char, [u8; 5]); 16] = [
     ('8', [7, 5, 7, 5, 7]),
     ('9', [7, 5, 7, 1, 7]),
     ('%', [5, 1, 2, 4, 5]),
-    ('U', [5, 5, 5, 5, 7]),
-    ('S', [3, 4, 2, 1, 6]),
+    ('L', [4, 4, 4, 4, 7]),
     ('E', [7, 4, 6, 4, 7]),
-    ('D', [6, 5, 5, 5, 6]),
-    ('–', [0, 0, 7, 0, 0]),
+    ('F', [7, 4, 6, 4, 4]),
+    ('T', [7, 2, 2, 2, 2]),
 ];
 
 /// The words in large signs, three lines high. The half line that is free is above them.
@@ -323,9 +323,11 @@ fn large(words: &str) -> [String; 3] {
     rows
 }
 
-/// The dots of a limit: they light up column after column.
+/// The dots of a limit are its credits: all are lit when nothing is used, and they go out from the
+/// right.
 struct Dots {
-    used: f64,
+    /// `None`: it is not known.
+    used: Option<f64>,
     is_on: bool,
     is_week: bool,
     columns: u16,
@@ -339,7 +341,7 @@ struct Dots {
 impl Dots {
     fn new(limit: Option<&Limit>, is_on: bool, is_week: bool, depth: Depth) -> Self {
         Self {
-            used: limit.map_or(0.0, |l| l.used),
+            used: limit.map(|l| l.used),
             is_on,
             is_week,
             columns: 0,
@@ -355,19 +357,26 @@ impl Dots {
         self
     }
 
-    /// How many are lit. A little is one of them.
+    /// How many are lit. A little used is one that is out, and a little left is one that is lit.
     fn lit(&self) -> u16 {
         let all = self.columns * self.rows;
         match self.used {
-            used if used <= 0.0 => 0,
-            used => ((used * f64::from(all)).round() as u16).clamp(1, all),
+            None => 0,
+            Some(used) if used <= 0.0 => all,
+            Some(used) if used >= 1.0 => 0,
+            Some(used) => (((1.0 - used) * f64::from(all)).round() as u16).clamp(1, all - 1),
         }
     }
 
-    /// Its colour is that of its place, a little nearer to where the limit stands.
+    /// All that are lit have the colour of how much is left, never that of their place: a full row is
+    /// blue to its end. The ones at the left are a little bluer, the more so the more are lit.
     fn tone(&self, column: u16) -> Color {
-        let place = (f64::from(column) + 0.5) / f64::from(self.columns);
-        let tone = heat(place + (self.used - place) * 0.3);
+        let used = self.used.unwrap_or(0.0).min(1.0);
+        let from = (used - 0.6 * (1.0 - used)).max(0.0);
+        let to = used.max(0.16);
+        let lit = self.lit().div_ceil(self.rows).max(1);
+        let place = (f64::from(column) + 0.5) / f64::from(lit);
+        let tone = heat(from + (to - from) * place);
         if self.is_on {
             return tone;
         }
@@ -376,23 +385,21 @@ impl Dots {
         Color::Rgb(grey, grey, grey + 6)
     }
 
-    /// Where the last lit column shines: the limit stands there now.
-    fn row(&self, y: u16, shines: bool) -> Vec<Span<'static>> {
+    fn row(&self, y: u16) -> Vec<Span<'static>> {
         let (lit, unlit) = match (self.is_week, self.has_colours) {
             (true, true) => ("•", "•"),
             (true, false) => ("•", "·"),
             (false, true) => ("●", "●"),
             (false, false) => ("●", "○"),
         };
+        // Dots that are out would say that all is used.
+        let unlit = if self.used.is_none() { "·" } else { unlit };
         let lit_ones = self.lit();
-        let head = lit_ones.saturating_sub(1) / self.rows;
         let dot = |column: u16| {
             if column * self.rows + y >= lit_ones {
                 return Span::styled(unlit, ink(theme::UNLIT));
             }
-            let tone = self.tone(column);
-            let shines = shines && self.is_on && column == head;
-            Span::styled(lit, ink(if shines { mix(tone, WHITE, 0.55) } else { tone }))
+            Span::styled(lit, ink(self.tone(column)))
         };
         let gap = (self.step > 1).then(|| Span::raw(" "));
         let columns = 0..self.columns;
@@ -486,7 +493,7 @@ fn key(buf: &mut Buffer, (x, y): (u16, u16), (key, does): (&str, &str), app: &Ap
 
 /// What a tile holds, as rows from its top.
 struct Form {
-    /// The 5 hours are written large.
+    /// The first limit is written large.
     is_large: bool,
     /// Whose it is, who works with it, and when its limits start again.
     has_times: bool,
@@ -676,17 +683,21 @@ impl Tile<'_> {
             true => "checking…",
             false => "not known yet",
         };
-        match used_of(self.app, a) {
-            Used::One(limit) => {
+        match limits_of(self.app, a) {
+            Limits::One(limit) => {
                 let name = match form.is_large && self.inside.width >= 32 {
                     true => "5 hours or week",
                     false => "5h or week",
                 };
                 self.first(name, Some(&limit), a.selected, "not known which");
             }
-            Used::Both([five, week]) => {
+            Limits::Week(week) => {
+                self.first("Week", week.as_ref(), a.selected, asks);
+                self.left(form.week, NO_FIVE_HOURS, ink(theme::QUIET));
+            }
+            Limits::Both([five, week]) => {
                 // While the week is used up the 5 hours do not count.
-                let is_over = week.as_ref().is_some_and(Limit::is_full);
+                let is_over = week.as_ref().is_some_and(Limit::is_used_up);
                 self.first("5 hours", five.as_ref(), a.selected && !is_over, asks);
                 self.week(week.as_ref(), a.selected, asks);
             }
@@ -760,7 +771,7 @@ impl Tile<'_> {
         let when = match limit {
             Some(_) if is_unclear && form.is_large => String::new(),
             Some(_) if is_unclear => asks.to_string(),
-            Some(limit) => limit.resets(false),
+            Some(limit) => limit.resets(name == "Week"),
             None => String::new(),
         };
         let label = if is_on { theme::INK } else { theme::SOFT };
@@ -769,14 +780,14 @@ impl Tile<'_> {
             let after = column(self.row(form.label), width(name) as u16, self.inside.width);
             line(self.buf, after, 0, &format!(", {asks}"), ink(theme::QUIET));
         }
-        let is_full = limit.is_some_and(Limit::is_full);
+        let is_used_up = limit.is_some_and(Limit::is_used_up);
         if !form.is_large {
             self.number(form.label, limit, is_on, asks);
-            if form.has_times && !is_full {
+            if form.has_times && !is_used_up {
                 self.right(form.dots + 1, &when, ink(theme::QUIET));
             }
-        } else if let Some(limit) = limit.filter(|_| is_full) {
-            return self.full(limit, is_on);
+        } else if let Some(limit) = limit.filter(|_| is_used_up) {
+            return self.empty(limit, is_on);
         } else if let Some(limit) = limit {
             self.right(form.label, &when, ink(theme::QUIET));
             let tone = limit.tone(is_on);
@@ -788,13 +799,9 @@ impl Tile<'_> {
                 (tone, mix(tone, theme::RAISED, 0.42)),
             );
         } else {
-            for (y, words) in (form.label + 1..).zip(large("–")) {
-                self.left(y, &words, ink(theme::GREY));
-            }
-            let after = column(self.row(form.label + 2), 4, self.inside.width);
-            line(self.buf, after, 0, asks, ink(theme::QUIET));
+            self.left(form.label + 2, asks, ink(theme::QUIET));
         }
-        if let Some(limit) = limit.filter(|_| is_full) {
+        if let Some(limit) = limit.filter(|_| is_used_up) {
             return self.used_up(form.dots, limit, is_on);
         }
         let dots = Dots::new(limit, is_on, false, self.app.depth);
@@ -807,7 +814,7 @@ impl Tile<'_> {
         }
         for y in 0..form.rows {
             let at = self.row(form.dots + y);
-            draw_lines(self.buf, at, &[Line::from(dots.row(y, glows))]);
+            draw_lines(self.buf, at, &[Line::from(dots.row(y))]);
         }
     }
 
@@ -815,14 +822,14 @@ impl Tile<'_> {
     /// as the 5 hours: it stops the account for longer.
     fn week(&mut self, limit: Option<&Limit>, is_on: bool, asks: &str) {
         let form = self.form;
-        let is_near = is_on && limit.is_some_and(|l| l.used >= NEAR);
+        let is_near = is_on && limit.is_some_and(|l| l.left() <= NEAR);
         let label = match is_near {
             true => bold(theme::INK),
             false => ink(theme::SOFT),
         };
         self.left(form.week, "Week", label);
-        let is_full = limit.is_some_and(Limit::is_full);
-        let when = limit.filter(|_| !is_full).map(|l| l.resets(true));
+        let is_used_up = limit.is_some_and(Limit::is_used_up);
+        let when = limit.filter(|_| !is_used_up).map(|l| l.resets(true));
         let when = when.unwrap_or_default();
         if form.is_large {
             let (words, style) = match limit {
@@ -838,13 +845,13 @@ impl Tile<'_> {
                 self.right(form.week + 2, &when, ink(theme::QUIET));
             }
         }
-        if let Some(limit) = limit.filter(|_| is_full) {
+        if let Some(limit) = limit.filter(|_| is_used_up) {
             return self.used_up(form.week + 1, limit, is_on);
         }
         let dots = Dots::new(limit, is_on, !is_near, self.app.depth);
         let dots = dots.fill(self.inside.width, 1);
         let at = self.row(form.week + 1);
-        draw_lines(self.buf, at, &[Line::from(dots.row(0, false))]);
+        draw_lines(self.buf, at, &[Line::from(dots.row(0))]);
     }
 
     fn number(&mut self, y: u16, limit: Option<&Limit>, is_on: bool, asks: &str) {
@@ -854,24 +861,21 @@ impl Tile<'_> {
         }
     }
 
-    /// `61% USED` as one large word, or the word small where it does not fit.
+    /// `39% LEFT` in large signs, or the word small where it does not fit.
     fn large(&mut self, at: Rect, y: u16, used: f64, (tone, soft): (Color, Color)) {
-        let number = percent(used).to_string();
-        let whole = 4 * number.len() as u16 + 4 + 1 + 15;
-        let is_whole = whole <= at.width;
-        let number = if is_whole { number + "%" } else { number };
+        let number = format!("{}%", percent_left(used));
         let after = 4 * number.len() as u16;
         for (y, words) in (y..).zip(large(&number)) {
             line(self.buf, level(at, y, 1), 0, &words, ink(tone));
         }
-        if is_whole {
-            for (y, words) in (y..).zip(large("USED")) {
-                let at = column(level(at, y, 1), after + 1, at.width);
+        if after + 2 + 15 <= at.width {
+            for (y, words) in (y..).zip(large("LEFT")) {
+                let at = column(level(at, y, 1), after + 2, at.width);
                 line(self.buf, at, 0, &words, ink(soft));
             }
         } else {
             let at = column(level(at, y + 2, 1), after, at.width);
-            line(self.buf, at, 0, "% used", bold(soft));
+            line(self.buf, at, 0, "left", bold(soft));
         }
     }
 
@@ -882,7 +886,7 @@ impl Tile<'_> {
     }
 
     /// Used up: one red field and no dots.
-    fn full(&mut self, limit: &Limit, is_on: bool) {
+    fn empty(&mut self, limit: &Limit, is_on: bool) {
         let form = self.form;
         let field = level(
             self.inside,
@@ -895,7 +899,7 @@ impl Tile<'_> {
         self.large(at, air, limit.used, (WHITE, WHITE));
         let mut words = limit.used_up();
         if let Some((_, left)) = &limit.again {
-            let left = format!(", for {left}");
+            let left = format!(", resets in {left}");
             if width(&words) + width(&left) <= at.width.into() {
                 words += &left;
             }
@@ -1507,7 +1511,7 @@ fn ask(
 
 // ------------------------------------------------------------------------------ beside the talk
 
-/// How much of the accounts is used, in `most` lines at most: each with its limits under its name.
+/// How much of the accounts is left, in `most` lines at most: each with its limits under its name.
 /// Where there is no room the air goes first, then the numbers of those that are off, and then each
 /// has one line.
 pub(super) fn beside(app: &App, wide: usize, most: usize) -> Vec<Line<'static>> {
@@ -1525,7 +1529,7 @@ pub(super) fn beside(app: &App, wide: usize, most: usize) -> Vec<Line<'static>> 
             return lines;
         }
     }
-    let mut lines = vec![Line::styled("Used", ink(theme::FAINT))];
+    let mut lines = vec![Line::styled("Left", ink(theme::FAINT))];
     lines.extend(all.iter().map(|a| in_one_line(app, a, wide)));
     if lines.len() > most {
         let left = lines.len() - most.max(2) + 1;
@@ -1571,10 +1575,14 @@ fn with_limits(app: &App, a: &Account, wide: usize, has_limits: bool) -> Vec<Lin
     if is_whole {
         return lines;
     }
-    let limits = match used_of(app, a) {
-        Used::One(limit) => vec![("5h or week", Some(limit), a.selected)],
-        Used::Both([five, week]) => {
-            let is_over = week.as_ref().is_some_and(Limit::is_full);
+    let limits = limits_of(app, a);
+    // The limit that counts first has the large dots: the week only where the plan has no 5 hours.
+    let has_two = matches!(limits, Limits::Both(_));
+    let limits = match limits {
+        Limits::One(limit) => vec![("5h or week", Some(limit), a.selected)],
+        Limits::Week(week) => vec![("Week", week, a.selected)],
+        Limits::Both([five, week]) => {
+            let is_over = week.as_ref().is_some_and(Limit::is_used_up);
             vec![
                 ("5 hours", five, a.selected && !is_over),
                 ("Week", week, a.selected),
@@ -1592,7 +1600,7 @@ fn with_limits(app: &App, a: &Account, wide: usize, has_limits: bool) -> Vec<Lin
                 };
                 two_ends(vec![label], Span::styled(asks, ink(theme::QUIET)), wide)
             }
-            Some(limit) if limit.is_full() => {
+            Some(limit) if limit.is_used_up() => {
                 let room = wide - first;
                 let words = format!(" {:<1$}", limit.used_up(), room - 1);
                 let cells = words.chars().zip(0..).map(|(c, x)| {
@@ -1602,15 +1610,12 @@ fn with_limits(app: &App, a: &Account, wide: usize, has_limits: bool) -> Vec<Lin
                 Line::from([label].into_iter().chain(cells).collect::<Vec<_>>())
             }
             Some(limit) => {
-                let dots = Dots::new(Some(&limit), is_on, name == "Week", app.depth);
+                let is_small = has_two && name == "Week";
+                let dots = Dots::new(Some(&limit), is_on, is_small, app.depth);
                 let dots = dots.fill((wide - first - 11) as u16, 1);
                 let tone = limit.tone(is_on);
-                let style = if name == "Week" {
-                    ink(tone)
-                } else {
-                    bold(tone)
-                };
-                let left = [label].into_iter().chain(dots.row(0, false)).collect();
+                let style = if is_small { ink(tone) } else { bold(tone) };
+                let left = [label].into_iter().chain(dots.row(0)).collect();
                 two_ends(left, Span::styled(written(limit.used), style), wide)
             }
         });
@@ -1618,15 +1623,16 @@ fn with_limits(app: &App, a: &Account, wide: usize, has_limits: bool) -> Vec<Lin
     lines
 }
 
-/// `Claude 1  5h 61 %  week 20 %`
+/// `Claude 1  5h 39 %  week 80 %`
 fn in_one_line(app: &App, a: &Account, wide: usize) -> Line<'static> {
     let name = vec![name_beside(a)];
     if let Some(trouble) = trouble_beside(app, a) {
         return two_ends(name, trouble, wide);
     }
-    let limits = match used_of(app, a) {
-        Used::One(limit) => vec![("5h or week", Some(limit))],
-        Used::Both([five, week]) => vec![("5h", five), ("week", week)],
+    let limits = match limits_of(app, a) {
+        Limits::One(limit) => vec![("5h or week", Some(limit))],
+        Limits::Week(week) => vec![("week", week)],
+        Limits::Both([five, week]) => vec![("5h", five), ("week", week)],
     };
     if limits.iter().all(|(_, limit)| limit.is_none()) {
         let words = if a.selected { "not known" } else { "off" };
@@ -1639,7 +1645,7 @@ fn in_one_line(app: &App, a: &Account, wide: usize) -> Line<'static> {
         last.push(match limit {
             Some(limit) => {
                 let tone = limit.tone(a.selected);
-                Span::styled(format!("{:>3} %", percent(limit.used)), ink(tone))
+                Span::styled(format!("{:>3} %", limit.left()), ink(tone))
             }
             None => Span::styled("    –", ink(theme::QUIET)),
         });
@@ -1652,7 +1658,7 @@ fn in_one_line(app: &App, a: &Account, wide: usize) -> Line<'static> {
     line
 }
 
-/// `Claude 1 5h 61 % used`, for a window without room beside the talk. `None`: nothing is known.
+/// `Claude 1 5h 39 % left`, for a window without room beside the talk. `None`: nothing is known.
 pub(super) fn in_short(app: &App, a: &Account) -> Option<Line<'static>> {
     let (name, window) = a.limits.fullest(app.now)?;
     let of = match name {
@@ -1674,19 +1680,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_little_is_not_nothing() {
-        let written = |used| written(used);
-        assert_eq!(written(0.0), "0 % used");
-        assert_eq!(written(0.001), "1 % used");
-        assert_eq!(written(0.614), "61 % used");
-        assert_eq!(written(1.0), "100 % used");
-        for (used, lit) in [(0.0, 0), (0.001, 1), (0.5, 30), (1.0, 60), (3.0, 60)] {
+    fn number_and_dots_say_what_is_left() {
+        for (used, words, lit) in [
+            (0.0, "100 % left", 60),
+            (0.001, "99 % left", 59),
+            (0.2, "80 % left", 48),
+            (0.614, "39 % left", 23),
+            (0.999, "1 % left", 1),
+            (1.0, "0 % left", 0),
+            (3.0, "0 % left", 0),
+        ] {
+            assert_eq!(written(used), words);
             let dots = Dots {
-                used,
+                used: Some(used),
                 ..Dots::new(None, true, false, Depth::True).fill(20, 3)
             };
             assert_eq!(dots.lit(), lit, "{used}");
         }
+    }
+
+    /// Like a battery: what is left stands at the left, in a colour that says how much that is. A
+    /// full row is blue to its end, and the last ones are red.
+    #[test]
+    fn the_dots_are_credits() {
+        let lit = |used: f64| {
+            let used = Some(used);
+            let dots = Dots {
+                used,
+                ..Dots::new(None, true, false, Depth::True).fill(20, 1)
+            };
+            let tones = dots.row(0).into_iter().map(|dot| dot.style.fg);
+            let tones: Vec<Color> = tones.flatten().collect();
+            let (lit, out) = tones.split_at(dots.lit().into());
+            assert!(!lit.contains(&theme::UNLIT) && out.iter().all(|t| *t == theme::UNLIT));
+            lit.iter().map(|t| rgb(*t)).collect::<Vec<_>>()
+        };
+        for used in [0.0, 0.01, 0.2] {
+            assert!(lit(used).iter().all(|(r, _, b)| b > &(r + 100)), "{used}");
+        }
+        for used in [0.9, 0.97, 0.999] {
+            assert!(lit(used).iter().all(|(r, _, b)| r > &(b + 50)), "{used}");
+        }
+        let none = Dots::new(None, true, false, Depth::True).fill(20, 1);
+        let words: String = none.row(0).iter().map(|s| s.content.clone()).collect();
+        assert_eq!(words, "·".repeat(20), "not known is not used up");
     }
 
     #[test]
@@ -1713,7 +1750,7 @@ mod tests {
         }
     }
 
-    /// Without colours it is still seen what is on, what is used and what is chosen.
+    /// Without colours it is still seen what is on, what is left and what is chosen.
     #[test]
     fn all_can_be_told_apart_without_colours() {
         use ratatui::backend::TestBackend;

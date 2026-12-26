@@ -342,7 +342,7 @@ fn the_last_result_stands_alone() {
         line.split_whitespace().collect::<Vec<_>>().join(" ")
     };
     assert_eq!(line_after(&h, "1 worker is on it."), task);
-    assert_eq!(line_after(&h, "ChatGPT 1"), "Claude 1 5h 61 % used");
+    assert_eq!(line_after(&h, "ChatGPT 1"), "Claude 1 5h 39 % left");
     h.call("c1", Some("t1.1"), Some("ended"), "It reads well.");
     let last = "Last result, t1.1: It reads well.";
     assert_eq!(line_after(&h, "ChatGPT 1"), last);
@@ -448,7 +448,7 @@ fn each_screen_says_what_the_specification_says() {
         ),
         ("accounts", "Claude 1 on ChatGPT 1 paused"),
         ("accounts", "ChatGPT 1 paused "),
-        ("accounts", "61 % used Signed out"),
+        ("accounts", "39 % left Signed out"),
         (
             "accounts",
             "enter sign in space turn off now x remove a add",
@@ -459,11 +459,11 @@ fn each_screen_says_what_the_specification_says() {
         ),
         (
             "accounts-odd",
-            "Claude 1 on Claude 2 on ChatGPT 1 on 5 hours 61 % used 5 hours 100 % used 5h \
-             or week 78 % used",
+            "Claude 1 on Claude 2 on ChatGPT 1 on 5 hours 39 % left 5 hours 0 % left 5h \
+             or week 22 % left",
         ),
         ("accounts-odd", " Used up until "),
-        ("accounts-odd", "Week 20 % used Week 33 % used"),
+        ("accounts-odd", "Week 80 % left Week 67 % left"),
         (
             "accounts-odd",
             "ChatGPT 2 paused Antigravity 1 off Antigravity 2 off Signed out Paid usage is on 5 \
@@ -483,7 +483,8 @@ fn each_screen_says_what_the_specification_says() {
             "accounts-many",
             "space turn off, asks first x remove a add esc back",
         ),
-        ("accounts-many", "82 % used"),
+        ("accounts-many", "18 % left"),
+        ("accounts-many", "No 5-hour limit"),
         ("accounts-full", "me@work.example."),
         ("accounts-unnamed", "It is not known which limit that is. "),
         ("accounts-out", "Signed out Paid usage is on"),
@@ -1511,11 +1512,12 @@ fn an_old_use_is_not_shown() {
     a.show(v);
     let said = words(&mut a);
     assert!(said.contains("5 hours not known yet"), "{said}");
-    assert!(said.contains("Week 50 % used"), "{said}");
-    assert!(!said.contains("90 %"), "{said}");
+    assert!(said.contains("Week 50 % left"), "{said}");
+    assert!(!said.contains("10 %"), "{said}");
+    assert!(!said.contains("No 5-hour limit"), "{said}");
 }
 
-/// Whose an account is and how much of it is used, as its tool says it.
+/// Whose an account is and how much of it is left, as its tool says it.
 #[test]
 fn the_accounts_in_sight_are_asked_about_themselves() {
     let mut v = no_goal(&["claude-1"]);
@@ -1536,7 +1538,7 @@ fn the_accounts_in_sight_are_asked_about_themselves() {
     a.show_address("codex-1", None);
     let said = words(&mut a);
     // An hx from before noted one limit and not which: it is there once, and it says so.
-    assert!(said.contains("5h or week 50 % used"), "{said}");
+    assert!(said.contains("5h or week 50 % left"), "{said}");
     assert!(said.contains("not known which"), "{said}");
     assert!(said.contains("me@home.example"), "{said}");
     assert!(said.contains("not known yet") && !said.contains("checking…"));
@@ -1631,17 +1633,17 @@ fn moving_through_the_accounts_shows_each() {
     assert_eq!(rows(&mut a, (40, 12)), start);
 }
 
-/// How often a number stands on the screen in large signs with `USED` after it.
+/// How often a number stands on the screen in large signs with `LEFT` after it.
 fn large_ones(all: &[String]) -> usize {
-    let used = "█▄█ ▄▄▀ █▄▄ █▄▀";
-    all.iter().map(|r| r.matches(used).count()).sum()
+    let left = "█▄▄ █▄▄ █    █";
+    all.iter().map(|r| r.matches(left).count()).sum()
 }
 
 /// The owner: "show all usages at once".
 #[test]
-fn how_much_is_used_of_every_account_is_in_sight_at_once() {
-    let five = [61, 20, 53, 0, 9, 82, 76, 100, 36];
-    let eight = [44, 92, 27, 68, 5, 12];
+fn how_much_is_left_of_every_account_is_in_sight_at_once() {
+    let five = [39, 80, 47, 100, 91, 18, 24, 0, 64];
+    let eight = [56, 8, 73, 32, 95, 88];
     for (name, numbers, least) in [
         ("accounts-many", five.to_vec(), (60, 24)),
         ("accounts-eight", [&five[..], &eight].concat(), (80, 24)),
@@ -1651,19 +1653,19 @@ fn how_much_is_used_of_every_account_is_in_sight_at_once() {
             let all = rows(&mut a, size).join("\n");
             for n in &numbers {
                 assert!(
-                    all.contains(&format!(" {n} % used")),
+                    all.contains(&format!(" {n} % left")),
                     "{n} at {size:?}: {all}"
                 );
             }
-            assert!(all.contains("not known yet"), "{all}");
+            assert!(all.contains("No 5-hour limit"), "{all}");
         }
-        // Here the first number of each is large. One is not known, and one is a red field.
+        // Here the first number of each is large. One is a red field, and one has no other number.
         let all = rows(&mut a, (160, 44));
         let accounts = if name == "accounts-many" { 5 } else { 8 };
         let large = large_ones(&all);
-        assert_eq!(large, accounts - 1, "{all:#?}");
-        let small = all.iter().map(|r| r.matches(" % used").count());
-        assert_eq!(small.sum::<usize>(), accounts);
+        assert_eq!(large, accounts, "{all:#?}");
+        let small = all.iter().map(|r| r.matches(" % left").count());
+        assert_eq!(small.sum::<usize>(), accounts - 1);
     }
     // A week that is nearly used up weighs as much as the 5 hours: it has their dots.
     let mut a = scene("accounts-eight");
@@ -1671,18 +1673,18 @@ fn how_much_is_used_of_every_account_is_in_sight_at_once() {
         let all = rows(&mut a, size);
         let under = |words: &str| {
             let y = all.iter().position(|r| r.contains(words)).unwrap();
-            let end = all[y].split(words).next().unwrap().chars().count();
+            let end = all[y].split(words).next().unwrap().chars().count() + 1;
             let end = all[y + 1].chars().take(end + 1).last();
             end.unwrap()
         };
-        assert_ne!(under("92 % used"), '•', "{size:?}: {all:#?}");
-        assert_eq!(under("53 % used"), '•', "{size:?}: {all:#?}");
+        assert_eq!(under(" 8 % left"), '●', "{size:?}: {all:#?}");
+        assert_eq!(under(" 80 % left"), '•', "{size:?}: {all:#?}");
     }
 }
 
 /// The owner: "understand in a ms if 10% means 10% left or 10% used".
 #[test]
-fn every_number_says_that_it_is_used() {
+fn every_number_says_that_it_is_left() {
     for (name, mut a) in scenes() {
         let is_ours = |name: &str| name.starts_with("accounts") || name.starts_with("work");
         if !is_ours(name) {
@@ -1691,13 +1693,36 @@ fn every_number_says_that_it_is_used() {
         for size in SIZES {
             let all = rows(&mut a, size);
             // Beside the talk in little room the heading says it for all of them.
-            let has_heading = all.iter().any(|r| r.trim_end().ends_with("│ Used"));
+            let has_heading = all.iter().any(|r| r.trim_end().ends_with("│ Left"));
             for row in &all {
                 let signs = row.matches('%').count();
-                let used = row.matches("% used").count();
-                let is_said = signs == used || has_heading && row.contains(" week ");
+                let left = row.matches("% left").count();
+                let is_said = signs == left || has_heading && row.contains(" week ");
                 assert!(is_said, "{name} at {size:?}: {row}");
             }
+        }
+    }
+}
+
+/// The owner: "it means I have a x20 sub with no 5h limit". The week takes its place then, and it is
+/// said once. While nothing is known of the week it is still known that there are no 5 hours.
+#[test]
+fn a_plan_without_5_hours_has_only_its_week() {
+    let week = example::used("claude-1", None, Some((0.53, 7200)));
+    let unread = account("claude-1", None);
+    for (a, says) in [(week, "47 % left"), (unread, "not known yet")] {
+        let mut a = app(View {
+            accounts: vec![example::no_five_hours(a)],
+            ..View::default()
+        });
+        choose(&mut a, "Accounts");
+        for size in [(160, 44), (110, 32), (80, 24), (60, 20), (40, 12)] {
+            let all = rows(&mut a, size).join("\n");
+            assert_eq!(all.matches("Week  ").count(), 1, "{size:?}: {all}");
+            assert_eq!(all.matches("No 5-hour limit").count(), 1, "{all}");
+            assert!(!all.contains("5 hours"), "{size:?}: {all}");
+            let is_large = says.starts_with("47") && large_ones(&rows(&mut a, size)) == 1;
+            assert!(is_large || all.contains(says), "{size:?}: {all}");
         }
     }
 }
@@ -1754,7 +1779,7 @@ fn all_that_is_said_about_an_account_can_be_reached() {
             vec!["me@home.example", "resets in", "1 worker"],
         ),
         ("accounts-full", vec!["Used up until", "me@work.example"]),
-        ("accounts-unnamed", vec!["78 % used", "not known which"]),
+        ("accounts-unnamed", vec!["22 % left", "not known which"]),
         ("accounts-out", vec!["Signed out", "sign in"]),
         (
             "accounts-paid",
@@ -1769,7 +1794,7 @@ fn all_that_is_said_about_an_account_can_be_reached() {
         (
             "one-model",
             vec![
-                "opus: 42 % used.",
+                "opus: 58 % left.",
                 "Used up with sonnet until",
                 "Not used until",
                 "failed.",
@@ -1797,7 +1822,7 @@ fn all_that_is_said_about_an_account_can_be_reached() {
             for words in &says {
                 // Large signs are no words, and the time stands in another form there.
                 let is_there = match *words {
-                    "78 % used" => seen.contains(words) || large_ones(&rows(a, *size)) > 0,
+                    "22 % left" => seen.contains(words) || large_ones(&rows(a, *size)) > 0,
                     "Used up until" => seen.contains(words),
                     "not known which" => {
                         seen.contains(words) || seen.contains("It is not known which limit")
@@ -1883,7 +1908,7 @@ fn the_accounts_can_be_used_with_the_mouse_alone() {
 }
 
 /// Beside the talk each account has its limits under its name, each number in the colour of how much
-/// is used.
+/// is left.
 #[test]
 fn the_sidebar_has_a_line_of_dots_for_each_limit() {
     let side = |name: &str, (w, h): (u16, u16)| {
@@ -1899,34 +1924,38 @@ fn the_sidebar_has_a_line_of_dots_for_each_limit() {
         (buf, side, text)
     };
     let (buf, all, text) = side("work-many", (160, 44));
-    let used =
-        "Claude 1 5 hours 61 % used Week 20 % used Claude 2 5 hours not known Week 53 % used \
-                ChatGPT 1 5 hours 0 % used Week 9 % used ChatGPT 2 off 5 hours 82 % used Week 76 % \
-                used Antigravity 1 5 hours Used up until ";
-    assert!(text.contains(used), "{text}");
+    let left = "Claude 1 5 hours 39 % left Week 80 % left Claude 2 Week 47 % left ChatGPT 1 \
+                5 hours 100 % left Week 91 % left ChatGPT 2 off 5 hours 18 % left Week 24 % left \
+                Antigravity 1 5 hours Used up until ";
+    assert!(text.contains(left), "{text}");
+    // The only limit of a plan is its first one, and has the large dots.
+    for (words, dot) in [("80 % left", '•'), ("47 % left", '●')] {
+        let row = all.iter().find(|r| r.contains(words)).unwrap();
+        assert!(row.contains(dot), "{row}");
+    }
     let tone = |words: &str| {
         let y = all.iter().position(|r| r.contains(words)).unwrap();
         let x = all[y].split(words).next().unwrap().chars().count();
         buf[(124 + x as u16, y as u16)].fg
     };
-    for (words, used) in [("61 %", 0.61), ("53 %", 0.53), ("36 %", 0.36)] {
+    for (words, used) in [("39 %", 0.61), ("47 %", 0.53), ("64 %", 0.36)] {
         assert_eq!(tone(words), heat_ink(used), "{words}");
     }
     assert_ne!(
-        tone("82 %"),
+        tone("18 %"),
         heat_ink(0.82),
         "one that is off has no colour"
     );
 
     let (_, _, text) = side("work-odd", (160, 44));
-    let odd = "ChatGPT 1 5h or week 78 % used ChatGPT 2 signed out Antigravity 1 paid usage is on \
+    let odd = "ChatGPT 1 5h or week 22 % left ChatGPT 2 signed out Antigravity 1 paid usage is on \
                Antigravity 2 off";
     assert!(text.contains(odd), "{text}");
     assert!(!text.contains("Antigravity 3"), "it is on its way out");
     // Where there is little room, one account on a line.
     let (_, _, text) = side("work-eight", (120, 30));
-    let low = "Used Claude 1 5h 61 % week 20 % Claude 2 5h – week 53 % Claude 3 5h 44 % week 92 % \
-               ChatGPT 1 5h 0 % week 9 %";
+    let low = "Left Claude 1 5h 39 % week 80 % Claude 2 week 47 % Claude 3 5h 56 % week 8 % \
+               ChatGPT 1 5h 100 % week 91 %";
     assert!(text.contains(low), "{text}");
 }
 
@@ -2712,7 +2741,7 @@ fn a_task_that_never_began_and_a_dashboard_that_is_down_say_why() {
     more(&mut a);
     assert!(words(&mut a).contains("● Task t1 stopped ⎿ Not needed."));
     assert!(
-        words(&mut a).contains("Claude 1 5h 61 % used"),
+        words(&mut a).contains("Claude 1 5h 39 % left"),
         "without a sidebar"
     );
     click(&mut a, "Workers");

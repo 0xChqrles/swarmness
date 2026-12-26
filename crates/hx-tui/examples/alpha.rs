@@ -189,7 +189,7 @@ pub fn eight() -> Vec<Account> {
     const DAY: i64 = 24 * 60;
     vec![
         used("claude-1", Some((0.61, 120)), Some((0.2, 3 * DAY))),
-        used("claude-2", None, Some((0.53, 5 * DAY))),
+        no_five_hours(used("claude-2", None, Some((0.53, 5 * DAY)))),
         used("codex-1", Some((0.0, 300)), Some((0.09, 6 * DAY))),
         used("codex-2", Some((0.82, 45)), Some((0.76, 22 * 60))),
         used("agy-1", Some((1.0, 63)), Some((0.36, 7 * DAY))),
@@ -197,6 +197,12 @@ pub fn eight() -> Vec<Account> {
         used("codex-3", Some((0.27, 245)), Some((0.68, 4 * DAY))),
         used("agy-2", Some((0.05, 292)), Some((0.12, 7 * DAY))),
     ]
+}
+
+/// Its plan has a week and no 5 hours.
+pub fn no_five_hours(mut a: Account) -> Account {
+    a.limits.no_five_hours = true;
+    a
 }
 
 pub fn off(a: Account) -> Account {

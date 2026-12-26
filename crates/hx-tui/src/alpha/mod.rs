@@ -523,7 +523,7 @@ impl App {
     pub fn to_ask(&mut self) -> Vec<Account> {
         let all: Vec<&Account> = match self.screen() {
             Some(Screen::Accounts) => self.all_accounts().collect(),
-            // How much is used stands beside the talk.
+            // How much is left stands beside the talk.
             Some(Screen::Talk | Screen::Work) => self.view.accounts.iter().collect(),
             _ => return Vec::new(),
         };
@@ -1966,7 +1966,7 @@ impl Outside {
         }
     }
 
-    /// Asks the tools of the accounts in sight whose they are and how much of them is used.
+    /// Asks the tools of the accounts in sight whose they are and how much of them is left.
     fn ask_accounts(&self, app: &mut App) {
         for account in app.to_ask() {
             let (root, tell) = (self.w.root.clone(), self.tell.clone());

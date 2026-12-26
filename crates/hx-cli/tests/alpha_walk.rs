@@ -487,12 +487,13 @@ fn walk(place: &Place, name: &str, add: &[&str]) -> Window {
 /// Turns on the account that this Mac has anyway, adds others, and goes on.
 fn connect(place: &Place, add: &[&str]) -> Window {
     let mut w = Window::open(place);
-    // The tool has said how much of it is used.
+    // The tool has said how much of it is left.
     w.sees(&[
         "Which accounts may I use?",
         "this Mac's own sign-in",
         "space turn on now",
-        "20 % used",
+        "80 % left",
+        "No 5-hour limit",
     ]);
     w.types(" ");
     w.sees(&["Claude 1 on", "enter go on", "space turn off now"]);

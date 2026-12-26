@@ -11,7 +11,7 @@ use ratatui::style::Color;
 //   STOP      stopped, frozen, refused, over a limit
 //   SURPRISE  a result nobody expected
 // In the window of `hx` each vendor also has one, on its accounts where they work. How much of a
-// limit is used has a scale of its own, HEAT, from blue to red, on its dots and on its number. The
+// limit is left has a scale of its own, HEAT, from blue to red, on its dots and on its number. The
 // lines of a change and the code in a text have those that they have everywhere.
 // What is normal has no colour. Every colour also has a sign or a word, so nothing depends on
 // seeing it.
@@ -39,7 +39,8 @@ pub const SIGNAL: Color = Color::Rgb(255, 92, 26);
 /// Stopped, refused, over a limit.
 pub const STOP: Color = Color::Rgb(255, 48, 64);
 
-/// How much of a limit is used: from a light blue over violet and pink to red, and never green.
+/// How much of a limit is left, by the used part: a light blue while it is whole, then violet and
+/// pink, and red when little is left. Never green.
 const HEAT: [(f64, Color); 8] = [
     (0.00, Color::Rgb(84, 206, 255)),
     (0.16, Color::Rgb(48, 146, 255)),

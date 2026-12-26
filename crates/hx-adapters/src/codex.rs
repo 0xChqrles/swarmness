@@ -657,6 +657,15 @@ pub fn parse_codex_rate_limits_response(
 
 fn parse_codex_rate_limits_value(val: &Value, now: DateTime<Utc>) -> Result<Vec<QuotaProbeRow>> {
     let mut rows = Vec::new();
+    // A limit without its name and its length gets a guessed name, and one can be unreadable. Such an
+    // answer does not say that a plan has no 5 hours: they are in it then, without a number.
+    let mut is_unclear = false;
+    let mut read = |limit: &Value, name: Option<&str>| {
+        let row = extract_single_codex_rate_limit(limit, name, now);
+        is_unclear |= !limit.is_null() && (row.is_none() || !says_which_limit(limit));
+        row
+    };
+    let unread = || QuotaProbeRow::without_number("five_hour", "codex", now);
 
     // Case 1: Array of rate-limit buckets (`result.rateLimits` or `result.windows` or root array).
     let maybe_arr = val
@@ -667,11 +676,12 @@ fn parse_codex_rate_limits_value(val: &Value, now: DateTime<Utc>) -> Result<Vec<
 
     if let Some(arr) = maybe_arr {
         for item in arr {
-            if let Some(row) = extract_single_codex_rate_limit(item, None, now) {
+            if let Some(row) = read(item, None) {
                 rows.push(row);
             }
         }
         if !rows.is_empty() {
+            rows.extend(is_unclear.then(unread));
             return Ok(rows);
         }
     }
@@ -686,14 +696,14 @@ fn parse_codex_rate_limits_value(val: &Value, now: DateTime<Utc>) -> Result<Vec<
         let mut found_named = false;
         for key in ["primary", "secondary", "weekly", "week", "five_hour"] {
             if let Some(sub) = obj.get(key) {
-                if let Some(row) = extract_single_codex_rate_limit(sub, Some(key), now) {
+                if let Some(row) = read(sub, Some(key)) {
                     rows.push(row);
                     found_named = true;
                 }
             }
         }
         if !found_named {
-            if let Some(row) = extract_single_codex_rate_limit(container, None, now) {
+            if let Some(row) = read(container, None) {
                 rows.push(row);
             }
         }
@@ -705,7 +715,18 @@ fn parse_codex_rate_limits_value(val: &Value, now: DateTime<Utc>) -> Result<Vec<
         ));
     }
 
+    rows.extend(is_unclear.then(unread));
     Ok(rows)
+}
+
+/// `primary` and `secondary` are places, not names: which limit stands there is a guess.
+fn says_which_limit(limit: &Value) -> bool {
+    let names = ["window", "rateLimitReachedType", "name"];
+    let lengths = ["windowDurationMins", "window_duration_mins"];
+    match names.iter().find_map(|name| limit[*name].as_str()) {
+        Some(name) => !["primary", "secondary"].contains(&name.to_ascii_lowercase().as_str()),
+        None => lengths.iter().any(|length| limit[*length].is_i64()),
+    }
 }
 
 fn extract_single_codex_rate_limit(
