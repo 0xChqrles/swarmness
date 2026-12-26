@@ -1,6 +1,7 @@
 //! Which of the four screens is shown, its one sentence, and how each is drawn.
 
 use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
 
 use chrono::{DateTime, Utc};
 use crossterm::event::KeyCode;
@@ -21,10 +22,11 @@ use ratatui::text::{Line, Span};
 
 use super::chat::{self, lasted, many, marked};
 use super::data::View;
+use super::dots::{self, percent, Field, Size};
 use super::{
     place_of, AccountRow, App, At, By, Front, Item, KeeperRow, Tab, KEEPER_ROWS, LEAVING, TABS,
 };
-use crate::fx;
+use crate::fx::{self, Depth};
 use crate::kit::{
     self, bold, clear, column, editor, hint, ink, inset, level, lift, line, paragraph, right, row,
     scrollbar, spans,
@@ -46,16 +48,15 @@ const PAID_USAGE: &str =
     "Switch off paid extra usage in the settings of each account first: hx cannot \
     do that for you.";
 const LOOKING: &str = "Looking for accounts on this Mac";
+const HERE: &str = "on this Mac";
 const USUAL: &str = "The usual one";
 /// The most that a sentence holds of a tool's or the keeper's own words.
 const WORDS_CHARS: usize = 120;
 const KEEPER: &str = "The keeper";
-/// The columns of a row of the accounts: the box with the name, and a used part.
-const NAME_WIDTH: u16 = 19;
+/// In a window lower than this the accounts go down to the last line.
+const LOW: u16 = 30;
+/// The column of a used part, where only the numbers have room.
 const PART_WIDTH: u16 = 7;
-/// The list of the accounts beside the chosen one, and the narrowest page with room for both.
-const LIST: (u16, u16) = (36, 56);
-const WITH_LIST: u16 = 70;
 /// The most lines that the list of what the owner said takes: five messages.
 const BACK_LINES: u16 = 15;
 /// What turns beside the sentence while an agent is at work.
@@ -270,20 +271,31 @@ pub(super) fn on_accounts<'a>(
     live.filter(is_off)
 }
 
-/// `The keeper and 2 workers are at work with Claude 1.`
-fn who_leaves(v: &View, boxes: &BTreeMap<String, bool>) -> String {
-    let all: Vec<&Session> = on_accounts(v, boxes).collect();
+/// `The keeper and 2 workers`
+fn who(all: &[&Session]) -> String {
     let workers = all.iter().filter(|s| s.role == Role::Worker).count();
-    let who = match (all.len() > workers, workers) {
+    match (all.len() > workers, workers) {
         (true, 0) => KEEPER.to_string(),
         (true, n) => format!("{KEEPER} and {}", count(n, "worker")),
         (false, n) => count(n, "worker"),
-    };
+    }
+}
+
+/// Who is at work with this account, if anyone is.
+fn who_with(v: &View, id: &str) -> Option<String> {
+    let only = BTreeMap::from([(id.to_string(), false)]);
+    let all: Vec<&Session> = on_accounts(v, &only).collect();
+    (!all.is_empty()).then(|| who(&all))
+}
+
+/// `The keeper and 2 workers are at work with Claude 1.`
+fn who_leaves(v: &View, boxes: &BTreeMap<String, bool>) -> String {
+    let all: Vec<&Session> = on_accounts(v, boxes).collect();
     let is = if all.len() == 1 { "is" } else { "are" };
     let mut names: Vec<String> = all.iter().map(|s| account_name(&s.account)).collect();
     names.sort();
     names.dedup();
-    format!("{who} {is} at work with {}.", names.join(" and "))
+    format!("{} {is} at work with {}.", who(&all), names.join(" and "))
 }
 
 fn is_live(s: &Session) -> bool {
@@ -415,30 +427,62 @@ fn trouble_of(a: &Account) -> Option<&'static str> {
 /// The limits that have a column of their own, with the words above it.
 const COLUMNS: [(&str, &str); 2] = [(FIVE_HOURS, "5h"), (WEEK, "week")];
 
-/// How much is used, for each column. `Err`: it is not known of which limit that is.
-type Used = Result<[Option<f64>; 2], f64>;
-
-fn used_now(a: &Account, now: DateTime<Utc>) -> Option<Used> {
-    let known = a.limits.known(now);
-    let used = |name: &str| known.iter().find(|(n, _)| *n == name).map(|(_, w)| w.used);
-    let columns = COLUMNS.map(|(name, _)| used(name));
-    if columns.iter().any(Option::is_some) {
-        return Some(Ok(columns));
-    }
-    a.limits.fullest(now).map(|(_, w)| Err(w.used))
+/// What is known of how much of an account is used.
+enum Used {
+    /// No number, and the words in its place.
+    No(&'static str, Color),
+    /// Of each of the [`COLUMNS`].
+    Both([Option<Limit>; 2]),
+    /// It is not known of which limit that is.
+    One(Limit),
 }
 
-/// How full a limit is, as a colour. The number beside it says the same.
-fn tone_of_used(used: f64) -> Color {
-    match used {
-        used if used >= 0.9 => theme::STOP,
-        used if used >= 0.75 => theme::SIGNAL,
-        _ => theme::ROOM,
+struct Limit {
+    used: f64,
+    /// When it starts again, and how long that is from now.
+    again: Option<(String, String)>,
+}
+
+impl Limit {
+    fn new(window: &Window, now: DateTime<Utc>) -> Self {
+        let again = window.resets_at.map(|at| {
+            let left = at - now;
+            let left = match left.num_minutes() {
+                minutes @ ..60 => format!("{}m", minutes.max(1)),
+                ..600 => lasted(left),
+                minutes @ ..2880 => format!("{}h", minutes / 60),
+                minutes => count((minutes as usize + 720) / 1440, "day"),
+            };
+            (clock(at, now), left)
+        });
+        Self {
+            used: window.used,
+            again,
+        }
     }
 }
 
-fn percent(used: f64) -> String {
-    format!("{:.0} %", used * 100.0)
+fn used_of(app: &App, a: &Account) -> Used {
+    if let Some(trouble) = trouble_of(a) {
+        return Used::No(trouble, theme::SIGNAL);
+    }
+    let known = a.limits.known(app.now);
+    let of = |name: &str| {
+        let (_, window) = known.iter().find(|(n, _)| *n == name)?;
+        Some(Limit::new(window, app.now))
+    };
+    let both = COLUMNS.map(|(name, _)| of(name));
+    match of("") {
+        _ if both.iter().any(Option::is_some) => Used::Both(both),
+        Some(limit) => Used::One(limit),
+        None if is_being_asked(app, a) => Used::No("asking…", theme::MUTE),
+        None => Used::No("not known", theme::FAINT),
+    }
+}
+
+/// `61 %`
+fn written(used: f64) -> String {
+    format!("{} %", percent(used))
 }
 
 fn tone_of(vendor: ProviderKind) -> Color {
@@ -548,9 +592,12 @@ fn one_page(app: &mut App, buf: &mut Buffer, area: Rect) {
             paragraph(buf, page, 0, 0, words, ink(theme::INK));
         }
         (_, Some(Screen::Accounts)) => {
-            let air = u16::from(area.height >= 20);
-            let page = level(inset(area, 3), 1, area.height - 2 - air);
-            accounts(app, buf, page);
+            let page = if area.height < LOW {
+                level(area, 1, area.height)
+            } else {
+                level(area, 1, area.height - 3)
+            };
+            accounts(app, buf, inset(page, 3));
         }
         (_, Some(Screen::Goal)) => goal(app, buf, page),
         // They have parts, and never come here.
@@ -679,7 +726,14 @@ fn parts(app: &mut App, buf: &mut Buffer, area: Rect) {
         (_, Front::Keeper(row, want)) => keeper(app, buf, page, row, want.as_ref()),
         (Tab::Instruments, Front::History(chosen)) => history(app, buf, page, chosen),
         (Tab::Settings, Front::Settings(chosen)) => settings(app, buf, page, chosen),
-        (Tab::Accounts, _) => accounts(app, buf, column(body, 3, area.width - 6)),
+        (Tab::Accounts, _) => {
+            let page = if area.height < LOW {
+                level(area, 1 + air, area.height)
+            } else {
+                body
+            };
+            accounts(app, buf, inset(page, 3));
+        }
         (Tab::Workers, _) => workers(app, buf, body),
         _ => {
             let side = if area.width >= WITH_SIDE { SIDE } else { 0 };
@@ -813,28 +867,34 @@ fn standing_lines(app: &App, wide: usize, most: usize, has_side: bool) -> Vec<Li
         None => flow(&words, wide),
     };
     if !has_side {
-        let used = v.accounts.iter().filter_map(|a| {
-            let (name, w) = a.limits.fullest(app.now)?;
+        let faint = ink(theme::FAINT);
+        let mut under: Vec<Line> = Vec::new();
+        if let Some(result) = last_result(v) {
+            under.push(Line::styled(cut(&result, wide), faint));
+        }
+        let first = under.len();
+        for a in &v.accounts {
+            let Some((name, w)) = a.limits.fullest(app.now) else {
+                continue;
+            };
             let of = COLUMNS.iter().find(|(n, _)| *n == name);
             let of = of.map_or(String::new(), |(_, words)| format!(" of {words}"));
-            Some(format!(
-                "{} {:.0} %{of}",
-                account_name(&a.id),
-                w.used * 100.0
-            ))
-        });
-        let mut rows: Vec<String> = Vec::new();
-        for one in used {
-            match rows.last_mut() {
-                Some(row) if width(row) + 3 + width(&one) <= wide => *row += &format!("   {one}"),
-                _ => rows.push(one),
+            let mut one = Line::from(vec![
+                Span::styled(format!("{} ", account_name(&a.id)), faint),
+                Span::styled(written(w.used), ink(theme::heat_ink(w.used))),
+                Span::styled(of, faint),
+            ]);
+            match under[first..].last_mut() {
+                Some(row) if row.width() + 3 + one.width() <= wide => {
+                    row.push_span(Span::raw("   "));
+                    row.spans.append(&mut one.spans);
+                }
+                _ => under.push(one),
             }
         }
-        let under: Vec<String> = last_result(v).into_iter().chain(rows).collect();
         let left = most.saturating_sub(lines.len() + under.len());
         lines.extend(task_lines(app, wide, left));
-        let faint = |words: &String| Line::styled(cut(words, wide), ink(theme::FAINT));
-        lines.extend(under.iter().map(faint));
+        lines.extend(under);
     }
     lines.truncate(most);
     lines
@@ -977,15 +1037,23 @@ fn sidebar(app: &mut App, buf: &mut Buffer, area: Rect) {
     lines.push((Line::default(), None));
 
     // The accounts keep their room, and the workers take what is left.
-    let used: Vec<&Account> = v.accounts.iter().collect();
     let result = last_result(v).map(|r| {
         let mut rows = wrap(&r, wide);
         rows.truncate(4);
         rows
     });
-    let below = used.len() + 2 + result.as_ref().map_or(0, |r| r.len() + 1);
-    let room = usize::from(area.height).saturating_sub(lines.len() + below + 2);
     let tasks = open_tasks(v);
+    let with_tasks: usize = tasks
+        .iter()
+        .map(|t| 1 + worker_of(v, t).iter().count())
+        .sum();
+    let free = usize::from(area.height)
+        .saturating_sub(lines.len() + 2 + result.as_ref().map_or(0, |r| r.len() + 1));
+    let mut used = used_rows(app, true);
+    if used.len() + with_tasks.clamp(1, SOME_TASKS) > free {
+        used = used_rows(app, false);
+    }
+    let room = free.saturating_sub(used.len());
     lines.push((head("Workers"), Some(At::Tab(Tab::Workers))));
     if tasks.is_empty() {
         lines.push((Line::styled("None at work", ink(theme::MUTE)), None));
@@ -1024,13 +1092,9 @@ fn sidebar(app: &mut App, buf: &mut Buffer, area: Rect) {
     }
     lines.push((Line::default(), None));
 
-    lines.push((head("Used"), Some(At::Tab(Tab::Accounts))));
-    let first_account = lines.len();
-    let has_columns = has_columns(&used, app.now);
-    lines.extend(
-        used.iter()
-            .map(|_| (Line::default(), Some(At::Tab(Tab::Accounts)))),
-    );
+    let first_used = lines.len();
+    let to_accounts = |_: &UsedRow| (Line::default(), Some(At::Tab(Tab::Accounts)));
+    lines.extend(used.iter().map(to_accounts));
     if let Some(rows) = result {
         lines.push((Line::default(), None));
         let rows = rows.into_iter();
@@ -1039,22 +1103,86 @@ fn sidebar(app: &mut App, buf: &mut Buffer, area: Rect) {
 
     let drawn: Vec<Line> = lines.iter().map(|(l, _)| l.clone()).collect();
     draw_lines(buf, area, &drawn);
-    let top = row(area, first_account as u16 - 1);
-    if has_columns && !top.is_empty() {
-        columns(buf, top);
-    }
-    for (i, account) in used.iter().enumerate() {
-        let at = row(area, (first_account + i) as u16);
+    for (i, it) in used.iter().enumerate() {
+        let at = row(area, (first_used + i) as u16);
         if at.is_empty() {
             break;
         }
-        let name = account_name(&account.id);
-        line(buf, at, 0, &name, ink(tone_of(account.vendor)));
-        usage(app, buf, at, account);
+        it.draw(app, buf, at);
     }
     let places = lines.into_iter().enumerate();
     let places = places.filter_map(|(y, (_, at))| Some((row(area, y as u16), at?)));
     app.places.extend(places);
+}
+
+/// The fewest lines that the workers keep before the dots of the accounts go.
+const SOME_TASKS: usize = 8;
+
+/// A line of the sidebar about how much of the accounts is used.
+enum UsedRow<'a> {
+    Air,
+    /// What stands under it, and whether that is in two columns.
+    Head(&'static str, bool),
+    Dots(&'a Account, Option<Limit>),
+    Numbers(&'a Account),
+}
+
+/// One limit on a line, or in a low window one account on a line.
+fn used_rows(app: &App, has_dots: bool) -> Vec<UsedRow<'_>> {
+    let all = &app.view.accounts;
+    if !has_dots {
+        let rows = all.iter().map(UsedRow::Numbers);
+        return [UsedRow::Head("Used", true)]
+            .into_iter()
+            .chain(rows)
+            .collect();
+    }
+    let mut parts = ["5 hours", "Week", "5 hours or week", "No numbers"].map(|head| (head, vec![]));
+    for a in all {
+        match used_of(app, a) {
+            Used::Both([five, week]) => {
+                parts[0].1.push(UsedRow::Dots(a, five));
+                parts[1].1.push(UsedRow::Dots(a, week));
+            }
+            Used::One(limit) => parts[2].1.push(UsedRow::Dots(a, Some(limit))),
+            Used::No(..) => parts[3].1.push(UsedRow::Numbers(a)),
+        }
+    }
+    let mut rows = Vec::new();
+    for (head, part) in parts.into_iter().filter(|(_, part)| !part.is_empty()) {
+        if !rows.is_empty() {
+            rows.push(UsedRow::Air);
+        }
+        rows.push(UsedRow::Head(head, false));
+        rows.extend(part);
+    }
+    rows
+}
+
+impl UsedRow<'_> {
+    fn draw(&self, app: &App, buf: &mut Buffer, at: Rect) {
+        let named = |buf: &mut Buffer, a: &Account| {
+            line(buf, at, 0, &account_name(&a.id), ink(theme::NAME));
+        };
+        match self {
+            Self::Air => {}
+            Self::Head(words, has_columns) => {
+                line(buf, at, 0, words, ink(theme::MUTE));
+                if *has_columns {
+                    columns(buf, at);
+                }
+            }
+            Self::Dots(a, limit) => {
+                named(buf, a);
+                let left = at.width.saturating_sub(DOTS);
+                dotted(buf, column(at, left, DOTS), limit.as_ref(), true);
+            }
+            Self::Numbers(a) => {
+                named(buf, a);
+                numbers(buf, at, &used_of(app, a));
+            }
+        }
+    }
 }
 
 fn keys_of_talk(app: &App) -> Vec<(&'static str, &'static str)> {
@@ -1233,16 +1361,398 @@ fn settings(app: &mut App, buf: &mut Buffer, page: Rect, chosen: Item) {
     }
 }
 
-/// One line of the list of accounts.
-enum Place<'a> {
-    Air,
-    Head(&'static str),
-    Row(usize, &'a AccountRow),
-    /// The second line of a row: whose the account is.
-    Whose(usize, &'a Account),
+/// Where the words beside a field stand: how much is used, and when the limit starts again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Says {
+    /// Large digits under it, and the times beside them.
+    Digits,
+    /// The same, with the times under them.
+    Tall,
+    /// At its right.
+    Right,
+    /// On one line under it.
+    Line,
 }
 
-/// The accounts to choose from, and the chosen one beside them, or under them in a narrow window.
+/// A way to show all accounts at once: a column for each, with a field for each of its two limits.
+struct Form {
+    /// For how many accounts.
+    of: RangeInclusive<usize>,
+    size: Size,
+    says: Says,
+    /// The two limits stand beside each other, and else under each other.
+    is_beside: bool,
+    /// The narrowest column, the lines of one limit, and the fewest for what is said under them all.
+    wide: u16,
+    high: u16,
+    under: u16,
+}
+
+const fn form(
+    of: RangeInclusive<usize>,
+    (size, says, is_beside): (Size, Says, bool),
+    (wide, high, under): (u16, u16, u16),
+) -> Form {
+    Form {
+        of,
+        size,
+        says,
+        is_beside,
+        wide,
+        high,
+        under,
+    }
+}
+
+/// The first one that fits is taken. Where none does the accounts are [`rows_of_dots`].
+const FORMS: [Form; 7] = [
+    form(1..=1, (Size::Huge, Says::Digits, true), (118, 26, 0)),
+    form(1..=1, (Size::Big, Says::Digits, true), (90, 16, 0)),
+    form(2..=99, (Size::Big, Says::Digits, false), (25, 14, 2)),
+    form(2..=99, (Size::Small, Says::Tall, false), (15, 11, 3)),
+    form(2..=99, (Size::Small, Says::Right, false), (19, 5, 5)),
+    form(1..=2, (Size::Small, Says::Right, true), (36, 6, 3)),
+    form(2..=99, (Size::Small, Says::Line, false), (14, 6, 2)),
+];
+/// The widest column of an account, and what is said about one.
+const COLUMN: u16 = 36;
+const ABOUT: u16 = 104;
+/// The words for the two limits stand left of the columns.
+const LABELS: u16 = 9;
+/// Beside the fields of a single account: whose it is, and all that is said about it.
+const ASIDE: u16 = 31;
+
+/// Where everything of a [`Form`] stands.
+struct Plan {
+    form: &'static Form,
+    /// Left of the first column, the width of each, and the cells before what is in it.
+    left: u16,
+    wide: u16,
+    edge: u16,
+    /// The box stands over the name, and not before it.
+    is_stacked: bool,
+    has_work: bool,
+    /// The lines above the fields.
+    head: u16,
+    /// The lines from the first field to the second one, 0 where there is one.
+    step: u16,
+    /// The lines of the columns, without the air around them.
+    high: u16,
+}
+
+impl Plan {
+    /// The richest form with room for all of them.
+    fn new(app: &App, all: &[&Account], room: Rect) -> Option<Self> {
+        let mut plans = FORMS.iter().filter(|form| form.of.contains(&all.len()));
+        plans.find_map(|form| Self::with(form, app, all, room))
+    }
+
+    fn with(form: &'static Form, app: &App, all: &[&Account], room: Rect) -> Option<Self> {
+        let n = all.len() as u16;
+        let left = match form {
+            Form {
+                is_beside: true, ..
+            } => 0,
+            Form {
+                says: Says::Line, ..
+            } if room.width + 1 - LABELS < n * form.wide => 5,
+            _ => LABELS,
+        };
+        // The first column of those beside each other begins one cell out, as every chosen row does.
+        let wide = match form.is_beside {
+            true => (room.width + 2) / n,
+            false => ((room.width + 1 - left) / n).min(COLUMN),
+        };
+        let is_single = form.is_beside && n == 1;
+        let is_aside = is_single && form.says == Says::Digits;
+        let has_work = form.says == Says::Digits
+            && !form.is_beside
+            && all.iter().any(|a| who_with(&app.view, &a.id).is_some());
+        // `[x] Antigravity 1`, and two cells to the next one.
+        let is_stacked = wide < 19;
+        let has_address = form.says != Says::Line;
+        let more = [is_stacked, has_address, has_work].map(u16::from);
+        let head = match is_aside {
+            true => 0,
+            false => 2 + more.iter().sum::<u16>(),
+        };
+        // Of some only one is known, and not which: they need no place for two.
+        let has_two = |a: &&Account| matches!(used_of(app, a), Used::Both([_, Some(_)]));
+        let has_one = |a: &&Account| matches!(used_of(app, a), Used::Both(_) | Used::One(_));
+        let is_one = all.iter().any(has_one) && !all.iter().any(has_two);
+        let is_one = form.is_beside || is_one;
+        let step = if is_one { 0 } else { form.high + 1 };
+        let high = head + step + form.high;
+        let fits = wide >= form.wide && high + 1 + form.under <= room.height;
+        fits.then_some(Self {
+            form,
+            left,
+            wide,
+            edge: 1 + u16::from(form.size == Size::Big && !form.is_beside && wide >= 29),
+            is_stacked,
+            has_work,
+            head,
+            step,
+            high,
+        })
+    }
+
+    fn is_aside(&self) -> bool {
+        self.head == 0
+    }
+
+    fn told(&self, app: &App, a: &Account) -> Told {
+        let wide = usize::from(self.wide - self.edge - 1);
+        let has_address = !matches!(self.form.says, Says::Line | Says::Right)
+            && width(&address_of(app, a)) <= wide;
+        Told {
+            name: self.is_aside(),
+            address: has_address && address_of(app, a) == whose(app, a),
+            times: matches!(self.form.says, Says::Digits | Says::Tall),
+            work: self.has_work,
+        }
+    }
+
+    /// The whole column of account `i` in `room`, with a cell of air to the next one where there is
+    /// one to give.
+    fn column(&self, room: Rect, i: usize) -> Rect {
+        let first = match self.form.is_beside {
+            true => room.x - 1,
+            false => room.x + self.left,
+        };
+        Rect {
+            x: first + i as u16 * self.wide,
+            width: self.wide - u16::from(self.wide > 19 || self.form.is_beside),
+            ..room
+        }
+    }
+
+    /// The columns with their fields. Returns all of the room under them.
+    fn draw(
+        mut self,
+        app: &mut App,
+        buf: &mut Buffer,
+        room: Rect,
+        all: &[&Account],
+        chosen: usize,
+    ) -> Rect {
+        // What is left over: air above, then between the two limits, then under them.
+        let mut spare = room.height - self.high - 1 - self.form.under;
+        let mut take = |most: u16| {
+            let taken = spare.min(most);
+            spare -= taken;
+            taken
+        };
+        let top = take(1);
+        if self.step > 0 && self.form.size == Size::Small {
+            // What is said under them comes first.
+            take(2);
+            let more = take(2);
+            (self.step, self.high) = (self.step + more, self.high + more);
+        }
+        let under = top + self.high + top.min(1);
+        let inside = level(room, top, self.high);
+        let is_flat = matches!(app.depth, Depth::Basic | Depth::None);
+        if all.len() > 1 && chosen < all.len() {
+            // Where all that is lifted is turned around, the name is enough.
+            let place = self.column(room, chosen);
+            let place = match is_flat {
+                true => level(place, top, 1 + u16::from(self.is_stacked)),
+                false => level(place, 0, under),
+            };
+            lift(buf, place);
+        }
+        if !self.form.is_beside {
+            let mut known = all.iter().flat_map(|a| a.limits.known(app.now));
+            let has_times = known.any(|(_, window)| window.resets_at.is_some());
+            self.labels(buf, inside, has_times);
+        }
+        for (i, a) in all.iter().enumerate() {
+            let place = self.column(inside, i);
+            let wide = match self.form.says {
+                Says::Line => self.wide - 1,
+                _ => self.wide - self.edge - 1,
+            };
+            let at = column(place, self.edge, wide);
+            self.head(app, buf, at, a, i == chosen);
+            self.limits(app, buf, at, a);
+            app.places
+                .push((self.column(room, i), At::Account(a.id.clone())));
+        }
+        if self.is_aside() {
+            return level(column(room, 0, ASIDE - 3), top + 2, room.height);
+        }
+        level(room, under, room.height)
+    }
+
+    /// The words left of the columns: which limit it is, and what the times are.
+    fn labels(&self, buf: &mut Buffer, room: Rect, has_times: bool) {
+        let names = if self.left < LABELS {
+            COLUMNS.map(|(_, short)| short)
+        } else {
+            ["5 hours", "Week"]
+        };
+        if self.has_work {
+            line(buf, room, self.head - 2, "At work", ink(theme::FAINT));
+        }
+        let rows = if self.step > 0 { 2 } else { 1 };
+        for (i, name) in (0..rows).zip(names) {
+            let y = self.head + i * self.step;
+            line(buf, room, y, name, ink(theme::INK));
+            if has_times && matches!(self.form.says, Says::Digits | Says::Tall) {
+                let end = y + self.form.high;
+                line(buf, room, end - 2, "starts", ink(theme::FAINT));
+                line(buf, room, end - 1, "again", ink(theme::FAINT));
+            }
+        }
+    }
+
+    /// The box and the name, and under them whose it is and who is at work with it.
+    fn head(&self, app: &mut App, buf: &mut Buffer, at: Rect, a: &Account, is_chosen: bool) {
+        app.places
+            .push((row(column(at, 0, 3), 0), At::Box(a.id.clone())));
+        let (mark, name) = named(app, a, is_chosen);
+        let mut y = 1;
+        if self.is_stacked {
+            spans(buf, at, 0, &[(mark.0, mark.1)]);
+            spans(buf, at, 1, &[(&name.0, name.1)]);
+            y = 2;
+        } else {
+            spans(
+                buf,
+                at,
+                0,
+                &[(mark.0, mark.1), (" ", mark.1), (&name.0, name.1)],
+            );
+        }
+        let quiet = ink(if is_chosen { theme::MUTE } else { theme::FAINT });
+        if self.form.says != Says::Line {
+            line(buf, at, y, whose(app, a), quiet);
+            y += 1;
+        }
+        if self.has_work {
+            match who_with(&app.view, &a.id) {
+                Some(who) => line(buf, at, y, &who, ink(theme::MUTE)),
+                None => line(buf, at, y, "nobody", ink(theme::FAINT)),
+            };
+        }
+    }
+
+    fn limits(&self, app: &App, buf: &mut Buffer, at: Rect, a: &Account) {
+        let is_on = app.is_selected(a);
+        let first = level(at, self.head, at.height);
+        match used_of(app, a) {
+            Used::No(words, tone) => {
+                let left = if self.is_aside() { ASIDE } else { 0 };
+                let style = match tone {
+                    theme::SIGNAL => bold(tone),
+                    _ => ink(tone),
+                };
+                line(buf, column(first, left, first.width), 0, words, style);
+            }
+            Used::One(limit) => {
+                // Between the places of the two: nobody knows which of them it is.
+                let first = level(first, self.step / 2, first.height);
+                let first = match self.form.is_beside {
+                    true => self.beside(buf, first, 0, "5 hours or week"),
+                    false => first,
+                };
+                self.limit(app, buf, first, &limit, (is_on, true));
+            }
+            Used::Both(both) => {
+                for ((i, limit), name) in (0..).zip(both).zip(["5 hours", "Week"]) {
+                    let at = match self.form.is_beside {
+                        true => self.beside(buf, first, i, name),
+                        false if i > 0 && self.step == 0 => break,
+                        false => level(first, i * self.step, first.height),
+                    };
+                    match limit {
+                        Some(limit) => self.limit(app, buf, at, &limit, (is_on, false)),
+                        None => _ = line(buf, at, 0, "not known", ink(theme::FAINT)),
+                    }
+                }
+            }
+        }
+    }
+
+    /// The place of a limit that stands beside the other one, under its name.
+    fn beside(&self, buf: &mut Buffer, at: Rect, i: u16, name: &str) -> Rect {
+        let (left, most, air) = match self.form.says {
+            Says::Digits => (ASIDE, self.form.size.cells().0.max(30) + 14, 2),
+            _ => (0, 31, 1),
+        };
+        let wide = ((at.width + 1 - left) / 2).min(most);
+        // Large ones stand in the middle of the room that is left.
+        let left = left + left.min(1) * (at.width + 1 - left - 2 * wide) / 2;
+        let at = column(at, left + i * wide, wide - 1);
+        line(buf, at, 0, name, ink(theme::INK));
+        level(at, air, at.height)
+    }
+
+    /// One field with its number and its times. `is_unclear`: it is not known which limit it is.
+    fn limit(
+        &self,
+        app: &App,
+        buf: &mut Buffer,
+        at: Rect,
+        limit: &Limit,
+        (is_on, is_unclear): (bool, bool),
+    ) {
+        let field = Field::used(limit.used, is_on);
+        field.draw(buf, (at.x, at.y), self.form.size, app.depth);
+        let (wide, high) = self.form.size.cells();
+        let dark = if is_on { 0.0 } else { 0.4 };
+        let tone = theme::mix(theme::heat_ink(limit.used), theme::BG, dark);
+        let (time, left) = limit.again.clone().unwrap_or_default();
+        let day = time.rsplit_once(' ').map_or(time.as_str(), |(day, _)| day);
+        let (mute, faint) = (ink(theme::MUTE), ink(theme::FAINT));
+        match self.form.says {
+            Says::Digits | Says::Tall => {
+                let taken = dots::number(buf, level(at, high + 1, 3), limit.used, tone);
+                let again = match (left.as_str(), self.form.is_beside) {
+                    ("", _) => String::new(),
+                    (left, true) => format!("again in {left}"),
+                    (left, false) => format!("in {left}"),
+                };
+                let words = match is_unclear {
+                    true => ["5h or week,", "unclear which"],
+                    false => [again.as_str(), time.as_str()],
+                };
+                let need = words.map(width).into_iter().max().unwrap_or(0) as u16;
+                let (x, y) = match self.form.says {
+                    Says::Tall => (0, high + 4),
+                    _ => (
+                        taken + 1 + u16::from(taken + 2 + need <= at.width),
+                        high + 2,
+                    ),
+                };
+                let at = column(at, x, at.width);
+                line(buf, at, y, words[0], mute);
+                let fits = is_unclear || width(&time) <= usize::from(at.width);
+                line(buf, at, y + 1, if fits { words[1] } else { day }, faint);
+            }
+            Says::Right => {
+                let at = column(at, wide + 1, at.width);
+                line(buf, at, 0, &written(limit.used), bold(tone));
+                let words = match (is_unclear, time.is_empty()) {
+                    (true, _) => ["5h or", "week"],
+                    (_, true) => ["", ""],
+                    _ => ["again", day],
+                };
+                line(buf, at, 3, words[0], faint);
+                line(buf, at, 4, words[1], mute);
+            }
+            Says::Line => {
+                line(buf, at, high, &written(limit.used), bold(tone));
+                let words = if is_unclear { "5h/week" } else { day };
+                line(buf, column(at, 6, at.width), high, words, faint);
+            }
+        }
+    }
+}
+
+/// The accounts that hx may use: all of them with how much of each is used, and what there is to
+/// say about the chosen one.
 fn accounts(app: &mut App, buf: &mut Buffer, page: Rect) {
     let rows = app.account_rows();
     // Before the first key the first row is chosen, also when others appear above it.
@@ -1251,7 +1761,49 @@ fn accounts(app: &mut App, buf: &mut Buffer, page: Rect) {
         app.chosen.follow(&ids);
     }
     let chosen = app.chosen.index();
+    let all: Vec<&Account> = rows.iter().filter_map(AccountRow::there).collect();
+
+    let title = "Which accounts may I use?";
+    let after = width(title) as u16 + 2;
+    let has_adds = !all.is_empty();
+    let is_wide = page.width >= after + ADDS;
     let has_goal = app.view.goal.is_some();
+    let state = match app.looks {
+        true => Some((LOOKING, theme::FAINT)),
+        false if has_goal && !app.new_boxes().is_empty() => Some(("Not saved yet", theme::SIGNAL)),
+        false => None,
+    };
+    // Under the title: what can be added, where it has no room beside it, and then the accounts.
+    let adds_y = u16::from(has_adds && !is_wide);
+    let taken = after + if has_adds && is_wide { ADDS + 2 } else { 0 };
+    let left = page.width.saturating_sub(taken);
+    let is_below = state.is_some_and(|(words, _)| width(words) > usize::from(left));
+    let state_y = if is_below { adds_y + 1 } else { 0 };
+    let body = |room: Rect| {
+        let y = (adds_y + 1 + air(room)).max(state_y + 1);
+        level(room, y, room.height)
+    };
+    // The line above the title is taken where the picture needs it.
+    let above = page.y - buf.area.y;
+    let taller = Rect {
+        y: page.y - 1,
+        height: page.height + 1,
+        ..page
+    };
+    let fits = |page: Rect| {
+        let room = body(level(page, 0, page.height - 2));
+        Plan::new(app, &all, room).is_some()
+    };
+    let page = match above == 2 && !fits(page) && fits(taller) {
+        true => taller,
+        false => page,
+    };
+    let usual = body(level(page, 0, page.height - 2));
+    let is_list = match all.is_empty() {
+        true => vendor_size(usual).is_none(),
+        false => Plan::new(app, &all, usual).is_none(),
+    };
+
     let mut keys = Vec::new();
     if let AccountRow::There(a) = &rows[chosen] {
         let is_on = app.is_selected(a);
@@ -1271,37 +1823,487 @@ fn accounts(app: &mut App, buf: &mut Buffer, page: Rect) {
         true => ("esc", "back"),
         false => ("tab", "menu"),
     });
-    // The last one: it is the first to go where there is no room.
-    keys.push(("↑ ↓", "choose"));
+    // The first to go where there is no room for all of them.
+    let choose = (if is_list { "↑ ↓" } else { "← →" }, "choose");
+    let need = |(key, does): &(&str, &str)| width(key) + width(does) + 4;
+    let need = keys.iter().map(need).sum::<usize>() + need(&choose);
+    let at = match need <= usize::from(page.width) + 3 {
+        true => 0,
+        false => keys.len(),
+    };
+    keys.insert(at, choose);
+
     let room = footer(app, buf, page, &keys);
     keys_to_press(app, page, &keys);
-    let used = line(buf, room, 0, "Which accounts may I use?", bold(theme::INK));
-    if has_goal && !app.new_boxes().is_empty() {
-        let after = column(room, used + 2, room.width);
-        right(buf, after, 0, "Not saved yet", ink(theme::SIGNAL));
+    line(buf, room, 0, title, bold(theme::INK));
+    if let Some((words, tone)) = state {
+        let x = if is_below { 0 } else { after };
+        line(buf, column(room, x, room.width), state_y, words, ink(tone));
+    }
+    if has_adds {
+        let at = match is_wide {
+            true => row(column(room, page.width - ADDS, ADDS), 0),
+            false => row(room, 1),
+        };
+        adds(app, buf, at, chosen.checked_sub(all.len()));
+    }
+    let body = body(room);
+    if all.is_empty() {
+        return vendors(app, buf, body, chosen);
+    }
+    match Plan::new(app, &all, body) {
+        Some(plan) => {
+            let told = all.get(chosen).map(|a| plan.told(app, a));
+            let says = say_about(app, &rows[chosen], told.unwrap_or_default());
+            let under = plan.draw(app, buf, body, &all, chosen);
+            // The air above it, and then that over the keys, goes before anything has to scroll.
+            let whole = Rect {
+                height: under.height + 1,
+                ..under
+            };
+            let rooms = [level(under, 1, under.height), under, whole];
+            let fits = |room: &Rect| as_lines(&says, *room).len() <= usize::from(room.height);
+            let room = rooms.into_iter().find(fits).unwrap_or(whole);
+            say(app, buf, room, &says);
+        }
+        None => rows_of_dots(app, buf, body, &rows, chosen),
+    }
+}
+
+/// What can be added, in one row, and the cells that it takes.
+const ADDS: u16 = 39;
+
+fn adds(app: &mut App, buf: &mut Buffer, at: Rect, chosen: Option<usize>) {
+    let mut x = 0;
+    if at.width >= ADDS {
+        x = line(buf, at, 0, "Add", ink(theme::FAINT)) + 2;
+    }
+    for (i, vendor) in VENDORS.into_iter().enumerate() {
+        let words = format!("+ {}", shown(vendor));
+        let its = column(at, x, width(&words) as u16);
+        let style = if chosen == Some(i) {
+            lift(buf, beside(its));
+            bold(theme::INK)
+        } else {
+            ink(theme::MUTE)
+        };
+        x += line(buf, its, 0, &words, style) + 2;
+        app.places
+            .push((beside(its), At::Account(AccountRow::Add(vendor).id())));
+    }
+}
+
+/// How large the signs of [`vendors`] are, where there is room for them.
+fn vendor_size(room: Rect) -> Option<Size> {
+    match (room.width, room.height) {
+        (69.., 21..) => Some(Size::Big),
+        (69.., 15..) => Some(Size::Small),
+        _ => None,
+    }
+}
+
+/// While there is no account: what to add first.
+fn vendors(app: &mut App, buf: &mut Buffer, room: Rect, chosen: usize) {
+    let size = vendor_size(room);
+    let is_flat = matches!(app.depth, Depth::Basic | Depth::None);
+    let (across, high) = match size {
+        Some(size) => (room.width.div_ceil(3).min(30), size.cells().1 + 4),
+        None => (0, 1),
+    };
+    for (i, vendor) in (0..).zip(VENDORS) {
+        let is_chosen = usize::from(i) == chosen;
+        let (place, name) = match size {
+            Some(_) => {
+                let place = level(column(room, i * across, across - 3), 0, high);
+                (place, row(place, high - 2))
+            }
+            None => (row(room, i), row(room, i)),
+        };
+        if is_chosen {
+            lift(buf, beside(if is_flat { name } else { place }));
+        }
+        if let Some(size) = size {
+            // In the middle of its column.
+            let x = place.x + (place.width.saturating_sub(size.cells().0)) / 2;
+            Field::plus(is_chosen).draw(buf, (x, place.y + 1), size, app.depth);
+        }
+        let words = match size {
+            Some(_) => shown(vendor).to_string(),
+            None => format!("+ {}", shown(vendor)),
+        };
+        let x = match size {
+            Some(_) => name.width.saturating_sub(width(&words) as u16) / 2,
+            None => 0,
+        };
+        let style = match is_chosen {
+            true => bold(theme::INK),
+            false => ink(theme::MUTE),
+        };
+        line(buf, column(name, x, name.width), 0, &words, style);
+        app.places
+            .push((beside(place), At::Account(AccountRow::Add(vendor).id())));
+    }
+    let under = if size.is_some() { high } else { 3 };
+    let under = level(room, under + 1, room.height);
+    let says = say_about(app, &AccountRow::Add(VENDORS[chosen]), Told::default());
+    say(app, buf, under, &says);
+}
+
+/// The accounts in a list, with a line of ten dots for each limit, or only the numbers. The chosen
+/// one is always in sight.
+fn rows_of_dots(app: &mut App, buf: &mut Buffer, room: Rect, rows: &[AccountRow], chosen: usize) {
+    let all: Vec<&Account> = rows.iter().filter_map(AccountRow::there).collect();
+    let says = say_about(app, &rows[chosen], Told::default());
+    let gap = air(room);
+    let left = level(room, 1 + 2 * gap + all.len() as u16, room.height);
+    let lines = as_lines(&says, left).len() as u16;
+    // The list keeps half of the room, and what is said about the chosen one scrolls.
+    let half = room.height.div_ceil(2);
+    let most = room.height.saturating_sub(lines + gap).max(half);
+    let list = level(room, 1 + gap, most.saturating_sub(1 + gap));
+    let list = level(list, 0, all.len() as u16);
+
+    // The names stand beside the second limits again where there is room.
+    let second = match room.width {
+        70.. => Some(40),
+        54.. => Some(37),
+        _ => None,
+    };
+    let top = row(room, 0);
+    match second {
+        Some(x) => {
+            let first = if x == 40 { 0 } else { DOTS_AT };
+            line(
+                buf,
+                column(top, first, top.width),
+                0,
+                "5 hours",
+                ink(theme::INK),
+            );
+            line(buf, column(top, x, top.width), 0, "Week", ink(theme::INK));
+        }
+        None => columns(buf, top),
+    }
+    let last = chosen.min(all.len() - 1) + 1;
+    let skip = last.saturating_sub(usize::from(list.height));
+    for (y, (i, a)) in (0..list.height).zip(all.iter().enumerate().skip(skip)) {
+        let at = row(list, y);
+        if i == chosen {
+            lift(buf, beside(at));
+        }
+        let (mark, name) = named(app, a, i == chosen);
+        spans(
+            buf,
+            at,
+            0,
+            &[(mark.0, mark.1), (" ", mark.1), (&name.0, name.1)],
+        );
+        let used = used_of(app, a);
+        let is_on = app.is_selected(a);
+        match (second, used) {
+            (None, used) => numbers(buf, at, &used),
+            (_, Used::No(words, tone)) => {
+                line(buf, column(at, DOTS_AT, DOTS), 0, words, ink(tone));
+            }
+            (Some(x), used) => {
+                let again = x == 40;
+                if again {
+                    line(buf, column(at, x, 13), 0, &name.0, name.1);
+                }
+                let x = if again { x + 15 } else { x };
+                let places = [DOTS_AT, x].map(|x| column(at, x, DOTS));
+                match used {
+                    Used::Both(both) => {
+                        for (at, limit) in places.into_iter().zip(both) {
+                            dotted(buf, at, limit.as_ref(), is_on);
+                        }
+                    }
+                    Used::One(limit) => {
+                        dotted(buf, places[0], Some(&limit), is_on);
+                        right(buf, places[1], 0, "5h or week", ink(theme::FAINT));
+                    }
+                    Used::No(..) => {}
+                }
+            }
+        }
+        app.places.push((column(at, 0, 3), At::Box(a.id.clone())));
+        app.places.push((beside(at), At::Account(a.id.clone())));
+    }
+    say(
+        app,
+        buf,
+        level(room, 1 + 2 * gap + list.height, room.height),
+        &says,
+    );
+}
+
+/// Where the dots begin in a row that begins with a box and a name, and the cells of the dots with
+/// their number.
+const DOTS_AT: u16 = 19;
+const DOTS: u16 = 17;
+
+/// Ten dots and the number of one limit.
+fn dotted(buf: &mut Buffer, at: Rect, limit: Option<&Limit>, is_on: bool) {
+    let Some(limit) = limit else {
+        right(buf, at, 0, "not known", ink(theme::FAINT));
+        return;
+    };
+    dots::strip(buf, at, limit.used, is_on);
+    let dark = if is_on { 0.0 } else { 0.4 };
+    let tone = theme::mix(theme::heat_ink(limit.used), theme::BG, dark);
+    right(buf, at, 0, &written(limit.used), bold(tone));
+}
+
+fn column_areas(area: Rect) -> [Rect; 2] {
+    [2, 1].map(|n| {
+        let x = area.width.saturating_sub(n * PART_WIDTH);
+        column(area, x, PART_WIDTH)
+    })
+}
+
+/// The words above the columns of [`numbers`].
+fn columns(buf: &mut Buffer, area: Rect) {
+    for (at, (_, words)) in column_areas(area).into_iter().zip(COLUMNS) {
+        right(buf, at, 0, words, ink(theme::FAINT));
+    }
+}
+
+/// At the right of a row: how much of each limit is used, only as numbers.
+fn numbers(buf: &mut Buffer, area: Rect, used: &Used) {
+    let tone = |limit: &Limit| bold(theme::heat_ink(limit.used));
+    match used {
+        Used::No(words, tone) => _ = right(buf, area, 0, words, ink(*tone)),
+        Used::One(limit) => {
+            let taken = right(buf, area, 0, &written(limit.used), tone(limit));
+            let left = column(area, 0, area.width - taken - 1);
+            right(buf, left, 0, "5h or week", ink(theme::FAINT));
+        }
+        Used::Both(both) => {
+            for (at, limit) in column_areas(area).into_iter().zip(both) {
+                match limit {
+                    Some(limit) => right(buf, at, 0, &written(limit.used), tone(limit)),
+                    None => right(buf, at, 0, "–", ink(theme::FAINT)),
+                };
+            }
+        }
+    }
+}
+
+/// The box of an account and its name.
+fn named(app: &App, a: &Account, is_chosen: bool) -> ((&'static str, Style), (String, Style)) {
+    let (mark, tone) = match app.is_selected(a) {
+        true => ("[x]", theme::INK),
+        false => ("[ ]", theme::MUTE),
+    };
+    let style = match (is_chosen, app.is_selected(a)) {
+        (true, _) => bold(theme::INK),
+        (_, true) => ink(theme::NAME),
+        _ => ink(theme::FAINT),
+    };
+    let mark_style = if is_chosen { bold(tone) } else { ink(tone) };
+    ((mark, mark_style), (account_name(&a.id), style))
+}
+
+/// The address of an account, or else where its sign-in is.
+fn whose<'a>(app: &'a App, a: &Account) -> &'a str {
+    let asked = app.asked.get(&a.id);
+    let address = asked.and_then(|asked| asked.address.as_deref());
+    match a {
+        a if !a.signed_in => "",
+        a if a.already_here => address.unwrap_or(HERE),
+        _ => address.unwrap_or("connected"),
+    }
+}
+
+fn is_being_asked(app: &App, a: &Account) -> bool {
+    let asked = app.asked.get(&a.id);
+    asked.is_some_and(|asked| asked.done_at.is_none())
+}
+
+/// Words that belong together, in one style each.
+type Words = Vec<(String, Style)>;
+
+/// What the picture says about the chosen account, and so needs no words.
+#[derive(Clone, Copy, Default)]
+struct Told {
+    name: bool,
+    address: bool,
+    times: bool,
+    work: bool,
+}
+
+/// All that is known about the chosen account and not told yet, or what comes with a new one.
+fn say_about(app: &App, item: &AccountRow, told: Told) -> Vec<Words> {
+    let mute = ink(theme::MUTE);
+    let mut says = match item {
+        AccountRow::There(a) => say_there(app, a, told),
+        AccountRow::Add(vendor) => {
+            let name = shown(*vendor);
+            let an = if name.starts_with('A') { "an" } else { "a" };
+            let head = (format!("Add {an} {name} account"), bold(theme::INK));
+            let how = [
+                format!("Enter opens the sign-in of {name}. hx does not see your password."),
+                "You can add several, one for work and one of your own.".to_string(),
+            ];
+            let how = how.map(|words| vec![(words, ink(theme::INK))]);
+            [vec![head]].into_iter().chain(how).collect()
+        }
+    };
+    // Said before hx may use something that it could not use so far.
+    if item.there().is_none_or(|a| !app.is_selected(a)) {
+        says.push(Words::new());
+        says.extend([PAID_USAGE, ACCESS].map(|note| vec![(note.to_string(), mute)]));
+    }
+    says
+}
+
+fn say_there(app: &App, a: &Account, told: Told) -> Vec<Words> {
+    let now = app.now;
+    let is_on = app.is_selected(a);
+    let (mute, faint) = (ink(theme::MUTE), ink(theme::FAINT));
+    let mut head = Words::new();
+    let mut add = |words: &str, style| {
+        let gap = if head.is_empty() { "" } else { "  " };
+        head.push((format!("{gap}{words}"), style));
+    };
+    if !told.name {
+        add(&account_name(&a.id), bold(theme::INK));
+    }
+    if !is_on {
+        add("not selected", faint);
+    }
+    if a.signed_in && !told.address {
+        add(&address_of(app, a), mute);
     }
 
-    let body = level(room, 1 + air(room), room.height);
-    let about = About::new(app, &rows[chosen]);
-    if page.width >= WITH_LIST {
-        let wide = (page.width * 2 / 5).clamp(LIST.0, LIST.1);
-        let lines = list_lines(app, &rows, body.height);
-        list(app, buf, column(body, 0, wide), &lines, chosen);
-        for y in body.y..body.bottom() {
-            let cell = &mut buf[(body.x + wide + 1, y)];
-            cell.set_symbol("│").set_fg(theme::HAIR);
-        }
-        return about.draw(app, buf, column(body, wide + 4, body.width));
+    let mut says: Vec<Words> = Vec::new();
+    if !a.signed_in {
+        let asks = match is_on {
+            true => "Signed out. Enter signs in.",
+            false => "Signed out. Select it, and Enter signs in.",
+        };
+        says.push(vec![(asks.to_string(), ink(theme::SIGNAL))]);
+    } else if a.limits.is_paid {
+        let asks = "Paid extra usage is on. Switch it off in its settings; I check again.";
+        says.push(vec![(asks.to_string(), ink(theme::SIGNAL))]);
     }
-    // In a small window the list keeps half of the room, and what is under it scrolls.
-    let half = body.height.div_ceil(2);
-    let lines = list_lines(app, &rows, half);
-    let gap = air(room);
-    let least = about.parts(body.width, SHORTEST).len() as u16;
-    let high = body.height.saturating_sub(least + gap).max(half);
-    let high = high.min(lines.len() as u16);
-    list(app, buf, level(body, 0, high), &lines, chosen);
-    about.draw(app, buf, level(body, high + gap, body.height));
+    for (model, closed) in &a.limits.closed {
+        if closed.until <= now || !a.signed_in {
+            continue;
+        }
+        let of: Vec<&str> = model.split('@').filter(|w| !w.is_empty()).collect();
+        let with = match of[..] {
+            [] => String::new(),
+            _ => format!(" with {}", of.join(", ")),
+        };
+        let until = clock(closed.until, now);
+        let words = match closed.why.as_str() {
+            LIMIT_REACHED => format!("Used up{with} until {until}."),
+            why => format!("Not used{with} until {until}: {why}."),
+        };
+        says.push(vec![(words, ink(theme::STOP))]);
+    }
+
+    let mut limits = a.limits.known(now);
+    let place = |name: &str| COLUMNS.iter().position(|(n, _)| *n == name);
+    limits.sort_by_key(|(name, _)| place(name).unwrap_or(COLUMNS.len()));
+    let has_picture = !matches!(used_of(app, a), Used::No(..));
+    for (name, window) in &limits {
+        let limit = Limit::new(window, now);
+        // Those of a single model have no place in the picture.
+        let is_drawn = has_picture && (place(name).is_some() || name.is_empty());
+        let mut words = Words::new();
+        if !is_drawn {
+            words.push((written(limit.used), bold(theme::heat_ink(limit.used))));
+        }
+        if let Some((time, left)) = limit.again.filter(|_| !(is_drawn && told.times)) {
+            let gap = if is_drawn { "" } else { ", " };
+            // Another day stands before the time.
+            let at = if time.contains(' ') { "on" } else { "at" };
+            words.push((format!("{gap}again {at} {time}, in {left}"), mute));
+        }
+        if words.is_empty() {
+            continue;
+        }
+        let name = match *name {
+            FIVE_HOURS => "5 hours".to_string(),
+            WEEK => "Week".to_string(),
+            "" => "5 hours or week".to_string(),
+            name => clean(name).replace('_', " "),
+        };
+        words.insert(0, (format!("{name}: "), mute));
+        says.push(words);
+    }
+    if limits.iter().any(|(name, _)| name.is_empty()) {
+        let words = "An hx from before noted only this one, and not which limit it is.";
+        says.push(vec![(words.to_string(), faint)]);
+    }
+    if limits.is_empty() && a.signed_in && app.asked.contains_key(&a.id) {
+        let words = match is_being_asked(app, a) {
+            true => format!("Asking {} how much is used.", shown(a.vendor)),
+            false => format!("{} did not say how much is used.", shown(a.vendor)),
+        };
+        says.push(vec![(words, faint)]);
+    }
+    if let Some(who) = who_with(&app.view, &a.id).filter(|_| !told.work) {
+        let who = who.replacen("The", "the", 1);
+        says.push(vec![(format!("At work: {who}"), mute)]);
+    }
+    match (says.first_mut(), told.address && told.times && is_on) {
+        // The name alone is no news: it stands before the first of them.
+        (Some(first), true) if !head.is_empty() => {
+            head.push(("  ".to_string(), mute));
+            first.splice(0..0, head);
+        }
+        (None, true) => {}
+        _ if head.is_empty() => {}
+        _ => says.insert(0, head),
+    }
+    says
+}
+
+/// The address, and that it is the sign-in of this Mac.
+fn address_of(app: &App, a: &Account) -> String {
+    match whose(app, a) {
+        address if a.already_here && address != HERE => format!("{address}, {HERE}"),
+        address => address.to_string(),
+    }
+}
+
+/// Each on a line of its own, with air where there are no words, or in a small `room` all in one
+/// text.
+fn as_lines(says: &[Words], room: Rect) -> Vec<Line<'static>> {
+    let words = || says.iter().filter(|words| !words.is_empty());
+    let apart = |words: &Words| flow(words, usize::from(room.width.min(ABOUT)));
+    let fits = |lines: &Vec<Line>| lines.len() <= usize::from(room.height);
+    let airy = says.iter().flat_map(apart).collect();
+    let all = Some(airy).filter(fits);
+    let all = all.or_else(|| Some(words().flat_map(apart).collect()).filter(fits));
+    all.unwrap_or_else(|| {
+        // The end may be out of sight: the notes come right after the name.
+        let notes = says.iter().position(Vec::is_empty).unwrap_or(says.len());
+        let (own, notes) = says.split_at(notes);
+        let (name, rest) = own.split_at(own.len().min(1));
+        let mut text = Words::new();
+        let all = name.iter().chain(notes).chain(rest);
+        for words in all.filter(|words| !words.is_empty()) {
+            text.extend(words.iter().cloned());
+            text.push(("  ".to_string(), Style::new()));
+        }
+        flow(&text, usize::from(room.width))
+    })
+}
+
+/// What does not fit scrolls.
+fn say(app: &mut App, buf: &mut Buffer, room: Rect, says: &[Words]) {
+    let lines = as_lines(says, room);
+    let skip = app.scroll.fit(lines.len(), room.height);
+    draw_lines(buf, room, &lines[skip..]);
+    let with_gap = Rect {
+        width: room.width + 1,
+        ..room
+    };
+    scrollbar(buf, with_gap, skip, lines.len());
 }
 
 /// What the keys at the foot do can be pressed there too, when they are in sight.
@@ -1326,456 +2328,6 @@ fn keys_to_press(app: &mut App, page: Rect, keys: &[(&str, &str)]) {
         let place = column(foot, x, wide);
         app.places.extend(code.map(|code| (place, At::Key(code))));
         x += wide + 3;
-    }
-}
-
-/// The list as airy as `high` lines allow: with the address under each name, or beside it.
-fn list_lines<'a>(app: &App, rows: &'a [AccountRow], high: u16) -> Vec<Place<'a>> {
-    let first_add = rows.len() - VENDORS.len();
-    let with = |has_second: bool, has_air: bool| {
-        let mut lines = Vec::new();
-        if first_add > 0 || app.looks {
-            lines.push(Place::Head(match app.looks {
-                true => LOOKING,
-                false => "Your accounts",
-            }));
-        }
-        for (i, item) in rows.iter().enumerate() {
-            if i == first_add {
-                if high >= 10 && !lines.is_empty() {
-                    lines.push(Place::Air);
-                }
-                lines.push(Place::Head("Add an account"));
-            } else if has_air && 0 < i && i < first_add {
-                lines.push(Place::Air);
-            }
-            lines.push(Place::Row(i, item));
-            if let Some(account) = item.there().filter(|_| has_second) {
-                lines.push(Place::Whose(i, account));
-            }
-        }
-        lines
-    };
-    let all = [(true, true), (true, false)].map(|(second, air)| with(second, air));
-    let fits = |lines: &Vec<Place>| lines.len() <= usize::from(high);
-    all.into_iter()
-        .find(fits)
-        .unwrap_or_else(|| with(false, false))
-}
-
-fn list(app: &mut App, buf: &mut Buffer, area: Rect, lines: &[Place], chosen: usize) {
-    let of_row = |l: &Place| match l {
-        Place::Row(i, _) | Place::Whose(i, _) => Some(*i),
-        _ => None,
-    };
-    let last = lines.iter().rposition(|l| of_row(l) == Some(chosen));
-    let skip = (last.unwrap_or(0) + 1).saturating_sub(usize::from(area.height));
-    for (y, l) in lines.iter().enumerate().skip(skip) {
-        let at = row(area, (y - skip) as u16);
-        if at.is_empty() {
-            break;
-        }
-        let is_chosen = of_row(l) == Some(chosen);
-        let place = beside(at);
-        if is_chosen {
-            lift(buf, place);
-        }
-        let inside = inset(place, 1);
-        match l {
-            Place::Air => {}
-            Place::Head(words) => {
-                line(buf, at, 0, words, ink(theme::FAINT));
-                let there = lines.iter().filter_map(|l| match l {
-                    Place::Row(_, item) => item.there(),
-                    _ => None,
-                });
-                let there: Vec<&Account> = there.collect();
-                if y == 0 && *words != LOOKING && has_columns(&there, app.now) {
-                    columns(buf, inside);
-                }
-            }
-            Place::Row(_, item) => {
-                let has_second = matches!(lines.get(y + 1), Some(Place::Whose(..)));
-                account_row(app, buf, inside, item, is_chosen, has_second);
-                if item.there().is_some() {
-                    let its_box = column(inside, 0, 3);
-                    app.places.push((its_box, At::Box(item.id())));
-                }
-                app.places.push((place, At::Account(item.id())));
-            }
-            Place::Whose(_, a) => {
-                let (words, tone) = match a.signed_in {
-                    true => (whose(app, a), theme::MUTE),
-                    false => ("signed out", theme::STOP),
-                };
-                let tone = match is_chosen || app.is_selected(a) {
-                    true => tone,
-                    false => theme::mix(theme::BG, tone, 0.6),
-                };
-                line(buf, column(inside, 4, inside.width), 0, words, ink(tone));
-                app.places.push((place, At::Account(a.id.clone())));
-            }
-        }
-    }
-}
-
-fn account_row(
-    app: &App,
-    buf: &mut Buffer,
-    at: Rect,
-    item: &AccountRow,
-    is_chosen: bool,
-    has_second: bool,
-) {
-    let (mark, name, is_on) = match item {
-        AccountRow::There(a) if app.is_selected(a) => ("[x] ", account_name(&a.id), true),
-        AccountRow::There(a) => ("[ ] ", account_name(&a.id), false),
-        AccountRow::Add(vendor) => (" +  ", shown(*vendor).to_string(), true),
-    };
-    let tone = match item {
-        AccountRow::There(a) => tone_of(a.vendor),
-        AccountRow::Add(vendor) => tone_of(*vendor),
-    };
-    let style = |tone| match (is_chosen, is_on) {
-        (true, _) => bold(tone),
-        (_, true) => ink(tone),
-        _ => ink(theme::mix(theme::BG, tone, 0.6)),
-    };
-    let parts = [(mark, style(theme::INK)), (&name, style(tone))];
-    spans(buf, at, 0, &parts);
-    let AccountRow::There(account) = item else {
-        return;
-    };
-    if has_second {
-        // The line under it says so.
-        if account.signed_in {
-            usage(app, buf, at, account);
-        }
-        return;
-    }
-    let taken = usage(app, buf, at, account);
-    let left = at.width.saturating_sub(NAME_WIDTH + taken + 2);
-    if account.signed_in && left >= 8 {
-        let words = cut(whose(app, account), usize::from(left));
-        let style = match is_chosen {
-            true => ink(theme::MUTE),
-            false => style(theme::MUTE),
-        };
-        line(buf, column(at, NAME_WIDTH, left), 0, &words, style);
-    }
-}
-
-/// The address of an account, or else where its sign-in is.
-fn whose<'a>(app: &'a App, a: &Account) -> &'a str {
-    let asked = app.asked.get(&a.id);
-    let address = asked.and_then(|asked| asked.address.as_deref());
-    address.unwrap_or(match a.already_here {
-        true => "on this Mac",
-        false => "connected",
-    })
-}
-
-fn is_being_asked(app: &App, a: &Account) -> bool {
-    let asked = app.asked.get(&a.id);
-    asked.is_some_and(|asked| asked.done_at.is_none())
-}
-
-fn column_areas(area: Rect) -> [Rect; 2] {
-    [2, 1].map(|n| {
-        let x = area.width.saturating_sub(n * PART_WIDTH);
-        column(area, x, PART_WIDTH)
-    })
-}
-
-fn has_columns(all: &[&Account], now: DateTime<Utc>) -> bool {
-    let has = |a: &&Account| trouble_of(a).is_none() && matches!(used_now(a, now), Some(Ok(_)));
-    all.iter().any(has)
-}
-
-/// The words above the columns of [`usage`].
-fn columns(buf: &mut Buffer, area: Rect) {
-    for (at, (_, words)) in column_areas(area).into_iter().zip(COLUMNS) {
-        right(buf, at, 0, words, ink(theme::FAINT));
-    }
-}
-
-/// At the right of the row of an account: what is wrong with it, or how much of each limit is used.
-/// Returns the cells it takes.
-fn usage(app: &App, buf: &mut Buffer, area: Rect, account: &Account) -> u16 {
-    if let Some(trouble) = trouble_of(account) {
-        return right(buf, area, 0, trouble, ink(theme::STOP));
-    }
-    match used_now(account, app.now) {
-        Some(Ok(used)) => {
-            for (at, used) in column_areas(area).into_iter().zip(used) {
-                if let Some(used) = used {
-                    right(buf, at, 0, &percent(used), ink(tone_of_used(used)));
-                }
-            }
-            2 * PART_WIDTH
-        }
-        // It stands across both columns: it is not known which of them it is.
-        Some(Err(used)) => {
-            let part = percent(used);
-            let taken = (width("fullest ") + width(&part)) as u16;
-            let at = column(area, area.width.saturating_sub(taken), taken);
-            let part = (part.as_str(), ink(tone_of_used(used)));
-            spans(buf, at, 0, &[("fullest ", ink(theme::FAINT)), part])
-        }
-        None if is_being_asked(app, account) => right(buf, area, 0, "...", ink(theme::FAINT)),
-        None => 0,
-    }
-}
-
-/// A line of what is said about the chosen account.
-enum Part {
-    Air,
-    Words(String, Style),
-    /// At both ends of the line.
-    Ends((String, Style), (String, Style)),
-    Gauge(f64),
-    /// A limit on one line: its name, how much is used, and until when.
-    Short(String, f64, String),
-}
-
-/// How much room a limit gets: the rows of its gauge, 0 for all of it on one line, and whether
-/// there is air between the parts.
-type Size = (u16, bool);
-const SHORTEST: Size = (0, false);
-const SIZES: [Size; 4] = [(2, true), (1, true), (1, false), SHORTEST];
-
-/// All that is known about the chosen account, or what comes with a new one.
-struct About {
-    head: (String, Style),
-    /// Whether it is selected.
-    state: &'static str,
-    /// Above the limits, and under them.
-    first: Vec<(String, Style)>,
-    limits: Vec<Limit>,
-    last: Vec<(String, Style)>,
-}
-
-struct Limit {
-    name: String,
-    used: f64,
-    /// `Starts again at` or `on`, and the time.
-    again: Option<(&'static str, String)>,
-    /// How long that is from now.
-    left: String,
-}
-
-impl About {
-    fn new(app: &App, item: &AccountRow) -> Self {
-        let mut about = match item {
-            AccountRow::There(a) => Self::there(app, a),
-            AccountRow::Add(vendor) => Self::add(*vendor),
-        };
-        // Said before hx may use something that it could not use so far.
-        if item.there().is_none_or(|a| !app.is_selected(a)) {
-            let notes = [PAID_USAGE, ACCESS].map(|n| (n.to_string(), ink(theme::MUTE)));
-            about.last.extend(notes);
-        }
-        about
-    }
-
-    fn add(vendor: ProviderKind) -> Self {
-        let name = shown(vendor);
-        let a = if name.starts_with('A') { "an" } else { "a" };
-        let says = [
-            format!("Enter opens the sign-in of {name}. hx does not see your password."),
-            "You can add several, one for work and one of your own.".to_string(),
-        ];
-        Self {
-            head: (format!("Add {a} {name} account"), bold(tone_of(vendor))),
-            state: "",
-            first: says.map(|s| (s, ink(theme::INK))).into(),
-            limits: Vec::new(),
-            last: Vec::new(),
-        }
-    }
-
-    fn there(app: &App, a: &Account) -> Self {
-        let now = app.now;
-        let is_on = app.is_selected(a);
-        let mut first = Vec::new();
-        let stop = ink(theme::STOP);
-        if a.signed_in {
-            let place = "on this Mac";
-            let words = match whose(app, a) {
-                address if a.already_here && address != place => format!("{address}, {place}"),
-                words => words.to_string(),
-            };
-            first.push((words, ink(theme::INK)));
-        } else {
-            let asks = match is_on {
-                true => "Signed out. Enter signs in.",
-                false => "Signed out. Select it, and Enter signs in.",
-            };
-            first.push((asks.to_string(), stop));
-        }
-        if a.signed_in && a.limits.is_paid {
-            let says = "Paid extra usage is on. Switch it off in its settings; I check again.";
-            first.push((says.to_string(), stop));
-        }
-        for (model, closed) in &a.limits.closed {
-            if closed.until <= now || !a.signed_in {
-                continue;
-            }
-            let of: Vec<&str> = model.split('@').filter(|w| !w.is_empty()).collect();
-            let with = match of[..] {
-                [] => String::new(),
-                _ => format!(" with {}", of.join(", ")),
-            };
-            let until = clock(closed.until, now);
-            let says = match closed.why.as_str() {
-                LIMIT_REACHED => format!("Used up{with} until {until}."),
-                why => format!("Not used{with} until {until}: {why}."),
-            };
-            first.push((says, stop));
-        }
-
-        let mut limits = a.limits.known(now);
-        let place = |name: &str| COLUMNS.iter().position(|(n, _)| *n == name);
-        limits.sort_by_key(|(name, _)| place(name).unwrap_or(COLUMNS.len()));
-        let mut last = Vec::new();
-        if limits.iter().any(|(name, _)| name.is_empty()) {
-            let says = "An hx from before noted only this one, and not which limit it is.";
-            last.push((says.to_string(), ink(theme::FAINT)));
-        }
-        if limits.is_empty() && a.signed_in && app.asked.contains_key(&a.id) {
-            let says = match is_being_asked(app, a) {
-                true => format!("Asking {} how much is used.", shown(a.vendor)),
-                false => format!("{} did not say how much is used.", shown(a.vendor)),
-            };
-            last.push((says, ink(theme::FAINT)));
-        }
-        let only = BTreeMap::from([(a.id.clone(), false)]);
-        if on_accounts(&app.view, &only).next().is_some() {
-            last.push((who_leaves(&app.view, &only), ink(theme::MUTE)));
-        }
-        Self {
-            head: (account_name(&a.id), bold(tone_of(a.vendor))),
-            state: if is_on { "selected" } else { "not selected" },
-            first,
-            limits: limits.into_iter().map(|l| Limit::new(l, now)).collect(),
-            last,
-        }
-    }
-
-    fn parts(&self, wide: u16, (rows, has_air): Size) -> Vec<Part> {
-        let mut parts = Vec::new();
-        let air = |parts: &mut Vec<Part>| {
-            if has_air {
-                parts.push(Part::Air);
-            }
-        };
-        let say = |parts: &mut Vec<Part>, (words, style): &(String, Style)| {
-            let lines = wrap(words, usize::from(wide.min(WIDEST)));
-            parts.extend(lines.into_iter().map(|l| Part::Words(l, *style)));
-        };
-        let state = (self.state.to_string(), ink(theme::FAINT));
-        parts.push(Part::Ends(self.head.clone(), state));
-        for words in &self.first {
-            say(&mut parts, words);
-        }
-        for limit in &self.limits {
-            if rows == 0 {
-                let until = limit.again.as_ref().map(|(_, time)| time.clone());
-                let until = until.unwrap_or_default();
-                parts.push(Part::Short(limit.name.clone(), limit.used, until));
-                continue;
-            }
-            air(&mut parts);
-            let name = (limit.name.clone(), ink(theme::INK));
-            let part = (percent(limit.used), bold(tone_of_used(limit.used)));
-            parts.push(Part::Ends(name, part));
-            parts.extend((0..rows).map(|_| Part::Gauge(limit.used)));
-            if let Some((starts, time)) = &limit.again {
-                let full = format!("{starts} {time}, in {}", limit.left);
-                let words = match width(&full) <= usize::from(wide) {
-                    true => full,
-                    false => format!("{starts} {time}"),
-                };
-                parts.push(Part::Words(words, ink(theme::FAINT)));
-            }
-        }
-        for words in &self.last {
-            air(&mut parts);
-            say(&mut parts, words);
-        }
-        parts
-    }
-
-    /// As large as the room allows. What does not fit scrolls.
-    fn draw(&self, app: &mut App, buf: &mut Buffer, area: Rect) {
-        let mut all = SIZES.into_iter().map(|size| self.parts(area.width, size));
-        let fits = |parts: &Vec<Part>| parts.len() <= usize::from(area.height);
-        let parts = all.find(fits);
-        let parts = parts.unwrap_or_else(|| self.parts(area.width, SHORTEST));
-        let skip = app.scroll.fit(parts.len(), area.height);
-        for (y, part) in (0..area.height).zip(parts.iter().skip(skip)) {
-            draw_part(buf, row(area, y), part);
-        }
-        let with_gap = Rect {
-            width: area.width + 1,
-            ..area
-        };
-        scrollbar(buf, with_gap, skip, parts.len());
-    }
-}
-
-impl Limit {
-    fn new((name, window): (&str, Window), now: DateTime<Utc>) -> Self {
-        let left = window.resets_at.map(|at| at - now).unwrap_or_default();
-        let again = window.resets_at.map(|at| {
-            let at = clock(at, now);
-            // Another day stands before the time.
-            match at.contains(' ') {
-                true => ("Starts again on", at),
-                false => ("Starts again at", at),
-            }
-        });
-        Self {
-            name: match name {
-                FIVE_HOURS => "5 hours".to_string(),
-                WEEK => "Week".to_string(),
-                "" => "Fullest".to_string(),
-                name => clean(name).replace('_', " "),
-            },
-            used: window.used,
-            again,
-            left: match left.num_hours() {
-                0..=23 => lasted(left),
-                hours => count((hours as usize + 12) / 24, "day"),
-            },
-        }
-    }
-}
-
-fn draw_part(buf: &mut Buffer, at: Rect, part: &Part) {
-    match part {
-        Part::Air => {}
-        Part::Words(words, style) => {
-            line(buf, at, 0, words, *style);
-        }
-        Part::Ends((name, style), (end, end_style)) => {
-            let used = right(buf, at, 0, end, *end_style);
-            let left = at.width.saturating_sub(used + 1);
-            line(buf, column(at, 0, left), 0, name, *style);
-        }
-        Part::Gauge(used) => kit::gauge(buf, at, *used, tone_of_used(*used)),
-        Part::Short(name, used, until) => {
-            line(buf, at, 0, &cut(name, 8), ink(theme::INK));
-            let until = match until.as_str() {
-                until if until.is_empty() || at.width < 48 => String::new(),
-                until => format!("  until {until}"),
-            };
-            let taken = right(buf, at, 0, &until, ink(theme::FAINT));
-            let rest = column(at, 9, at.width.saturating_sub(9 + taken));
-            right(buf, rest, 0, &percent(*used), bold(tone_of_used(*used)));
-            let long = rest.width.saturating_sub(PART_WIDTH);
-            kit::gauge(buf, column(rest, 0, long), *used, tone_of_used(*used));
-        }
     }
 }
 

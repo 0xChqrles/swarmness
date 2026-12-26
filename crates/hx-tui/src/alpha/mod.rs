@@ -5,6 +5,7 @@
 
 pub mod chat;
 pub mod data;
+mod dots;
 mod prose;
 pub mod screens;
 
@@ -1426,9 +1427,10 @@ impl App {
         self.chosen.follow(&ids);
         let row = &rows[self.chosen.index()];
         match (code, row) {
-            (KeyCode::Up | KeyCode::Down, _) => {
-                let by = if code == KeyCode::Up { -1 } else { 1 };
-                self.chosen.step(&ids, by);
+            // They stand beside each other, or under each other: every arrow leads through them.
+            (KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right, _) => {
+                let is_back = matches!(code, KeyCode::Up | KeyCode::Left);
+                self.chosen.step(&ids, if is_back { -1 } else { 1 });
                 self.scroll = Scroll::default();
             }
             (KeyCode::Char(' '), AccountRow::There(a)) => {
@@ -2035,6 +2037,44 @@ mod tests {
             "The disk is full"
         );
         assert_eq!(last_line(&""), "");
+    }
+
+    /// Without colours the chosen account stands out by its name alone, and not as a white column.
+    #[test]
+    fn the_accounts_can_be_told_apart_without_colours() {
+        use ratatui::backend::TestBackend;
+        use ratatui::style::Modifier;
+        use ratatui::Terminal;
+
+        let account = |id: &str| Account {
+            id: id.to_string(),
+            vendor: ProviderKind::Claude,
+            signed_in: true,
+            signed_in_at: None,
+            already_here: false,
+            selected: true,
+            stop: false,
+            limits: accounts::Limits {
+                used: Some(0.5),
+                ..Default::default()
+            },
+        };
+        let mut app = App::new(Utc::now());
+        app.show(View {
+            accounts: vec![account("claude-1"), account("claude-2")],
+            ..View::default()
+        });
+        app.at_accounts = Some(By::Owner);
+        app.depth = Depth::None;
+        for (w, h) in [(160, 44), (80, 24), (60, 20)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| app.draw(f)).unwrap();
+            let cells = &term.backend().buffer().content;
+            let turned = |c: &&ratatui::buffer::Cell| c.modifier.contains(Modifier::REVERSED);
+            let turned: String = cells.iter().filter(turned).map(|c| c.symbol()).collect();
+            assert!(turned.trim().starts_with("[x] Claude 1"), "{turned}");
+            assert!(!turned.contains("Claude 2") && turned.len() <= usize::from(w));
+        }
     }
 
     /// Also without a supervisor: then the window writes under its lock.
