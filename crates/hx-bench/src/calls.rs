@@ -12,7 +12,7 @@ use hx_adapters::stop_process_group;
 use hx_core::keeper::{calls, next_id, one_line, Call, CUT_OFF, ENDED, FAILED, STOPPED};
 use hx_core::Ledger;
 
-use crate::ask::{named_version, Run};
+use crate::ask::{named_version, whose, Run};
 use crate::common::{plain, Result};
 use crate::instrument::{
     begin, find_in_use, fresh_output, instrument_dir, last_bytes, program, short, shorten,
@@ -170,14 +170,25 @@ impl KeeperLoop {
         Ok(())
     }
 
+    /// For the keeper, or for the worker of `task`, who stops only its own: a call that was stopped is
+    /// no news, so whoever else called it would not hear of it.
     pub(crate) fn stop_call(
         &mut self,
         records: &mut Records,
+        task: Option<&str>,
         id: &str,
         why: &str,
         now: DateTime<Utc>,
     ) -> Result<String> {
-        if find_call(records.ledger(), id)?.end.is_some() {
+        let call = find_call(records.ledger(), id)?;
+        if task.is_some() && call.task.as_deref() != task {
+            let words = format!(
+                "{id} is a call of {}: only the keeper can stop it",
+                whose(&call)
+            );
+            return Err(refused(&words));
+        }
+        if call.end.is_some() {
             return Err(refused(&format!("{id} has already ended")));
         }
         self.end_call(records, id, format!("{STOPPED}{why}"), now)?;

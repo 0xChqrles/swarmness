@@ -27,7 +27,7 @@ use crate::env::{is_forbidden_api_key_var, AllowListEnvBuilder, EnvConfig};
 use crate::error::{AdapterError, Result};
 use crate::folders::remove_tree_force;
 use crate::types::{
-    LimitWhat, NormalEventKind, ParsedStream, ProviderKind, QuotaProbeRow, PAID_USAGE,
+    LimitWhat, NormalEventKind, ParsedStream, ProviderKind, QuotaProbeRow, OF_OTHERS, PAID_USAGE,
 };
 
 /// Also the order in which accounts are listed.
@@ -99,6 +99,10 @@ pub struct Limits {
     /// The limits of the plan: [`FIVE_HOURS`], [`WEEK`], or another in the words of the tool.
     #[serde(default)]
     pub windows: BTreeMap<String, Window>,
+    /// In `agy` the models of other vendors have limits of their own, by the same names. They say
+    /// nothing about the account: only the keeper reads them.
+    #[serde(default)]
+    pub others: BTreeMap<String, Window>,
     /// The used part of the fullest of them. An hx from before 2026-12-27 knows only this one, and
     /// drops `windows` when it notes something.
     pub used: Option<f64>,
@@ -142,6 +146,11 @@ impl Limits {
         let fullest = fullest.filter(|_| self.windows.is_empty());
         let windows = self.windows.iter().map(|(name, w)| (name.as_str(), *w));
         let all = windows.chain(fullest);
+        all.filter(|(_, w)| w.holds(now)).collect()
+    }
+
+    pub fn of_others(&self, now: DateTime<Utc>) -> Vec<(&str, Window)> {
+        let all = self.others.iter().map(|(name, w)| (name.as_str(), *w));
         all.filter(|(_, w)| w.holds(now)).collect()
     }
 
@@ -359,26 +368,35 @@ fn name_of_window(name: &str) -> &str {
     }
 }
 
-/// Later readings of a window replace earlier ones.
-fn windows(seen: &[QuotaProbeRow], now: DateTime<Utc>) -> Windows {
-    let read = |row: &QuotaProbeRow| {
-        let (used, resets_at) = (row.used_fraction?, row.resets_at);
-        Some((
-            name_of_window(&row.window).to_string(),
-            Window { used, resets_at },
-        ))
-    };
-    seen.iter()
-        .filter_map(read)
-        .filter(|(_, w)| w.holds(now))
-        .collect()
+/// Those of the account, and those of the models of other vendors in it. Later readings of a window
+/// replace earlier ones.
+fn windows(seen: &[QuotaProbeRow], now: DateTime<Utc>) -> (Windows, Windows) {
+    let (mut own, mut others) = (Windows::new(), Windows::new());
+    for row in seen {
+        let (Some(used), resets_at) = (row.used_fraction, row.resets_at) else {
+            continue;
+        };
+        let (all, name) = match row.window.strip_prefix(OF_OTHERS) {
+            Some(name) => (&mut others, name),
+            None => (&mut own, row.window.as_str()),
+        };
+        let window = Window { used, resets_at };
+        if window.holds(now) {
+            all.insert(name_of_window(name).to_string(), window);
+        }
+    }
+    (own, others)
 }
 
 /// Notes what the tool answered when it was asked about its limits.
 pub fn note_limits(a: &mut Account, answer: &[QuotaProbeRow], now: DateTime<Utc>) {
     a.limits.read_at = Some(now);
     a.limits.is_paid = answer.iter().any(|row| row.window == PAID_USAGE);
-    a.limits.note(windows(answer, now), true, now);
+    let (own, others) = windows(answer, now);
+    if !others.is_empty() {
+        a.limits.others = others;
+    }
+    a.limits.note(own, true, now);
 }
 
 /// What a session that ended says about its account. `model` as it was named, `""` for none.
@@ -391,7 +409,7 @@ pub fn after(
     seen: &[QuotaProbeRow],
     now: DateTime<Utc>,
 ) {
-    let windows = windows(seen, now);
+    let (windows, _) = windows(seen, now);
     a.limits.note(windows.clone(), false, now);
 
     a.limits.closed.retain(|_, c| c.until > now);
@@ -409,14 +427,15 @@ pub fn after(
         | SessionEnd::Interrupted
         | SessionEnd::Lost => return,
     };
-    // A reading of a full window is exact; the time in the tool's words is a clock without a date.
-    let reset = windows
-        .values()
-        .filter(|w| w.used >= USED_UP)
-        .filter_map(|w| w.resets_at)
-        .max()
-        .or(resets_at)
-        .filter(|t| end == SessionEnd::Limit && *t > now);
+    let full = windows.values().filter(|w| w.used >= USED_UP);
+    let full = full.filter_map(|w| w.resets_at).max();
+    let reset = match a.vendor {
+        // It says how long the limit of this model lasts, and the readings may be of other models.
+        ProviderKind::Agy => resets_at.or(full),
+        // A reading of a full window is exact; the time in these words is a clock without a date.
+        _ => full.or(resets_at),
+    };
+    let reset = reset.filter(|t| end == SessionEnd::Limit && *t > now);
     let closed = Closed {
         until: reset.unwrap_or(now + REST),
         why: why.to_string(),

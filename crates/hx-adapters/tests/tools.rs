@@ -22,7 +22,7 @@ use hx_adapters::claude::{
 use hx_adapters::codex::{
     ensure_no_forbidden_codex_flags, parse_codex_limit_reset_text, CodexAdapter, CodexAdapterConfig,
 };
-use hx_adapters::types::PreflightRefusalReason;
+use hx_adapters::types::{PreflightRefusalReason, QuotaProbeRow, OF_OTHERS};
 use hx_adapters::{
     is_process_group_alive, parse_agy_stream, parse_claude_stream, parse_codex_stream, Adapter,
     LegStartSpec, NormalEventKind, ParsedStream, ProviderKind, TestClock,
@@ -277,8 +277,9 @@ fn each_tool_says_what_is_left_of_the_plan() {
         };
         let quota = json!([{"window": window, "used_fraction": 0.42, "resets_at": reset}]);
         let tool = Tool::stub(vendor, dir.path(), json!({"quota": quota}));
-        let rows = tool.adapter(Duration::from_secs(10)).probe_quota().unwrap();
-        // One row: that of the other vendor, all used up, is not in it.
+        let mut rows = tool.adapter(Duration::from_secs(10)).probe_quota().unwrap();
+        // That of the models of other vendors, all used up, is kept apart.
+        rows.retain(|row| row.window != format!("{OF_OTHERS}week"));
         let [row] = &rows[..] else {
             panic!("{vendor}: {rows:?}");
         };
@@ -306,7 +307,7 @@ echo '{"id":1,"result":{"usedPercent":25.0,"windowDurationMins":10080,"resetsAt"
 }
 
 #[test]
-fn only_the_gemini_part_of_an_agy_plan_counts() {
+fn the_two_parts_of_an_agy_plan_are_kept_apart() {
     let bucket = |id: &str, left: f64| json!({"id": id, "remaining_fraction": left});
     let unnamed = [
         "opus_weekly",
@@ -327,7 +328,13 @@ fn only_the_gemini_part_of_an_agy_plan_counts() {
         let row = rows.iter().find(|r| r.window == window).unwrap();
         row.used_fraction.unwrap()
     };
-    assert_eq!(rows.len(), 2, "{rows:?}");
+    // Those of the models of other vendors say so, and one that names nobody is left out.
+    let own = rows.iter().filter(|r| !r.window.starts_with(OF_OTHERS));
+    assert_eq!((own.count(), rows.len()), (2, 8), "{rows:?}");
+    let used_up = |r: &&QuotaProbeRow| r.used_fraction == Some(1.0);
+    let used_up = rows.iter().filter(used_up).map(|r| r.window.as_str());
+    let used_up: Vec<_> = used_up.collect();
+    assert_eq!(used_up, ["others/opus_override", "others/week"]);
     assert!((used("five_hour") - 0.25).abs() < 1e-9 && (used("week") - 0.4).abs() < 1e-9);
 }
 

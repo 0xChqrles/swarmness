@@ -258,6 +258,10 @@ pub struct Session {
     /// When a keeper said that. It is handed on together with it.
     #[serde(default)]
     pub named_at: Option<DateTime<Utc>>,
+    /// The tasks, calls and wakes that this keeper has read about to the end: they are no news for
+    /// the next one. Only on record when it ended by itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seen: Vec<String>,
     #[serde(skip_serializing)]
     pub started_at: DateTime<Utc>,
     #[serde(skip_serializing)]
@@ -279,6 +283,10 @@ pub struct Instrument {
     pub state: InstrumentState,
     /// What it is, or why it is out of use.
     pub text: String,
+    /// The task whose worker did it. `None`: the keeper did, or an hx from before 2026-12-27 did not
+    /// say.
+    #[serde(default)]
+    pub task: Option<String>,
     #[serde(skip_serializing)]
     pub at: DateTime<Utc>,
 }
@@ -340,6 +348,7 @@ pub fn validate_keeper_event(event: &str, by: &str, data: &Value) -> Result<()> 
             let o: Instrument = read(event, row)?;
             is_id(event, "id", is_plain("o", &o.id))?;
             is_id(event, "name", is_name(&o.name))?;
+            is_id(event, "task", o.task.iter().all(|t| is_plain("t", t)))?;
             written_by(event, by, false)
         }
         "call.changed" => {
