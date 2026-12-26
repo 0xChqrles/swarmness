@@ -1,5 +1,5 @@
 //! The versions of a goal's project and the home of a goal
-//! (`docs/spec/03-pack-interface.md` §13).
+//! (`docs/spec/instruments.md`).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -481,10 +481,9 @@ fn a_new_goal_holds_the_words_and_the_start() {
     assert!(name.starts_with("shop-") && name.len() == 13, "{name}");
 
     let mut l = Ledger::open(&home).unwrap();
-    let (state, charter, _, rule) = load_charter(&l, GOAL).unwrap();
-    assert_eq!((state, rule), (CharterState::Active, None));
-    assert_eq!(charter.goal.statement, "Say \"hi\" to\nC:\\temp é");
-    assert_eq!(charter.done.text, charter.goal.statement);
+    let (state, words) = load_charter(&l, GOAL).unwrap();
+    assert_eq!(state, CharterState::Active);
+    assert_eq!(words, "Say \"hi\" to\nC:\\temp é");
     assert!(tasks(&l).unwrap().is_empty());
     let start = versions(&l).unwrap().remove(0);
     assert_eq!((start.id.as_str(), start.from), ("t0", None));
@@ -493,15 +492,7 @@ fn a_new_goal_holds_the_words_and_the_start() {
     // One open goal at a time; the next one gets the next number.
     let again = || start_goal(&place.root(), &place.project(), "other").unwrap();
     assert_eq!(again(), home);
-    close_charter(
-        &mut l,
-        GOAL,
-        CharterState::Ended,
-        None,
-        Some("enough"),
-        "owner",
-    )
-    .unwrap();
+    close_charter(&mut l, GOAL, CharterState::Ended).unwrap();
     assert_eq!(find_goal(&place.root(), &place.project()).unwrap(), None);
     let next = again();
     assert_eq!(next, home.with_file_name("2"));

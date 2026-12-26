@@ -122,112 +122,9 @@ pub fn fold(text: &str, max: usize) -> Vec<String> {
     lines
 }
 
-/// First letter in upper case. A command keeps its own spelling.
-pub fn capital(text: &str) -> String {
-    let mut chars = text.chars();
-    match chars.next() {
-        Some(first) if !text.starts_with("hx ") => first.to_uppercase().chain(chars).collect(),
-        _ => text.to_string(),
-    }
-}
-
-/// A name from the ledger as words: `scratch_align` reads `scratch align`.
-pub fn plain(name: &str) -> String {
-    name.replace('_', " ")
-}
-
-/// Where a claim comes from, for its origin in the ledger.
-pub fn origin(name: &str) -> &'static str {
-    match name {
-        "measured" => "measured here",
-        "derived" => "worked out from other records",
-        "read" => "read somewhere, not measured here",
-        "guessed" => "a guess, not measured",
-        "observed" => "read from the outside world",
-        "graded" => "graded blind by models",
-        "owner" => "from you",
-        _ => "of unknown origin",
-    }
-}
-
-/// `n` followed by the right form of a word: `1 leg`, `3 legs`.
+/// `n` followed by the right form of a word: `1 worker`, `3 workers`.
 pub fn count(n: usize, word: &str) -> String {
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
-}
-
-/// A duration as one or two units: `42 s`, `12 min`, `11 h 59`, `4 d 6 h`.
-pub fn span(secs: f64) -> String {
-    let s = secs.max(0.0).round() as i64;
-    match s {
-        0..=59 => format!("{s} s"),
-        60..=3599 => format!("{} min", s / 60),
-        3600..=86_399 if s % 3600 < 60 => format!("{} h", s / 3600),
-        3600..=86_399 => format!("{} h {:02}", s / 3600, s % 3600 / 60),
-        _ if s % 86_400 < 3600 => format!("{} d", s / 86_400),
-        _ => format!("{} d {} h", s / 86_400, s % 86_400 / 3600),
-    }
-}
-
-/// How long ago, in one unit: `now`, `12 min ago`, `3 h ago`, `9 d ago`.
-pub fn ago(secs: f64) -> String {
-    match secs.max(0.0) as i64 {
-        0..=59 => "now".to_string(),
-        s @ 60..=3599 => format!("{} min ago", s / 60),
-        s @ 3600..=86_399 => format!("{} h ago", s / 3600),
-        s => format!("{} d ago", s / 86_400),
-    }
-}
-
-/// A measured value with its sign and a real minus: `+0.94`, `−0.14`.
-pub fn signed(v: f64) -> String {
-    if v < -0.004_999 {
-        format!("−{:.2}", v.abs())
-    } else {
-        format!("+{:.2}", v.abs())
-    }
-}
-
-/// A quantity as people write it: `2,519`, `0.9`.
-pub fn number(v: f64) -> String {
-    let digits = format!("{:.0}", v.abs());
-    if (v.abs() - v.abs().round()).abs() > 0.004_999 {
-        let digits = format!("{v:.2}");
-        return digits.trim_end_matches('0').replace('-', "−");
-    }
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    if v < 0.0 && digits != "0" {
-        out.insert(0, '−');
-    }
-    out
-}
-
-/// What a result is worth, in the words of the judge that ruled. Blind graders give a share of
-/// pairs around one half. A count or a timing is a number in the unit of its pack.
-pub fn worth(origin: &str, mean: f64, unit: Option<&str>) -> String {
-    let sign = if mean < 0.0 { "" } else { "+" };
-    match (origin, unit) {
-        ("graded", _) => format!("preferred {:.0} %", (mean + 0.5) * 100.0),
-        (_, Some(unit)) => format!("{sign}{} {unit}", number(mean)),
-        (_, None) => signed(mean),
-    }
-}
-
-/// What an owner's rule asks for: `checks passed is at least 0.9`.
-pub fn rule(metric: &str, op: &str, value: f64) -> String {
-    let how = match op {
-        ">=" => "at least ",
-        ">" => "more than ",
-        "<=" => "at most ",
-        "<" => "less than ",
-        _ => "",
-    };
-    format!("{} is {how}{}", plain(metric), number(value))
 }
 
 #[cfg(test)]
@@ -253,15 +150,5 @@ mod tests {
             }
         }
         assert_eq!(wrap("a b\n\nc", 10), ["a b", "", "c"]);
-    }
-
-    #[test]
-    fn durations_and_values_read_like_words() {
-        assert_eq!(span(43_140.0), "11 h 59");
-        assert_eq!(span(7_200.0), "2 h");
-        assert_eq!(span(367_200.0), "4 d 6 h");
-        assert_eq!(ago(30.0), "now");
-        assert_eq!(signed(-0.14), "−0.14");
-        assert_eq!(signed(-0.001), "+0.00");
     }
 }

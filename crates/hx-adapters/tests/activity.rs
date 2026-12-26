@@ -1,4 +1,4 @@
-//! What a window shows of a session (`06-adapters.md` §12). Every stream here is made up.
+//! What a window shows of a session (`docs/spec/tools.md`). Every stream here is made up.
 
 use hx_adapters::activity::{Activity, Changed, Step, StepState, Tokens, What};
 use hx_adapters::{parse_agy_stream, NormalEventKind, ProviderKind, TestClock};

@@ -1,0 +1,236 @@
+//! The ledger: the file of events is the truth, nothing in it is guessed or lost, and the view is
+//! made from it.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+
+use hx_core::keeper::messages;
+use hx_core::{
+    close_charter, is_open, load_charter, record_charter, sha256_hex, CharterState, HxCoreError,
+    Ledger,
+};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+fn say(ledger: &mut Ledger, id: &str) {
+    let said = json!({"id": id, "who": "owner", "text": id});
+    ledger.append("message.said", "owner", said).unwrap();
+}
+
+/// A goal with one message.
+fn goal() -> (TempDir, Ledger) {
+    let dir = TempDir::new().unwrap();
+    let mut ledger = Ledger::open(dir.path()).unwrap();
+    record_charter(&mut ledger, "g1", "A page that\n\"loads\" fast").unwrap();
+    let active = json!({"id": "g1", "state": "active"});
+    ledger.append("charter.changed", "owner", active).unwrap();
+    say(&mut ledger, "n1");
+    (dir, ledger)
+}
+
+fn said(ledger: &Ledger) -> Vec<String> {
+    let all = messages(ledger).unwrap();
+    all.into_iter().map(|m| m.id).collect()
+}
+
+fn write_at_the_end(ledger: &Ledger, bytes: &[u8]) {
+    let mut options = OpenOptions::new();
+    let mut file = options.append(true).open(ledger.events_path()).unwrap();
+    file.write_all(bytes).unwrap();
+}
+
+/// A whole line, as another version of hx could have written it.
+fn line(seq: usize, kind: &str, data: Value) -> Vec<u8> {
+    let event = json!({"v": 1, "seq": seq, "ts": "2026-12-01T00:00:00.000Z", "type": kind,
+        "by": "bench", "data": data});
+    format!("{event}\n").into_bytes()
+}
+
+#[test]
+fn a_goal_is_kept_in_the_owners_words_and_ends_once() {
+    let (dir, mut ledger) = goal();
+    let words = "A page that\n\"loads\" fast".to_string();
+    let goal = load_charter(&ledger, "g1").unwrap();
+    assert_eq!(goal, (CharterState::Active, words.clone()));
+    assert!(is_open(&ledger, "g1").unwrap() && !is_open(&ledger, "g2").unwrap());
+
+    let by_hx = json!({"id": "g1", "state": "ended"});
+    assert!(ledger.append("charter.changed", "runner", by_hx).is_err());
+    close_charter(&mut ledger, "g1", CharterState::Ended).unwrap();
+    assert!(close_charter(&mut ledger, "g1", CharterState::Ended).is_err());
+    assert!(!is_open(&ledger, "g1").unwrap());
+
+    drop(ledger);
+    let ledger = Ledger::open(dir.path()).unwrap();
+    let goal = load_charter(&ledger, "g1").unwrap();
+    assert_eq!(goal, (CharterState::Ended, words));
+    assert!(ledger.verify().unwrap());
+}
+
+#[test]
+fn a_last_line_that_was_cut_off_is_set_aside_and_said() {
+    let (dir, ledger) = goal();
+    let before = fs::read(ledger.events_path()).unwrap();
+    let half = br#"{"v":1,"seq":4,"ty"#;
+    write_at_the_end(&ledger, half);
+    assert!(!ledger.verify().unwrap());
+    drop(ledger);
+
+    let mut ledger = Ledger::open(dir.path()).unwrap();
+    let repair = ledger.last_repair().unwrap().clone();
+    assert_eq!(fs::read(&repair.archive_path).unwrap(), half);
+    assert_eq!(ledger.read_blob(&repair.fragment_blob).unwrap(), half);
+    assert!(fs::read(ledger.events_path()).unwrap().starts_with(&before));
+    assert_eq!(
+        ledger.all_events().unwrap()[3].event_type,
+        "ledger.repaired"
+    );
+
+    say(&mut ledger, "n2");
+    assert_eq!(said(&ledger), ["n1", "n2"]);
+    assert!(ledger.verify().unwrap());
+}
+
+/// Makes a damaged file from the lines of a whole one.
+type Damage = fn(&[&str]) -> String;
+
+#[test]
+fn damage_before_the_end_is_never_repaired() {
+    let damage: [(&str, Damage); 3] = [
+        ("no event", |l| format!("{}\nrubbish\n{}\n", l[0], l[2])),
+        ("one is missing", |l| format!("{}\n{}\n", l[0], l[2])),
+        ("one is there twice", |l| {
+            format!("{0}\n{0}\n{1}\n", l[0], l[1])
+        }),
+    ];
+    for (what, damaged) in damage {
+        let (dir, ledger) = goal();
+        let path = ledger.events_path().to_path_buf();
+        drop(ledger);
+        let all = fs::read_to_string(&path).unwrap();
+        let damaged = damaged(&all.lines().collect::<Vec<_>>());
+        fs::write(&path, &damaged).unwrap();
+        let opened = Ledger::open(dir.path());
+        assert!(
+            matches!(opened, Err(HxCoreError::Corruption { .. })),
+            "{what}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), damaged, "{what}");
+    }
+}
+
+#[test]
+fn a_view_that_is_behind_gone_or_broken_is_made_again() {
+    let (dir, ledger) = goal();
+    // Written, and then the power was cut before the view had it.
+    let last = json!({"id": "n2", "who": "owner", "text": "n2"});
+    write_at_the_end(&ledger, &line(4, "message.said", last));
+    let view = ledger.view_path().to_path_buf();
+    drop(ledger);
+    let is_whole = || {
+        let ledger = Ledger::open(dir.path()).unwrap();
+        assert_eq!(said(&ledger), ["n1", "n2"]);
+        assert!(ledger.verify().unwrap());
+        ledger
+    };
+    is_whole();
+    fs::remove_file(&view).unwrap();
+    is_whole();
+    fs::write(&view, "this is no database").unwrap();
+    let ledger = is_whole();
+    // Another version of the view.
+    let old = "UPDATE meta SET value = '3' WHERE key = 'schema'";
+    ledger.connection().execute(old, []).unwrap();
+    assert!(!ledger.verify().unwrap());
+    drop(ledger);
+    is_whole();
+}
+
+#[test]
+fn events_of_the_first_version_stay_and_hold_up_nothing() {
+    let (dir, ledger) = goal();
+    let old = line(4, "pack.loaded", json!({"judge_kind": "none"}));
+    write_at_the_end(&ledger, &old);
+    drop(ledger);
+
+    let mut ledger = Ledger::open(dir.path()).unwrap();
+    say(&mut ledger, "n2");
+    assert_eq!(said(&ledger), ["n1", "n2"]);
+    assert!(ledger.verify().unwrap());
+    let all = ledger.all_events().unwrap();
+    assert_eq!(all[3].event_type, "pack.loaded");
+    // They are not written any more.
+    let new = ledger.append("pack.loaded", "supervisor", json!({}));
+    assert!(new.is_err());
+    assert_eq!(ledger.all_events().unwrap().len(), all.len());
+}
+
+#[test]
+fn an_event_that_the_view_cannot_take_is_not_written() {
+    let (_dir, mut ledger) = goal();
+    let before = fs::read(ledger.events_path()).unwrap();
+    for (kind, by, data) in [
+        ("message.said", "owner", json!("no object")),
+        (
+            "message.said",
+            "owner",
+            json!({"who": "owner", "text": "no id"}),
+        ),
+        (
+            "message.said",
+            "somebody",
+            json!({"id": "n2", "who": "owner", "text": "x"}),
+        ),
+        ("control.changed", "owner", json!({"active": true})),
+        (
+            "charter.changed",
+            "owner",
+            json!({"id": "g2", "state": "ended"}),
+        ),
+        // The goal is there already.
+        (
+            "charter.recorded",
+            "owner",
+            json!({"id": "g1", "state": "draft", "charter": "x"}),
+        ),
+    ] {
+        assert!(
+            ledger.append(kind, by, data.clone()).is_err(),
+            "{kind} {data}"
+        );
+    }
+    assert_eq!(fs::read(ledger.events_path()).unwrap(), before);
+    assert!(ledger.verify().unwrap());
+}
+
+#[test]
+fn a_blob_is_read_only_and_one_that_was_changed_is_noticed() {
+    let (_dir, ledger) = goal();
+    let hash = ledger.store_blob(b"something").unwrap();
+    assert_eq!(hash, sha256_hex(b"something"));
+    assert_eq!(ledger.store_blob(b"something").unwrap(), hash);
+
+    let charter = ledger.all_events().unwrap()[0].data["charter"].clone();
+    let charter = charter.as_str().unwrap();
+    let file = ledger.blobs_dir().join(&charter[..2]).join(charter);
+    let mut rights = fs::metadata(&file).unwrap().permissions();
+    assert_eq!(rights.mode() & 0o777, 0o444);
+    rights.set_mode(0o644);
+    fs::set_permissions(&file, rights).unwrap();
+    fs::write(&file, "[goal]\nstatement = \"Another\"\n").unwrap();
+    assert!(load_charter(&ledger, "g1").is_err());
+    assert!(!ledger.verify().unwrap());
+}
+
+#[test]
+fn whoever_only_reads_changes_nothing() {
+    let (dir, ledger) = goal();
+    drop(ledger);
+    let mut ledger = Ledger::open_read_only(dir.path()).unwrap();
+    assert_eq!(said(&ledger), ["n1"]);
+    let words = json!({"id": "n2", "who": "owner", "text": "x"});
+    assert!(ledger.append("message.said", "owner", words).is_err());
+    assert!(ledger.store_blob(b"x").is_err() && ledger.rebuild().is_err());
+    assert!(Ledger::open_read_only(&dir.path().join("nowhere")).is_err());
+}

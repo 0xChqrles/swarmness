@@ -1,5 +1,5 @@
 //! The records of a goal that is worked on by one keeper and its workers
-//! (`docs/spec/02-data-model.md` §14): what was said, the tasks, the kept versions of the project,
+//! (`docs/spec/records.md`): what was said, the tasks, the kept versions of the project,
 //! the sessions, the instruments that were put in use, their calls, and what they woke the keeper for.
 //!
 //! Each record is one row of the `state` table, made only from its events ([`row_key`]). A writer
@@ -14,9 +14,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::charter::load_charter;
 use crate::error::{HxCoreError, Result};
 use crate::ledger::Ledger;
-use crate::load_charter;
 
 /// One home per goal, so the goal has the same id in every ledger.
 pub const GOAL: &str = "g1";
@@ -378,7 +378,6 @@ pub(crate) fn lay_over(row: Option<Value>, event: &str, data: &Value, ts: &str) 
 
 /// The next free id of a task (`t`), message (`n`), session (`w`), set of an instrument (`o`), call
 /// (`c`) or wake (`k`).
-/// [`Ledger::next_id`] would skip: trials and other records count with the same letters.
 pub fn next_id(l: &Ledger, prefix: &str) -> Result<String> {
     let event = match prefix {
         "t" => "task.changed",
@@ -396,7 +395,7 @@ pub fn next_id(l: &Ledger, prefix: &str) -> Result<String> {
 
 /// The talk as it is now, without what the owner went back before.
 pub fn talk(l: &Ledger) -> Result<Talk> {
-    let start = load_charter(l, GOAL)?.1.goal.statement;
+    let start = load_charter(l, GOAL)?.1;
     Ok(follow(
         start,
         records(l, "message.said", "n")?,

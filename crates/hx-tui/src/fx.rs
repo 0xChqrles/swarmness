@@ -1,12 +1,10 @@
 //! Effects applied to a finished frame. They move ink that is already there and never add a fact.
 
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier};
 
 use crate::text::{is_clean, width};
 use crate::theme::{self, mix, rgb};
-use crate::viz::canvas::dither;
 
 /// How many colours the terminal can show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -39,23 +37,6 @@ impl Depth {
     }
 }
 
-/// Shows the new frame through the old one, dot pattern first, sweeping from the left.
-pub fn dissolve(buf: &mut Buffer, before: &Buffer, area: Rect, progress: f64) {
-    if progress >= 1.0 || before.area != buf.area {
-        return;
-    }
-    let area = area.intersection(buf.area);
-    for y in area.y..area.bottom() {
-        for x in area.x..area.right() {
-            let sweep = f64::from(x - area.x) / f64::from(area.width.max(1));
-            let local = (progress * 1.9 - sweep * 0.9).clamp(0.0, 1.0);
-            if local < dither(i32::from(x), i32::from(y)) {
-                buf[(x, y)] = before[(x, y)].clone();
-            }
-        }
-    }
-}
-
 /// Pushes everything toward the background, so what is drawn next stands in front.
 pub fn dim(buf: &mut Buffer, amount: f64) {
     for cell in &mut buf.content {
@@ -70,34 +51,6 @@ fn rgb_or(c: Color, fallback: Color) -> Color {
         c
     } else {
         fallback
-    }
-}
-
-/// A ring that opens from a point and fades. `t` runs from 0 to 1.
-pub fn ping(buf: &mut Buffer, area: Rect, center: (f64, f64), t: f64, ink: Color) {
-    if !(0.0..1.0).contains(&t) {
-        return;
-    }
-    let area = area.intersection(buf.area);
-    let reach = 4.0 + 46.0 * (1.0 - (1.0 - t).powi(3));
-    let band = 1.2 + 5.0 * t;
-    for y in area.y..area.bottom() {
-        for x in area.x..area.right() {
-            // Cells are twice as high as they are wide.
-            let (dx, dy) = (f64::from(x) - center.0, (f64::from(y) - center.1) * 2.0);
-            let off = (dx.hypot(dy) - reach).abs();
-            if off < band {
-                let strength = (1.0 - off / band) * (1.0 - t);
-                let cell = &mut buf[(x, y)];
-                if cell.symbol() == " " {
-                    if strength > 0.45 && dither(i32::from(x), i32::from(y)) < strength {
-                        cell.set_symbol("·").set_fg(ink);
-                    }
-                } else {
-                    cell.set_fg(mix(rgb_or(cell.fg, theme::INK), ink, strength));
-                }
-            }
-        }
     }
 }
 
@@ -190,6 +143,8 @@ fn basic(c: Color) -> Color {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::layout::Rect;
+
     use super::*;
 
     #[test]
@@ -222,14 +177,9 @@ mod tests {
     }
 
     #[test]
-    fn effects_stay_inside_any_area() {
-        for (w, h) in [(0, 0), (1, 1), (2, 2), (9, 4)] {
-            let area = Rect::new(0, 0, w, h);
-            let mut buf = Buffer::empty(area);
-            let before = buf.clone();
-            ping(&mut buf, area, (3.0, 1.0), 0.3, theme::SURPRISE);
-            dissolve(&mut buf, &before, area, 0.5);
-            dim(&mut buf, 0.6);
+    fn dimming_keeps_inside_any_area() {
+        for (w, h) in [(0, 0), (1, 1), (9, 4)] {
+            dim(&mut Buffer::empty(Rect::new(0, 0, w, h)), 0.6);
         }
     }
 }

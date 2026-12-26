@@ -1,14 +1,9 @@
-//! Claude Code adapter (M1-05, `06-adapters.md` §4, `EVIDENCE.md` §4.1).
-//!
-//! Spawns `claude -p --output-format stream-json --verbose` directly with explicit flags,
-//! strict allow-listed environment, retry watchdog with short cap, subagent cap, web search
-//! toggle, and raw audit file capture. NEVER uses `--bare`, NEVER adds an API-key path, and
-//! NEVER treats exit code 0 or `subtype: "success"` with `is_error: true` as `OK` (D30, D31).
+//! `claude` (`docs/spec/tools.md`): how a session is started and read, and what is left of
+//! the plan. Exit code 0 and `subtype: "success"` do not mean that it went well: `is_error` counts.
 
-use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, File};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,47 +13,24 @@ use chrono::{
 use serde_json::Value;
 
 use crate::adapter::{
-    allocate_resume_audit_files, classify_pure, exit_status_signal, is_process_group_alive,
-    needs_quota_probe, run_command_with_timeout, spawn_in_process_group, stop_child_process_group,
-    stop_process_group, Adapter, ClassifyContext, ClassifyInput, DEFAULT_PROBE_TIMEOUT_MS,
+    check_tool, run_command_with_timeout, Adapter, Check, Sessions, DEFAULT_PROBE_TIMEOUT_MS,
 };
 use crate::clock::{Clock, SystemClock};
-use crate::env::{
-    scan_env_for_api_keys, scan_process_env_for_api_keys, AllowListEnvBuilder, EnvConfig,
-};
+use crate::env::{AllowListEnvBuilder, EnvConfig};
 use crate::error::{AdapterError, Result};
 use crate::types::{
-    Clearance, EndClass, LegStartSpec, LimitWhat, NormalEvent, NormalEventKind, ParsedStream,
-    PreflightOutcome, PreflightRefusalReason, QuotaProbeRow, SessionHandle, StopReason,
-    TokenCounts, ToolPhase,
+    LegStartSpec, LimitWhat, NormalEvent, NormalEventKind, ParsedStream, PreflightOutcome,
+    QuotaProbeRow, SessionHandle, TokenCounts, ToolPhase,
 };
 
-/// Default Claude retry watchdog cap (300,000 ms = 5 minutes, `06-adapters.md` §4).
+/// Default Claude retry watchdog cap (300,000 ms = 5 minutes).
 pub const DEFAULT_WATCHDOG_MAX_WAIT_MS: u64 = 300_000;
 
-/// Default max concurrent subagents per session (1 at start, `06-adapters.md` §4).
+/// Default max concurrent subagents per session (1 at start).
 pub const DEFAULT_MAX_CONCURRENT_SUBAGENTS: u32 = 1;
 
-/// Default polite stop grace period (10 seconds, `06-adapters.md` §2.6).
+/// Default polite stop grace period (10 seconds).
 pub const DEFAULT_STOP_GRACE_MS: u64 = 10_000;
-
-/// Default context token threshold for bare-429 context classification (150k tokens).
-pub const DEFAULT_CONTEXT_LIMIT_TOKENS: u64 = 150_000;
-
-/// How `ClaudeAdapter::probe_quota()` obtains quota readings without starting a model session.
-#[derive(Debug, Clone)]
-pub enum QuotaProbeMode {
-    /// Parse Claude status-line JSON from a file on disk (`rate_limits.five_hour`, `seven_day`).
-    StatusLineFile(PathBuf),
-    /// Run the configured binary with non-conversation probe args (e.g. `hx-stub --quota-probe`).
-    SubprocessArgs(Vec<String>),
-    /// Ask for the tool's own `/usage`, which costs no tokens.
-    Usage,
-    /// Return static readings (for deterministic unit/integration tests).
-    Static(Vec<QuotaProbeRow>),
-    /// No external probe source configured; returns empty (quota comes only from stream events).
-    None,
-}
 
 const USAGE: [&str; 5] = [
     "-p",
@@ -75,33 +47,21 @@ pub struct ClaudeAdapterConfig {
     pub binary_path: PathBuf,
     /// Pinned semantic version expected from `<binary> --version` (e.g. `"2.1.358"`).
     pub pinned_version: String,
-    /// Optional expected lowercase SHA-256 hex digest of the binary (`06-adapters.md` §8).
-    pub pinned_sha256: Option<String>,
-    /// Version for which `hx doctor` passed (`None` -> `DoctorMissing`).
-    pub doctor_passed_version: Option<String>,
-    /// Owner attestation that paid overflow is switched off (D-02).
-    pub overflow_attested_off: bool,
-    /// Whether the worker sign-in check passed (D-03).
+    /// Whether the worker sign-in check passed.
     pub signed_in: bool,
-    /// Adapter quarantine flag (set on version drift or `DENIED`).
-    pub quarantined: bool,
-    /// Provider disabled flag (set on `AUTH` or by owner).
-    pub disabled: bool,
-    /// Highest confidentiality class cleared for Claude (`Open` or `Private`).
-    pub clearance: Clearance,
     /// `CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS` (default 300,000 ms).
     pub retry_watchdog_max_wait_ms: u64,
     /// `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` (default 1).
     pub max_concurrent_subagents: u32,
-    /// Disables web search tools (`--disallowedTools WebSearch,WebFetch`) for private legs.
+    /// Disables web search tools (`--disallowedTools WebSearch,WebFetch`).
     pub disable_web_search: bool,
     /// The agent does everything without a check by the tool (`bypassPermissions`).
     pub full_access: bool,
     /// Optional `--effort` value.
     pub effort: Option<String>,
-    /// Base allow-listed environment configuration (`06-adapters.md` §2.8).
+    /// Base allow-listed environment configuration.
     pub env_config: EnvConfig,
-    /// Optional parent-environment override for hermetic testing of API-key refusal (M1-T01k/T03a).
+    /// Optional parent-environment override for hermetic testing of API-key refusal.
     /// When `None`, `std::env::vars()` is inspected.
     pub parent_env_override: Option<BTreeMap<String, String>>,
     /// Extra CLI arguments (e.g. `--scenario <path>` when driving `hx-stub`).
@@ -111,38 +71,10 @@ pub struct ClaudeAdapterConfig {
     pub extra_env: BTreeMap<String, String>,
     /// Grace window in milliseconds between SIGTERM and SIGKILL in `stop()`.
     pub stop_grace_ms: u64,
-    /// Optional input-token limit separating `CONTEXT` from `THROTTLE` on bare 429s.
-    pub context_limit_tokens: Option<u64>,
-    /// Quota probe source.
-    pub quota_probe_mode: QuotaProbeMode,
+    /// How long the tool may take to answer a question about itself.
+    pub probe_timeout: Duration,
     /// Harness clock (never vendor-printed timestamps).
     pub clock: Arc<dyn Clock>,
-}
-
-impl std::fmt::Debug for ClaudeAdapterConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ClaudeAdapterConfig")
-            .field("binary_path", &self.binary_path)
-            .field("pinned_version", &self.pinned_version)
-            .field("pinned_sha256", &self.pinned_sha256)
-            .field("doctor_passed_version", &self.doctor_passed_version)
-            .field("overflow_attested_off", &self.overflow_attested_off)
-            .field("signed_in", &self.signed_in)
-            .field("quarantined", &self.quarantined)
-            .field("disabled", &self.disabled)
-            .field("clearance", &self.clearance)
-            .field(
-                "retry_watchdog_max_wait_ms",
-                &self.retry_watchdog_max_wait_ms,
-            )
-            .field("max_concurrent_subagents", &self.max_concurrent_subagents)
-            .field("disable_web_search", &self.disable_web_search)
-            .field("full_access", &self.full_access)
-            .field("effort", &self.effort)
-            .field("stop_grace_ms", &self.stop_grace_ms)
-            .field("context_limit_tokens", &self.context_limit_tokens)
-            .finish()
-    }
 }
 
 impl Default for ClaudeAdapterConfig {
@@ -150,13 +82,7 @@ impl Default for ClaudeAdapterConfig {
         Self {
             binary_path: PathBuf::from("claude"),
             pinned_version: "2.1.358".to_string(),
-            pinned_sha256: None,
-            doctor_passed_version: None,
-            overflow_attested_off: false,
             signed_in: false,
-            quarantined: false,
-            disabled: false,
-            clearance: Clearance::Open,
             retry_watchdog_max_wait_ms: DEFAULT_WATCHDOG_MAX_WAIT_MS,
             max_concurrent_subagents: DEFAULT_MAX_CONCURRENT_SUBAGENTS,
             disable_web_search: true,
@@ -167,19 +93,17 @@ impl Default for ClaudeAdapterConfig {
             extra_args: Vec::new(),
             extra_env: BTreeMap::new(),
             stop_grace_ms: DEFAULT_STOP_GRACE_MS,
-            context_limit_tokens: Some(DEFAULT_CONTEXT_LIMIT_TOKENS),
-            quota_probe_mode: QuotaProbeMode::None,
+            probe_timeout: Duration::from_millis(DEFAULT_PROBE_TIMEOUT_MS),
             clock: Arc::new(SystemClock),
         }
     }
 }
 
-/// Claude Code adapter (`06-adapters.md` §4).
+/// Claude Code adapter.
 pub struct ClaudeAdapter {
-    config: Mutex<ClaudeAdapterConfig>,
-    children: Mutex<HashMap<u32, Child>>,
+    config: ClaudeAdapterConfig,
+    sessions: Sessions,
     session_counter: Mutex<u64>,
-    probe_timeout: Mutex<Duration>,
 }
 
 fn permission_mode(cfg: &ClaudeAdapterConfig) -> &'static str {
@@ -193,50 +117,17 @@ fn permission_mode(cfg: &ClaudeAdapterConfig) -> &'static str {
 impl ClaudeAdapter {
     pub fn new(config: ClaudeAdapterConfig) -> Self {
         Self {
-            config: Mutex::new(config),
-            children: Mutex::new(HashMap::new()),
+            config,
+            sessions: Sessions::default(),
             session_counter: Mutex::new(0),
-            probe_timeout: Mutex::new(Duration::from_millis(DEFAULT_PROBE_TIMEOUT_MS)),
         }
-    }
-
-    /// Sets the bounded timeout used for `--version` and subprocess quota probes.
-    pub fn set_probe_timeout(&self, timeout: Duration) {
-        *self
-            .probe_timeout
-            .lock()
-            .expect("probe_timeout mutex poisoned") = timeout;
-    }
-
-    fn probe_timeout(&self) -> Duration {
-        *self
-            .probe_timeout
-            .lock()
-            .expect("probe_timeout mutex poisoned")
-    }
-
-    /// Returns a snapshot of the current configuration.
-    pub fn config_snapshot(&self) -> ClaudeAdapterConfig {
-        self.config.lock().expect("config mutex poisoned").clone()
-    }
-
-    /// Updates quarantine state (e.g. when `DENIED` or `version_changed` occurs).
-    pub fn set_quarantined(&self, quarantined: bool) {
-        let mut cfg = self.config.lock().expect("config mutex poisoned");
-        cfg.quarantined = quarantined;
-    }
-
-    /// Updates disabled state (e.g. when `AUTH` occurs).
-    pub fn set_disabled(&self, disabled: bool) {
-        let mut cfg = self.config.lock().expect("config mutex poisoned");
-        cfg.disabled = disabled;
     }
 
     /// Builds the exact CLI argument vector for `claude -p ...` on `start()`.
     ///
     /// Guarantees `--output-format stream-json --verbose`, explicit permissions,
     /// deterministic session id, optional model and web-search disallow list, and
-    /// NEVER `--bare` (D30).
+    /// NEVER `--bare`.
     pub fn build_start_args(
         cfg: &ClaudeAdapterConfig,
         prompt: &str,
@@ -275,43 +166,9 @@ impl ClaudeAdapter {
         Ok(args)
     }
 
-    /// Builds the exact CLI argument vector for `claude --resume <id> ...` inside one leg.
-    pub fn build_resume_args(
-        cfg: &ClaudeAdapterConfig,
-        session_id: &str,
-        msg: &str,
-    ) -> Result<Vec<String>> {
-        ensure_no_bare_flag(&cfg.extra_args)?;
-
-        let mut args = Vec::new();
-        args.extend(cfg.extra_args.iter().cloned());
-        args.push("-p".to_string());
-        args.push(msg.to_string());
-        args.push("--resume".to_string());
-        args.push(session_id.to_string());
-        args.push("--output-format".to_string());
-        args.push("stream-json".to_string());
-        args.push("--verbose".to_string());
-        args.push("--permission-mode".to_string());
-        args.push(permission_mode(cfg).to_string());
-        args.push("--permission-prompts".to_string());
-        args.push("none".to_string());
-        if cfg.disable_web_search {
-            args.push("--disallowedTools".to_string());
-            args.push("WebSearch,WebFetch".to_string());
-        }
-
-        ensure_no_bare_flag(&args)?;
-        Ok(args)
-    }
-
-    /// Builds the strict allow-listed environment for a Claude leg (D30).
-    pub fn build_leg_env(
-        cfg: &ClaudeAdapterConfig,
-        pack_env: &BTreeMap<String, String>,
-    ) -> Result<BTreeMap<String, String>> {
+    /// Builds the strict allow-listed environment.
+    pub fn build_env(cfg: &ClaudeAdapterConfig) -> Result<BTreeMap<String, String>> {
         let mut builder = AllowListEnvBuilder::from_config(&cfg.env_config);
-        builder.extend(pack_env.iter().map(|(k, v)| (k.clone(), v.clone())));
         builder.extend(cfg.extra_env.iter().map(|(k, v)| (k.clone(), v.clone())));
         builder.insert("CLAUDE_CODE_RETRY_WATCHDOG", "1");
         builder.insert(
@@ -323,32 +180,6 @@ impl ClaudeAdapter {
             cfg.max_concurrent_subagents.to_string(),
         );
         builder.build("claude")
-    }
-
-    /// Waits for a spawned child process to exit (up to `timeout`) and updates `handle.exit_code`
-    /// and `handle.signal`. Returns `Ok(true)` if the process exited, `Ok(false)` on timeout.
-    pub fn wait_for_exit(&self, handle: &mut SessionHandle, timeout: Duration) -> Result<bool> {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            let mut guard = self.children.lock().expect("children mutex poisoned");
-            if let Some(child) = guard.get_mut(&handle.pid) {
-                if let Some(status) = child.try_wait()? {
-                    handle.exit_code = status.code();
-                    handle.signal = exit_status_signal(&status);
-                    guard.remove(&handle.pid);
-                    return Ok(true);
-                }
-            } else {
-                // Not tracked in this process (e.g., adopted or already reaped).
-                return Ok(!is_process_group_alive(handle.pgid));
-            }
-            drop(guard);
-
-            if std::time::Instant::now() >= deadline {
-                return Ok(false);
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
     }
 
     fn next_session_uuid(&self, leg_id: &str) -> String {
@@ -369,33 +200,6 @@ impl ClaudeAdapter {
             &digest[20..32]
         )
     }
-
-    fn query_binary_version(cfg: &ClaudeAdapterConfig, timeout: Duration) -> Result<String> {
-        let mut builder = AllowListEnvBuilder::from_config(&cfg.env_config);
-        builder.extend(cfg.extra_env.iter().map(|(k, v)| (k.clone(), v.clone())));
-        builder.strip_api_keys();
-        let env = builder.build("claude")?;
-
-        let mut cmd = Command::new(&cfg.binary_path);
-        cmd.args(&cfg.extra_args)
-            .arg("--version")
-            .env_clear()
-            .envs(env);
-
-        let grace = Duration::from_millis(cfg.stop_grace_ms.min(2_000));
-        let output = run_command_with_timeout(&mut cmd, timeout, grace)
-            .map_err(|e| AdapterError::SpawnFailed(format!("--version failed: {e}")))?;
-        if !output.status.success() {
-            let err_txt = String::from_utf8_lossy(&output.stderr);
-            return Err(AdapterError::SpawnFailed(format!(
-                "--version exited with {:?}: {}",
-                output.status.code(),
-                err_txt.trim()
-            )));
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        Ok(extract_version_token(&stdout))
-    }
 }
 
 impl Adapter for ClaudeAdapter {
@@ -404,452 +208,80 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn preflight(&self) -> PreflightOutcome {
-        let cfg = self.config_snapshot();
-        let now = cfg.clock.now();
-
-        if cfg.disabled {
-            return PreflightOutcome::refused(
-                "claude",
-                PreflightRefusalReason::Disabled,
-                Some("provider disabled".to_string()),
-                now,
-            );
-        }
-
-        if cfg.quarantined {
-            return PreflightOutcome::refused(
-                "claude",
-                PreflightRefusalReason::Quarantined,
-                Some("adapter quarantined until hx doctor passes".to_string()),
-                now,
-            );
-        }
-
-        if let Err(err) = ensure_no_bare_flag(&cfg.extra_args) {
-            return PreflightOutcome::refused(
-                "claude",
-                PreflightRefusalReason::BareFlagForbidden,
-                Some(err.to_string()),
-                now,
-            );
-        }
-
-        // 1. Binary exists at pinned path.
-        if !cfg.binary_path.is_file() {
-            return PreflightOutcome::refused(
-                "claude",
-                PreflightRefusalReason::BinaryMissing,
-                Some(format!("binary not found at {}", cfg.binary_path.display())),
-                now,
-            );
-        }
-
-        // 2. Binary SHA-256 check (if pinned).
-        if let Some(expected_sha) = &cfg.pinned_sha256 {
-            match fs::read(&cfg.binary_path) {
-                Ok(bytes) => {
-                    let actual_sha = hx_core::sha256_hex(&bytes);
-                    if !actual_sha.eq_ignore_ascii_case(expected_sha) {
-                        self.set_quarantined(true);
-                        return PreflightOutcome::refused(
-                            "claude",
-                            PreflightRefusalReason::VersionChanged,
-                            Some(format!(
-                                "binary sha256 mismatch: expected {expected_sha}, got {actual_sha}"
-                            )),
-                            now,
-                        );
-                    }
-                }
-                Err(e) => {
-                    return PreflightOutcome::refused(
-                        "claude",
-                        PreflightRefusalReason::BinaryMissing,
-                        Some(format!("failed reading binary: {e}")),
-                        now,
-                    );
-                }
-            }
-        }
-
-        // 3. `--version` equals pinned version.
-        match Self::query_binary_version(&cfg, self.probe_timeout()) {
-            Ok(actual_version) => {
-                if actual_version != cfg.pinned_version {
-                    self.set_quarantined(true);
-                    return PreflightOutcome::refused(
-                        "claude",
-                        PreflightRefusalReason::VersionChanged,
-                        Some(format!(
-                            "tool_version_changed: pinned {}, found {actual_version}",
-                            cfg.pinned_version
-                        )),
-                        now,
-                    );
-                }
-            }
-            Err(e) => {
-                return PreflightOutcome::refused(
-                    "claude",
-                    PreflightRefusalReason::BinaryMissing,
-                    Some(e.to_string()),
-                    now,
-                );
-            }
-        }
-
-        // 4. Passing `hx doctor` record for this exact pinned version.
-        match &cfg.doctor_passed_version {
-            None => {
-                return PreflightOutcome::refused(
-                    "claude",
-                    PreflightRefusalReason::DoctorMissing,
-                    Some(format!(
-                        "no passing hx doctor record for claude {}",
-                        cfg.pinned_version
-                    )),
-                    now,
-                );
-            }
-            Some(ver) if ver != &cfg.pinned_version => {
-                return PreflightOutcome::refused(
-                    "claude",
-                    PreflightRefusalReason::DoctorFailed,
-                    Some(format!(
-                        "hx doctor record is for {ver}, pinned version is {}",
-                        cfg.pinned_version
-                    )),
-                    now,
-                );
-            }
-            Some(_) => {}
-        }
-
-        // 5. Parent environment API-key check (M1-T01k, M1-T03a, D30).
-        let parent_keys = match &cfg.parent_env_override {
-            Some(env_map) => scan_env_for_api_keys(env_map),
-            None => scan_process_env_for_api_keys(),
-        };
-        if !parent_keys.is_empty() {
-            return PreflightOutcome::refused(
-                "claude",
-                PreflightRefusalReason::ApiKeyPresent,
-                Some(parent_keys.join(",")),
-                now,
-            );
-        }
-
-        // 6. Second barrier: allow-listed child environment API-key check.
-        if let Err(AdapterError::PreflightRefused { reason, detail, .. }) =
-            Self::build_leg_env(&cfg, &BTreeMap::new())
-        {
-            return PreflightOutcome::refused("claude", reason, detail, now);
-        }
-
-        // 7. Paid overflow attestation off (D-02, M1-T01k).
-        if !cfg.overflow_attested_off {
-            return PreflightOutcome::refused(
-                "claude",
-                PreflightRefusalReason::OverflowNotAttested,
-                Some("owner attestation that paid overflow is off is missing".to_string()),
-                now,
-            );
-        }
-
-        // 8. Sign-in valid under worker user (D-03).
-        if !cfg.signed_in {
-            return PreflightOutcome::refused(
-                "claude",
-                PreflightRefusalReason::NotSignedIn,
-                Some("worker user is not signed in to claude plan".to_string()),
-                now,
-            );
-        }
-
-        PreflightOutcome::ok("claude", &cfg.pinned_version, cfg.clearance, now)
+        let cfg = &self.config;
+        check_tool(Check {
+            tool: "claude",
+            binary: &cfg.binary_path,
+            version: &cfg.pinned_version,
+            flags: ensure_no_bare_flag(&cfg.extra_args),
+            extra_args: &cfg.extra_args,
+            timeout: cfg.probe_timeout,
+            parent_env: cfg.parent_env_override.as_ref(),
+            env: Self::build_env(cfg),
+            signed_in: cfg.signed_in,
+            now: cfg.clock.now(),
+        })
     }
 
     fn probe_quota(&self) -> Result<Vec<QuotaProbeRow>> {
-        let cfg = self.config_snapshot();
+        let cfg = &self.config;
         let now = cfg.clock.now();
 
-        match &cfg.quota_probe_mode {
-            QuotaProbeMode::None => Ok(Vec::new()),
-            QuotaProbeMode::Static(rows) => Ok(rows
-                .iter()
-                .cloned()
-                .map(|mut r| {
-                    r.observed_at = now;
-                    r
-                })
-                .collect()),
-            QuotaProbeMode::StatusLineFile(path) => {
-                let raw = fs::read_to_string(path).map_err(|e| {
-                    AdapterError::ProbeFailed(format!("failed reading status line file: {e}"))
-                })?;
-                parse_claude_status_line(&raw, now)
-            }
-            QuotaProbeMode::Usage | QuotaProbeMode::SubprocessArgs(_) => {
-                let usage = USAGE.map(String::from);
-                let probe_args = match &cfg.quota_probe_mode {
-                    QuotaProbeMode::SubprocessArgs(args) => args.as_slice(),
-                    _ => usage.as_slice(),
-                };
-                ensure_no_bare_flag(probe_args)?;
-                let env = Self::build_leg_env(&cfg, &BTreeMap::new())?;
-                let mut cmd = Command::new(&cfg.binary_path);
-                cmd.args(&cfg.extra_args)
-                    .args(probe_args)
-                    // Not in a project: its settings could start programs.
-                    .current_dir("/")
-                    .env_clear()
-                    .envs(env);
-                let grace = Duration::from_millis(cfg.stop_grace_ms.min(2_000));
-                let output = run_command_with_timeout(&mut cmd, self.probe_timeout(), grace)
-                    .map_err(|e| {
-                        AdapterError::ProbeFailed(format!("quota probe command failed: {e}"))
-                    })?;
-                if !output.status.success() {
-                    return Err(AdapterError::ProbeFailed(format!(
-                        "quota probe exited with {:?}: {}",
-                        output.status.code(),
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    )));
-                }
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                match cfg.quota_probe_mode {
-                    QuotaProbeMode::Usage => parse_claude_usage(&stdout, now),
-                    _ => parse_quota_probe_json(&stdout, "claude", now),
-                }
-            }
+        let env = Self::build_env(cfg)?;
+        let mut cmd = Command::new(&cfg.binary_path);
+        cmd.args(&cfg.extra_args)
+            .args(USAGE)
+            // Not in a project: its settings could start programs.
+            .current_dir("/")
+            .env_clear()
+            .envs(env);
+        let grace = Duration::from_millis(cfg.stop_grace_ms.min(2_000));
+        let output = run_command_with_timeout(&mut cmd, cfg.probe_timeout, grace)
+            .map_err(|e| AdapterError::ProbeFailed(format!("quota probe command failed: {e}")))?;
+        if !output.status.success() {
+            return Err(AdapterError::ProbeFailed(format!(
+                "quota probe exited with {:?}: {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
         }
+        parse_claude_usage(&String::from_utf8_lossy(&output.stdout), now)
     }
 
-    fn start(&self, leg: &LegStartSpec) -> Result<SessionHandle> {
-        let pf = self.preflight();
-        if !pf.ok {
-            return Err(AdapterError::PreflightRefused {
-                tool: pf.tool,
-                reason: pf.reason.unwrap_or(PreflightRefusalReason::Disabled),
-                detail: pf.detail,
-            });
-        }
-
-        let cfg = self.config_snapshot();
-        let env = Self::build_leg_env(&cfg, &leg.pack_env)?;
-
-        // Read brief.md prompt text so the model receives it without needing a tool call.
-        let brief_path = if leg.brief.is_absolute() {
-            leg.brief.clone()
-        } else {
-            leg.clone.join(&leg.brief)
-        };
-        let prompt = fs::read_to_string(&brief_path)?;
-
-        let session_id = self.next_session_uuid(&leg.leg);
-        let args = Self::build_start_args(&cfg, &prompt, &leg.model, &session_id)?;
-
-        fs::create_dir_all(&leg.raw_dir)?;
-        let raw_stdout = leg.raw_dir.join("stdout.jsonl");
-        let raw_stderr = leg.raw_dir.join("stderr.txt");
-        let stdout_file = File::create(&raw_stdout)?;
-        let stderr_file = File::create(&raw_stderr)?;
-
-        let mut cmd = Command::new(&cfg.binary_path);
-        cmd.args(&args)
-            .current_dir(&leg.clone)
-            .env_clear()
-            .envs(env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(stdout_file))
-            .stderr(Stdio::from(stderr_file));
-
-        let child = spawn_in_process_group(&mut cmd)
-            .map_err(|e| AdapterError::SpawnFailed(e.to_string()))?;
-        let pid = child.id();
-        let pgid = pid;
-        let started_at = cfg.clock.now();
-
-        self.children
-            .lock()
-            .expect("children mutex poisoned")
-            .insert(pid, child);
-
-        Ok(SessionHandle {
-            leg: leg.leg.clone(),
-            tool: "claude".to_string(),
-            tool_version: cfg.pinned_version,
-            pid,
-            pgid,
-            session: Some(session_id),
-            clone: leg.clone.clone(),
-            raw_stdout,
-            raw_stderr,
-            started_at,
-            stopped_by_harness: None,
-            exit_code: None,
-            signal: None,
-            pack_env: leg.pack_env.clone(),
-        })
+    fn start(&self, spec: &LegStartSpec) -> Result<SessionHandle> {
+        let version = self.preflight().into_version()?;
+        let cfg = &self.config;
+        let id = self.next_session_uuid(&spec.leg);
+        let args = Self::build_start_args(cfg, &spec.prompt()?, &spec.model, &id)?;
+        let mut tool = Command::new(&cfg.binary_path);
+        tool.args(args).env_clear().envs(Self::build_env(cfg)?);
+        self.sessions
+            .start(&mut tool, spec, version, cfg.clock.now())
     }
 
     fn events(&self, handle: &SessionHandle) -> Result<ParsedStream> {
-        let cfg = self.config_snapshot();
-        let stdout_raw = if handle.raw_stdout.exists() {
-            String::from_utf8_lossy(&fs::read(&handle.raw_stdout)?).into_owned()
-        } else {
-            String::new()
-        };
-        let stderr_raw = if handle.raw_stderr.exists() {
-            String::from_utf8_lossy(&fs::read(&handle.raw_stderr)?).into_owned()
-        } else {
-            String::new()
-        };
-        Ok(parse_claude_stream(
-            &stdout_raw,
-            &stderr_raw,
-            handle.exit_code,
-            handle.signal,
-            cfg.clock.as_ref(),
-        ))
+        let (stdout, stderr) = handle.what_it_wrote()?;
+        let (code, signal, clock) = (handle.exit_code, handle.signal, &*self.config.clock);
+        Ok(parse_claude_stream(&stdout, &stderr, code, signal, clock))
     }
 
-    fn resume(&self, handle: &SessionHandle, msg: &str) -> Result<SessionHandle> {
-        let session_id = handle
-            .session
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                AdapterError::ResumeFailed("cannot resume handle without session id".to_string())
-            })?;
-
-        let pf = self.preflight();
-        if !pf.ok {
-            return Err(AdapterError::PreflightRefused {
-                tool: pf.tool,
-                reason: pf.reason.unwrap_or(PreflightRefusalReason::Disabled),
-                detail: pf.detail,
-            });
-        }
-
-        let cfg = self.config_snapshot();
-        let env = Self::build_leg_env(&cfg, &handle.pack_env)?;
-        let args = Self::build_resume_args(&cfg, session_id, msg)?;
-
-        let raw_dir = handle
-            .raw_stdout
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
-        let (resume_stdout, stdout_file, resume_stderr, stderr_file) =
-            allocate_resume_audit_files(&raw_dir)?;
-
-        let mut cmd = Command::new(&cfg.binary_path);
-        cmd.args(&args)
-            .env_clear()
-            .envs(env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(stdout_file))
-            .stderr(Stdio::from(stderr_file));
-        if !handle.clone.as_os_str().is_empty() {
-            cmd.current_dir(&handle.clone);
-        }
-
-        let child = spawn_in_process_group(&mut cmd)
-            .map_err(|e| AdapterError::ResumeFailed(e.to_string()))?;
-        let pid = child.id();
-        let pgid = pid;
-        let started_at = cfg.clock.now();
-
-        self.children
-            .lock()
-            .expect("children mutex poisoned")
-            .insert(pid, child);
-
-        Ok(SessionHandle {
-            leg: handle.leg.clone(),
-            tool: "claude".to_string(),
-            tool_version: cfg.pinned_version,
-            pid,
-            pgid,
-            session: Some(session_id.to_string()),
-            clone: handle.clone.clone(),
-            raw_stdout: resume_stdout,
-            raw_stderr: resume_stderr,
-            started_at,
-            stopped_by_harness: None,
-            exit_code: None,
-            signal: None,
-            pack_env: handle.pack_env.clone(),
-        })
-    }
-
-    fn stop(&self, handle: &mut SessionHandle, reason: StopReason) -> Result<()> {
-        let cfg = self.config_snapshot();
-        handle.stopped_by_harness = Some(reason);
-        let grace = Duration::from_millis(cfg.stop_grace_ms);
-
-        // Extract tracked Child before signalling so the group leader is reaped exclusively
-        // via `child.try_wait()` (preserving real `ExitStatus` without ECHILD/PID-reuse).
-        let tracked_child = self
-            .children
-            .lock()
-            .expect("children mutex poisoned")
-            .remove(&handle.pid);
-        if let Some(mut child) = tracked_child {
-            let (_gone, status) = stop_child_process_group(&mut child, handle.pgid, grace);
-            if let Some(st) = status {
-                handle.exit_code = st.code();
-                handle.signal = exit_status_signal(&st);
-            }
-        } else {
-            let _ = stop_process_group(handle.pgid, grace);
-        }
+    fn stop(&self, handle: &mut SessionHandle) -> Result<()> {
+        let grace = Duration::from_millis(self.config.stop_grace_ms);
+        self.sessions.stop(handle, grace);
         Ok(())
     }
 
     fn try_wait(&self, handle: &mut SessionHandle) -> Result<bool> {
-        self.wait_for_exit(handle, Duration::ZERO)
-    }
-
-    fn classify(&self, handle: &SessionHandle, ctx: &ClassifyContext) -> Result<EndClass> {
-        let cfg = self.config_snapshot();
-        let parsed = self.events(handle)?;
-        let stderr = if handle.raw_stderr.exists() {
-            fs::read_to_string(&handle.raw_stderr)?
-        } else {
-            String::new()
-        };
-
-        // Call `probe_quota()` only when caller didn't supply one AND stream leaves it undecided.
-        let quota_probe = match &ctx.quota_probe {
-            Some(rows) => Some(rows.clone()),
-            None if needs_quota_probe(&parsed) => self.probe_quota().ok(),
-            None => None,
-        };
-
-        let input = ClassifyInput {
-            parsed,
-            stderr,
-            exit_code: handle.exit_code,
-            signal: handle.signal,
-            stopped_by_harness: handle.stopped_by_harness,
-            artifact_valid: ctx.artifact_valid,
-            parked_waiting: ctx.parked_waiting,
-            quota_probe,
-            context_limit_tokens: cfg.context_limit_tokens,
-        };
-        Ok(classify_pure(&input))
+        self.sessions.have_ended(handle)
     }
 }
 
-/// Ensures `--bare` NEVER appears in any argument list (D30).
+/// Ensures `--bare` NEVER appears in any argument list.
 pub fn ensure_no_bare_flag(args: &[String]) -> Result<()> {
     for arg in args {
         if arg == "--bare" || arg.starts_with("--bare=") {
             return Err(AdapterError::InvalidConfig(
-                "--bare is strictly forbidden by D30 (bypasses plan sign-in and uses API keys)"
-                    .to_string(),
+                "--bare is never passed: it uses an API key and not the plan".to_string(),
             ));
         }
     }
@@ -868,7 +300,7 @@ pub fn extract_version_token(version_stdout: &str) -> String {
     trimmed.to_string()
 }
 
-/// Parses Claude's `stream-json` raw stdout + stderr into a normalised stream (`06-adapters.md` §4.1).
+/// Parses Claude's `stream-json` raw stdout + stderr into a normalised stream.
 ///
 /// Every `NormalEvent.ts` is stamped using `clock.now()`; vendor timestamps are never trusted.
 /// Malformed lines are counted and skipped without crashing. Limit text quoted inside ordinary
@@ -1077,8 +509,6 @@ pub fn parse_claude_stream(
                         err_str,
                         clock.now(),
                         &mut parsed.auth_error,
-                        &mut parsed.refused_error,
-                        &mut parsed.context_error,
                         &mut push_event,
                     );
                 }
@@ -1163,7 +593,7 @@ pub fn parse_claude_stream(
                     }
                 }
 
-                // 3. D31: `is_error: true` even when `subtype == "success"` MUST be inspected,
+                // 3. `is_error: true` even when `subtype == "success"` MUST be inspected,
                 //    AND any `subtype` starting with `"error"` (e.g. `error_max_turns`) marks the
                 //    result as an error even when `is_error` is omitted or `false`.
                 let subtype = val.get("subtype").and_then(Value::as_str).map(String::from);
@@ -1194,8 +624,6 @@ pub fn parse_claude_stream(
                             &txt,
                             clock.now(),
                             &mut parsed.auth_error,
-                            &mut parsed.refused_error,
-                            &mut parsed.context_error,
                             &mut push_event,
                         );
                     }
@@ -1224,8 +652,6 @@ pub fn parse_claude_stream(
                         err_txt,
                         clock.now(),
                         &mut parsed.auth_error,
-                        &mut parsed.refused_error,
-                        &mut parsed.context_error,
                         &mut push_event,
                     );
                 }
@@ -1258,8 +684,6 @@ pub fn parse_claude_stream(
             trimmed,
             clock.now(),
             &mut parsed.auth_error,
-            &mut parsed.refused_error,
-            &mut parsed.context_error,
             &mut push_event,
         );
     }
@@ -1276,12 +700,6 @@ pub fn parse_claude_stream(
     }
 
     parsed
-}
-
-/// Parses Claude status-line JSON (`rate_limits.five_hour`, `rate_limits.seven_day`) into quota rows.
-pub fn parse_claude_status_line(raw_json: &str, now: DateTime<Utc>) -> Result<Vec<QuotaProbeRow>> {
-    let val: Value = serde_json::from_str(raw_json)?;
-    parse_claude_status_line_value(&val, now)
 }
 
 fn parse_claude_status_line_value(val: &Value, now: DateTime<Utc>) -> Result<Vec<QuotaProbeRow>> {
@@ -1351,55 +769,7 @@ pub fn parse_claude_usage(stream: &str, now: DateTime<Utc>) -> Result<Vec<QuotaP
     Ok(rows)
 }
 
-/// Parses generic quota probe JSON array (used by `hx-stub --quota-probe`).
-pub fn parse_quota_probe_json(
-    raw_json: &str,
-    default_provider: &str,
-    now: DateTime<Utc>,
-) -> Result<Vec<QuotaProbeRow>> {
-    let val: Value = serde_json::from_str(raw_json)?;
-    let arr = val.as_array().ok_or_else(|| {
-        AdapterError::ProbeFailed("quota probe output is not a JSON array".to_string())
-    })?;
-    let mut rows = Vec::new();
-    for item in arr {
-        let obj = item
-            .as_object()
-            .ok_or_else(|| AdapterError::ProbeFailed("quota entry is not an object".to_string()))?;
-        let provider = obj
-            .get("provider")
-            .and_then(Value::as_str)
-            .unwrap_or(default_provider)
-            .to_string();
-        let window = obj
-            .get("window")
-            .and_then(Value::as_str)
-            .ok_or_else(|| AdapterError::ProbeFailed("quota entry missing window".to_string()))?
-            .to_string();
-        let used_fraction = obj.get("used_fraction").and_then(Value::as_f64);
-        let resets_at = obj
-            .get("resets_at")
-            .and_then(|v| parse_timestamp_or_relative(v, now));
-        let window_duration_secs = obj.get("window_duration_secs").and_then(Value::as_i64);
-        let source = obj
-            .get("source")
-            .and_then(Value::as_str)
-            .unwrap_or("probe")
-            .to_string();
-        rows.push(QuotaProbeRow {
-            provider,
-            window,
-            used_fraction,
-            resets_at,
-            window_duration_secs,
-            source,
-            observed_at: now,
-        });
-    }
-    Ok(rows)
-}
-
-/// Maps Claude's internal window names to the canonical window names in `07-quota.md` §2.1.
+/// Maps Claude's internal window names to the canonical window names.
 pub fn map_claude_window_name(raw: &str) -> String {
     match raw.to_ascii_lowercase().as_str() {
         "seven_day" | "weekly" | "week" | "7d" => "week".to_string(),
@@ -1412,8 +782,6 @@ fn classify_error_text_into<F>(
     text: &str,
     now: DateTime<Utc>,
     auth_error: &mut Option<String>,
-    refused_error: &mut Option<String>,
-    context_error: &mut Option<String>,
     push_event: &mut F,
 ) where
     F: FnMut(NormalEventKind),
@@ -1438,7 +806,7 @@ fn classify_error_text_into<F>(
         return;
     }
 
-    // 2. Documented Claude throttle text (`06-adapters.md` §3.1)
+    // 2. Documented Claude throttle text
     if lower.contains("server is temporarily limiting requests")
         || lower.contains("not your usage limit")
         || lower.contains("exceeded retry limit, last status: 429")
@@ -1453,7 +821,7 @@ fn classify_error_text_into<F>(
         return;
     }
 
-    // 3. Documented Claude plan-limit text (`06-adapters.md` §3.1, §4.1)
+    // 3. Documented Claude plan-limit text
     if lower.contains("you've hit your") && lower.contains("limit") {
         let window = detect_window_from_limit_text(&lower);
         let resets_at = parse_claude_limit_reset_text(text, now);
@@ -1482,30 +850,6 @@ fn classify_error_text_into<F>(
             resets_at: None,
             raw_text: text.to_string(),
         });
-        return;
-    }
-
-    // 5. Explicit context-too-large errors
-    if lower.contains("prompt is too long")
-        || lower.contains("context_length_exceeded")
-        || lower.contains("context window exceeded")
-        || lower.contains("too many input tokens")
-    {
-        if context_error.is_none() {
-            *context_error = Some(text.to_string());
-        }
-        return;
-    }
-
-    // 6. Safeguard / policy refusal
-    if (lower.contains("usage policy")
-        || lower.contains("content_policy")
-        || lower.contains("safeguard refusal")
-        || lower.contains("refused by safety")
-        || lower.contains("i cannot assist with that request due to safety"))
-        && refused_error.is_none()
-    {
-        *refused_error = Some(text.to_string());
     }
 }
 
@@ -1532,7 +876,7 @@ fn detect_window_from_limit_text(lower: &str) -> Option<String> {
 /// - `"You've hit your Opus limit · resets 5:00pm"`
 ///
 /// Interprets a wall-clock time without an explicit timezone in the host's local timezone
-/// (`06-adapters.md` §4.1) as the next strictly-future occurrence after `now`. Explicit
+/// as the next strictly-future occurrence after `now`. Explicit
 /// timezone tokens (`UTC`, `GMT`, `Z`, or fixed offsets like `-08:00`) are honored when present.
 pub fn parse_claude_limit_reset_text(text: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     parse_claude_limit_reset_text_in_tz(text, now, &Local)

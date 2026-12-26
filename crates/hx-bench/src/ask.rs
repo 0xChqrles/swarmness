@@ -1,5 +1,5 @@
 //! `./ask`: what the keeper and the workers may ask of hx
-//! (`docs/spec/12-strategist-and-owner-loop.md` §15.3).
+//! (`docs/spec/keeper.md`).
 //!
 //! A session, or a program of an instrument, writes a file into its `outbox/` and
 //! waits for one in its `inbox/`. It needs no secret and no network, and the supervisor alone writes
@@ -20,22 +20,18 @@ use hx_core::keeper::{
 use hx_core::Ledger;
 use serde::{Deserialize, Serialize};
 
-use crate::bench::BenchService;
 use crate::calls::{by_end, call_desk, call_dir, find_call, Waiting};
-use crate::common::{
-    atomic_write_bytes, open_dir_nofollow, openat_regular_file_nofollow, plain,
-    read_open_file_bounded, truncate_str_chars, Result,
-};
+use crate::common::{atomic_write_bytes, plain, read_small_file, truncate_str_chars, Result};
+use crate::control::withdraw;
 use crate::instrument::{data_dir, instrument_dir, last_bytes};
 use crate::keeper_loop::{
     find_task, find_version, fresh_dir, last_of_owner, record, refused, what_they_said,
     write_program, KeeperLoop, Over,
 };
-use crate::supervisor::withdraw;
+use crate::records::Records;
 use crate::versions::HandedOver;
-use crate::worker_zone::write_inbox_file;
 
-const MAX_REQUEST_BYTES: usize = 256 * 1024;
+const MAX_REQUEST_BYTES: u64 = 256 * 1024;
 /// How long a session waits for its answer.
 const ANSWER_WAIT: StdDuration = StdDuration::from_secs(60);
 /// The most of a text that one line of `look` shows.
@@ -315,7 +311,7 @@ fn exchange(folder: &Path, ask: Ask, wait: StdDuration) -> Result<Option<Reply>>
         ask,
     };
     let request = serde_json::to_vec(&request)?;
-    if request.len() > MAX_REQUEST_BYTES {
+    if request.len() as u64 > MAX_REQUEST_BYTES {
         return Err(refused(
             "that is too long: write it into a file and name the file",
         ));
@@ -387,9 +383,6 @@ pub(crate) fn prepare(folder: &Path, program: &Path) -> Result<()> {
 /// time for what is done already.
 pub(crate) fn take_requests(folder: &Path) -> Vec<Request> {
     let outbox = folder.join("outbox");
-    let Ok(dir) = open_dir_nofollow(&outbox) else {
-        return Vec::new();
-    };
     let entries = fs::read_dir(&outbox).into_iter().flatten().flatten();
     let mut names: Vec<String> = entries
         .filter_map(|e| e.file_name().into_string().ok())
@@ -403,8 +396,7 @@ pub(crate) fn take_requests(folder: &Path) -> Vec<Request> {
         if fs::rename(outbox.join(&name), outbox.join(&taken)).is_err() {
             continue;
         }
-        let raw = openat_regular_file_nofollow(&dir, &taken)
-            .and_then(|file| read_open_file_bounded(file, MAX_REQUEST_BYTES));
+        let raw = read_small_file(&outbox.join(&taken), MAX_REQUEST_BYTES);
         let request = raw
             .ok()
             .and_then(|raw| serde_json::from_slice::<Request>(&raw).ok());
@@ -421,16 +413,19 @@ pub(crate) fn take_requests(folder: &Path) -> Vec<Request> {
 
 pub(crate) fn send_reply(folder: &Path, reply: &Reply) -> Result<()> {
     let name = format!("{}.json", reply.id);
-    let sent = write_inbox_file(&folder.join("inbox"), &name, &serde_json::to_vec(reply)?);
+    let sent = atomic_write_bytes(
+        &folder.join("inbox").join(name),
+        &serde_json::to_vec(reply)?,
+    );
     let _ = fs::remove_file(taken_file(folder, &reply.id));
-    sent.map(|_| ())
+    sent
 }
 
 impl KeeperLoop {
     /// What one request is answered. `None`: later.
     pub(crate) fn answer(
         &mut self,
-        bench: &mut BenchService,
+        records: &mut Records,
         session: &str,
         request: &str,
         ask: Ask,
@@ -441,7 +436,7 @@ impl KeeperLoop {
         let task = task.as_deref();
         // The keeper gave the task out without the instruments: then there is none for this worker.
         let has_all = match task {
-            Some(task) => !find_task(bench.ledger(), task)?.no_instrument,
+            Some(task) => !find_task(records.ledger(), task)?.no_instrument,
             None => true,
         };
         let is_for_all = match &ask {
@@ -459,25 +454,25 @@ impl KeeperLoop {
             }));
         }
         let done = match ask {
-            Ask::Look { id } => self.look(bench, id.as_deref(), has_all, now),
+            Ask::Look { id } => self.look(records, id.as_deref(), has_all, now),
             Ask::Task {
                 text,
                 from,
                 model,
                 no_instrument,
-            } => self.open_task(bench, text, from, model, no_instrument, now),
-            Ask::Stop { id, why } if is_call(&id) => self.stop_call(bench, &id, &why, now),
-            Ask::Stop { id, why } => self.stop(bench, &id, why, now),
+            } => self.open_task(records, text, from, model, no_instrument, now),
+            Ask::Stop { id, why } if is_call(&id) => self.stop_call(records, &id, &why, now),
+            Ask::Stop { id, why } => self.stop(records, &id, why, now),
             Ask::Instrument { name, text, drop } => match drop {
-                true => self.drop_instrument(bench, name, text),
-                false => self.use_instrument(bench, name, text),
+                true => self.drop_instrument(records, name, text),
+                false => self.use_instrument(records, name, text),
             },
-            Ask::Run(run) => self.run(bench, task, run, now),
-            Ask::Say { text } => tell_owner(bench, text),
-            Ask::Give { id, text } => self.give(bench, &id, text),
+            Ask::Run(run) => self.run(records, task, run, now),
+            Ask::Say { text } => tell_owner(records, text),
+            Ask::Give { id, text } => self.give(records, &id, text),
             Ask::Wait { minutes } => self.wait(session, minutes, now),
             Ask::WaitFor { id } => {
-                if find_call(bench.ledger(), &id)?.end.is_none() {
+                if find_call(records.ledger(), &id)?.end.is_none() {
                     self.waits.push(Waiting {
                         session: session.to_string(),
                         request: request.to_string(),
@@ -485,9 +480,9 @@ impl KeeperLoop {
                     });
                     return Ok(None);
                 }
-                self.look(bench, Some(&id), has_all, now)
+                self.look(records, Some(&id), has_all, now)
             }
-            Ask::Keeper { who } => self.name_keeper(bench, session, who, now),
+            Ask::Keeper { who } => self.name_keeper(records, session, who, now),
             Ask::Wake { .. } => Err(refused("wake is for the programs of an instrument")),
         };
         done.map(Some)
@@ -497,7 +492,7 @@ impl KeeperLoop {
     /// its client may be gone: then the next answer brings the owner's words once more.
     pub(crate) fn reply(
         &mut self,
-        bench: &BenchService,
+        records: &Records,
         session: &str,
         request: String,
         done: Result<String>,
@@ -509,7 +504,7 @@ impl KeeperLoop {
         let (folder, role) = (live.folder.clone(), live.session.role);
         let mut reply = Reply::new(request, done);
         if role == Role::Keeper {
-            let all = messages(bench.ledger())?;
+            let all = messages(records.ledger())?;
             reply.text += &self.new_words(&all);
             if !is_late {
                 self.told = last_of_owner(&all);
@@ -534,14 +529,14 @@ impl KeeperLoop {
 
     fn open_task(
         &self,
-        bench: &mut BenchService,
+        records: &mut Records,
         text: String,
         from: Option<String>,
         model: Option<String>,
         no_instrument: bool,
         now: DateTime<Utc>,
     ) -> Result<String> {
-        let ledger = bench.ledger();
+        let ledger = records.ledger();
         let from = match from {
             Some(id) => find_version(ledger, &id)?.id,
             None => match versions(ledger)?.as_slice() {
@@ -563,7 +558,7 @@ impl KeeperLoop {
             why: None,
             at: DateTime::UNIX_EPOCH,
         };
-        record(bench, "task.changed", &task)?;
+        record(records, "task.changed", &task)?;
         let waits = self.waits_for(&task, &self.config.tools.accounts()?, now);
         let waits = waits.map(|waits| format!("; it {waits}"));
         let (id, from) = (task.id, task.from);
@@ -575,12 +570,12 @@ impl KeeperLoop {
 
     fn stop(
         &mut self,
-        bench: &mut BenchService,
+        records: &mut Records,
         id: &str,
         why: String,
         now: DateTime<Utc>,
     ) -> Result<String> {
-        let mut task = find_task(bench.ledger(), id)?;
+        let mut task = find_task(records.ledger(), id)?;
         let worker = |l: &&crate::keeper_loop::Live| l.session.task.as_deref() == Some(id);
         let session = self
             .live
@@ -592,26 +587,26 @@ impl KeeperLoop {
                 return Err(refused(&format!("{id} has already ended")));
             }
             (_, Some(session)) => {
-                self.end_session(bench, &session, Over::Keeper(why), now)?;
+                self.end_session(records, &session, Over::Keeper(why), now)?;
             }
             (_, None) => {
                 task.state = TaskState::Stopped;
                 task.why = Some(why);
-                record(bench, "task.changed", &task)?;
-                self.clear(bench, id);
+                record(records, "task.changed", &task)?;
+                self.clear(records, id);
             }
         }
-        Ok(match last_version(bench.ledger(), id)? {
+        Ok(match last_version(records.ledger(), id)? {
             Some(kept) => format!("{id} is stopped; its work is kept as {}", kept.id),
             None => format!("{id} is stopped"),
         })
     }
 
     /// Puts a version into the owner's project. It ends nothing.
-    fn give(&self, bench: &mut BenchService, id: &str, text: String) -> Result<String> {
-        let id = named_version(bench.ledger(), id)?.id;
+    fn give(&self, records: &mut Records, id: &str, text: String) -> Result<String> {
+        let id = named_version(records.ledger(), id)?.id;
         // Named by the goal: what is given later for it stands beside it, with a number.
-        let goal = talk(bench.ledger())?.goal;
+        let goal = talk(records.ledger())?.goal;
         let place = self
             .versions
             .hand_over(&id, &self.config.project, &goal)
@@ -625,7 +620,7 @@ impl KeeperLoop {
             ),
         };
         let message = Message {
-            id: next_id(bench.ledger(), "n")?,
+            id: next_id(records.ledger(), "n")?,
             who: Who::Keeper,
             text,
             result: Some(id),
@@ -634,7 +629,7 @@ impl KeeperLoop {
             instead_of: None,
             at: DateTime::UNIX_EPOCH,
         };
-        record(bench, "message.said", &message)?;
+        record(records, "message.said", &message)?;
         Ok(said)
     }
 
@@ -655,7 +650,7 @@ impl KeeperLoop {
     /// Who the keeper is from its next session on, for as long as nothing else is said.
     fn name_keeper(
         &mut self,
-        bench: &mut BenchService,
+        records: &mut Records,
         session: &str,
         who: String,
         now: DateTime<Utc>,
@@ -666,7 +661,7 @@ impl KeeperLoop {
         live.session.next_keeper = Some(who.clone());
         live.session.named_at = Some(now);
         // At once: a session that is cut off has said it too.
-        record(bench, "session.changed", &live.session)?;
+        record(records, "session.changed", &live.session)?;
         Ok(format!(
             "you are {who} from your next session on; while it cannot be used, any other account serves"
         ))
@@ -693,29 +688,29 @@ impl KeeperLoop {
     /// `has_all` is false for a worker that has no instrument: it does not hear of one.
     pub(crate) fn look(
         &self,
-        bench: &BenchService,
+        records: &Records,
         id: Option<&str>,
         has_all: bool,
         now: DateTime<Utc>,
     ) -> Result<String> {
-        let l = bench.ledger();
+        let l = records.ledger();
         let Some(id) = id else {
-            return self.overview(bench, has_all, now);
+            return self.overview(records, has_all, now);
         };
         if has_all && is_call(id) {
-            return look_at_call(bench, &find_call(l, id)?, now);
+            return look_at_call(records, &find_call(l, id)?, now);
         }
         let mut sets = instruments(l)?;
         sets.retain(|o| has_all && (o.name == id || o.id == id));
         match sets.last() {
-            Some(set) if set.id == id => Ok(look_at_set(bench, set, now)),
-            Some(_) => self.look_at_instrument(bench, &sets, now),
+            Some(set) if set.id == id => Ok(look_at_set(records, set, now)),
+            Some(_) => self.look_at_instrument(records, &sets, now),
             None => look_at(l, id, has_all),
         }
     }
 
-    fn overview(&self, bench: &BenchService, has_all: bool, now: DateTime<Utc>) -> Result<String> {
-        let l = bench.ledger();
+    fn overview(&self, records: &Records, has_all: bool, now: DateTime<Utc>) -> Result<String> {
+        let l = records.ledger();
         let accounts = self.config.tools.accounts()?;
         let mut out = String::from("accounts\n");
         for account in &accounts {
@@ -724,7 +719,7 @@ impl KeeperLoop {
         if has_all {
             let all = instruments(l)?;
             let lines = in_use(&all).into_iter().map(|set| {
-                let state = self.service_state(bench, set);
+                let state = self.service_state(records, set);
                 let state = state.map(|s| format!(", {s}")).unwrap_or_default();
                 let (name, id) = (&set.name, &set.id);
                 let since = clock(set.at, now);
@@ -793,7 +788,7 @@ impl KeeperLoop {
     /// `history` has the sets of one name.
     fn look_at_instrument(
         &self,
-        bench: &BenchService,
+        records: &Records,
         history: &[Instrument],
         now: DateTime<Utc>,
     ) -> Result<String> {
@@ -801,11 +796,11 @@ impl KeeperLoop {
         let mut name = "";
         if let Some(set) = history.last() {
             name = &set.name;
-            out = look_at_set(bench, set, now);
+            out = look_at_set(records, set, now);
             let data = data_dir(&self.config, name);
             out += &format!("\nits data: {}\n", data.display());
             if set.state == InstrumentState::InUse {
-                let service = self.look_at_service(bench, set)?;
+                let service = self.look_at_service(records, set)?;
                 out += &service.map(|s| format!("{s}\n")).unwrap_or_default();
             }
         }
@@ -814,7 +809,7 @@ impl KeeperLoop {
             let (state, since) = (state_of(set), clock(set.at, now));
             out += &format!("  {}  {state} {since}: {}\n", set.id, line(&set.text));
         }
-        let mut its = calls(bench.ledger())?;
+        let mut its = calls(records.ledger())?;
         its.retain(|c| c.instrument == name);
         if !its.is_empty() {
             out += &format!("calls\n{}", call_lines(&its, CALLS_OF_ONE));
@@ -838,9 +833,9 @@ impl KeeperLoop {
     }
 }
 
-fn tell_owner(bench: &mut BenchService, text: String) -> Result<String> {
+fn tell_owner(records: &mut Records, text: String) -> Result<String> {
     let message = Message {
-        id: next_id(bench.ledger(), "n")?,
+        id: next_id(records.ledger(), "n")?,
         who: Who::Keeper,
         text,
         result: None,
@@ -849,7 +844,7 @@ fn tell_owner(bench: &mut BenchService, text: String) -> Result<String> {
         instead_of: None,
         at: DateTime::UNIX_EPOCH,
     };
-    record(bench, "message.said", &message)?;
+    record(records, "message.said", &message)?;
     Ok("said".to_string())
 }
 
@@ -910,17 +905,17 @@ fn state_of(set: &Instrument) -> &'static str {
     }
 }
 
-fn look_at_set(bench: &BenchService, set: &Instrument, now: DateTime<Utc>) -> String {
+fn look_at_set(records: &Records, set: &Instrument, now: DateTime<Utc>) -> String {
     let (id, name) = (&set.id, &set.name);
     let mut out = format!("{name}, {id}, {} {}", state_of(set), clock(set.at, now));
     out += &format!("\n{}", set.text);
     if set.state == InstrumentState::InUse {
-        out += &format!("\nits files: {}", instrument_dir(bench, id).display());
+        out += &format!("\nits files: {}", instrument_dir(records, id).display());
     }
     out
 }
 
-fn look_at_call(bench: &BenchService, c: &Call, now: DateTime<Utc>) -> Result<String> {
+fn look_at_call(records: &Records, c: &Call, now: DateTime<Utc>) -> Result<String> {
     let mut out = format!("{}, {}, {}, by {}\n", c.id, c.what(), c.set, whose(c));
     if !c.args.is_empty() {
         out += &format!("given: {}\n", c.args);
@@ -930,13 +925,13 @@ fn look_at_call(bench: &BenchService, c: &Call, now: DateTime<Utc>) -> Result<St
         (Some(end), Some(at)) => format!("started {started}, until {}: {end}\n", clock(at, now)),
         _ => format!("started {started}, is running\n"),
     };
-    out += &format!("its folder: {}\n", call_dir(bench, &c.id).display());
-    let mut spoke = wakes(bench.ledger())?;
+    out += &format!("its folder: {}\n", call_dir(records, &c.id).display());
+    let mut spoke = wakes(records.ledger())?;
     spoke.retain(|k| k.call.as_ref() == Some(&c.id));
     for line in what_they_said(&spoke) {
         out += &format!("{line}\n");
     }
-    let desk = call_desk(bench, &c.id);
+    let desk = call_desk(records, &c.id);
     let has_failed = c.end.as_ref().is_some_and(|end| end.starts_with(FAILED));
     for (file, title) in [("out", "it printed:"), ("err", "its errors:")] {
         let printed = last_bytes(&desk.join(file));

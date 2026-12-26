@@ -1,4 +1,4 @@
-//! `./ask` as a session sees it (`docs/spec/12-strategist-and-owner-loop.md` §15.3). What hx answers
+//! `./ask` as a session sees it (`docs/spec/keeper.md`). What hx answers
 //! is in `keeper_loop.rs`.
 
 use std::fs;

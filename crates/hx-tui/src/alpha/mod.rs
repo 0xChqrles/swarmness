@@ -26,10 +26,9 @@ use hx_adapters::accounts::{
 };
 use hx_adapters::ProviderKind;
 use hx_bench::common::{plain, BenchError};
+use hx_bench::control::{send_owner_command, OwnerCommand, OwnerDecision};
 use hx_bench::goal::start_goal;
-use hx_bench::owner_decisions::OwnerDecision;
 use hx_bench::services::address;
-use hx_bench::supervisor::{send_owner_command, OwnerCommand};
 use hx_core::keeper::{TaskState, Who, GOAL};
 use ratatui::layout::{Position, Rect};
 use ratatui::text::Line;
@@ -39,11 +38,10 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use self::chat::Streams;
 use self::data::View;
 use self::screens::{account_name, on_accounts, screen_of, standing, Offers, Screen};
-use crate::actions::TuiResult;
 use crate::composer::Composer;
 use crate::fx::Depth;
 use crate::kit::{Cursor, Scroll};
-use crate::{install_panic_hook, tells_keys_apart, Ending, Guard};
+use crate::terminal::{install_panic_hook, tells_keys_apart, Ending, Guard};
 
 /// How often the records are read.
 const LOOK: Duration = Duration::from_secs(1);
@@ -1456,7 +1454,7 @@ enum Outcome {
 }
 
 /// The caller has made sure that there is a terminal.
-pub fn run_window(w: Window) -> TuiResult<()> {
+pub fn run_window(w: Window) -> io::Result<()> {
     let ending = Ending::default();
     ending.watch(&[SIGTERM, SIGHUP])?;
     // Ctrl+C in a sign-in ends that tool, not the window that waits for it.
@@ -1830,7 +1828,7 @@ fn carry_out(root: &Path, project: &Path, view: &View, act: Do) -> Result<Outcom
         Do::Interrupt => send(home, OwnerCommand::Interrupt).map(|()| Outcome::Seen),
         Do::Stop => send(home, OwnerCommand::Stop).map(|()| Outcome::Seen),
         Do::GoOn => {
-            send(home, OwnerCommand::Resume { provider: None })?;
+            send(home, OwnerCommand::Resume)?;
             Ok(Outcome::Seen)
         }
         Do::Read(id) => {
@@ -1853,7 +1851,7 @@ fn carry_out(root: &Path, project: &Path, view: &View, act: Do) -> Result<Outcom
 }
 
 fn send(home: &Path, command: OwnerCommand) -> Result<(), String> {
-    match send_owner_command(home, command, Utc::now(), ANSWER) {
+    match send_owner_command(home, command, ANSWER) {
         Ok(answer) if answer.ok => Ok(()),
         Ok(answer) => Err(answer.message),
         Err(BenchError::ResultUnknown(_)) => Err(NOT_KNOWN.to_string()),
@@ -1884,10 +1882,8 @@ mod tests {
     #[test]
     fn stop_and_go_on_reach_the_goal() {
         let dir = tempfile::tempdir().unwrap();
-        let charter = "[goal]\nstatement = \"x\"\ntaste_of = \"owner\"\n[done]\ntext = \"x\"\n\
-            [budget]\nowner_minutes_per_week = 30\n";
         let mut ledger = Ledger::open(dir.path()).unwrap();
-        record_charter(&mut ledger, GOAL, charter, "owner").unwrap();
+        record_charter(&mut ledger, GOAL, "x").unwrap();
         drop(ledger);
         let view = View {
             home: Some(dir.path().to_path_buf()),

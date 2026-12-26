@@ -1,13 +1,11 @@
-//! Deterministic hashing, canonical JSON serialization, and artifact directory hashing.
+//! SHA-256 in letters, and JSON that is the same text for the same value.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::Path;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::error::{HxCoreError, Result};
+use crate::error::Result;
 
 /// Computes the lowercase hexadecimal SHA-256 digest of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -76,103 +74,4 @@ fn write_canonical_value(value: &Value, out: &mut String) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// Builds the deterministic manifest and computes the artifact hash of `dir`.
-///
-/// Per spec `02-data-model.md` §2:
-/// "SHA-256 over the sorted list of `relative path, executable bit, SHA-256 of content`."
-///
-/// Refuses symlinks and non-regular special files so an artifact hash always
-/// represents a self-contained directory tree.
-pub fn build_artifact_manifest(dir: &Path) -> Result<(String, Vec<u8>)> {
-    let meta = fs::symlink_metadata(dir).map_err(|e| HxCoreError::io_path(dir, e))?;
-    if !meta.is_dir() {
-        return Err(HxCoreError::PackValidation(format!(
-            "artifact path is not a directory: {}",
-            dir.display()
-        )));
-    }
-
-    let mut entries: Vec<(String, bool, String)> = Vec::new();
-    collect_files_recursive(dir, dir, &mut entries)?;
-    entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-
-    let mut manifest = String::new();
-    for (rel_path, is_exec, file_hash) in &entries {
-        manifest.push_str(rel_path);
-        manifest.push('\0');
-        manifest.push(if *is_exec { '1' } else { '0' });
-        manifest.push('\0');
-        manifest.push_str(file_hash);
-        manifest.push('\n');
-    }
-
-    let manifest_bytes = manifest.into_bytes();
-    let hash = sha256_hex(&manifest_bytes);
-    Ok((hash, manifest_bytes))
-}
-
-/// Computes the deterministic SHA-256 artifact hash of a directory.
-pub fn compute_artifact_hash(dir: &Path) -> Result<String> {
-    let (hash, _) = build_artifact_manifest(dir)?;
-    Ok(hash)
-}
-
-fn collect_files_recursive(
-    root: &Path,
-    current: &Path,
-    entries: &mut Vec<(String, bool, String)>,
-) -> Result<()> {
-    let mut read_entries = Vec::new();
-    for entry in fs::read_dir(current).map_err(|e| HxCoreError::io_path(current, e))? {
-        let entry = entry.map_err(|e| HxCoreError::io_path(current, e))?;
-        read_entries.push(entry.path());
-    }
-    read_entries.sort();
-
-    for path in read_entries {
-        let meta = fs::symlink_metadata(&path).map_err(|e| HxCoreError::io_path(&path, e))?;
-        let file_type = meta.file_type();
-        if file_type.is_symlink() {
-            return Err(HxCoreError::PackValidation(format!(
-                "symbolic link not allowed in artifact directory: {}",
-                path.display()
-            )));
-        }
-        if file_type.is_dir() {
-            collect_files_recursive(root, &path, entries)?;
-        } else if file_type.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .map_err(|e| HxCoreError::PackValidation(format!("relative path error: {e}")))?;
-            let rel_str = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            let bytes = fs::read(&path).map_err(|e| HxCoreError::io_path(&path, e))?;
-            let file_hash = sha256_hex(&bytes);
-            let is_exec = is_executable_metadata(&meta);
-            entries.push((rel_str, is_exec, file_hash));
-        } else {
-            return Err(HxCoreError::PackValidation(format!(
-                "special file not allowed in artifact directory: {}",
-                path.display()
-            )));
-        }
-    }
-
-    Ok(())
-}
-
-#[cfg(unix)]
-pub(crate) fn is_executable_metadata(meta: &fs::Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    (meta.permissions().mode() & 0o111) != 0
-}
-
-#[cfg(not(unix))]
-pub(crate) fn is_executable_metadata(_meta: &fs::Metadata) -> bool {
-    false
 }

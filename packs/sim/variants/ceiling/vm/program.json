@@ -1,6 +1,0 @@
-{
-  "ceiling_skip_mul": true,
-  "name": "simvm-ceiling-no-mul",
-  "passes": [],
-  "setup_s": 1.0
-}

@@ -1,26 +1,13 @@
-<!-- What a pull request must show. The rules behind it are in AGENTS.md, from docs/FOUNDING_ISSUE.md (sections 5, 6 and 14) and docs/EVIDENCE.md. -->
+<!-- The rules are in AGENTS.md. Write as if for a public page. -->
 
-**Task:** <!-- task id and issue number -->
+**What changed**
 
-## What changed
+**Tests that pass** <!-- the command and its exit code -->
 
-## Tests
+**Failed or not run** <!-- and why -->
 
-| Test id | Command | Result (pass / fail / not run, and why) |
-|---|---|---|
-| | | |
+**Specification** <!-- the files touched, or "none" -->
 
-## Spec files touched, and why
+**Not done**
 
-<!-- One line per file, with the decision or PROPOSED detail concerned. "None" is a valid answer. -->
-
-## Not done
-
-<!-- What is missing, uncertain or left for another task. -->
-
-## Before asking for a merge
-
-- [ ] No acceptance test was weakened, skipped or removed.
-- [ ] No network or model call in the judge or the automated tests.
-- [ ] The core knows no problem but the toy pack.
-- [ ] I read the whole diff: no secret, sign-in file, API key, private problem data, person, account, host or local path.
+- [ ] I read the whole diff: no secret, sign-in, API key, words of a real goal, person, account, host or local path.

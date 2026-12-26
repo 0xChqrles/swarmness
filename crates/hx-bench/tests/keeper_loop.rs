@@ -1,10 +1,9 @@
-//! The loop of a goal with a keeper and workers (`docs/spec/12-strategist-and-owner-loop.md` §15,
-//! `docs/spec/07-quota.md` §13).
+//! The loop of a goal with a keeper and workers (`docs/spec/keeper.md`,
+//! `docs/spec/accounts.md`).
 //!
 //! The test plays every agent: a session is a sleeping process, and it ends when the test says how.
 //! Everything else is real: git, the programs of the instruments, and the one behind `./ask`.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -17,27 +16,23 @@ use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Utc};
 use hx_adapters::accounts::{Account, KeeperChoice, Limits, Tools};
-use hx_adapters::adapter::{Adapter, ClassifyContext};
+use hx_adapters::adapter::Adapter;
 use hx_adapters::clock::{Clock, TestClock};
 use hx_adapters::types::{
-    Clearance, EndClass, LegStartSpec, LimitWhat, NormalEvent, NormalEventKind, ParsedStream,
-    PreflightOutcome, ProviderKind, QuotaProbeRow, SessionHandle, StopReason, PAID_USAGE,
+    LegStartSpec, LimitWhat, NormalEvent, NormalEventKind, ParsedStream, PreflightOutcome,
+    ProviderKind, QuotaProbeRow, SessionHandle, PAID_USAGE,
 };
 use hx_adapters::{
     is_process_group_alive, spawn_in_process_group, stop_process_group, AdapterError,
 };
-use hx_bench::alerts::MemoryAlertSink;
 use hx_bench::ask::{parse, Reply, Request};
 use hx_bench::common::Result as BenchResult;
+use hx_bench::control::{apply_owner_decision, send_owner_command, OwnerCommand, OwnerDecision};
+use hx_bench::engine::{self, Engine};
 use hx_bench::goal::start_goal;
-use hx_bench::host_faults::{DiskSpaceProbe, DiskUsage, FakeNetworkProbe};
-use hx_bench::keeper_loop::{run_goal, wake_reason, KeeperConfig};
-use hx_bench::owner_decisions::{apply_owner_decision, OwnerDecision};
-use hx_bench::supervisor::{
-    send_owner_command, OwnerCommand, Supervisor, SupervisorConfig, TestHostClockBridge,
-};
+use hx_bench::keeper_loop::{run_goal, wake_reason, KeeperConfig, DISK_LEFT};
 use hx_core::keeper::*;
-use hx_core::{record_charter, Ledger};
+use hx_core::{load_charter, record_charter, CharterState, Ledger};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -69,12 +64,7 @@ impl Adapter for Player {
     }
 
     fn preflight(&self) -> PreflightOutcome {
-        PreflightOutcome::ok(
-            self.tool_name(),
-            "1.2.3",
-            Clearance::Sealed,
-            self.clock.now(),
-        )
+        PreflightOutcome::ok(self.tool_name(), "1.2.3", self.clock.now())
     }
 
     fn probe_quota(&self) -> Result<Vec<QuotaProbeRow>, AdapterError> {
@@ -92,20 +82,14 @@ impl Adapter for Player {
         fs::write(&raw_stderr, "")?;
         let child = spawn_in_process_group(Command::new("/bin/sleep").arg("300"))?;
         Ok(SessionHandle {
-            leg: spec.leg.clone(),
-            tool: spec.tool.clone(),
             tool_version: "1.2.3".to_string(),
             pid: child.id(),
             pgid: child.id(),
-            session: None,
-            clone: spec.clone.clone(),
             raw_stdout,
             raw_stderr,
             started_at: self.clock.now(),
-            stopped_by_harness: None,
             exit_code: None,
             signal: None,
-            pack_env: BTreeMap::new(),
         })
     }
 
@@ -125,12 +109,7 @@ impl Adapter for Player {
         })
     }
 
-    fn resume(&self, _: &SessionHandle, _: &str) -> Result<SessionHandle, AdapterError> {
-        Err(AdapterError::ResumeFailed("no session is resumed".into()))
-    }
-
-    fn stop(&self, handle: &mut SessionHandle, why: StopReason) -> Result<(), AdapterError> {
-        handle.stopped_by_harness = Some(why);
+    fn stop(&self, handle: &mut SessionHandle) -> Result<(), AdapterError> {
         stop_process_group(handle.pgid, StdDuration::from_secs(1));
         Ok(())
     }
@@ -142,10 +121,6 @@ impl Adapter for Player {
         let played: Played = serde_json::from_slice(&raw)?;
         handle.exit_code = Some(played.exit_code);
         Ok(true)
-    }
-
-    fn classify(&self, _: &SessionHandle, _: &ClassifyContext) -> Result<EndClass, AdapterError> {
-        panic!("the loop does not classify: it would hide a limit")
     }
 }
 
@@ -207,13 +182,10 @@ struct Disk {
     is_full: AtomicBool,
 }
 
-impl DiskSpaceProbe for Disk {
-    fn usage(&self, _: &Path) -> BenchResult<DiskUsage> {
+impl engine::Disk for Disk {
+    fn free(&self, _: &Path) -> BenchResult<u64> {
         let is_full = self.is_full.load(Ordering::SeqCst);
-        Ok(DiskUsage {
-            total_bytes: 1_000,
-            available_bytes: if is_full { 1 } else { 900 },
-        })
+        Ok(if is_full { 1 } else { 2 * DISK_LEFT })
     }
 }
 
@@ -232,7 +204,7 @@ struct Rig {
     clock: Arc<TestClock>,
     tools: Arc<FakeTools>,
     disk: Arc<Disk>,
-    sup: Option<Supervisor<MemoryAlertSink>>,
+    sup: Option<Engine>,
 }
 
 /// It prints the number in the file `n`; the start has 4.
@@ -323,23 +295,10 @@ impl Rig {
         fs::canonicalize(self.tmp.path()).unwrap()
     }
 
-    /// Starts a supervisor. One that was there is gone without a word, as after a crash.
+    /// Starts an engine. One that was there is gone without a word, as after a crash.
     fn start(&mut self) {
         self.sup = None;
-        let (pack, repo) = (self.home.join("pack"), self.home.join("versions.git"));
-        let eval = self.home.join("eval");
-        let mut cfg = SupervisorConfig::new(&self.home, &self.work, pack, repo, eval);
-        cfg.require_charter = true;
-        let sup = Supervisor::start_multi(
-            cfg,
-            Vec::new(),
-            self.clock.clone(),
-            Arc::new(TestHostClockBridge::new(self.clock.clone())),
-            Arc::new(FakeNetworkProbe::new(true)),
-            self.disk.clone(),
-            MemoryAlertSink::new(),
-        )
-        .unwrap();
+        let sup = Engine::start(&self.home, self.clock.clone(), self.disk.clone()).unwrap();
         let config = KeeperConfig {
             work: self.work.clone(),
             project: self.project.clone(),
@@ -349,7 +308,7 @@ impl Rig {
         self.sup = Some(sup.with_keeper(config).unwrap());
     }
 
-    fn sup(&mut self) -> &mut Supervisor<MemoryAlertSink> {
+    fn sup(&mut self) -> &mut Engine {
         self.sup.as_mut().unwrap()
     }
 
@@ -496,8 +455,7 @@ impl Rig {
     }
 
     fn owner(&mut self, decision: OwnerDecision) -> Result<String, String> {
-        let now = self.clock.now();
-        apply_owner_decision(self.sup().ledger_mut(), &decision, now)
+        apply_owner_decision(self.sup().ledger_mut(), &decision)
     }
 
     fn owner_says(&mut self, text: &str) {
@@ -718,8 +676,7 @@ impl Records {
     fn new() -> Self {
         let dir = TempDir::new().unwrap();
         let mut l = Ledger::open(dir.path()).unwrap();
-        let charter = "[goal]\nstatement = \"Do it.\"\n[done]\ntext = \"Do it.\"\n";
-        record_charter(&mut l, GOAL, charter, "owner").unwrap();
+        record_charter(&mut l, GOAL, "Do it.").unwrap();
         Self { _dir: dir, l }
     }
 
@@ -1821,12 +1778,8 @@ fn a_stop_ends_everything_and_going_on_takes_it_up_again() {
 
     let home = r.home.clone();
     r.sup = None;
-    let on = OwnerCommand::Resume { provider: None };
-    assert!(
-        send_owner_command(&home, on, Utc::now(), StdDuration::ZERO)
-            .unwrap()
-            .ok
-    );
+    let on = OwnerCommand::Resume;
+    assert!(send_owner_command(&home, on, StdDuration::ZERO).unwrap().ok);
     r.start();
     r.tick();
     assert!(r.keeper().is_some() && r.worker("t1").is_some());
@@ -2760,7 +2713,7 @@ fn a_version_is_given_and_the_goal_goes_on() {
     }
     r.pass(3);
     assert_eq!(r.live(), []);
-    assert_eq!(r.l().goal_state(GOAL).unwrap().as_deref(), Some("active"));
+    assert_eq!(load_charter(r.l(), GOAL).unwrap().0, CharterState::Active);
 
     // The owner has made it a repository meanwhile, and goes on with the same keeper.
     let shop = r.top().join("shop");
@@ -2787,7 +2740,7 @@ fn only_the_owner_ends_a_goal() {
     let mut r = Rig::new(&["claude-1", "claude-2"]);
     r.open(&[&["Write it."]]);
     r.owner(OwnerDecision::End).unwrap();
-    assert_eq!(r.l().goal_state(GOAL).unwrap().as_deref(), Some("ended"));
+    assert_eq!(load_charter(r.l(), GOAL).unwrap().0, CharterState::Ended);
     // Nobody works on, and the supervisor ends by itself.
     r.run(false);
     assert_eq!(r.live(), []);
@@ -2804,7 +2757,7 @@ fn the_owners_decisions_wait_for_no_supervisor() {
     let home = r.home.clone();
     let send = |decision: OwnerDecision| {
         let command = OwnerCommand::Decide { decision };
-        send_owner_command(&home, command, Utc::now(), StdDuration::ZERO).unwrap()
+        send_owner_command(&home, command, StdDuration::ZERO).unwrap()
     };
     let say = |text: &str| {
         send(OwnerDecision::Say {

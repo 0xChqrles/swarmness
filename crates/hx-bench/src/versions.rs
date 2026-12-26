@@ -1,4 +1,4 @@
-//! The versions of a goal's project (`docs/spec/03-pack-interface.md` §13), kept by hx in a
+//! The versions of a goal's project (`docs/spec/instruments.md`), kept by hx in a
 //! repository of its own, `versions.git`. Every version has the tag `hx/<id>`.
 //!
 //! hx reads the folder of an agent, but never the repository in it: an agent can write the settings

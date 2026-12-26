@@ -1,0 +1,87 @@
+# The keeper
+
+A goal has one **keeper**: a model that talks with the owner, gives tasks to **workers**, builds instruments and hands over the result. It asks for what is to be on record, and the engine writes it. Its memory is its own file, `notes.md`. A worker gets the keeper's text as it is, and only the keeper is spoken to. What both are told at their start is in `keeper_prompt.rs`; it also asks both for honest words and numbers.
+
+There is nothing to approve, and hx has no opinion on how to split the work: a capable model gets that from plain words. Code is for what words cannot do: start agents, keep their work, and see the limits of the accounts.
+
+## One pass
+
+The engine does this about once a second:
+
+1. It answers the requests of the live sessions.
+2. It ends the records of sessions that are over: first the rest of their processes, then `version.kept`, `session.changed`, `task.changed`. A task is `ended` when its worker ended by itself. After a limit, a throttle, a sign-out, a failure, a loss, a silence or the owner's stop it is `open` again, and the next worker goes on in the same folder. After two failures in a row it is `ended` with the words of the tool. Only the keeper's `stop` makes it `stopped`.
+3. It looks at silence. A worker without output for 45 minutes wakes the keeper once (PROPOSED), and goes on: it holds up nobody. A keeper that is silent for 2 hours is ended. A session that waits for a call is not silent. After a gap of more than 2 minutes between two passes the machine slept, and these times begin again.
+4. It answers the programs of the calls, and writes the end of each call that is over ([calls](instruments.md#calls)).
+5. It starts the keeper if there is a reason, then one worker, for the oldest open task that has an account ([accounts](accounts.md#which-account-serves)). One in each pass, because a start takes seconds and nobody is answered meanwhile.
+6. It looks at the services: starts, starts again, ends, and answers them ([services](instruments.md#services)). This goes on when the goal is stopped or over, until none is left.
+
+**What a session leaves behind** ends with it: its process group, and for a worker every program of this user that works inside the folder of the task and has no terminal. One with a terminal is the owner's, who looks around there. A stop does the same for the whole work folder of the goal. What an instrument started is not the session's: the calls and services are left alone. What works inside the `data/` of an instrument can belong to its service, so on a stop and at the end of the goal it is ended after the last service.
+
+**On the owner's stop** sessions and calls end at once. Then the instruments in use end, each with its `stop`. The engine ends when nothing of all this runs.
+
+**The folder of a task** goes when the task is over and what was in it is kept as a version. What git ignores and repositories inside it are not in a version and go with the folder; the worker is told so at its start. When keeping failed, the folder stays and the session says why. When the goal is closed, the keeper's copy of the project goes too; its notes and its instruments stay.
+
+A session has its folder `sessions/<id>/` with the prompt, the process group and the raw stream.
+
+**After a crash** no session is taken over. A process group is ended if its leader has the start time that was noted. The work in its folder is kept as a version, the session ends as `lost`, and its task is open. A call without an end is ended as `cut off: hx broke off` and not started again. The services are ended and start again.
+
+## What wakes the keeper
+
+There is one keeper at a time. It is woken for what has happened since the start of its last session that ended by itself, and all reasons are in one line:
+
+- the goal is new, or the owner wrote, or went back in the talk ([below](#the-owner));
+- a task ended: `t3 ended`;
+- a program of an instrument said `ask wake`: `queue says: TEXT` for a service, `c7 (queue) says: TEXT` for a call. When one source said it several times, its last text and `(and 12 before)`;
+- a call ended: `c7 (bench, t3.2) ended: LINE`, `c8 (submit) failed, exit code 3: LINE`, `c9 (bench) was cut off: hx was stopped`. A call that somebody stopped is no reason;
+- a worker is silent;
+- the time it asked for has come.
+
+Of the calls and of the sources that spoke only the last 10 are named, then `and 40 more calls`. Calls that ended while their worker was at work are the first to be left out: the worker could read them itself. The end of a worker's call is no reason while the task of that worker runs: the worker reads it, with `wait` or `look`. When the task does not run any more, the keeper hears of it. `ask wake` is for the keeper, whoever started the program.
+
+If no task is open or running, no call runs, no time is waited for, and its last session gave no version, it is woken **once more** with "no task or call is open and nothing is planned". A service does not count here. That reason does not count twice in a row: then only the owner starts it. An open task that names an account which only the owner can make usable again (it is signed out, not selected, bills extra usage, or is gone) does not count as open here: the keeper can choose another one.
+
+A session that is cut off has dealt with nothing: the next one gets the same reasons and messages, and "your last session was cut off", because its notes do not say what was done already. After the owner's own stop ([below](#the-owner)) it is "the owner stopped your last session". After a failure it reads who it was and the words of the tool: "your last session, as claude-2/NAME, failed: ...".
+
+## Requests
+
+A session has a program `./ask`. It writes `outbox/<id>.json` and waits for `inbox/<id>.json`; hx has 60 seconds to take the request. It ends with 0 for yes, 1 for no and 3 for no answer. The engine alone writes the ledger. What a request changes is on record, and the request itself is not. A file that cannot be read, is larger than 256 KB or is a link is deleted. Both sides take a request with a rename, never by deleting it: on APFS two programs can both be told that they deleted the same file, and a request would be withdrawn and carried out.
+
+| Request | Who | What it does |
+|---|---|---|
+| `look [ID or NAME]` | all | the state in plain text; with an id all about a task, a version, a call or a set; with a name all about an instrument: its files, its data, its service, its history and its last 50 calls |
+| `task "..." [--from ID] [--model claude\|codex\|agy\|ACCOUNT[/NAME][@EFFORT]] [--no-instrument]` | keeper | opens a task. Without `--from` it starts from `t0`, and is refused as soon as there is another version. The answer says what the task waits for, if no account is open for it |
+| `stop ID "why"` | keeper; a worker only for a call | ends a task and keeps its work, or ends a call |
+| `instrument NAME "what it is"` | keeper, worker | puts `instruments/NAME/` of the keeper's folder in use as it is now ([instruments](instruments.md#instruments)) |
+| `instrument NAME --drop "why"` | keeper, worker | takes it out of use. Its calls go on |
+| `run [--version ID] [--stdin] NAME [ARG...]` | keeper, worker | starts a call and answers at once with its ID ([calls](instruments.md#calls)). What stands after the name goes to the program as it is. `--stdin` passes on what `./ask` reads there; it has to be said, because the standard input of an agent may never end |
+| `wait c7` | keeper, worker | answers when that call has ended, with what `look c7` says. No time limit |
+| `wake "..."` | a program of an instrument | wakes the keeper ([below](#what-wakes-the-keeper)). It prints nothing |
+| `say "..."` | keeper | a message to the owner |
+| `give ID "..."` | keeper | puts a version in the owner's project as a new branch, or as a folder beside it without git, and shows the words. It ends nothing, and can be asked again |
+| `wait 12h` | keeper | the time of its next start, if nothing happens before |
+| `keeper WHO[/NAME][@EFFORT]` | keeper | who the keeper is from its next session on: a vendor or an account, a model and an effort. It holds until something else is said, here or by the owner in the window ([accounts](accounts.md)). When a session failed as that one, it is forgotten |
+
+An ID may be written as the tag of the version too: `hx/t3.1`.
+
+A program of an instrument has `look` and `wake`, and no more. A worker whose task was given out with `--no-instrument` has `look` alone: its prompt names no instrument, and `look` shows it none.
+
+While hx holds a request, it stays in `outbox/` under its new name, `<id>.json.taken`. By this file `./ask` knows that the answer will come, however long it takes: a second try could start a call twice.
+
+Every answer to the keeper ends with what the owner has written meanwhile. The answer to a `wait c7` that comes later may find nobody who reads it, so the next answer says it again. It is woken for that once more all the same: hx does not know what it did with it.
+
+## The owner
+
+The owner's decisions are written to the ledger, with or without an engine, and the loop acts on them: a message, and the end of the goal. The end is always `ended`: the owner started something new. After a version was given nothing happens until the owner writes, and then the same keeper goes on with its notes.
+
+**Stopping it.** The owner can end the keeper's session and nothing else (`interrupt` of the control requests; it ends as `interrupted`). Then no reason of [What wakes the keeper](#what-wakes-the-keeper) starts a keeper before the owner has written. The workers, the calls and the open tasks go on.
+
+**Going back.** The owner can put something they said in other words, or the goal. That is one `message.said` with `instead_of` ([records](records.md)): the talk goes on from there, and the next prompt has nothing of what was said after it. The keeper at work is ended, and `notes.md` and `notes/` are as they were at the start of the first keeper that heard those words: hx copies them to `sessions/<id>/notes/` at each start of a keeper. Nothing else goes back: the workers and calls go on, and versions, instruments and what was given stay. The keeper hears of it in its reasons, and can stop what no longer fits.
+
+## A page for the owner
+
+The owner wanted a page about the goal that the keeper builds and keeps, at a link that never changes. It is the service of the instrument named `page`, and hx says nothing about what a page is or who makes it. Two things differ by that name, and no more:
+
+- the owner's window shows its address, or what is wrong with it ([window](window.md));
+- it alone does not keep the Mac awake.
+
+Its port is the one of every service: picked once and kept in `goal.json`. If another program has it later, hx says so in the place of the link and does not move. The page can read the state of the goal with `ask look`. After a stop it is offline, and when the owner goes on it is back at the same link.

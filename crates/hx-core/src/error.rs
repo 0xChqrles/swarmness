@@ -6,7 +6,7 @@ use thiserror::Error;
 /// Unified result alias for `hx-core`.
 pub type Result<T> = std::result::Result<T, HxCoreError>;
 
-/// Errors produced by ledger, pack, and fixtures operations.
+/// What can go wrong with the ledger.
 #[derive(Debug, Error)]
 pub enum HxCoreError {
     #[error("I/O error at {path:?}: {source}")]
@@ -42,16 +42,6 @@ pub enum HxCoreError {
 
     #[error("blob not found: {0}")]
     BlobNotFound(String),
-
-    #[error("pack validation error: {0}")]
-    PackValidation(String),
-
-    #[error("fixture error in {path:?} line {line}: {message}")]
-    Fixture {
-        path: PathBuf,
-        line: usize,
-        message: String,
-    },
 
     #[error("not found: {0}")]
     NotFound(String),

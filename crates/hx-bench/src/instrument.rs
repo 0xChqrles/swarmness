@@ -1,4 +1,4 @@
-//! The instruments of a goal (`docs/spec/03-pack-interface.md` §13): folders with programs in them
+//! The instruments of a goal (`docs/spec/instruments.md`): folders with programs in them
 //! that the keeper or a worker puts in use. What they are for is not the business of hx. The calls
 //! of `run` are in `calls.rs`, and what `serve` keeps up is in `services.rs`.
 
@@ -19,11 +19,11 @@ use hx_core::keeper::{
 use hx_core::Ledger;
 
 use crate::ask::{self, Ask, Reply};
-use crate::bench::BenchService;
 use crate::common::Result;
 use crate::keeper_loop::{
     note_leader, record, refused, remove, KeeperConfig, KeeperLoop, STOP_GRACE,
 };
+use crate::records::Records;
 use crate::services::{address, port_of};
 use crate::versions::make_whole;
 
@@ -31,8 +31,8 @@ use crate::versions::make_whole;
 pub(crate) const MOST_OUTPUT: u64 = 64 * 1024 * 1024;
 
 /// The files of a set, as they were when it was put in use.
-pub(crate) fn instrument_dir(bench: &BenchService, set: &str) -> PathBuf {
-    bench.home_dir().join("instruments").join(set)
+pub(crate) fn instrument_dir(records: &Records, set: &str) -> PathBuf {
+    records.home_dir().join("instruments").join(set)
 }
 
 /// The folder in which an instrument is built.
@@ -54,7 +54,7 @@ impl KeeperLoop {
     /// Puts `instruments/NAME` of the keeper in use as it is now. Whatever is in it is not checked.
     pub(crate) fn use_instrument(
         &self,
-        bench: &mut BenchService,
+        records: &mut Records,
         name: String,
         text: String,
     ) -> Result<String> {
@@ -67,8 +67,8 @@ impl KeeperLoop {
         if !fs::symlink_metadata(&draft).is_ok_and(|m| m.is_dir()) {
             return Err(refused(&format!("there is no folder {}", draft.display())));
         }
-        let id = next_id(bench.ledger(), "o")?;
-        let to = instrument_dir(bench, &id);
+        let id = next_id(records.ledger(), "o")?;
+        let to = instrument_dir(records, &id);
         remove(&to)?;
         make_whole(&to, |new| copy_folder(&draft, new, &draft.join("data")))?;
         let mut said = format!("{id} is in use");
@@ -78,31 +78,31 @@ impl KeeperLoop {
             }
         }
         if can_start(&to.join("serve")) {
-            let port = port_of(bench, &name)?;
+            let port = port_of(records, &name)?;
             said += &format!("; its serve gets the address {}", address(port));
         }
-        set_instrument(bench, id, name, InstrumentState::InUse, text)?;
+        set_instrument(records, id, name, InstrumentState::InUse, text)?;
         Ok(said)
     }
 
     /// Its service ends in the next passes.
     pub(crate) fn drop_instrument(
         &self,
-        bench: &mut BenchService,
+        records: &mut Records,
         name: String,
         why: String,
     ) -> Result<String> {
-        find_in_use(bench.ledger(), &name)?;
-        let id = next_id(bench.ledger(), "o")?;
+        find_in_use(records.ledger(), &name)?;
+        let id = next_id(records.ledger(), "o")?;
         let said = format!("{name} is not in use any more");
-        set_instrument(bench, id, name, InstrumentState::Dropped, why)?;
+        set_instrument(records, id, name, InstrumentState::Dropped, why)?;
         Ok(said)
     }
 
     /// Answers what a program of an instrument has asked. `call` is `None` for its service.
     pub(crate) fn answer_program(
         &self,
-        bench: &mut BenchService,
+        records: &mut Records,
         desk: &Path,
         instrument: &str,
         call: Option<&str>,
@@ -110,16 +110,16 @@ impl KeeperLoop {
     ) -> Result<()> {
         for request in ask::take_requests(desk) {
             let done = match request.ask {
-                Ask::Look { id } => self.look(bench, id.as_deref(), true, now),
+                Ask::Look { id } => self.look(records, id.as_deref(), true, now),
                 Ask::Wake { text } => {
                     let wake = Wake {
-                        id: next_id(bench.ledger(), "k")?,
+                        id: next_id(records.ledger(), "k")?,
                         instrument: instrument.to_string(),
                         call: call.map(String::from),
                         text: short(&text),
                         at: DateTime::UNIX_EPOCH,
                     };
-                    record(bench, "keeper.woken", &wake)?;
+                    record(records, "keeper.woken", &wake)?;
                     // Without a word: it would stand in what the program prints.
                     Ok(String::new())
                 }
@@ -133,7 +133,7 @@ impl KeeperLoop {
 }
 
 fn set_instrument(
-    bench: &mut BenchService,
+    records: &mut Records,
     id: String,
     name: String,
     state: InstrumentState,
@@ -147,7 +147,7 @@ fn set_instrument(
         text,
         at,
     };
-    record(bench, "instrument.set", &set)
+    record(records, "instrument.set", &set)
 }
 
 /// All of a text in one line, as short as a record wants it.
