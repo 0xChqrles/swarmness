@@ -763,17 +763,24 @@ fn parse_claude_status_line_value(val: &Value, now: DateTime<Utc>) -> Result<Vec
 /// Reads the answer to `/usage`: how full each limit of the plan is, and whether usage beyond the
 /// plan would be billed. A limit for one model says nothing about the others and is left out.
 pub fn parse_claude_usage(stream: &str, now: DateTime<Utc>) -> Result<Vec<QuotaProbeRow>> {
-    let mut lines = stream
+    let lines = stream
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok());
     let limits = lines
-        .find_map(|mut line| Some(line.get_mut("usage_report")?.get_mut("rate_limits")?.take()))
+        .filter_map(|mut line| Some(line.get_mut("usage_report")?.get_mut("rate_limits")?.take()))
+        .find(|limits| !limits.is_null())
         .ok_or_else(|| AdapterError::ProbeFailed("/usage gave no report".to_string()))?;
     let mut rows = Vec::new();
     for limit in limits["limits"].as_array().into_iter().flatten() {
         let has_scope = !limit["scope"].is_null();
         let name = limit["kind"].as_str().or(limit["group"].as_str());
-        if let (false, Some(name)) = (has_scope, name) {
+        // A plan without 5 hours may still name them: then they have no number and no end.
+        let is_empty = limit["percent"].is_null() && limit["resets_at"].is_null();
+        let has_none = is_empty && name.is_some_and(|n| map_claude_window_name(n) == "five_hour");
+        if has_scope || has_none {
+            continue;
+        }
+        if let Some(name) = name {
             rows.push(QuotaProbeRow {
                 provider: "claude".to_string(),
                 window: name.to_string(),
@@ -785,10 +792,18 @@ pub fn parse_claude_usage(stream: &str, now: DateTime<Utc>) -> Result<Vec<QuotaP
                 source: "usage".to_string(),
                 observed_at: now,
             });
+        } else {
+            // It could be any limit of the plan.
+            rows.push(QuotaProbeRow::without_number("unnamed", "claude", now));
         }
     }
     if limits["extra_usage"]["is_enabled"] == true {
         rows.push(QuotaProbeRow::paid_usage("claude", now));
+    }
+    // An answer that says nothing must not read as "paid usage is off".
+    if rows.is_empty() && !limits["limits"].is_array() {
+        let words = "/usage gave no limits".to_string();
+        return Err(AdapterError::ProbeFailed(words));
     }
     Ok(rows)
 }

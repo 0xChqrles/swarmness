@@ -863,7 +863,7 @@ fn task_lines(app: &App, wide: usize, most: usize) -> Vec<Line<'static>> {
     lines
 }
 
-/// Beside the talk: who is at work and on what, how much of the accounts is used, the last result.
+/// Beside the talk: who is at work and on what, how much of the accounts is left, the last result.
 fn sidebar(app: &mut App, buf: &mut Buffer, area: Rect) {
     for y in area.y..area.bottom() {
         buf[(area.x, y)].set_symbol("│").set_fg(theme::HAIR);

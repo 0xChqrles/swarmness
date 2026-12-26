@@ -150,9 +150,13 @@ pub struct QuotaProbeRow {
 
 impl QuotaProbeRow {
     pub(crate) fn paid_usage(provider: &str, now: DateTime<Utc>) -> Self {
+        Self::without_number(PAID_USAGE, provider, now)
+    }
+
+    pub(crate) fn without_number(window: &str, provider: &str, now: DateTime<Utc>) -> Self {
         Self {
             provider: provider.to_string(),
-            window: PAID_USAGE.to_string(),
+            window: window.to_string(),
             used_fraction: None,
             resets_at: None,
             window_duration_secs: None,

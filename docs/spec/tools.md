@@ -111,11 +111,15 @@ Seen with the real tools in the night of 2026-12-26. After a session that ended 
 
 | | Asked with | Paid usage is on when |
 |---|---|---|
-| Claude | `claude -p "/usage" --output-format stream-json --verbose`, field `usage_report.rate_limits`. A limit with a `scope` is for one model and does not count for the account | `extra_usage.is_enabled` |
+| Claude | `claude -p "/usage" --output-format stream-json --verbose`, field `usage_report.rate_limits`. A limit with a `scope` is for one model and does not count for the account. A report without a list of limits is no answer | `extra_usage.is_enabled` |
 | Codex | `account/rateLimits/read` of its app server | `credits.hasCredits` |
 | Antigravity | `agy usage --json` | it does not say |
 
-hx starts no session on an account whose vendor says that usage beyond the plan is billed, and asks again until it is off. This is how the promise "no paid usage" is kept: read, not asked. An answer that cannot be read stops nothing. `agy login --status` prints the owner's address: hx shows it to the owner and stores it nowhere ([accounts](accounts.md)).
+hx starts no session on an account whose vendor says that usage beyond the plan is billed, and asks again until it is off. This is how the promise "no paid usage" is kept: read, not asked. An answer that cannot be read stops nothing.
+
+A plan without a 5-hour limit is told by what is missing: no `session` from Claude, only one limit, of 7 days, from Codex, no such bucket from Antigravity. That is how hx reads these answers; none was seen from a real account of such a plan. How that is noted is in [accounts](accounts.md#which-account-serves). When Codex gives a limit neither a name nor a length, which one it is was a guess, and nothing is said about the 5 hours.
+
+`agy login --status` prints the owner's address: hx shows it to the owner and stores it nowhere ([accounts](accounts.md)).
 
 ## What a session does
 

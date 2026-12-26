@@ -1595,7 +1595,7 @@ fn look_lists_what_an_account_offers_and_holds_up_nobody() {
     });
     assert_eq!(
         models,
-        "account\n  claude-1  not known how much is used\n  its tool did not say how much is used now: \
+        "account\n  claude-1  not known how much is left\n  its tool did not say how much is left now: \
          a number here is the last reading\nmodels, and their efforts\n  \
          big (Big 5): low, high\n  old\nThe owner wrote: \"Use blue.\""
     );
@@ -2414,7 +2414,7 @@ fn the_answers_to_the_keeper() {
     assert_eq!(instruments(r.l()).unwrap(), []);
     let look = r.asks(&k, &["look"]);
     for line in [
-        "accounts\n  claude-1  not known how much is used\n",
+        "accounts\n  claude-1  not known how much is left\n",
         "\nno instrument is in use\n",
         "\nended\n  t1  stopped: wrong direction",
     ] {
@@ -3385,8 +3385,8 @@ fn an_account_with_paid_usage_starts_nothing() {
 
 /// The keeper reads of each limit what the owner sees in the window.
 #[test]
-fn a_look_says_how_much_of_each_limit_is_used() {
-    let mut r = Rig::new(&["claude-1", "agy-1", "codex-1"]);
+fn a_look_says_how_much_of_each_limit_is_left() {
+    let mut r = Rig::new(&["claude-1", "claude-2", "agy-1", "codex-1"]);
     r.tick();
     let keeper = r.keeper().unwrap();
     {
@@ -3403,18 +3403,21 @@ fn a_look_says_how_much_of_each_limit_is_used() {
                 "agy-1" => [(FIVE_HOURS, 0.75), (WEEK, 0.3)]
                     .map(|(name, used)| (name.to_string(), window(used)))
                     .into(),
+                "claude-2" => [(WEEK.to_string(), window(0.53))].into(),
                 _ => Default::default(),
             };
+            account.limits.no_five_hours = account.id == "claude-2";
             // As an hx from before noted it.
             account.limits.used = (account.id == "codex-1").then_some(0.5);
         }
     }
     let look = r.asks(&keeper, &["look"]);
     for line in [
-        "agy-1  75 % used of 5 hours; 30 % used of the week\n  \
-         agy-1 for models of other vendors  0 % used of the week\n",
-        "codex-1  50 % used\n",
-        "claude-1  not known how much is used\n",
+        "agy-1  25 % left of 5 hours; 70 % left of the week\n  \
+         agy-1 for models of other vendors  100 % left of the week\n",
+        "codex-1  50 % left\n",
+        "claude-1  not known how much is left\n",
+        "claude-2  47 % left of the week; no 5-hour limit\n",
     ] {
         assert!(look.contains(line), "{look}");
     }
@@ -3422,36 +3425,36 @@ fn a_look_says_how_much_of_each_limit_is_used() {
     r.close_account("agy-1", "", r.clock.now() + Duration::hours(3));
     let look = r.asks(&keeper, &["look"]);
     let (_, agy) = look.split_once("\n  agy-1  closed until ").unwrap();
-    let line = "\n  agy-1 for models of other vendors  0 % used of the week\n";
+    let line = "\n  agy-1 for models of other vendors  100 % left of the week\n";
     assert!(agy.contains(line), "{look}");
 }
 
 /// The last reading is from the last start or end of a session: with long ones it is old.
 #[test]
-fn a_look_at_an_account_asks_how_much_is_used_now() {
+fn a_look_at_an_account_asks_how_much_is_left_now() {
     let mut r = Rig::new(&["claude-1"]);
     r.tick();
     let keeper = r.keeper().unwrap();
     r.tools.used.lock().unwrap().insert("claude-1".into(), 0.71);
     let look = r.asks(&keeper, &["look"]);
-    assert!(look.contains("claude-1  not known how much is used\n"));
+    assert!(look.contains("claude-1  not known how much is left\n"));
     let ask = |r: &mut Rig| {
         let answer = r.sends(&keeper, &["look", "claude-1"]);
         r.until("it has an answer", |_| answer.exists());
         let reply: Reply = serde_json::from_slice(&fs::read(answer).unwrap()).unwrap();
         reply.text
     };
-    let used = "account\n  claude-1  71 % used of 5 hours\n";
+    let left = "account\n  claude-1  29 % left of 5 hours\n";
     let text = ask(&mut r);
-    assert!(text.starts_with(&format!("{used}models, ")), "{text}");
+    assert!(text.starts_with(&format!("{left}models, ")), "{text}");
     // It is noted for everybody.
     let look = r.asks(&keeper, &["look"]);
-    assert!(look.contains("claude-1  71 % used of 5 hours\n"), "{look}");
+    assert!(look.contains("claude-1  29 % left of 5 hours\n"), "{look}");
     // The tool answers, but without a number.
     r.tools.used.lock().unwrap().clear();
     let text = ask(&mut r);
-    let old = "  its tool did not say how much is used now: a number here is the last reading\n";
-    assert!(text.starts_with(&format!("{used}{old}models, ")), "{text}");
+    let old = "  its tool did not say how much is left now: a number here is the last reading\n";
+    assert!(text.starts_with(&format!("{left}{old}models, ")), "{text}");
 }
 
 // --- services -------------------------------------------------------------------------------------

@@ -13,13 +13,13 @@ use std::sync::{Arc, OnceLock, RwLock};
 use chrono::{DateTime, TimeDelta, Utc};
 use hx_adapters::accounts::{
     address, after, choose_keeper, connect, find_present, how_it_ended, keeper_choice, load,
-    models, note_limits, pick, read_limits, remove, select, Account, Closed, KeeperChoice, Limits,
-    Pick, RealTools, Tools, Want, FIVE_HOURS, VENDORS, WEEK,
+    models, note_limits, percent_left, pick, read_limits, remove, select, Account, Closed,
+    KeeperChoice, Limits, Pick, RealTools, Tools, Want, FIVE_HOURS, VENDORS, WEEK,
 };
 use hx_adapters::adapter::run_command_with_timeout;
 use hx_adapters::agy::parse_agy_usage_json;
 use hx_adapters::claude::parse_claude_usage;
-use hx_adapters::codex::{CodexAdapter, CodexAdapterConfig};
+use hx_adapters::codex::{parse_codex_rate_limits_response, CodexAdapter, CodexAdapterConfig};
 use hx_adapters::{
     is_forbidden_api_key_var, parse_agy_stream, parse_claude_stream, parse_codex_stream, Adapter,
     NormalEventKind, ParsedStream, ProviderKind, QuotaProbeRow, TestClock, PAID_USAGE,
@@ -242,6 +242,17 @@ fn claude_says_how_full_the_plan_is() {
     let rows = parse_claude_usage(&report(true), at(0)).unwrap();
     assert_eq!(rows[1].window, PAID_USAGE);
     assert!(parse_claude_usage("no report\n", at(0)).is_err());
+
+    // An answer without limits is no answer, and a real one after it counts.
+    let nothing = r#"{"usage_report": {"rate_limits": null}}"#;
+    assert!(parse_claude_usage(nothing, at(0)).is_err());
+    let empty = r#"{"usage_report": {"rate_limits": {"limits": null}}}"#;
+    assert!(parse_claude_usage(empty, at(0)).is_err());
+    let both = format!("{nothing}\n{}", report(false));
+    assert_eq!(parse_claude_usage(&both, at(0)).unwrap().len(), 1);
+    let paid = r#"{"usage_report": {"rate_limits": {"extra_usage": {"is_enabled": true}}}}"#;
+    let rows = parse_claude_usage(paid, at(0)).unwrap();
+    assert_eq!(rows[0].window, PAID_USAGE);
 }
 
 // --- after a session -----------------------------------------------------------------------
@@ -387,6 +398,137 @@ fn every_limit_is_kept_by_its_name() {
     // The limit of one model is another one. A whole answer takes the place of all.
     note_limits(&mut a, &[row("seven_day_opus", Some(0.1), None)], at(2));
     assert_eq!(known(&a, 2), [("seven_day_opus".to_string(), 10)]);
+}
+
+/// A plan can have no 5-hour limit, whoever its vendor is. Only a whole answer says so.
+#[test]
+fn a_plan_without_5_hours_is_known_from_a_whole_answer() {
+    let claude = |limits: serde_json::Value| {
+        let report = json!({"usage_report": {"rate_limits": {"limits": limits}}});
+        parse_claude_usage(&report.to_string(), at(0)).unwrap()
+    };
+    let codex = |limits: serde_json::Value| {
+        let answer = json!({"id": 1, "result": {"rateLimits": limits}});
+        parse_codex_rate_limits_response(&answer.to_string(), at(0)).unwrap()
+    };
+    let agy = |buckets: serde_json::Value| {
+        let groups = json!([{"name": "Gemini Models", "buckets": buckets},
+            {"name": "Claude and GPT models", "buckets": [{"id": "3p-5h", "remaining_fraction": 1.0}]}]);
+        parse_agy_usage_json(&json!({"groups": groups}).to_string(), at(0)).unwrap()
+    };
+    let (soon, over) = (at(9000), at(-1));
+    let week = json!({"kind": "weekly_all", "percent": 20, "resets_at": soon, "scope": null});
+    let of_one = json!({"kind": "weekly_scoped", "percent": 9, "resets_at": soon,
+        "scope": {"model": {"display_name": "Big"}}});
+    let session = |percent: serde_json::Value, resets_at| json!({"kind": "session", "percent": percent, "resets_at": resets_at, "scope": null});
+    let long = json!({"usedPercent": 20, "windowDurationMins": 10_080});
+    let short = |used: serde_json::Value| json!({"usedPercent": used, "windowDurationMins": 300});
+    let bucket = |id: &str, left: serde_json::Value| json!({"id": id, "remaining_fraction": left});
+    for (answer, has_none) in [
+        (claude(json!([week, of_one])), true),
+        (claude(json!([session(json!(0), Some(soon)), week])), false),
+        // So the owner of such a plan says.
+        (claude(json!([session(json!(null), None), week])), true),
+        // It is there: over, or without a number.
+        (claude(json!([session(json!(90), Some(over)), week])), false),
+        (
+            claude(json!([session(json!(null), Some(soon)), week])),
+            false,
+        ),
+        // One that hx does not know, or that has no name, could be the 5 hours.
+        (
+            claude(json!([week, {"kind": "five_hours", "percent": 40, "scope": null}])),
+            false,
+        ),
+        (claude(json!([week, {"percent": 40, "scope": null}])), false),
+        // Nothing is known of the plan.
+        (claude(json!([of_one])), false),
+        (
+            claude(json!([{"kind": "seven_day_opus", "percent": 9, "scope": null}])),
+            false,
+        ),
+        (claude(json!([])), false),
+        (
+            claude(json!([{"kind": "weekly_all", "percent": null, "scope": null}])),
+            false,
+        ),
+        (codex(json!({"primary": long, "secondary": null})), true),
+        (codex(json!([long])), true),
+        (
+            codex(json!({"primary": short(json!(5)), "secondary": long})),
+            false,
+        ),
+        (
+            codex(json!({"primary": short(json!(null)), "secondary": long})),
+            false,
+        ),
+        // Which limit that is was a guess, and here one of two cannot be read.
+        (
+            codex(json!({"primary": {"usedPercent": 40}, "secondary": null})),
+            false,
+        ),
+        (codex(json!({"primary": {}, "secondary": long})), false),
+        (
+            codex(json!([{"window": "primary", "usedPercent": 9}])),
+            false,
+        ),
+        (
+            codex(json!([{"name": "primary", "usedPercent": 9, "windowDurationMins": 300}])),
+            false,
+        ),
+        (
+            codex(json!([{"name": "one-model", "usedPercent": 9, "windowDurationMins": 10_080}])),
+            false,
+        ),
+        (agy(json!([bucket("gemini-weekly", json!(0.8))])), true),
+        (
+            agy(json!([
+                bucket("gemini-weekly", json!(0.8)),
+                bucket("gemini-5h", json!(null))
+            ])),
+            false,
+        ),
+        (agy(json!([bucket("gemini-3-pro", json!(0.6))])), false),
+        (agy(json!([])), false),
+    ] {
+        let mut a = account("claude-1", None);
+        note_limits(&mut a, &answer, at(0));
+        assert_eq!(a.limits.no_five_hours, has_none, "{answer:?}");
+    }
+
+    // What one session heard is a part, and an answer without any limit changes nothing.
+    let mut a = account("claude-1", None);
+    let end = |a: &mut Account, seen: &[QuotaProbeRow]| {
+        after(a, "", at(-9), SessionEnd::Ended, None, seen, at(0));
+    };
+    end(&mut a, &[row("week", Some(0.2), None)]);
+    assert!(!a.limits.no_five_hours);
+    note_limits(&mut a, &claude(json!([week])), at(0));
+    note_limits(&mut a, &[], at(1));
+    end(&mut a, &[row("week", Some(0.3), None)]);
+    assert!(a.limits.no_five_hours);
+    end(&mut a, &[row("five_hour", None, None)]);
+    assert!(!a.limits.no_five_hours, "a session met it");
+    // A record from before does not say it.
+    let old = json!({"used": 0.2, "resets_at": null, "last_start": null, "closed": {}});
+    let old: Limits = serde_json::from_value(old).unwrap();
+    assert!(!old.no_five_hours);
+}
+
+/// The window and the keeper say the same number.
+#[test]
+fn a_little_used_is_not_nothing_and_a_little_left_neither() {
+    let cases = [
+        (0.0, 100),
+        (0.0001, 99),
+        (0.61, 39),
+        (0.999, 1),
+        (1.0, 0),
+        (1.7, 0),
+    ];
+    for (used, left) in cases {
+        assert_eq!(percent_left(used), left, "{used}");
+    }
 }
 
 // --- how a session ended ---------------------------------------------------------------------
@@ -855,7 +997,7 @@ fn codex_says_that_credits_would_be_spent() {
         &tool,
         "while read -r line; do case \"$line\" in\n\
          *'\"initialize\"'*) echo '{\"id\":0,\"result\":{}}' ;;\n\
-         *rateLimits*) echo '{\"id\":1,\"result\":{\"rateLimits\":{\"primary\":{\"usedPercent\":40},\
+         *rateLimits*) echo '{\"id\":1,\"result\":{\"rateLimits\":{\"primary\":{\"usedPercent\":40,\"windowDurationMins\":10080},\
          \"credits\":{\"hasCredits\":true}}}}' ;;\n\
          esac; done",
     );
