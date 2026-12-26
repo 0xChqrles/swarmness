@@ -189,6 +189,8 @@ enum At {
     /// An entry of the settings, or of the panel that stands in front.
     Item(Item),
     Page(u16),
+    /// Where the page will be: a press asks the keeper for one.
+    NoPage,
     /// Text that can be marked and copied.
     Text,
 }
@@ -233,6 +235,7 @@ enum Item {
     Stop,
     GoOn,
     Page,
+    NoPage,
     Accounts,
     Keeper,
     SomethingNew,
@@ -247,6 +250,7 @@ impl Item {
             Self::Stop => "Stop",
             Self::GoOn => "Go on",
             Self::Page => "Open the dashboard",
+            Self::NoPage => "Ask for a dashboard",
             Self::Accounts => "Accounts",
             Self::Keeper => "Keeper",
             Self::SomethingNew => "End this, start something new",
@@ -255,6 +259,10 @@ impl Item {
         }
     }
 }
+
+/// What stands in the field for the owner to change and send. No page is ever made without it.
+const WANTS_PAGE: &str =
+    "Build me a dashboard: a web page that shows how it is going. Keep it up to date.";
 
 /// The tile after the last account.
 const ADD: &str = "add";
@@ -855,6 +863,7 @@ impl App {
                         self.front = Front::Sure(of, goes);
                     }
                     At::Page(port) => return Some(Do::OpenPage(port)),
+                    At::NoPage => self.ask_for_page(),
                     At::Text => self.mark = Some((place(), place())),
                 }
             }
@@ -960,6 +969,8 @@ impl App {
         });
         if self.view.port.is_some() {
             items.push(Item::Page);
+        } else if self.can_ask_for_page() {
+            items.push(Item::NoPage);
         }
         items.push(Item::SomethingNew);
         items.push(if self.view.stopped {
@@ -1087,6 +1098,21 @@ impl App {
             );
         }
         Some(want)
+    }
+
+    /// While the goal is stopped nobody would build it.
+    fn can_ask_for_page(&self) -> bool {
+        !self.view.has_page && !self.view.stopped
+    }
+
+    /// Opens the chat with the words for it, behind what the owner has begun to write.
+    fn ask_for_page(&mut self) {
+        self.open(Tab::Chat);
+        let begun = self.composer.text();
+        if !begun.contains(WANTS_PAGE) {
+            let gap = if begun.trim().is_empty() { "" } else { "\n" };
+            self.paste(&format!("{gap}{WANTS_PAGE}"));
+        }
     }
 
     pub fn paste(&mut self, text: &str) {
@@ -1366,6 +1392,10 @@ impl App {
                 })
             }
             Item::Page => self.view.port.map(Do::OpenPage),
+            Item::NoPage => {
+                self.ask_for_page();
+                None
+            }
             Item::Accounts => {
                 self.at_accounts = Some(By::Owner);
                 self.choose_tile(None);

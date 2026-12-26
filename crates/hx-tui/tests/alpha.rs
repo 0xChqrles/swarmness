@@ -535,7 +535,7 @@ fn each_screen_says_what_the_specification_says() {
         ),
         (
             "talk-thinking",
-            "Chat Workers Instruments Accounts Settings › Show that every even number",
+            "Chat Workers Instruments Accounts Settings + Dashboard › Show that every even number",
         ),
         ("talk-thinking", "The keeper is thinking. "),
         ("talk", "● Before I build anything:"),
@@ -560,7 +560,7 @@ fn each_screen_says_what_the_specification_says() {
         ("workers", "● Running python -m pytest checks/empty.py"),
         (
             "settings",
-            "Keeper any account, with its usual model Stop End this",
+            "Keeper any account, with its usual model Stop Ask for a dashboard a web page that the keeper builds for you End this",
         ),
         ("dropped", "Not in use any more: It counted one list twice."),
         ("page", "Settings http://localhost:4711"),
@@ -828,7 +828,7 @@ fn the_history_shows_the_files_and_what_changed() {
     press(&mut a, &[KeyCode::Down; 3]);
     assert_eq!(enter(&mut a), Some(Do::Read("o2".into())));
     a.show_papers("It was wrong.".to_string());
-    assert!(words(&mut a).contains("Settings It was wrong."));
+    assert!(words(&mut a).contains("Settings + Dashboard It was wrong."));
     press(&mut a, &[KeyCode::Esc]);
     assert_eq!(enter(&mut a), Some(Do::Read("o2".into())));
     press(&mut a, &[KeyCode::Esc]);
@@ -1006,7 +1006,8 @@ fn the_settings_have_what_can_be_done_now() {
     let mut h = at_rest();
     let first = "Keeper any account, with its usual model Stop";
     let last = "End this, start something new Leave, work goes on";
-    assert_eq!(shown(h.view()), format!("{first} {last}"));
+    let none = "Ask for a dashboard a web page that the keeper builds for you";
+    assert_eq!(shown(h.view()), format!("{first} {none} {last}"));
     let quiet = h.view();
     h.page("o3");
     let page = "Open the dashboard http://localhost:4711";
@@ -2724,6 +2725,46 @@ fn nothing_is_lost_on_the_way_between_the_parts() {
     a.mouse(mouse);
     press(&mut a, &[KeyCode::Char('x')]);
     assert_eq!(a.composer.text(), "x");
+}
+
+/// The owner: "we should have a placeholder for it, so we know we can ask that to the keeper".
+#[test]
+fn where_the_dashboard_will_be_the_owner_can_ask_for_one() {
+    let mut h = at_rest();
+    let asks = "Build me a dashboard: a web page that shows how it is going. Keep it up to date.";
+    for from in ["Chat", "Workers", "Accounts", "Settings"] {
+        let mut a = app(h.view());
+        click(&mut a, from);
+        assert_eq!(click(&mut a, "+ Dashboard"), None, "{from}");
+        // The words are there to change, and a second press adds nothing.
+        click(&mut a, "+ Dashboard");
+        assert_eq!(words(&mut a).matches("Build me a dashboard").count(), 1);
+        assert_eq!(enter(&mut a), Some(Do::Say(asks.to_string())), "{from}");
+    }
+    let mut a = app(h.view());
+    assert_eq!(choose(&mut a, "Ask for a dashboard"), None);
+    assert_eq!(enter(&mut a), Some(Do::Say(asks.to_string())));
+    // What was begun stays.
+    let mut a = app(h.view());
+    a.paste("Go on.");
+    click(&mut a, "+ Dashboard");
+    assert_eq!(enter(&mut a), Some(Do::Say(format!("Go on.\n{asks}"))));
+    // Nobody would build it, or there is one.
+    let mut v = h.view();
+    v.stopped = true;
+    let is_offered = |v: View| {
+        let mut a = app(v);
+        click(&mut a, "Settings");
+        let said = words(&mut a);
+        said.contains("+ Dashboard") || said.contains("Ask for a dashboard")
+    };
+    assert!(is_offered(h.view()));
+    assert!(!is_offered(v));
+    h.page("o1");
+    let mut v = h.view();
+    assert!(!is_offered(v.clone()));
+    v.port = None;
+    assert!(!is_offered(v), "it begins in a moment");
 }
 
 #[test]

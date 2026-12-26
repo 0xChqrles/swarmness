@@ -41,6 +41,8 @@ pub struct View {
     /// The history of all of them, the newest last.
     pub instruments: Vec<Instrument>,
     pub calls: Vec<Call>,
+    /// Whether a page is in use, also one that is not online.
+    pub has_page: bool,
     /// Where the page is, while one is online.
     pub port: Option<u16>,
     /// Why it does not answer there.
@@ -78,6 +80,7 @@ pub fn read_goal(home: &Path) -> io::Result<View> {
     let serves = |o: &&Instrument| can_start(&home.join("instruments").join(&o.id).join("serve"));
     let in_use = keeper::in_use(&view.instruments);
     let page = in_use.into_iter().find(|o| o.name == PAGE).filter(serves);
+    view.has_page = page.is_some();
     let port = file.ports.get(PAGE).copied();
     view.port = port.filter(|_| page.is_some() && !view.stopped);
     view.running = is_engine_running(home);

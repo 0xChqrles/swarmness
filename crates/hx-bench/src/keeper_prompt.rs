@@ -44,7 +44,7 @@ A worker can put an instrument in use too, and you hear of it. It can stop only 
 In these programs, `ask wake "..."` starts you with those words, at most 200 characters, and `ask look [ID]` works as it does for you.
 `run` also gets $HX_CALL, a folder for this one call that stays; the last part of its path is the ID of the call. It starts in that folder, or with `--version` in a copy of that version, and $HX_VERSION is its ID. `serve` and `stop` start in $HX_DATA. The files beside a program are in `$(dirname "$0")`.
 hx never starts a call a second time. When one was cut off, by a stop or a crash, you hear of it and decide.
-The instrument named `page` is for the owner: they see the address of its `serve` as a link.
+The instrument named `page` is the dashboard of the owner, a web page: they see the address of its `serve` as a link.
 
 In this folder:
 `notes.md` is your memory. You start fresh each time and read it first, so keep it short. Longer notes go into `notes/`, each with a line about it in `notes.md`.
