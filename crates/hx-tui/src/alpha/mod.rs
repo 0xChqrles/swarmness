@@ -5,6 +5,7 @@
 
 pub mod chat;
 pub mod data;
+mod prose;
 pub mod screens;
 
 use std::collections::BTreeMap;
@@ -35,7 +36,7 @@ use ratatui::text::Line;
 use ratatui::Frame;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
-use self::chat::Streams;
+use self::chat::{Shown, Streams};
 use self::data::View;
 use self::screens::{account_name, on_accounts, screen_of, standing, Offers, Screen};
 use crate::composer::Composer;
@@ -176,6 +177,8 @@ struct Start {
     id: String,
     line: usize,
     is_cut: bool,
+    /// The ids of the steps that are folded into it.
+    holds: Vec<String>,
 }
 
 /// A text that grows at its end. The owner sees the end, until they go up in it.
@@ -346,7 +349,7 @@ pub struct App {
     /// What the keeper does, as its tool tells it.
     streams: Streams,
     /// All that the steps printed is shown, and not only the first lines.
-    is_whole: bool,
+    shown: Shown,
     /// The lines of what is over, by the id of the entry, and for which width they are.
     lines: BTreeMap<String, Vec<Line<'static>>>,
     lines_for: (usize, bool),
@@ -398,7 +401,7 @@ impl App {
             asked: BTreeMap::new(),
             scroll: Scroll::default(),
             streams: Streams::default(),
-            is_whole: false,
+            shown: Shown::Talk,
             lines: BTreeMap::new(),
             lines_for: (0, false),
             tail: Tail::default(),
@@ -660,8 +663,12 @@ impl App {
             let from = entries.iter().position(|e| e.is(&rewording.of));
             entries.truncate(from.unwrap_or(entries.len()));
         }
+        if self.shown == Shown::Talk {
+            entries = chat::folded(&self.view, entries);
+        }
+        let is_whole = self.shown == Shown::Whole;
         let kept = (&mut self.lines, &mut self.lines_for);
-        let (lines, starts) = lines_of(&entries, &self.view, width, self.is_whole, kept);
+        let (lines, starts) = lines_of(&entries, &self.view, width, is_whole, kept);
         self.starts = starts;
         lines
     }
@@ -671,8 +678,9 @@ impl App {
             return Vec::new();
         };
         let entries = chat::entries_of(&self.view, &self.streams, task);
+        let is_whole = self.shown == Shown::Whole;
         let kept = (&mut self.lines, &mut self.lines_for);
-        let (lines, starts) = lines_of(&entries, &self.view, width, self.is_whole, kept);
+        let (lines, starts) = lines_of(&entries, &self.view, width, is_whole, kept);
         self.starts = starts;
         lines
     }
@@ -715,7 +723,8 @@ impl App {
     fn kept_place(&mut self) -> Option<usize> {
         let id = self.keep.take()?;
         let mut starts = self.starts.iter();
-        starts.find(|s| s.id == id).map(|s| s.line)
+        let is_there = |s: &&Start| s.id == id || s.holds.contains(&id);
+        starts.find(is_there).map(|s| s.line)
     }
 
     /// What the owner marks, from its first place to its last.
@@ -1055,7 +1064,11 @@ impl App {
             return self.esc(since);
         }
         if is_ctrl && key.code == KeyCode::Char('o') {
-            self.is_whole = !self.is_whole;
+            self.shown = match (self.front.clone(), self.shown) {
+                // The steps of a worker are always there.
+                (Front::Workers, Shown::Talk) => Shown::Whole,
+                (_, shown) => shown.next(),
+            };
             self.keep_place();
             return None;
         }
@@ -1599,7 +1612,7 @@ fn lines_of(
             now = page.lines(entry);
             &now
         } else {
-            let its = kept.entry(entry.id.clone());
+            let its = kept.entry(entry.key());
             its.or_insert_with(|| page.lines(entry))
         };
         // Each begins with a line of air.
@@ -1607,7 +1620,8 @@ fn lines_of(
         starts.push(Start {
             id: entry.id.clone(),
             line: lines.len(),
-            is_cut: its.iter().any(chat::is_cut),
+            is_cut: its.iter().any(chat::is_cut) || !entry.holds().is_empty(),
+            holds: entry.holds(),
         });
         lines.extend_from_slice(&its[skip..]);
         was_short = entry.is_short();

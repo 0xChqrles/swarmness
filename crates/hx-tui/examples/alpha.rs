@@ -233,6 +233,11 @@ pub fn says(id: &str, text: &str, new: u64, cached: u64) -> Value {
 }
 
 /// What a keeper did that is still at it: every kind of step.
+/// Ctrl+O: the steps, then all that they printed, and then only the talk again.
+pub fn more(a: &mut App) {
+    let _ = a.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+}
+
 fn steps() -> Vec<Value> {
     let patch = json!({"structuredPatch": [{"lines": [
         " def rows(orders):",
@@ -407,9 +412,13 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     all.push(("leaving", a));
     h.session("w4", None, "claude-1");
     h.stream("w4", &steps());
-    all.push(("steps", app(h.view())));
+    all.push(("folded", app(h.view())));
     let mut a = app(h.view());
-    let _ = a.key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    more(&mut a);
+    all.push(("steps", a));
+    let mut a = app(h.view());
+    more(&mut a);
+    more(&mut a);
     all.push(("steps-whole", a));
     h.session_ended("w4", "keeper", "claude-1", json!({}));
     // A night: the keeper asked, the owner answered, and it asked again before it went on.
@@ -456,9 +465,13 @@ pub fn scenes() -> Vec<(&'static str, App)> {
             ..view.instruments[0].clone()
         });
     }
-    all.push(("many", app(view)));
+    let mut a = app(view);
+    more(&mut a);
+    all.push(("many", a));
     h.instrument("o2", "bench", "dropped", "It counted one list twice.");
-    all.push(("dropped", app(h.view())));
+    let mut a = app(h.view());
+    more(&mut a);
+    all.push(("dropped", a));
     h.page("o3");
     all.push(("page", app(h.view())));
     let mut view = h.view();

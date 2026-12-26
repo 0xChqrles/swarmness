@@ -13,7 +13,7 @@ use std::process::Command;
 use chrono::{Local, TimeDelta, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use example::{
-    account, app, closed, cut_off, did, does, here, models, paid, press, says, scenes, Home,
+    account, app, closed, cut_off, did, does, here, models, more, paid, press, says, scenes, Home,
 };
 use hx_adapters::accounts::{Account, Window, FAILED_LAST, FIVE_HOURS, WEEK};
 use hx_adapters::ProviderKind;
@@ -492,7 +492,9 @@ fn each_screen_says_what_the_specification_says() {
     }
     // The keeper's question is whole on a small screen, above what it did afterwards.
     let question = &said["question"];
-    let (before, _) = question.split_once("Instrument bench: ").unwrap();
+    let (before, _) = question
+        .split_once("24.5k tokens, 1 instrument set")
+        .unwrap();
     assert!(before.contains("I take plain numbers."), "{question}");
     let many = &said["many"];
     assert_eq!(many.matches("Instrument ").count(), 6, "{many}");
@@ -1332,7 +1334,9 @@ fn what_was_said_can_be_read_again() {
     h.message("n2", "owner", "The first.", None);
     h.instrument("o1", "bench", "in_use", "Counts.\nMore.");
     h.instrument("o2", "bench", "dropped", "It was wrong.");
-    let said = words(&mut app(h.view()));
+    let mut a = app(h.view());
+    more(&mut a);
+    let said = words(&mut a);
     let mut from = 0;
     for part in [
         "› Do it",
@@ -1423,6 +1427,7 @@ fn what_the_keeper_does_stands_in_the_talk() {
     let mut lines = vec![says("a", "I build it.", 1_500, 0), run];
     h.stream("w2", &lines);
     let mut a = app(h.view());
+    more(&mut a);
     let said = words(&mut a);
     assert!(said.contains("● I build it. ● Running make all"), "{said}");
     assert!(said.contains(", 1.5k tokens"), "{said}");
@@ -1442,6 +1447,9 @@ fn what_the_keeper_does_stands_in_the_talk() {
     let ctrl_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
     a.key(ctrl_o);
     assert!(words(&mut a).contains("one two three four five six ●"));
+    // Then only the talk, and the steps again.
+    a.key(ctrl_o);
+    assert!(!words(&mut a).contains("Ran make all"));
     a.key(ctrl_o);
 
     // What it told the owner stands where it said it, and not as a command.
@@ -1469,6 +1477,83 @@ fn what_the_keeper_does_stands_in_the_talk() {
         stopped it.";
     assert!(said.contains(after), "{said}");
     assert!(!said.contains("ask say"), "{said}");
+}
+
+/// The owner reads what was said to them. All that was done in between is one line.
+#[test]
+fn what_was_done_between_two_messages_is_one_line() {
+    let mut h = at_rest();
+    let run = |id: &str, line: &str| does(id, "Bash", json!({"command": line}));
+    let edit = |id: &str| {
+        let what = json!({"file_path": "/a/b.rs", "old_string": "x", "new_string": "y"});
+        does(id, "Edit", what)
+    };
+    h.session("w2", None, "claude-1");
+    let mut lines = vec![
+        says("a", "I look around.", 1_500, 0),
+        run("1", "./ask look"),
+        did("1", "a\nb\nc", false, json!(null)),
+        run("2", "./ask task \"One.\""),
+        did("2", "t1", false, json!(null)),
+        edit("3"),
+        did("3", "", false, json!(null)),
+        edit("4"),
+        did("4", "", false, json!(null)),
+        run("5", "./ask say \"One is on it.\""),
+        did("5", "", false, json!(null)),
+        run("6", "make all"),
+    ];
+    h.stream("w2", &lines);
+    h.message("n1", "keeper", "**One** is on it.", None);
+    let mut a = app(h.view());
+    let said = words(&mut a);
+    let talk = "› Do it ● Worked for 0s, 2 commands, 1 file changed ● One is on it. ● At work: 1 command ⎿ \
+        Running make all";
+    assert!(said.contains(talk), "{said}");
+
+    // Its last words to nobody are folded too, and so are the sessions after it that only spoke
+    // with the workers. How the last one ended is said.
+    lines.push(did("6", "", false, json!(null)));
+    lines.push(says("b", "I wait for t1.", 500, 0));
+    h.stream("w2", &lines);
+    let why = |why: &str, end: &str| json!({"why": why, "end": end});
+    h.session_ended(
+        "w2",
+        "keeper",
+        "claude-1",
+        why("the owner said something", "ended"),
+    );
+    h.session("w3", None, "claude-1");
+    h.stream("w3", &[says("c", "t1 is done, I go on.", 1_000, 0)]);
+    h.session_ended("w3", "keeper", "claude-1", why("t1 is done", "limit"));
+    let done = "● One is on it. ● Worked for 0s, 3.0k tokens, 1 command ⎿ The account is used up.";
+    let said = words(&mut app(h.view()));
+    assert!(said.contains(done), "{said}");
+
+    // The owner asked, before it or while it was at work, and it answered without `./ask say`.
+    h.message("n2", "owner", "And now?", None);
+    h.session("w4", None, "claude-1");
+    h.stream(
+        "w4",
+        &[run("1", "./ask look"), says("d", "All is well.", 1_000, 0)],
+    );
+    let asked = why("t2 is done; the owner said something", "ended");
+    h.session_ended("w4", "keeper", "claude-1", asked);
+    let mut a = app(h.view());
+    let said = words(&mut a);
+    let answer = "› And now? ● 1 command ● All is well. ● Worked for 0s, 1.0k tokens";
+    assert!(said.contains(answer), "{said}");
+    h.session("w5", None, "claude-1");
+    h.message("n3", "owner", "Sure?", None);
+    h.stream("w5", &[says("e", "Quite sure.", 1_000, 0)]);
+    h.session_ended("w5", "keeper", "claude-1", why("t3 is done", "ended"));
+    assert!(words(&mut app(h.view())).contains("● Quite sure."));
+    more(&mut a);
+    let said = words(&mut a);
+    assert!(
+        said.contains("● Ran ./ask look") && said.contains("● All is well."),
+        "{said}"
+    );
 }
 
 #[test]
@@ -1531,6 +1616,7 @@ fn a_step_stands_after_what_was_there_before_it() {
     let mut lines = vec![says("a", "I begin.", 10, 0)];
     h.stream("w2", &lines);
     let mut a = app(h.view());
+    more(&mut a);
     let later = |a: &mut App, h: &Home| {
         a.show(h.view());
         a.now = Utc::now();
@@ -1600,7 +1686,9 @@ fn words_stand_where_they_were_said() {
     ] {
         h.message(id, "keeper", text, None);
     }
-    let said = rows(&mut app(h.view()), (100, 80)).join(" ");
+    let mut a = app(h.view());
+    more(&mut a);
+    let said = rows(&mut a, (100, 80)).join(" ");
     let mut from = 0;
     let order = [
         "● It's one.",
@@ -1626,6 +1714,7 @@ fn what_is_read_late_does_not_stand_last() {
     h.session("w2", None, "claude-1");
     h.stream("w2", &[says("a", "I begin.", 10, 0)]);
     let mut a = app(h.view());
+    more(&mut a);
     let wait = || std::thread::sleep(std::time::Duration::from_millis(5));
     let both = [says("a", "I begin.", 10, 0), says("b", "Old work.", 10, 0)];
     h.stream("w2", &both);
@@ -1657,6 +1746,7 @@ fn a_change_that_failed_is_said_to_have_failed() {
     ];
     h.stream("w2", &lines);
     let mut a = app(h.view());
+    more(&mut a);
     let said = words(&mut a);
     let failed = "● Edited /a/b.rs ⎿ It failed. ● Read /a/c.rs ⎿ It failed. ● Hm.";
     assert!(said.contains(failed), "{said}");
@@ -1677,6 +1767,7 @@ fn all_of_a_step_opens_where_it_stands() {
     }
     h.stream("w2", &lines);
     let mut a = app(h.view());
+    more(&mut a);
     let ctrl_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
     words(&mut a);
     press(&mut a, &[KeyCode::Up; 60]);
@@ -1689,10 +1780,18 @@ fn all_of_a_step_opens_where_it_stands() {
         after.contains(&first) && !after.contains("more lines"),
         "{first}: {after}"
     );
+    // Folded, all of it is one line, and that opens at its beginning.
     a.key(ctrl_o);
-    assert!(words(&mut a).contains(&first));
-    // Also from the middle of a long one, where none begins.
+    assert!(words(&mut a).contains("● At work: 30 commands"));
+    // From the middle of a long one, where none begins, the steps of a worker fold.
+    h.task("t1", "running", "Begin.");
+    h.session("w3", Some("t1"), "claude-1");
+    h.stream("w3", &lines);
+    a.show(h.view());
+    click(&mut a, "Workers");
+    a.look();
     a.key(ctrl_o);
+    words(&mut a);
     press(&mut a, &[KeyCode::PageUp]);
     let rows_before = rows(&mut a, (100, 12)).join(" ");
     let inside = rows_before.split_whitespace().find_map(|w| {
@@ -1706,6 +1805,12 @@ fn all_of_a_step_opens_where_it_stands() {
     let near = (step..=step + 1).any(|n| after.contains(&format!("Ran run {n}.")));
     assert!(near, "{step}: {rows_before} / {after}");
     // End leads to the end, as the sign says.
+    press(&mut a, &[KeyCode::Esc]);
+    words(&mut a);
+    press(&mut a, &[KeyCode::PageUp]);
+    more(&mut a);
+    words(&mut a);
+    press(&mut a, &[KeyCode::PageUp]);
     assert!(words(&mut a).contains("below, end"));
     press(&mut a, &[KeyCode::End]);
     assert!(words(&mut a).contains("Ran run 29."));
@@ -1777,6 +1882,9 @@ fn a_task_that_never_began_and_a_dashboard_that_is_down_say_why() {
     let trouble = "Another program uses the address of the page, http://localhost:4711.";
     v.page_trouble = Some(trouble.to_string());
     let mut a = app(v);
+    let said = words(&mut a);
+    assert!(said.contains("1 instrument set, 1 task stopped"), "{said}");
+    more(&mut a);
     assert!(words(&mut a).contains("● Task t1 stopped ⎿ Not needed."));
     assert!(words(&mut a).contains("Claude 1 61 %"), "without a sidebar");
     click(&mut a, "Workers");
