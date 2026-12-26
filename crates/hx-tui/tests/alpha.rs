@@ -1405,6 +1405,25 @@ fn how_much_is_used_of_every_account_is_in_sight_at_once() {
     }
 }
 
+/// A limit that starts again after midnight still says at what time, also where only one of the two
+/// has room.
+#[test]
+fn a_limit_that_starts_again_within_a_day_says_the_time() {
+    let mut a = scene("accounts-many");
+    for size in [(110, 32), (80, 24)] {
+        let all = rows(&mut a, size);
+        // What is said about the chosen one comes after the fields.
+        let fields = all
+            .iter()
+            .skip(5)
+            .take_while(|r| !r.starts_with("Claude 1  "));
+        let words = fields.flat_map(|r| r.split_whitespace());
+        let times = words.filter(|w| w.len() == 5 && w.as_bytes()[2] == b':');
+        // Four of 5 hours, and a week with 22 hours left.
+        assert_eq!(times.count(), 5, "{size:?}: {all:#?}");
+    }
+}
+
 /// What keeps an account from being used, and all else that is known of it, can be read at every
 /// size, if only by scrolling.
 #[test]
