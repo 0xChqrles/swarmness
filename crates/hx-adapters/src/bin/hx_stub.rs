@@ -157,7 +157,7 @@ fn codex_app_server(scenario: &Scenario) {
     }
 }
 
-/// `agy usage --json`, with a pool of another vendor in it, which is not for hx.
+/// `agy usage --json`, with the pool for the models of other vendors in it, which is used up.
 fn agy_usage(scenario: &Scenario) {
     let bucket = |q: &Quota| {
         json!({"id": format!("gemini_{}", q.window), "remaining_fraction": 1.0 - q.used_fraction,

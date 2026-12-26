@@ -127,6 +127,10 @@ impl PreflightOutcome {
 /// The `window` of a row that says one thing only: the vendor would bill usage beyond the plan.
 pub const PAID_USAGE: &str = "paid extra usage";
 
+/// Before the `window` of a row about the models of other vendors in `agy`: they have limits of their
+/// own.
+pub const OF_OTHERS: &str = "others/";
+
 /// One row returned by `Adapter::probe_quota()`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaProbeRow {

@@ -5,7 +5,7 @@
 //! sessions, their clocks, the calls and services of the instruments) is made again by
 //! [`Engine::with_keeper`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
@@ -26,9 +26,9 @@ use hx_adapters::types::{
 };
 use hx_adapters::{is_process_group_alive, stop_process_group, Adapter};
 use hx_core::keeper::{
-    calls, instruments_in_use, messages, next_id, sessions, talk, tasks, versions, wakes,
-    went_back, Call, Instrument, Message, Role, Session, SessionEnd, SessionState, Task, TaskState,
-    Version, Wake, WentBack, Who, CUT_OFF, ENDED, GOAL, PAGE, SAID_MAX_BYTES, START,
+    calls, instruments, instruments_in_use, messages, next_id, sessions, talk, tasks, versions,
+    wakes, went_back, Call, Instrument, Message, Role, Session, SessionEnd, SessionState, Task,
+    TaskState, Version, Wake, WentBack, Who, CUT_OFF, ENDED, GOAL, PAGE, SAID_MAX_BYTES, START,
 };
 use hx_core::{is_open, Ledger};
 use serde::{Deserialize, Serialize};
@@ -112,6 +112,8 @@ pub(crate) struct Live {
     written: u64,
     grew_at: StdDuration,
     silence_said: bool,
+    /// The requests whose answers told something to its end, and the ids of that.
+    pub(crate) shown: Vec<(String, Vec<String>)>,
 }
 
 /// What ended a session.
@@ -389,6 +391,9 @@ impl KeeperLoop {
         }
         // Nobody hears an answer any more, also not to what it still waits for.
         self.waits.retain(|w| w.session != id);
+        let shown = std::mem::take(&mut live.shown).into_iter();
+        let shown = shown.filter(|(request, _)| ask::was_printed(&live.folder, request));
+        let was_told: BTreeSet<String> = shown.flat_map(|(_, ids)| ids).collect();
         let _ = ask::fresh_box(&live.folder);
         let parsed = live.adapter.events(&live.handle).unwrap_or_default();
 
@@ -434,6 +439,9 @@ impl KeeperLoop {
         session.state = SessionState::Ended;
         session.end = Some(end);
         session.words = (!words.is_empty()).then(|| words.join("; "));
+        if session.role == Role::Keeper && end == SessionEnd::Ended {
+            session.seen = was_told.into_iter().collect();
+        }
         forget_who_failed(&mut session);
         record(records, "session.changed", &session)?;
         match &session.task {
@@ -725,6 +733,7 @@ impl KeeperLoop {
             written: 0,
             grew_at: mono,
             silence_said: false,
+            shown: Vec::new(),
         };
         self.live.insert(live.session.id.clone(), live);
         Ok(true)
@@ -944,6 +953,7 @@ fn new_session(
         wake_at: None,
         next_keeper: None,
         named_at: None,
+        seen: Vec::new(),
         started_at: DateTime::UNIX_EPOCH,
         ended_at: None,
     })
@@ -1063,20 +1073,29 @@ fn what_happened(
     if said.iter().any(|m| m.who == Who::Owner) {
         why.push("the owner wrote".to_string());
     }
+    // What the last one has read is no news, unless its notes are gone.
+    let mut seen = last.as_ref().map(|s| s.seen.clone()).unwrap_or_default();
     if went_back(l, since)?.is_some() {
         why.push(WENT_BACK.to_string());
+        seen.clear();
     }
+    let mut has_read = false;
+    let mut is_unread = |id: &String| {
+        has_read |= seen.contains(id);
+        !seen.contains(id)
+    };
     let tasks = tasks(l)?;
-    let is_over = |t: &&Task| t.state == TaskState::Ended && t.at >= since;
+    let is_over = |t: &&Task| t.state == TaskState::Ended && t.at >= since && is_unread(&t.id);
     let over = tasks.iter().filter(is_over);
     why.extend(over.map(|t| format!("{} ended", t.id)));
     let mut spoke = wakes(l)?;
-    spoke.retain(|k| k.at >= since);
+    spoke.retain(|k| k.at >= since && is_unread(&k.id));
     why.extend(last_of(what_they_said(&spoke), "wakes"));
     // A worker that is at work reads how its own calls ended.
     let find = |id: &Option<String>| tasks.iter().find(|t| Some(&t.id) == id.as_ref());
     let is_heard = |id: &Option<String>| find(id).is_some_and(|t| t.state == TaskState::Running);
-    let is_new = |c: &Call| c.is_news() && c.ended_at.is_some_and(|at| at >= since);
+    let mut is_new =
+        |c: &Call| c.is_news() && c.ended_at.is_some_and(|at| at >= since) && is_unread(&c.id);
     let ended = calls(l)?
         .into_iter()
         .filter(|c| is_new(c) && !is_heard(&c.task));
@@ -1092,14 +1111,28 @@ fn what_happened(
     if wake_at.is_some_and(|at| at <= now) {
         why.push("the time you asked for has come".to_string());
     }
+    // No reason by itself: a worker that builds one puts it in use many times. A look at its task
+    // shows it too.
+    let mut sets = instruments(l)?;
+    sets.retain(|o| o.at >= since);
+    let by_worker = |o: &Instrument| {
+        let task = o.task.as_ref()?;
+        Some(format!("{task} put {} in use as {}", o.name, o.id))
+    };
+    let sets = last_of(sets.iter().filter_map(by_worker).collect(), "sets");
     let Some(last) = last.filter(|_| why.is_empty()) else {
+        why.extend(sets);
         return Ok(Some(why.join("; ")));
     };
 
     let something_comes = wake_at.is_some() || is_work_open(l, all)?;
-    let said_so = last.why.is_some_and(|why| why.starts_with(NOTHING_PLANNED));
+    // One that has read a new end has done something: the goal must not stand still after it.
+    let said_so = !has_read && last.why.is_some_and(|why| why.starts_with(NOTHING_PLANNED));
     let gave = said.iter().any(|m| m.result.is_some());
-    Ok((!something_comes && !said_so && !gave).then(|| NOTHING_PLANNED.to_string()))
+    let why = [vec![NOTHING_PLANNED.to_string()], sets]
+        .concat()
+        .join("; ");
+    Ok((!something_comes && !said_so && !gave).then_some(why))
 }
 
 /// `c7 (records, t3.2) ended: LINE`

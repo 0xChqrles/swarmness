@@ -305,6 +305,18 @@ fn an_end_closes_the_account_for_the_model_that_was_named() {
     assert!(!a.signed_in);
 }
 
+/// Else a model of another vendor would stay closed until the limit of Gemini starts again.
+#[test]
+fn in_agy_a_limit_lasts_as_long_as_the_tool_says() {
+    let full = [row("week", Some(1.0), Some(at(9000)))];
+    for (id, until) in [("agy-1", at(60)), ("claude-1", at(9000))] {
+        let mut a = account(id, None);
+        let end = SessionEnd::Limit;
+        after(&mut a, "other-x", at(-9), end, Some(at(60)), &full, at(0));
+        assert_eq!(a.limits.closed["other-x"].until, until, "{id}");
+    }
+}
+
 #[test]
 fn the_used_part_is_that_of_the_fullest_window() {
     let mut a = account("claude-1", Some(0.3));
@@ -346,6 +358,13 @@ fn every_limit_is_kept_by_its_name() {
     };
     let is = |five: i64, week: i64| [(FIVE_HOURS.to_string(), five), (WEEK.to_string(), week)];
     assert_eq!(known(&a, 0), is(75, 30));
+    // That of the other vendors' models is known, and says nothing about the account.
+    let others = a.limits.of_others(at(0));
+    assert_eq!(
+        (others.len(), others[0].0, others[0].1.used),
+        (1, WEEK, 1.0)
+    );
+    assert_eq!(a.limits.of_others(at(90)), []);
     assert_eq!(a.limits.fullest(at(0)).unwrap().0, FIVE_HOURS);
     // When one has begun again the other still counts, also for the choice.
     assert_eq!(known(&a, 50), is(75, 30)[1..]);

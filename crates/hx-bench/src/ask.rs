@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Local, Utc};
-use hx_adapters::accounts::{pick, Account, Model, Pick, Want, FIVE_HOURS};
+use hx_adapters::accounts::{note_limits, pick, Account, Model, Pick, Want, Window, FIVE_HOURS};
+use hx_adapters::types::{QuotaProbeRow, OF_OTHERS};
 use hx_adapters::AdapterError;
 use hx_core::keeper::{
     calls, in_use, instruments, messages, next_id, sessions, talk, tasks, versions, wakes, Call,
@@ -37,8 +38,10 @@ const MAX_REQUEST_BYTES: u64 = 256 * 1024;
 const ANSWER_WAIT: StdDuration = StdDuration::from_secs(60);
 /// The most of a text that one line of `look` shows.
 const LINE_BYTES: usize = 100;
-/// How many ended calls `look` shows, and how many `look NAME`.
-const ENDED_CALLS: usize = 20;
+/// The most of a worker's last words there: their first line alone is often a heading or "Done.".
+const SAID_BYTES: usize = 200;
+/// How many ended tasks and how many ended calls `look` shows, and how many calls `look` with a name.
+const MOST_ENDED: usize = 20;
 const CALLS_OF_ONE: usize = 50;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -289,18 +292,26 @@ fn client_within(folder: &Path, args: &[String], wait: StdDuration) -> i32 {
         }
     }
     match exchange(folder, ask, wait) {
-        Ok(Some(reply)) => say(&reply.text, i32::from(!reply.ok)),
+        Ok(Some(reply)) => {
+            if print(&reply.text) {
+                // So hx knows that somebody was there to read it.
+                let _ = fs::remove_file(answer_file(folder, &reply.id));
+            }
+            i32::from(!reply.ok)
+        }
         Ok(None) => say("no answer yet: hx may be stopped. Try once more.", 3),
         Err(e) => say(&plain(e), 1),
     }
 }
 
-/// Prints without a panic when nobody reads it.
 fn say(text: &str, code: i32) -> i32 {
-    if !text.is_empty() {
-        let _ = writeln!(std::io::stdout(), "{text}");
-    }
+    print(text);
     code
+}
+
+/// `false`, without a panic, when nobody reads it.
+fn print(text: &str) -> bool {
+    text.is_empty() || writeln!(std::io::stdout(), "{text}").is_ok()
 }
 
 fn exchange(folder: &Path, ask: Ask, wait: StdDuration) -> Result<Option<Reply>> {
@@ -318,7 +329,7 @@ fn exchange(folder: &Path, ask: Ask, wait: StdDuration) -> Result<Option<Reply>>
         ));
     }
     let outbox = folder.join("outbox").join(&name);
-    let inbox = folder.join("inbox").join(&name);
+    let inbox = answer_file(folder, &id);
     atomic_write_bytes(&outbox, &request)?;
     if let Some(reply) = await_reply(&inbox, wait) {
         return Ok(Some(reply));
@@ -336,6 +347,11 @@ fn exchange(folder: &Path, ask: Ask, wait: StdDuration) -> Result<Option<Reply>>
     }
     // The answer comes before that file goes.
     Ok(await_reply(&inbox, StdDuration::ZERO))
+}
+
+/// It is there until `./ask` has printed the answer.
+fn answer_file(folder: &Path, id: &str) -> PathBuf {
+    folder.join("inbox").join(format!("{id}.json"))
 }
 
 fn taken_file(folder: &Path, id: &str) -> PathBuf {
@@ -412,12 +428,12 @@ pub(crate) fn take_requests(folder: &Path) -> Vec<Request> {
     requests
 }
 
+pub(crate) fn was_printed(folder: &Path, request: &str) -> bool {
+    !answer_file(folder, request).exists()
+}
+
 pub(crate) fn send_reply(folder: &Path, reply: &Reply) -> Result<()> {
-    let name = format!("{}.json", reply.id);
-    let sent = atomic_write_bytes(
-        &folder.join("inbox").join(name),
-        &serde_json::to_vec(reply)?,
-    );
+    let sent = atomic_write_bytes(&answer_file(folder, &reply.id), &serde_json::to_vec(reply)?);
     let _ = fs::remove_file(taken_file(folder, &reply.id));
     sent
 }
@@ -442,14 +458,16 @@ impl KeeperLoop {
         };
         let is_for_all = match &ask {
             Ask::Look { .. } | Ask::Wake { .. } => true,
-            Ask::Instrument { .. } | Ask::Run(_) | Ask::WaitFor { .. } => has_all,
+            Ask::Instrument { drop, .. } => has_all && !drop,
+            Ask::Run(_) | Ask::WaitFor { .. } => has_all,
             Ask::Stop { id, .. } => has_all && is_call(id),
             _ => false,
         };
         if task.is_some() && !is_for_all {
             return Err(refused(match has_all {
                 true => {
-                    "that is for the keeper; you have look, run, wait c7, stop c7 and instrument"
+                    "that is for the keeper; you have look, run, wait c7, stop c7 for a call of \
+                     yours, and instrument without --drop"
                 }
                 false => "that is for the keeper; you have look",
             }));
@@ -461,18 +479,23 @@ impl KeeperLoop {
             }
         }
         let done = match ask {
-            Ask::Look { id } => self.look(records, id.as_deref(), has_all, now),
+            Ask::Look { id } => {
+                if let Some(id) = &id {
+                    self.note_shown(records, session, request, id)?;
+                }
+                self.look(records, id.as_deref(), has_all, now)
+            }
             Ask::Task {
                 text,
                 from,
                 model,
                 no_instrument,
             } => self.open_task(records, text, from, model, no_instrument, now),
-            Ask::Stop { id, why } if is_call(&id) => self.stop_call(records, &id, &why, now),
+            Ask::Stop { id, why } if is_call(&id) => self.stop_call(records, task, &id, &why, now),
             Ask::Stop { id, why } => self.stop(records, &id, why, now),
             Ask::Instrument { name, text, drop } => match drop {
                 true => self.drop_instrument(records, name, text),
-                false => self.use_instrument(records, name, text),
+                false => self.use_instrument(records, task, name, text),
             },
             Ask::Run(run) => self.run(records, task, run, now),
             Ask::Say { text } => tell_owner(records, text),
@@ -487,12 +510,42 @@ impl KeeperLoop {
                     });
                     return Ok(None);
                 }
+                self.note_shown(records, session, request, &id)?;
                 self.look(records, Some(&id), has_all, now)
             }
             Ask::Keeper { who } => self.name_keeper(records, session, who, now),
             Ask::Wake { .. } => Err(refused("wake is for the programs of an instrument")),
         };
         done.map(Some)
+    }
+
+    /// Remembers which ends an answer that is given at once tells about `id`. They are told again
+    /// unless `./ask` has printed it. A list of all does not count: who reads one line of it may not
+    /// see the others. Nor does an answer that comes later: nobody may be there to read it.
+    fn note_shown(
+        &mut self,
+        records: &Records,
+        session: &str,
+        request: &str,
+        id: &str,
+    ) -> Result<()> {
+        let l = records.ledger();
+        let mut ids = Vec::new();
+        if is_call(id) {
+            let spoke = wakes(l)?.into_iter();
+            let spoke = spoke.filter(|k| k.call.as_deref() == Some(id));
+            ids.extend(spoke.map(|k| k.id));
+        }
+        let is_over = |t: &Task| t.id == id && t.state == TaskState::Ended;
+        let is_task = tasks(l)?.iter().any(is_over);
+        ids.extend(is_task.then(|| id.to_string()));
+        let is_shown = |c: &Call| c.id == id || (is_task && c.task.as_deref() == Some(id));
+        let ended = calls(l)?.into_iter().filter(|c| c.end.is_some());
+        ids.extend(ended.filter(is_shown).map(|c| c.id));
+        if let Some(live) = self.live.get_mut(session) {
+            live.shown.push((request.to_string(), ids));
+        }
+        Ok(())
     }
 
     /// `id` as an account, unless an instrument has that name.
@@ -529,8 +582,8 @@ impl KeeperLoop {
         Ok(())
     }
 
-    /// Answers with what an account offers, and with `more` behind it. Its tool may take half a
-    /// minute to say it: hx goes on meanwhile.
+    /// Answers with how much of an account is used right now and what it offers, and with `more`
+    /// behind it. Its tool may take half a minute for each: hx goes on meanwhile.
     pub(crate) fn ask_models(
         &self,
         folder: &Path,
@@ -541,8 +594,22 @@ impl KeeperLoop {
     ) {
         let (tools, folder) = (self.config.tools.clone(), folder.to_path_buf());
         std::thread::spawn(move || {
+            let asked = tools.adapter(&account, None).and_then(|a| a.probe_quota());
+            // A tool can answer without a number, and the last one stays.
+            let says_it = |row: &QuotaProbeRow| {
+                row.used_fraction.is_some() && !row.window.starts_with(OF_OTHERS)
+            };
+            let is_new = asked.as_ref().is_ok_and(|rows| rows.iter().any(says_it));
+            let noted = asked.and_then(|answer| {
+                tools.change(&account.id, &mut |a| note_limits(a, &answer, now))
+            });
+            let is_old = match is_new && noted.is_ok() {
+                true => "",
+                false => "  its tool did not say how much is used now: a number here is the last reading\n",
+            };
+            let used = account_lines(&noted.unwrap_or(account.clone()), now);
             let models = model_lines(tools.models(&account));
-            let text = format!("account\n{}{models}{more}", account_lines(&account, now));
+            let text = format!("account\n{used}{is_old}{models}{more}");
             // Else the one who asked has ended, and its folder may be gone.
             if taken_file(&folder, &request).exists() {
                 let _ = send_reply(&folder, &Reply::new(request, Ok(text)));
@@ -573,7 +640,11 @@ impl KeeperLoop {
             }
         }
         // A session that broke its own inbox does not hear the answer.
-        let _ = send_reply(&folder, &reply);
+        if send_reply(&folder, &reply).is_err() {
+            if let Some(live) = self.live.get_mut(session) {
+                live.shown.retain(|(request, _)| *request != reply.id);
+            }
+        }
         Ok(())
     }
 
@@ -784,9 +855,9 @@ impl KeeperLoop {
                 let state = self.service_state(records, set);
                 let state = state.map(|s| format!(", {s}")).unwrap_or_default();
                 let (name, id) = (&set.name, &set.id);
-                let since = clock(set.at, now);
+                let (since, by) = (clock(set.at, now), by_whom(set));
                 format!(
-                    "  {name}  {id}, since {since}{state}: {}\n",
+                    "  {name}  {id}, since {since}{by}{state}: {}\n",
                     line(&set.text)
                 )
             });
@@ -796,20 +867,27 @@ impl KeeperLoop {
             };
         }
 
-        let (mut running, mut open, mut over) = (String::new(), String::new(), String::new());
+        let (mut running, mut open, mut over) = (String::new(), String::new(), Vec::new());
         let sessions = sessions(l)?;
-        for task in &tasks(l)? {
+        let mut all = tasks(l)?;
+        all.sort_by_key(|t| {
+            matches!(t.state, TaskState::Ended | TaskState::Stopped).then_some(t.at)
+        });
+        for task in &all {
             let (id, text) = (&task.id, line(&task.text));
             let is_its =
                 |s: &&Session| s.task.as_ref() == Some(id) && s.state == SessionState::Started;
             match (task.state, sessions.iter().rev().find(is_its)) {
                 (TaskState::Ended, _) => {
-                    let said = task.why.as_ref().or(task.said.as_ref());
-                    over += &format!("  {id}  {}\n", line(said.unwrap_or(&task.text)));
+                    let said = match task.why.as_ref().or(task.said.as_ref()) {
+                        Some(said) => start_of(said),
+                        None => format!("said nothing; its task was: {text}"),
+                    };
+                    over.push(format!("  {id}  {said}\n"));
                 }
                 (TaskState::Stopped, _) => {
                     let why = task.why.as_deref().unwrap_or_default();
-                    over += &format!("  {id}  stopped: {}\n", line(why));
+                    over.push(format!("  {id}  stopped: {}\n", line(why)));
                 }
                 (TaskState::Running, Some(s)) => {
                     let minutes = minutes_since(s.started_at, now);
@@ -831,13 +909,13 @@ impl KeeperLoop {
                 let minutes = minutes_since(c.started_at, now);
                 running += &format!("  {}  {}, by {}, {minutes} min\n", c.id, c.what(), whose(c));
             }
-            ended = call_lines(&by_end(calls), ENDED_CALLS);
+            ended = call_lines(&by_end(calls), MOST_ENDED);
         }
         for (name, lines) in [
             ("running", running),
             ("open", open),
             ("calls ended", ended),
-            ("ended", over),
+            ("ended", newest(&over, MOST_ENDED)),
         ] {
             if !lines.is_empty() {
                 out += &format!("{name}\n{lines}");
@@ -867,8 +945,8 @@ impl KeeperLoop {
         }
         out += "history\n";
         for set in history.iter().rev() {
-            let (state, since) = (state_of(set), clock(set.at, now));
-            out += &format!("  {}  {state} {since}: {}\n", set.id, line(&set.text));
+            let (state, since, by) = (state_of(set), clock(set.at, now), by_whom(set));
+            out += &format!("  {}  {state} {since}{by}: {}\n", set.id, line(&set.text));
         }
         let mut its = calls(records.ledger())?;
         its.retain(|c| c.instrument == name);
@@ -910,6 +988,28 @@ impl KeeperLoop {
             }
         } else if mine.is_empty() {
             return Err(refused(&format!("there is no {id}")));
+        }
+        // The end of the task is no news after this, and what its worker changed for all is part of it.
+        for set in instruments(l)?
+            .iter()
+            .filter(|o| has_all && o.task.as_deref() == Some(id))
+        {
+            out += &format!(
+                "put {} in use as {}: {}\n",
+                set.name,
+                set.id,
+                line(&set.text)
+            );
+        }
+        // Those that worked on a version stand with it.
+        let is_alone = |c: &Call| !mine.iter().any(|v| c.version.as_ref() == Some(&v.id));
+        let its = calls
+            .iter()
+            .filter(|c| has_all && c.task.as_deref() == Some(id));
+        let its: Vec<Call> = its.filter(|c| is_alone(c)).cloned().collect();
+        if !its.is_empty() {
+            // All of them: none is news after this.
+            out += &format!("calls\n{}", call_lines(&its, its.len()));
         }
         for version in &mine {
             let from = version.from.as_deref().unwrap_or("the project");
@@ -976,9 +1076,15 @@ fn state_of(set: &Instrument) -> &'static str {
     }
 }
 
+fn by_whom(set: &Instrument) -> String {
+    let task = set.task.as_ref();
+    task.map(|task| format!(" by {task}")).unwrap_or_default()
+}
+
 fn look_at_set(records: &Records, set: &Instrument, now: DateTime<Utc>) -> String {
     let (id, name) = (&set.id, &set.name);
-    let mut out = format!("{name}, {id}, {} {}", state_of(set), clock(set.at, now));
+    let (state, since, by) = (state_of(set), clock(set.at, now), by_whom(set));
+    let mut out = format!("{name}, {id}, {state} {since}{by}");
     out += &format!("\n{}", set.text);
     if set.state == InstrumentState::InUse {
         out += &format!("\nits files: {}", instrument_dir(records, id).display());
@@ -1013,19 +1119,22 @@ fn look_at_call(records: &Records, c: &Call, now: DateTime<Utc>) -> Result<Strin
     Ok(out.trim_end().to_string())
 }
 
-/// The last ones, the newest first, and how many there were before.
 fn call_lines(calls: &[Call], most: usize) -> String {
-    let last = calls.iter().rev().take(most);
-    let mut lines: String = last
-        .map(|c| format!("  {}  {}: {}\n", c.id, c.what(), line(&c.result())))
-        .collect();
-    if calls.len() > most {
-        lines += &format!("  and {} before\n", calls.len() - most);
-    }
-    lines
+    let lines = calls.iter();
+    let lines = lines.map(|c| format!("  {}  {}: {}\n", c.id, c.what(), line(&c.result())));
+    newest(&lines.collect::<Vec<_>>(), most)
 }
 
-fn whose(call: &Call) -> &str {
+/// The last ones, the newest first, and how many there were before.
+fn newest(lines: &[String], most: usize) -> String {
+    let mut last: String = lines.iter().rev().take(most).cloned().collect();
+    if lines.len() > most {
+        last += &format!("  and {} before\n", lines.len() - most);
+    }
+    last
+}
+
+pub(crate) fn whose(call: &Call) -> &str {
     call.task.as_deref().unwrap_or("the keeper")
 }
 
@@ -1033,7 +1142,8 @@ fn minutes_since(then: DateTime<Utc>, now: DateTime<Utc>) -> i64 {
     (now - then).num_minutes().max(0)
 }
 
-/// One line for the account, and one for each model that is closed on it.
+/// One line for the account, one for each model that is closed on it, and one for the models of other
+/// vendors in it when they have limits of their own: they can be open when the account is closed.
 fn account_lines(account: &Account, now: DateTime<Utc>) -> String {
     let (id, limits) = (&account.id, &account.limits);
     if !account.signed_in {
@@ -1057,10 +1167,24 @@ fn account_lines(account: &Account, now: DateTime<Utc>) -> String {
             c.why
         );
     }
+    let others = limits.of_others(now);
+    if !others.is_empty() {
+        let used = used_of(others, now);
+        lines += &format!("  {id} for models of other vendors  {used}\n");
+    }
     if is_closed {
         return lines;
     }
-    let each = limits.known(now).into_iter().map(|(name, w)| {
+    let used = match used_of(limits.known(now), now) {
+        nothing if nothing.is_empty() => "not known how much is used".to_string(),
+        used => used,
+    };
+    format!("  {id}  {used}\n{lines}")
+}
+
+/// `40 % used of 5 hours, resets 14:00; 20 % used of the week`
+fn used_of(limits: Vec<(&str, Window)>, now: DateTime<Utc>) -> String {
+    let each = limits.into_iter().map(|(name, w)| {
         let of = match name {
             "" => String::new(),
             FIVE_HOURS => " of 5 hours".to_string(),
@@ -1070,11 +1194,7 @@ fn account_lines(account: &Account, now: DateTime<Utc>) -> String {
         let resets = resets.unwrap_or_default();
         format!("{:.0} % used{of}{resets}", w.used * 100.0)
     });
-    let used = match each.collect::<Vec<_>>().join("; ") {
-        nothing if nothing.is_empty() => "not known how much is used".to_string(),
-        used => used,
-    };
-    format!("  {id}  {used}\n{lines}")
+    each.collect::<Vec<_>>().join("; ")
 }
 
 /// Each model by the name that a task takes, with its efforts.
@@ -1126,6 +1246,15 @@ pub fn clock(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let is_today = at.date_naive() == now.date_naive();
     at.format(if is_today { "%H:%M" } else { "%-d %b %H:%M" })
         .to_string()
+}
+
+/// The start of a text in one line, not too long.
+fn start_of(text: &str) -> String {
+    let all = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match truncate_str_chars(&all, SAID_BYTES) {
+        start if start.len() < all.len() => format!("{start} ..."),
+        _ => all,
+    }
 }
 
 /// The first line of a text, not too long.
