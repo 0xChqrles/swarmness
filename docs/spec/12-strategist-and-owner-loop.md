@@ -296,7 +296,7 @@ There is one keeper at a time. It is woken for what has happened since the start
 
 Of the calls and of the sources that spoke only the last 10 are named, then `and 40 more calls`. Calls that ended while their worker was at work are the first to be left out: the worker could read them itself. The end of a worker's call is no reason while the task of that worker runs: the worker reads it, with `wait` or `look`. When the task does not run any more, the keeper hears of it. `ask wake` is for the keeper, whoever started the program.
 
-If no task is open or running, no call runs, no time is waited for, and its last session gave no version, it is woken **once more** with "no task or call is open and nothing is planned". A service does not count here. That reason does not count twice in a row: then only the owner starts it. An open task that names an account which only the owner can make usable again (it is signed out, bills extra usage, or is gone) does not count as open here: the keeper can choose another one.
+If no task is open or running, no call runs, no time is waited for, and its last session gave no version, it is woken **once more** with "no task or call is open and nothing is planned". A service does not count here. That reason does not count twice in a row: then only the owner starts it. An open task that names an account which only the owner can make usable again (it is signed out, not selected, bills extra usage, or is gone) does not count as open here: the keeper can choose another one.
 
 A session that is cut off has dealt with nothing: the next one gets the same reasons and messages, and "your last session was cut off", because its notes do not say what was done already. After a failure it reads who it was and the words of the tool: "your last session, as claude-2/NAME, failed: ...".
 
@@ -307,7 +307,7 @@ A session has a program `./ask`. It writes `outbox/<id>.json` and waits for `inb
 | Request | Who | What it does |
 |---|---|---|
 | `look [ID or NAME]` | all | the state in plain text; with an id all about a task, a version, a call or a set; with a name all about an instrument: its files, its data, its service, its history and its last 50 calls |
-| `task "..." [--from ID] [--model claude\|codex\|agy\|ACCOUNT[/NAME]] [--no-instrument]` | keeper | opens a task. Without `--from` it starts from `t0`, and is refused as soon as there is another version. The answer says what the task waits for, if no account is open for it |
+| `task "..." [--from ID] [--model claude\|codex\|agy\|ACCOUNT[/NAME][@EFFORT]] [--no-instrument]` | keeper | opens a task. Without `--from` it starts from `t0`, and is refused as soon as there is another version. The answer says what the task waits for, if no account is open for it |
 | `stop ID "why"` | keeper; a worker only for a call | ends a task and keeps its work, or ends a call |
 | `instrument NAME "what it is"` | keeper, worker | puts `instruments/NAME/` of the keeper's folder in use as it is now ([03](03-pack-interface.md#132-instruments)) |
 | `instrument NAME --drop "why"` | keeper, worker | takes it out of use. Its calls go on |
@@ -317,7 +317,7 @@ A session has a program `./ask`. It writes `outbox/<id>.json` and waits for `inb
 | `say "..."` | keeper | a message to the owner |
 | `give ID "..."` | keeper | puts a version in the owner's project as a new branch, or as a folder beside it without git, and shows the words. It ends nothing, and can be asked again |
 | `wait 12h` | keeper | the time of its next start, if nothing happens before |
-| `keeper WHO[/NAME]` | keeper | who the keeper is from its next session on: a vendor or an account, and a model. It holds until something else is said. When a session failed as that one, it is forgotten |
+| `keeper WHO[/NAME][@EFFORT]` | keeper | who the keeper is from its next session on: a vendor or an account, a model and an effort. It holds until something else is said, here or by the owner in the window ([13](13-account-pools-and-routing.md), section 9). When a session failed as that one, it is forgotten |
 
 An ID may be written as the tag of the version too: `hx/t3.1`.
 

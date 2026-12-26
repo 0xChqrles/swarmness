@@ -11,8 +11,8 @@ use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use hx_adapters::accounts::{
-    after, connect, how_it_ended, load, note_limits, pick, use_present, Account, Closed, Limits,
-    Pick, RealTools, Tools, Want,
+    after, connect, find_present, how_it_ended, load, models, note_limits, pick, select, Account,
+    Closed, Limits, Pick, RealTools, Tools, Want,
 };
 use hx_adapters::adapter::run_command_with_timeout;
 use hx_adapters::claude::parse_claude_usage;
@@ -41,6 +41,8 @@ fn account(id: &str, used: Option<f64>) -> Account {
         signed_in: true,
         signed_in_at: None,
         already_here: false,
+        selected: true,
+        stop: false,
         limits: Limits {
             used,
             ..Default::default()
@@ -95,7 +97,7 @@ fn the_account_with_the_fewest_sessions_is_taken_and_then_the_least_used() {
 
     assert_eq!(
         choose(&[], &[], None),
-        Pick::Never("no account is connected".to_string())
+        Pick::Never("no account is selected".to_string())
     );
 
     // An unknown part, and one from before a reset, count as nothing used.
@@ -132,11 +134,11 @@ fn a_vendor_or_one_account_can_be_named() {
     let never = |why: &str| Pick::Never(why.to_string());
     assert_eq!(
         choose(&three, &[], want("agy")),
-        never("no account of agy is connected")
+        never("no account of agy is selected")
     );
     assert_eq!(
         choose(&three, &[], want("claude-3")),
-        never("there is no account claude-3")
+        never("there is no account claude-3 that the owner selected")
     );
     for odd in [
         "",
@@ -737,6 +739,14 @@ case "$*" in
   *--version*) echo "1.2.3 (stub)" ;;
   login|"auth login") env > "$own/login"; echo yes > "$own/signed-in" ;;
   "{status}") test -f "$own/signed-in" ;;
+  app-server) while read -r line; do case "$line" in
+     *'"initialize"'*) hello="$line"; echo '{{"id":0,"result":{{}}}}' ;;
+     *model/list*) echo '{{"id":1,"result":{{"data":[{{"model":"gpt-9","displayName":"GPT-9","supportedReasoningEfforts":[{{"reasoningEffort":"low"}},{{"reasoningEffort":"max"}}]}},{{"model":"gone","hidden":true}}]}}}}'; exit ;;
+     *rateLimits/read*) printf '%s\n' "$hello" '{{"method":"initialized"}}' "$line" | '{stub}' --scenario "$own/scenario.json" "$@"; exit ;;
+     esac; done ;;
+  models) printf 'gemini-9-high\tGemini 9 (High)\nclaude-x\tClaude X\n' ;;
+  "-p --input-format"*) read -r line; echo '{{"type":"system"}}'
+     echo '{{"type":"control_response","response":{{"response":{{"models":[{{"value":"default"}},{{"value":"big","displayName":"Big 5","supportedEffortLevels":["low","high"]}},{{"value":"old"}}]}}}}}}' ;;
   *) cat "$own/../../record" > "$own/read" 2>&1
      echo "$*" >> "$own/arguments"
      env > "$own/session"
@@ -801,29 +811,138 @@ fn the_sign_in_of_this_mac_is_taken_as_it_is() {
     let here = tools().join("claude-here");
     let root = TempDir::new().unwrap();
     let root = root.path();
-    let none = use_present(root, ProviderKind::Claude).unwrap_err();
-    assert_eq!(
-        none.to_string(),
-        "Claude is not signed in on this Mac yet. Choose Add Claude."
+    find_present(root).unwrap();
+    assert!(
+        !root.join("accounts").exists(),
+        "nothing found, nothing written"
     );
-    assert_eq!(load(root).unwrap(), []);
 
     fs::create_dir(&here).unwrap();
     fs::write(here.join("signed-in"), "yes").unwrap();
-    let account = use_present(root, ProviderKind::Claude).unwrap();
-    assert!(account.already_here && account.signed_in);
-    assert_eq!(account.id, "claude-1");
-    assert_eq!(use_present(root, ProviderKind::Claude).unwrap(), account);
+    find_present(root).unwrap();
+    let found = load(root).unwrap();
+    let account = &found[0];
+    assert_eq!((found.len(), account.id.as_str()), (1, "claude-1"));
+    assert!(account.already_here && account.signed_in && !account.selected);
+    let tools = RealTools { root: root.into() };
+    assert_eq!(
+        tools.accounts().unwrap(),
+        [],
+        "the owner has not selected it"
+    );
+    let choose = |on| select(root, &BTreeMap::from([("claude-1".to_string(), on)]), true).unwrap();
+    choose(true);
+    assert_eq!(tools.to_stop().unwrap(), [""; 0]);
+    find_present(root).unwrap();
+    let all = tools.accounts().unwrap();
+    assert!(all.len() == 1 && all[0].selected);
+    choose(false);
+    assert_eq!(tools.accounts().unwrap(), []);
+    assert_eq!(tools.to_stop().unwrap(), ["claude-1"]);
 
     // To sign in again uses the same place: no folder of hx is named to the tool.
     let again = sign_in(root, ProviderKind::Claude, Some("claude-1"));
-    assert!(again.already_here);
+    assert!(again.already_here && again.selected);
     let env = fs::read_to_string(here.join("login")).unwrap();
     assert!(!env.contains("CLAUDE_CONFIG_DIR"), "{env}");
     assert!(!root.join("accounts/claude-1/login").exists());
 
     let own = sign_in(root, ProviderKind::Claude, None);
     assert_eq!((own.id.as_str(), own.already_here), ("claude-2", false));
+
+    // The window looks for it while the owner may be signing in to another one: that keeps its number.
+    let root = TempDir::new().unwrap();
+    let root = root.path();
+    let mut under_way = connect(root, ProviderKind::Claude, None).unwrap();
+    find_present(root).unwrap();
+    assert!(under_way.login.status().unwrap().success());
+    under_way.finish().unwrap();
+    let all = load(root).unwrap();
+    let all: Vec<_> = all
+        .iter()
+        .map(|a| (a.id.as_str(), a.already_here))
+        .collect();
+    assert_eq!(all, [("claude-1", false), ("claude-2", true)]);
+}
+
+/// An account of an earlier hx was in use, and stays so.
+#[test]
+fn an_account_of_an_earlier_hx_stays_in_use() {
+    let root = TempDir::new().unwrap();
+    let root = root.path();
+    fs::create_dir(root.join("accounts")).unwrap();
+    let old = json!({"id": "claude-1", "vendor": "claude", "signed_in": true,
+        "limits": {"used": 0.5, "resets_at": null, "last_start": null, "closed": {}}});
+    fs::write(root.join("accounts/claude-1.json"), old.to_string()).unwrap();
+    let tools = RealTools { root: root.into() };
+    assert_eq!(tools.accounts().unwrap(), [account("claude-1", Some(0.5))]);
+    assert_eq!(tools.to_stop().unwrap(), [""; 0]);
+}
+
+/// A tool that does not take an effort may well work without it.
+#[test]
+fn a_failure_with_an_effort_closes_only_that() {
+    let resting = closed(account("claude-1", None), "@high", at(10));
+    let all = [resting];
+    let none = BTreeMap::new();
+    let pick = |want: Option<Want>| pick(&all, &none, want.as_ref(), at(0));
+    let use_it = Pick::Use("claude-1".to_string());
+    assert_eq!(pick(None), use_it);
+    assert_eq!(pick(want("claude@low")), use_it);
+    assert!(matches!(
+        pick(want("claude@high")),
+        Pick::Wait { until: Some(until), .. } if until == at(10)
+    ));
+}
+
+#[test]
+fn who_is_wanted_is_read_and_written_the_same() {
+    for words in [
+        "claude",
+        "claude-2",
+        "codex/big",
+        "codex@high",
+        "agy-1/a.b-c@x",
+    ] {
+        assert_eq!(Want::read(words).unwrap().words(), words);
+    }
+    for odd in [
+        "claude@",
+        "claude/@high",
+        "@high",
+        "claude@very high",
+        "other@high",
+    ] {
+        assert_eq!(Want::read(odd), None, "{odd}");
+    }
+}
+
+#[test]
+fn a_tool_says_which_models_it_has() {
+    tools();
+    let root = TempDir::new().unwrap();
+    let root = root.path();
+    let read = |vendor| {
+        let account = sign_in(root, vendor, None);
+        let all = models(root, &account).unwrap().into_iter();
+        all.map(|m| (m.name, m.shown, m.efforts.join(" ")))
+            .collect::<Vec<_>>()
+    };
+    let model = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
+    // What stands for none is not one of them.
+    assert_eq!(
+        read(ProviderKind::Claude),
+        [model("big", "Big 5", "low high"), model("old", "old", "")]
+    );
+    assert_eq!(
+        read(ProviderKind::Codex),
+        [model("gpt-9", "GPT-9", "low max")]
+    );
+    // Only those of its own pool can be used there.
+    assert_eq!(
+        read(ProviderKind::Agy),
+        [model("gemini-9-high", "Gemini 9 (High)", "")]
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -884,7 +1003,7 @@ fn a_session_of_each_tool_has_full_access() {
         fs::create_dir_all(&folder).unwrap();
         fs::write(session.join("prompt.md"), "Make it.").unwrap();
 
-        let adapter = real.adapter(&account).unwrap();
+        let adapter = real.adapter(&account, Some("high")).unwrap();
         let mut handle = adapter
             .start(&LegStartSpec {
                 leg: "w1".to_string(),
@@ -918,6 +1037,11 @@ fn a_session_of_each_tool_has_full_access() {
             ProviderKind::Codex => "--dangerously-bypass-approvals-and-sandbox",
             ProviderKind::Agy => "--dangerously-skip-permissions",
         };
+        let effort = match vendor {
+            ProviderKind::Codex => "-c model_reasoning_effort=\"high\"",
+            _ => "--effort high",
+        };
+        assert!(arguments.contains(effort), "{vendor}: {arguments}");
         assert!(arguments.contains(full_access), "{vendor}: {arguments}");
 
         seen.quota_samples.extend(adapter.probe_quota().unwrap());

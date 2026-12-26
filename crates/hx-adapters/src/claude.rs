@@ -97,6 +97,8 @@ pub struct ClaudeAdapterConfig {
     pub disable_web_search: bool,
     /// The agent does everything without a check by the tool (`bypassPermissions`).
     pub full_access: bool,
+    /// Optional `--effort` value.
+    pub effort: Option<String>,
     /// Base allow-listed environment configuration (`06-adapters.md` §2.8).
     pub env_config: EnvConfig,
     /// Optional parent-environment override for hermetic testing of API-key refusal (M1-T01k/T03a).
@@ -136,6 +138,7 @@ impl std::fmt::Debug for ClaudeAdapterConfig {
             .field("max_concurrent_subagents", &self.max_concurrent_subagents)
             .field("disable_web_search", &self.disable_web_search)
             .field("full_access", &self.full_access)
+            .field("effort", &self.effort)
             .field("stop_grace_ms", &self.stop_grace_ms)
             .field("context_limit_tokens", &self.context_limit_tokens)
             .finish()
@@ -158,6 +161,7 @@ impl Default for ClaudeAdapterConfig {
             max_concurrent_subagents: DEFAULT_MAX_CONCURRENT_SUBAGENTS,
             disable_web_search: true,
             full_access: false,
+            effort: None,
             env_config: EnvConfig::default(),
             parent_env_override: None,
             extra_args: Vec::new(),
@@ -257,6 +261,10 @@ impl ClaudeAdapter {
         if !model.is_empty() {
             args.push("--model".to_string());
             args.push(model.to_string());
+        }
+        if let Some(effort) = &cfg.effort {
+            args.push("--effort".to_string());
+            args.push(effort.clone());
         }
         if cfg.disable_web_search {
             args.push("--disallowedTools".to_string());

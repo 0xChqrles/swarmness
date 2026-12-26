@@ -12,8 +12,8 @@ use std::process::Command;
 
 use chrono::{Local, TimeDelta, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use example::{account, app, closed, cut_off, paid, press, scenes, Home};
-use hx_adapters::accounts::FAILED_LAST;
+use example::{account, app, closed, cut_off, here, models, paid, press, scenes, Home};
+use hx_adapters::accounts::{Account, FAILED_LAST};
 use hx_adapters::ProviderKind;
 use hx_bench::ask::clock;
 use hx_tui::alpha::data::{papers, read_goal, start_line, View};
@@ -66,6 +66,17 @@ fn panel_rows(app: &mut App) -> Vec<String> {
     let rows = rows.skip_while(|r| !r.starts_with("Go back"));
     let rows = rows.map(|r| r.trim_end().to_string());
     rows.take_while(|r| !r.is_empty()).collect()
+}
+
+/// What stands in the columns of a panel that also says something.
+fn in_front(app: &mut App) -> String {
+    let all = rows(app, (80, 24));
+    let place = |r: &String| r.find("Go back").map(|at| r[..at].chars().count());
+    let left = all.iter().find_map(place).unwrap();
+    let inside = |r: String| r.chars().skip(left).take(32).collect::<String>();
+    let all: Vec<String> = all.into_iter().map(inside).collect();
+    let words = all.iter().flat_map(|r| r.split_whitespace());
+    words.collect::<Vec<_>>().join(" ")
 }
 
 /// Chooses a row of the panel by its words.
@@ -192,6 +203,11 @@ fn a_task_that_waits_for_the_owner_is_said() {
     );
     let gone = "Claude 2 is not connected. Tell me how to go on.";
     assert_eq!(sentence(&with(v.clone(), "claude-2"), now), gone);
+    let mut not_on = with(v.clone(), "codex");
+    not_on.others = vec![not_on.accounts.remove(1)];
+    let says = "ChatGPT is not selected. Select it under Accounts, or tell me how to go on.";
+    assert_eq!(sentence(&not_on, now), says);
+
     let mut costs = with(v.clone(), "codex");
     costs.accounts[1] = paid(account("codex-1", None));
     assert!(sentence(&costs, now).starts_with("Paid extra usage is on for ChatGPT 1."));
@@ -334,26 +350,46 @@ fn each_screen_says_what_the_specification_says() {
     for (scene, text) in [
         (
             "accounts-none",
-            "Which accounts may I use? Switch off paid extra usage in this account's settings \
-             first: hx cannot do that for you. Add Claude Add ChatGPT Add Antigravity",
+            "Which accounts may I use? Switch off paid extra usage in the settings of each \
+             account first: hx cannot do that for you. Add an account + Claude + ChatGPT + \
+             Antigravity Agents work under your own user, with full access to this Mac and the \
+             network. Nothing asks you first. enter sign in esc menu",
         ),
         (
-            "accounts-none",
-            "Agents work under your own user, with full access to this Mac and the network. \
-             Nothing asks you first.",
-        ),
-        (
-            "accounts",
-            "Claude 1 connected, 61 % used ChatGPT 1 signed out Add Claude",
+            "accounts-looking",
+            "Looking for your accounts on this Mac [ ] ",
         ),
         (
             "accounts-first",
-            "Switch off paid extra usage in this account's settings first: hx cannot do that for \
-             you. Claude, as you use it now ChatGPT, as you use it now Add Claude",
+            "Your accounts [ ] Claude 1 on this Mac [ ] ChatGPT 1 on this Mac Add an account + \
+             Claude",
+        ),
+        ("accounts-first", "asks you first. space select esc menu"),
+        (
+            "accounts-selected",
+            "[x] Claude 1 on this Mac [ ] ChatGPT 1",
+        ),
+        ("accounts-selected", "space deselect enter next esc menu"),
+        (
+            "accounts",
+            "[x] Claude 1 connected, 61 % used [x] ChatGPT 1 signed out Add an account",
+        ),
+        ("accounts", "space deselect enter sign in esc back"),
+        (
+            "keeper",
+            "Account ‹ Any account › Model The usual one Effort The usual one While it",
+        ),
+        (
+            "keeper-set",
+            "Account Claude Model ‹ Big 5 › Effort The usual one",
         ),
         (
             "goal",
             "What do you want? In shop, from the last commit (a1b2c3d).",
+        ),
+        (
+            "goal",
+            "export/. Keeper: any account, with its usual model. Esc changes it.",
         ),
         (
             "talk-thinking",
@@ -453,7 +489,7 @@ fn the_long_and_the_odd_stay_on_the_screen() {
     }
     for size in &SIZES[..6] {
         let far = rows(&mut far, *size).join("\n");
-        assert!(far.contains("Add Antigravity"), "the chosen row: {far}");
+        assert!(far.contains("+  Antigravity"), "the chosen row: {far}");
         let work = rows(&mut work, *size).join("\n");
         assert!(work.contains("The keeper, ") && work.contains(" more"));
     }
@@ -742,16 +778,16 @@ fn the_panel_has_what_can_be_done_now() {
     };
     let h = at_rest();
     let fresh = panel(h.view());
-    let all = "Go back Stop Accounts End this, start something new Leave, work goes on";
+    let all = "Go back Stop Accounts Keeper End this, start something new Leave, work goes on";
     assert!(fresh.starts_with(all), "{fresh}");
     let mut full = at_rest();
     full.instrument("o1", "page", "in_use", "Counts.");
-    let all = "Go back Stop Instrument Accounts End this, start something new Leave";
+    let all = "Go back Stop Instrument Accounts Keeper End this, start something new Leave";
     let shown = panel(full.view());
     assert!(shown.starts_with(all), "{shown}");
     full.instrument("o2", "bench", "in_use", "Counts.");
     full.page("o3");
-    let all = "Go back Stop Instruments Page Accounts End this, start something new Leave";
+    let all = "Go back Stop Instruments Page Accounts Keeper End this, start something new Leave";
     let shown = panel(full.view());
     assert!(shown.starts_with(all), "{shown}");
     assert_eq!(
@@ -794,8 +830,18 @@ fn the_panel_has_what_can_be_done_now() {
     assert_eq!(a.key(ctrl_c), Some(Do::Leave));
 }
 
+const SPACE: KeyCode = KeyCode::Char(' ');
+
+fn choice(of: &[(&str, bool)]) -> Option<Do> {
+    let of = of.iter().map(|(id, on)| (id.to_string(), *on));
+    Some(Do::Select {
+        boxes: of.collect(),
+        stop: false,
+    })
+}
+
 #[test]
-fn enter_on_an_account_opens_its_sign_in() {
+fn an_account_is_added_and_then_enter_goes_on() {
     let vendor = ProviderKind::Codex;
     let sign_in = |account: Option<&str>| {
         let account = account.map(String::from);
@@ -805,17 +851,17 @@ fn enter_on_an_account_opens_its_sign_in() {
     press(&mut a, &[KeyCode::Down]);
     assert_eq!(enter(&mut a), sign_in(None));
 
-    // The first account is there: the list stays until the owner goes on.
+    // It is there with the next look, selected, and Enter on it goes on. Esc does not.
+    a.connected(&account("codex-1", None));
+    a.show(no_goal(&[]));
     a.show(no_goal(&["codex-1"]));
     let said = words(&mut a);
-    assert!(said.contains("Which accounts may I use?") && said.contains("ChatGPT 1 connected"));
-    assert_eq!(enter(&mut a), sign_in(None), "one more");
-    press(&mut a, &[KeyCode::Up; 9]);
-    let said = words(&mut a);
-    assert!(
-        said.contains("⏎ go on") && !said.contains("choose"),
-        "{said}"
-    );
+    assert!(said.contains("[x] ChatGPT 1 connected"), "{said}");
+    assert!(said.contains("ChatGPT 1 is connected."), "{said}");
+    press(&mut a, &[KeyCode::Esc]);
+    assert!(panel_rows(&mut a).join(" ").starts_with("Go back Leave"));
+    press(&mut a, &[KeyCode::Esc]);
+    assert!(words(&mut a).contains("space deselect enter next esc menu"));
     assert_eq!(enter(&mut a), None);
     assert!(words(&mut a).contains("What do you want?"));
 
@@ -829,28 +875,125 @@ fn enter_on_an_account_opens_its_sign_in() {
 }
 
 #[test]
-fn the_sign_in_of_this_mac_comes_first() {
+fn the_space_bar_selects_and_enter_makes_it_so() {
     let mut v = no_goal(&[]);
-    v.here = vec![ProviderKind::Claude];
-    let mut a = app(v);
-    assert_eq!(enter(&mut a), Some(Do::UseHere(ProviderKind::Claude)));
-    // Once it is taken, Enter goes on.
-    let mut v = no_goal(&["claude-1"]);
-    v.accounts[0].already_here = true;
-    a.show(v.clone());
-    press(&mut a, &[KeyCode::Up; 9]);
-    assert!(words(&mut a).contains("Claude 1, as you use it now connected"));
+    v.others = vec![here("codex-1"), here("claude-1")];
+    let mut a = app(v.clone());
     assert_eq!(enter(&mut a), None);
-    assert!(words(&mut a).contains("What do you want?"));
-    v.accounts[0].signed_in = false;
+    assert!(words(&mut a).contains("Select an account first, with the space bar."));
+    press(&mut a, &[SPACE, KeyCode::Down, SPACE, SPACE]);
+    let said = words(&mut a);
+    assert!(
+        said.contains("[x] Claude 1 on this Mac [ ] ChatGPT 1"),
+        "{said}"
+    );
+    // A look that comes meanwhile changes no box.
     a.show(v);
-    assert!(matches!(
-        enter(&mut a),
-        Some(Do::SignIn {
-            account: Some(_),
-            ..
-        })
-    ));
+    assert_eq!(enter(&mut a), choice(&[("claude-1", true)]));
+    a.leave_accounts();
+    let mut v = no_goal(&[]);
+    v.accounts = vec![Account {
+        selected: true,
+        ..here("claude-1")
+    }];
+    v.others = vec![here("codex-1")];
+    a.show(v);
+    assert!(words(&mut a).contains("What do you want?"));
+
+    // From the panel: Esc leaves everything as it was.
+    choose(&mut a, "Accounts");
+    press(&mut a, &[SPACE]);
+    assert!(words(&mut a).contains("[ ] Claude 1"));
+    assert_eq!(enter(&mut a), None, "one has to be selected");
+    press(&mut a, &[KeyCode::Esc]);
+    assert!(words(&mut a).contains("What do you want?"));
+    choose(&mut a, "Accounts");
+    assert!(words(&mut a).contains("[x] Claude 1"));
+    press(&mut a, &[SPACE, KeyCode::Down, SPACE]);
+    let other = choice(&[("claude-1", false), ("codex-1", true)]);
+    assert_eq!(enter(&mut a), other);
+}
+
+/// With agents at work on it, the owner says what becomes of them.
+#[test]
+fn an_account_can_be_taken_out_during_work() {
+    let mut h = at_rest();
+    h.task("t1", "running", "One.");
+    h.task("t2", "running", "Two.");
+    h.session("w8", Some("t1"), "claude-1");
+    h.session("w9", Some("t2"), "codex-1");
+    let v = h.view();
+    let take_out = |a: &mut App| {
+        choose(a, "Accounts");
+        press(a, &[SPACE]);
+        assert_eq!(enter(a), None);
+    };
+    let boxes = BTreeMap::from([("claude-1".to_string(), false)]);
+    let select = |stop| {
+        let boxes = boxes.clone();
+        Some(Do::Select { boxes, stop })
+    };
+    let mut a = app(v.clone());
+    take_out(&mut a);
+    let said = in_front(&mut a);
+    let says = "1 worker is at work with Claude 1. What they have done is kept either way. Let \
+        them finish Stop them now, in every project Go back";
+    assert!(said.contains(says), "{said}");
+    assert_eq!(enter(&mut a), select(false));
+    a.leave_accounts();
+    take_out(&mut a);
+    press(&mut a, &[KeyCode::Down]);
+    assert_eq!(enter(&mut a), select(true));
+    a.leave_accounts();
+    // Going back keeps the boxes.
+    take_out(&mut a);
+    press(&mut a, &[KeyCode::Down; 2]);
+    assert_eq!(enter(&mut a), None);
+    assert!(words(&mut a).contains("[ ] Claude 1"));
+
+    // They end while the owner reads the question: it is gone, and the boxes are not.
+    let mut ended = v.clone();
+    ended.sessions.retain(|s| s.account != "claude-1");
+    press(&mut a, &[KeyCode::Enter]);
+    assert!(in_front(&mut a).contains("1 worker is at work"));
+    a.show(ended);
+    let said = words(&mut a);
+    assert!(
+        said.contains("[ ] Claude 1") && !said.contains("at work"),
+        "{said}"
+    );
+    a.show(v.clone());
+
+    // Nobody is asked when nobody is at work on it.
+    let mut other = v.clone();
+    other.sessions.retain(|s| s.account != "claude-1");
+    a.show(other);
+    assert_eq!(enter(&mut a), select(false));
+    // The keeper counts too.
+    h.session("w10", None, "claude-1");
+    let mut a = app(h.view());
+    take_out(&mut a);
+    let said = in_front(&mut a);
+    let both = "The keeper and 1 worker are at work with Claude 1.";
+    assert!(said.contains(both), "{said}");
+}
+
+/// An account that is found above the chosen row does not take its place under the finger.
+#[test]
+fn accounts_that_are_found_come_first() {
+    let mut found = no_goal(&[]);
+    found.others = vec![here("claude-1")];
+    let mut a = app(no_goal(&[]));
+    a.show_looking(true);
+    words(&mut a);
+    a.show(found.clone());
+    assert!(words(&mut a).contains("space select"), "the first row");
+    let mut a = app(no_goal(&[]));
+    press(&mut a, &[KeyCode::Down]);
+    a.show(found);
+    let vendor = ProviderKind::Codex;
+    let account = None;
+    assert_eq!(enter(&mut a), Some(Do::SignIn { vendor, account }));
 }
 
 #[test]
@@ -860,8 +1003,80 @@ fn accounts_from_the_panel_lead_back_even_when_all_are_signed_out() {
     let mut a = app(v);
     choose(&mut a, "Accounts");
     assert!(words(&mut a).contains("Which accounts may I use?"));
+    let sign_in = Do::SignIn {
+        vendor: ProviderKind::Claude,
+        account: Some("claude-1".into()),
+    };
+    assert_eq!(enter(&mut a), Some(sign_in));
+    // One that is not wanted needs no sign-in.
+    press(&mut a, &[SPACE]);
+    assert_eq!(enter(&mut a), None);
     press(&mut a, &[KeyCode::Esc]);
     assert!(words(&mut a).contains("Claude 1 is signed out."));
+}
+
+#[test]
+fn the_owner_says_who_the_keeper_is() {
+    let keeper = |who: &str| Some(Do::Keeper(Some(who.to_string())));
+    let (left, right, down) = (KeyCode::Left, KeyCode::Right, KeyCode::Down);
+    let mut a = app(no_goal(&["claude-1", "claude-2", "codex-1"]));
+    let open = |a: &mut App| assert_eq!(choose(a, "Keeper"), Some(Do::AskModels));
+    open(&mut a);
+    assert_eq!(enter(&mut a), Some(Do::Keeper(None)));
+
+    open(&mut a);
+    press(&mut a, &[down, right, down, right]);
+    let said = words(&mut a);
+    let nothing = "Model The usual one Effort The usual one";
+    assert!(said.contains(nothing) && !said.contains('‹'), "{said}");
+    press(&mut a, &[KeyCode::Up; 2]);
+    press(&mut a, &[right, down]);
+    assert!(words(&mut a).contains("Account Claude Model One moment"));
+    a.show_models(ProviderKind::Claude, Some(models()));
+    press(&mut a, &[right, down, right, right]);
+    let said = words(&mut a);
+    assert!(said.contains("Model Big 5 Effort ‹ high ›"), "{said}");
+    // The smaller one cannot think that hard. The other account of the tool keeps the model.
+    press(&mut a, &[KeyCode::Up, right]);
+    assert!(words(&mut a).contains("Model ‹ Small 5 › Effort The usual one"));
+    press(
+        &mut a,
+        &[left, down, left, KeyCode::Up, KeyCode::Up, right, right],
+    );
+    assert_eq!(enter(&mut a), keeper("claude-2/big@max"));
+
+    // Another tool has other models, and one that is silent is said to be.
+    let mut v = no_goal(&["claude-1", "codex-1"]);
+    v.keeper = Some("claude/old@high".to_string());
+    a.show(v.clone());
+    assert!(words(&mut a).contains("Keeper: Claude, old, high. Esc changes it."));
+    open(&mut a);
+    assert!(words(&mut a).contains("Model old Effort"));
+    // While a tool has not answered, or did not, what is set stays.
+    a.show_models(ProviderKind::Claude, None);
+    press(&mut a, &[down, right, down, right]);
+    assert!(words(&mut a).contains("Model old Effort high"));
+    press(&mut a, &[KeyCode::Up, KeyCode::Up, right]);
+    a.show_models(ProviderKind::Codex, None);
+    let said = words(&mut a);
+    assert!(
+        said.contains("Account ‹ ChatGPT › Model The usual one"),
+        "{said}"
+    );
+    assert!(
+        said.contains("ChatGPT did not tell me its models."),
+        "{said}"
+    );
+    assert_eq!(enter(&mut a), keeper("codex"));
+    // Esc changes nothing.
+    open(&mut a);
+    press(&mut a, &[right, KeyCode::Esc]);
+    assert!(words(&mut a).contains("Keeper: Claude, old, high."));
+    // An account that is not selected any more is still said to be the one.
+    v.keeper = Some("claude-9".to_string());
+    a.show(v);
+    open(&mut a);
+    assert!(words(&mut a).contains("Account ‹ Claude 9 ›"));
 }
 
 #[test]
@@ -872,7 +1087,7 @@ fn an_old_use_is_not_shown() {
     let mut a = app(v);
     choose(&mut a, "Accounts");
     let said = words(&mut a);
-    assert!(said.contains("connected Add Claude"), "{said}");
+    assert!(said.contains("connected Add an account"), "{said}");
 }
 
 /// Everything that was said stays, the newest first.

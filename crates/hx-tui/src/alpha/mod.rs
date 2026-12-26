@@ -6,6 +6,7 @@
 pub mod data;
 pub mod screens;
 
+use std::collections::BTreeMap;
 use std::io;
 use std::mem::take;
 use std::path::{Path, PathBuf};
@@ -16,7 +17,9 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
-use hx_adapters::accounts::{connect, shown, use_present, VENDORS};
+use hx_adapters::accounts::{
+    self, choose_keeper, connect, find_present, shown, Account, KeeperChoice, Model, Want, VENDORS,
+};
 use hx_adapters::ProviderKind;
 use hx_bench::common::{plain, BenchError};
 use hx_bench::goal::start_goal;
@@ -27,7 +30,7 @@ use ratatui::Frame;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use self::data::View;
-use self::screens::{account_name, screen_of, standing, Offers, Screen};
+use self::screens::{account_name, on_accounts, screen_of, standing, Offers, Screen};
 use crate::actions::TuiResult;
 use crate::composer::Composer;
 use crate::fx::Depth;
@@ -68,8 +71,15 @@ pub enum Do {
         vendor: ProviderKind,
         account: Option<String>,
     },
-    /// Takes the sign-in that the tool has on this Mac.
-    UseHere(ProviderKind),
+    /// Whether hx may use these accounts. With `stop`, what runs on those that are taken out ends.
+    Select {
+        boxes: BTreeMap<String, bool>,
+        stop: bool,
+    },
+    /// Asks the tools which models they have.
+    AskModels,
+    /// Who the keeper is, as [`Want::read`] reads it. `None`: any account.
+    Keeper(Option<String>),
     Start(String),
     Say(String),
     Stop,
@@ -87,6 +97,10 @@ enum Front {
     Nothing,
     /// The panel of Esc, and what is chosen in it: its rows come and go.
     Menu(Item),
+    /// Agents are at work on accounts that are to be taken out: what becomes of them.
+    Leaving(Leaving),
+    /// Who the keeper is: the chosen row, and what is set so far.
+    Keeper(KeeperRow, Option<Want>),
     /// The history of the instruments, the newest first, and the chosen entry.
     History(usize),
     /// The files of the chosen one.
@@ -101,6 +115,7 @@ enum Item {
     Instruments,
     Page,
     Accounts,
+    Keeper,
     SomethingNew,
     LeaveAtWork,
     Leave,
@@ -115,6 +130,7 @@ impl Item {
             Self::Instruments => app.instruments_word(),
             Self::Page => "Page",
             Self::Accounts => "Accounts",
+            Self::Keeper => "Keeper",
             Self::SomethingNew => "End this, start something new",
             Self::LeaveAtWork => "Leave, work goes on",
             Self::Leave => "Leave",
@@ -122,12 +138,54 @@ impl Item {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leaving {
+    Finish,
+    Stop,
+    Back,
+}
+
+const LEAVING: [Leaving; 3] = [Leaving::Finish, Leaving::Stop, Leaving::Back];
+
+impl Leaving {
+    fn words(self) -> &'static str {
+        match self {
+            Self::Finish => "Let them finish",
+            Self::Stop => "Stop them now, in every project",
+            Self::Back => "Go back",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeeperRow {
+    Account,
+    Model,
+    Effort,
+}
+
+const KEEPER_ROWS: [KeeperRow; 3] = [KeeperRow::Account, KeeperRow::Model, KeeperRow::Effort];
+
 /// A row of the accounts: one that is there, or one to add.
-struct AccountRow {
-    id: String,
-    name: String,
-    /// What Enter does. Nothing is left to do on an account that is connected.
-    does: Option<Do>,
+enum AccountRow {
+    There(Account),
+    Add(ProviderKind),
+}
+
+impl AccountRow {
+    fn id(&self) -> String {
+        match self {
+            Self::There(account) => account.id.clone(),
+            Self::Add(vendor) => format!("add {vendor}"),
+        }
+    }
+}
+
+/// Who brought the accounts to the front. Only an owner who opened them has a place to go back to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum By {
+    Hx,
+    Owner,
 }
 
 /// Everything on the screen. Keys change it; what must happen outside is returned as [`Do`].
@@ -145,8 +203,16 @@ pub struct App {
     sent: String,
     front: Front,
     /// The accounts stay in front until the owner goes on: there may be more than one to add.
-    at_accounts: bool,
+    at_accounts: Option<By>,
+    /// The boxes that the owner changed. They count when the owner goes on.
+    boxes: BTreeMap<String, bool>,
+    /// The sign-ins of this Mac are being looked for.
+    looks: bool,
     chosen: Cursor,
+    /// An account that was just connected: the next view has it.
+    go_to: Option<String>,
+    /// What each tool answered. `None`: nothing of use.
+    models: BTreeMap<&'static str, Option<Vec<Model>>>,
     scroll: Scroll,
     /// Where the work would start.
     start: String,
@@ -170,8 +236,12 @@ impl App {
             box_width: 0,
             sent: String::new(),
             front: Front::Nothing,
-            at_accounts: false,
+            at_accounts: None,
+            boxes: BTreeMap::new(),
+            looks: false,
             chosen: Cursor::default(),
+            go_to: None,
+            models: BTreeMap::new(),
             scroll: Scroll::default(),
             start: String::new(),
             busy: None,
@@ -192,7 +262,17 @@ impl App {
         self.view = view;
         self.has_view = true;
         self.fault = None;
-        self.at_accounts |= screen_of(&self.view) == Screen::Accounts;
+        if screen_of(&self.view) == Screen::Accounts {
+            self.at_accounts = Some(By::Hx);
+        }
+        // Those that were asked about have ended meanwhile.
+        if matches!(self.front, Front::Leaving(_)) && !self.somebody_leaves() {
+            self.front = Front::Nothing;
+        }
+        let is_new = |a: &&Account| Some(&a.id) == self.go_to.as_ref();
+        if self.all_accounts().any(|a| is_new(&a)) {
+            self.chosen.select(self.go_to.take().unwrap_or_default());
+        }
         if self.front == Front::Nothing && in_front(self) != before {
             self.scroll = Scroll::default();
         }
@@ -208,6 +288,33 @@ impl App {
             self.front = Front::Papers(words, chosen);
             self.scroll = Scroll::default();
         }
+    }
+
+    /// While `looks`, the sign-ins of this Mac are being looked for.
+    pub fn show_looking(&mut self, looks: bool) {
+        self.looks = looks;
+    }
+
+    pub fn show_models(&mut self, vendor: ProviderKind, models: Option<Vec<Model>>) {
+        let has_none = models.is_none();
+        self.models.insert(vendor.as_str(), models);
+        if has_none && matches!(self.front, Front::Keeper(..)) {
+            let words = format!("{} did not tell me its models.", shown(vendor));
+            self.say(words, false);
+        }
+    }
+
+    /// The owner has signed in.
+    pub fn connected(&mut self, account: &Account) {
+        self.boxes.remove(&account.id);
+        self.go_to = Some(account.id.clone());
+        self.say(format!("{} is connected.", account_name(&account.id)), true);
+    }
+
+    /// Back to the goal, with the boxes as they are on record.
+    pub fn leave_accounts(&mut self) {
+        self.at_accounts = None;
+        self.boxes.clear();
     }
 
     pub fn say(&mut self, words: String, is_good: bool) {
@@ -243,8 +350,8 @@ impl App {
             return None;
         }
         Some(match self.at_accounts {
-            true => Screen::Accounts,
-            false => screen_of(&self.view),
+            Some(_) => Screen::Accounts,
+            None => screen_of(&self.view),
         })
     }
 
@@ -286,7 +393,10 @@ impl App {
                 items.push(Item::Page);
             }
         }
-        items.push(Item::Accounts);
+        if self.at_accounts.is_none() {
+            items.push(Item::Accounts);
+            items.push(Item::Keeper);
+        }
         if has_goal {
             items.push(Item::SomethingNew);
         }
@@ -307,32 +417,89 @@ impl App {
         }
     }
 
+    fn all_accounts(&self) -> impl Iterator<Item = &Account> {
+        self.view.accounts.iter().chain(&self.view.others)
+    }
+
     fn account_rows(&self) -> Vec<AccountRow> {
-        let here = self.view.here.iter().map(|vendor| AccountRow {
-            id: format!("here {vendor}"),
-            name: format!("{}, as you use it now", shown(*vendor)),
-            does: Some(Do::UseHere(*vendor)),
-        });
-        let there = self.view.accounts.iter().map(|a| AccountRow {
-            id: a.id.clone(),
-            name: match a.already_here {
-                true => format!("{}, as you use it now", account_name(&a.id)),
-                false => account_name(&a.id),
-            },
-            does: (!a.signed_in).then(|| Do::SignIn {
-                vendor: a.vendor,
-                account: Some(a.id.clone()),
-            }),
-        });
-        let to_add = VENDORS.map(|vendor| AccountRow {
-            id: format!("add {vendor}"),
-            name: format!("Add {}", shown(vendor)),
-            does: Some(Do::SignIn {
-                vendor,
-                account: None,
-            }),
-        });
-        there.chain(here).chain(to_add).collect()
+        let mut there: Vec<Account> = self.all_accounts().cloned().collect();
+        there.sort_by_key(|a| accounts::place(&a.id));
+        let there = there.into_iter().map(AccountRow::There);
+        there.chain(VENDORS.map(AccountRow::Add)).collect()
+    }
+
+    fn is_selected(&self, a: &Account) -> bool {
+        self.boxes.get(&a.id).copied().unwrap_or(a.selected)
+    }
+
+    /// Whom the keeper can be, without a model. One that is set is there, whatever became of it.
+    fn whos(&self, set: Option<&Want>) -> Vec<Option<Want>> {
+        let mut all = vec![None];
+        for vendor in VENDORS {
+            let its = self.view.accounts.iter().filter(|a| a.vendor == vendor);
+            let ids: Vec<&str> = its.map(|a| a.id.as_str()).collect();
+            let any = (!ids.is_empty()).then_some(vendor.as_str());
+            let each = ids.iter().copied().filter(|_| ids.len() > 1);
+            all.extend(any.into_iter().chain(each).map(Want::read));
+        }
+        let set = set.map(only_who);
+        if !all.contains(&set) {
+            all.push(set);
+        }
+        all
+    }
+
+    /// The models of the tool that is set. `None`: it has not answered, or not well.
+    fn models_of(&self, want: &Want) -> Option<&Vec<Model>> {
+        self.models.get(want.vendor.as_str())?.as_ref()
+    }
+
+    /// How hard this model can think; without a model, how hard any of its tool can.
+    fn efforts(&self, want: &Want) -> Vec<String> {
+        let mut all = Vec::new();
+        for model in self.models_of(want).into_iter().flatten() {
+            let is_it = want.model.as_ref().is_none_or(|name| *name == model.name);
+            for effort in model.efforts.iter().filter(|_| is_it) {
+                if !all.contains(effort) {
+                    all.push(effort.clone());
+                }
+            }
+        }
+        all
+    }
+
+    /// The next entry of a row of the keeper, or the one before.
+    fn turn(&self, row: KeeperRow, set: Option<Want>, by: isize) -> Option<Want> {
+        if row == KeeperRow::Account {
+            let who = turned(&self.whos(set.as_ref()), &set.as_ref().map(only_who), by)?;
+            // The same tool has the same models.
+            let same = set.filter(|set| set.vendor == who.vendor);
+            let (model, effort) = same.map_or((None, None), |set| (set.model, set.effort));
+            return Some(Want {
+                model,
+                effort,
+                ..who
+            });
+        }
+        let mut want = set?;
+        // Without a list there is nothing to turn to, and what is set stays.
+        if self.models_of(&want).is_none() {
+            return Some(want);
+        }
+        if row == KeeperRow::Model {
+            let names = self.models_of(&want).into_iter().flatten();
+            let names = names.map(|m| m.name.clone()).collect();
+            want.model = turned(&or_none(names, &want.model), &want.model, by);
+            let efforts = self.efforts(&want);
+            want.effort = want.effort.filter(|effort| efforts.contains(effort));
+        } else {
+            want.effort = turned(
+                &or_none(self.efforts(&want), &want.effort),
+                &want.effort,
+                by,
+            );
+        }
+        Some(want)
     }
 
     pub fn paste(&mut self, text: &str) {
@@ -367,6 +534,8 @@ impl App {
         (self.note, self.note_ends) = (None, None);
         match self.front.clone() {
             Front::Menu(chosen) => self.menu_key(key.code, chosen),
+            Front::Leaving(chosen) => self.leaving_key(key.code, chosen),
+            Front::Keeper(row, want) => self.keeper_key(key.code, row, want),
             Front::History(chosen) => self.history_key(key.code, chosen),
             Front::Papers(_, chosen) => {
                 if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
@@ -423,8 +592,15 @@ impl App {
             }
             Item::Page => self.view.port.map(Do::OpenPage),
             Item::Accounts => {
-                self.at_accounts = true;
+                self.at_accounts = Some(By::Owner);
+                self.boxes.clear();
+                self.chosen = Cursor::default();
                 None
+            }
+            Item::Keeper => {
+                let set = self.view.keeper.as_deref().and_then(Want::read);
+                self.front = Front::Keeper(KeeperRow::Account, set);
+                Some(Do::AskModels)
             }
             Item::SomethingNew => Some(Do::End),
             Item::Leave | Item::LeaveAtWork => Some(Do::Leave),
@@ -434,7 +610,9 @@ impl App {
     fn screen_key(&mut self, key: KeyEvent) -> Option<Do> {
         let is_ready = screen_of(&self.view) != Screen::Accounts;
         match (self.screen(), key.code) {
-            (Some(Screen::Accounts), KeyCode::Esc) if is_ready => self.at_accounts = false,
+            (_, KeyCode::Esc) if is_ready && self.at_accounts == Some(By::Owner) => {
+                self.leave_accounts();
+            }
             (_, KeyCode::Esc) => self.front = Front::Menu(Item::Back),
             (None, _) => {}
             (Some(Screen::Accounts), code) => return self.accounts_key(code),
@@ -469,20 +647,99 @@ impl App {
 
     fn accounts_key(&mut self, code: KeyCode) -> Option<Do> {
         let rows = self.account_rows();
-        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        let ids: Vec<String> = rows.iter().map(AccountRow::id).collect();
         self.chosen.follow(&ids);
-        match code {
-            KeyCode::Up => self.chosen.step(&ids, -1),
-            KeyCode::Down => self.chosen.step(&ids, 1),
-            KeyCode::Enter => {
-                let does = rows[self.chosen.index()].does.clone();
-                if does.is_none() {
-                    self.at_accounts = false;
-                }
-                return does;
+        let row = &rows[self.chosen.index()];
+        match (code, row) {
+            (KeyCode::Up, _) => self.chosen.step(&ids, -1),
+            (KeyCode::Down, _) => self.chosen.step(&ids, 1),
+            (KeyCode::Char(' '), AccountRow::There(a)) => {
+                self.boxes.insert(a.id.clone(), !self.is_selected(a));
             }
+            (KeyCode::Enter, AccountRow::Add(vendor)) => {
+                return Some(Do::SignIn {
+                    vendor: *vendor,
+                    account: None,
+                });
+            }
+            (KeyCode::Enter, AccountRow::There(a)) if self.is_selected(a) && !a.signed_in => {
+                return Some(Do::SignIn {
+                    vendor: a.vendor,
+                    account: Some(a.id.clone()),
+                });
+            }
+            (KeyCode::Enter, AccountRow::There(_)) => return self.accounts_done(),
             _ => self.scroll_key(code),
         }
+        None
+    }
+
+    /// An account that can be used is selected.
+    fn can_go_on(&self) -> bool {
+        let mut all = self.all_accounts();
+        all.any(|a| a.signed_in && self.is_selected(a))
+    }
+
+    fn accounts_done(&mut self) -> Option<Do> {
+        if !self.can_go_on() {
+            let words = "Select an account first, with the space bar.";
+            self.say(words.to_string(), false);
+            return None;
+        }
+        let boxes = self.new_boxes();
+        if boxes.is_empty() {
+            self.leave_accounts();
+            return None;
+        }
+        if self.somebody_leaves() {
+            self.front = Front::Leaving(Leaving::Finish);
+            return None;
+        }
+        Some(Do::Select { boxes, stop: false })
+    }
+
+    fn somebody_leaves(&self) -> bool {
+        on_accounts(&self.view, &self.new_boxes()).next().is_some()
+    }
+
+    /// The boxes that are not as on record.
+    fn new_boxes(&self) -> BTreeMap<String, bool> {
+        let is_new = |a: &&Account| self.is_selected(a) != a.selected;
+        let new = self.all_accounts().filter(is_new);
+        new.map(|a| (a.id.clone(), !a.selected)).collect()
+    }
+
+    fn leaving_key(&mut self, code: KeyCode, chosen: Leaving) -> Option<Do> {
+        let at = chosen as usize;
+        match code {
+            KeyCode::Up => self.front = Front::Leaving(LEAVING[at.saturating_sub(1)]),
+            KeyCode::Down => self.front = Front::Leaving(LEAVING[(at + 1).min(2)]),
+            KeyCode::Esc => self.front = Front::Nothing,
+            KeyCode::Enter => {
+                self.front = Front::Nothing;
+                let boxes = self.new_boxes();
+                let stop = chosen == Leaving::Stop;
+                return (chosen != Leaving::Back).then_some(Do::Select { boxes, stop });
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn keeper_key(&mut self, code: KeyCode, row: KeeperRow, want: Option<Want>) -> Option<Do> {
+        let at = row as usize;
+        self.front = match code {
+            KeyCode::Up => Front::Keeper(KEEPER_ROWS[at.saturating_sub(1)], want),
+            KeyCode::Down => Front::Keeper(KEEPER_ROWS[(at + 1).min(2)], want),
+            KeyCode::Left => Front::Keeper(row, self.turn(row, want, -1)),
+            KeyCode::Right => Front::Keeper(row, self.turn(row, want, 1)),
+            KeyCode::Esc => Front::Nothing,
+            KeyCode::Enter => {
+                self.front = Front::Nothing;
+                return Some(Do::Keeper(want.map(|want| want.words())));
+            }
+            _ => return None,
+        };
         None
     }
 
@@ -495,6 +752,33 @@ impl App {
             _ => {}
         }
     }
+}
+
+/// The vendor or the account of a keeper, without its model and effort.
+fn only_who(want: &Want) -> Want {
+    Want {
+        model: None,
+        effort: None,
+        ..want.clone()
+    }
+}
+
+/// None first, then all of them, and the one that is set, also when it is no longer among them.
+fn or_none(all: Vec<String>, set: &Option<String>) -> Vec<Option<String>> {
+    let mut all: Vec<_> = [None]
+        .into_iter()
+        .chain(all.into_iter().map(Some))
+        .collect();
+    if !all.contains(set) {
+        all.push(set.clone());
+    }
+    all
+}
+
+/// The entry `by` places from the one that is set. After the last one comes the first.
+fn turned<T: PartialEq + Clone>(all: &[Option<T>], set: &Option<T>, by: isize) -> Option<T> {
+    let at = all.iter().position(|one| one == set).unwrap_or(0) as isize;
+    all[(at + by).rem_euclid(all.len() as isize) as usize].clone()
 }
 
 /// An entry that is gone leaves `Go back`, the first one.
@@ -523,6 +807,9 @@ fn whole_line(error: &dyn std::fmt::Display) -> String {
 enum News {
     View(io::Result<View>),
     Start(String),
+    /// The sign-ins of this Mac are found, with the records as they are then.
+    Looked(io::Result<View>),
+    Models(ProviderKind, Option<Vec<Model>>),
     /// How a decision went, with the records as they are after it.
     Did(Result<Outcome, String>, io::Result<View>),
 }
@@ -533,6 +820,8 @@ enum Outcome {
     /// The next screen says it.
     Seen,
     Sent,
+    /// The accounts are as the owner wants them.
+    Selected,
     Papers(String),
 }
 
@@ -550,6 +839,8 @@ pub fn run_window(w: Window) -> TuiResult<()> {
     let (tell, news) = channel();
     let look = keep_looking(&w, tell.clone());
     find_start(&w, &tell);
+    app.show_looking(true);
+    look_here(&w, &tell);
     let mut guard = Guard::enter()?;
     // The mouse stays with the terminal, so that a path on the screen can be copied.
     guard.toggle_mouse()?;
@@ -590,12 +881,19 @@ pub fn run_window(w: Window) -> TuiResult<()> {
             None => {}
             Some(Do::Leave) => return Ok(()),
             Some(Do::SignIn { vendor, account }) => {
-                match sign_in(&mut guard, &outside.w.root, vendor, account.as_deref())? {
-                    Ok(words) => app.say(words, true),
+                let done = sign_in(&mut guard, &outside.w.root, vendor, account.as_deref())?;
+                // The owner was away for a while, and what they typed was for the tool.
+                app.now = Utc::now();
+                while event::poll(Duration::ZERO)? {
+                    event::read()?;
+                }
+                match done {
+                    Ok(account) => app.connected(&account),
                     Err(words) => app.say(words, false),
                 }
                 let _ = outside.look.send(());
             }
+            Some(Do::AskModels) => outside.ask_models(&mut app),
             Some(act) => outside.start(&mut app, act),
         }
     }
@@ -619,11 +917,17 @@ impl Outside {
             match news {
                 News::View(view) => self.take_in(app, view),
                 News::Start(line) => app.show_start(line),
+                News::Looked(view) => {
+                    app.show_looking(false);
+                    self.take_in(app, view);
+                }
+                News::Models(vendor, models) => app.show_models(vendor, models),
                 News::Did(outcome, view) => {
                     app.end(outcome.as_ref().err().cloned());
                     match outcome {
                         Ok(Outcome::Seen) | Err(_) => {}
                         Ok(Outcome::Sent) => app.say("Sent.".to_string(), true),
+                        Ok(Outcome::Selected) => app.leave_accounts(),
                         Ok(Outcome::Papers(words)) => app.show_papers(words),
                     }
                     self.started = None;
@@ -660,6 +964,26 @@ impl Outside {
         }
     }
 
+    /// Asks each tool that the keeper can be once, on a thread of its own.
+    fn ask_models(&self, app: &mut App) {
+        for vendor in VENDORS {
+            let is_its = |a: &&Account| a.vendor == vendor && a.signed_in;
+            let Some(account) = app.view.accounts.iter().find(is_its).cloned() else {
+                // Nobody can be asked.
+                app.models.entry(vendor.as_str()).or_default();
+                continue;
+            };
+            if app.models.get(vendor.as_str()).is_some_and(Option::is_some) {
+                continue;
+            }
+            let (root, tell) = (self.w.root.clone(), self.tell.clone());
+            std::thread::spawn(move || {
+                let models = accounts::models(&root, &account).ok();
+                let _ = tell.send(News::Models(vendor, models));
+            });
+        }
+    }
+
     /// Carries out a decision on a thread of its own.
     fn start(&mut self, app: &mut App, act: Do) {
         app.begin(&act);
@@ -686,6 +1010,16 @@ fn keep_looking(w: &Window, tell: Sender<News>) -> Sender<()> {
     ask
 }
 
+/// Looks for the sign-ins that the tools have on this Mac.
+fn look_here(w: &Window, tell: &Sender<News>) {
+    let (root, project, tell) = (w.root.clone(), w.project.clone(), tell.clone());
+    std::thread::spawn(move || {
+        // Without them the owner still can sign in.
+        let _ = find_present(&root);
+        let _ = tell.send(News::Looked(data::read(&root, &project)));
+    });
+}
+
 fn find_start(w: &Window, tell: &Sender<News>) {
     let (project, tell) = (w.project.clone(), tell.clone());
     std::thread::spawn(move || {
@@ -699,7 +1033,7 @@ fn sign_in(
     root: &Path,
     vendor: ProviderKind,
     account: Option<&str>,
-) -> io::Result<Result<String, String>> {
+) -> io::Result<Result<Account, String>> {
     let mut connecting = match connect(root, vendor, account) {
         Ok(connecting) => connecting,
         Err(e) => return Ok(Err(whole_line(&e))),
@@ -714,9 +1048,7 @@ fn sign_in(
         let _ = connecting.login.status();
         connecting.finish()
     })?;
-    Ok(done
-        .map(|a| format!("{} is connected.", account_name(&a.id)))
-        .map_err(|e| whole_line(&e)))
+    Ok(done.map_err(|e| whole_line(&e)))
 }
 
 fn carry_out(root: &Path, project: &Path, view: &View, act: Do) -> Result<Outcome, String> {
@@ -727,9 +1059,19 @@ fn carry_out(root: &Path, project: &Path, view: &View, act: Do) -> Result<Outcom
             format!("I could not copy the project: {why}. Nothing was changed.")
         });
     }
-    if let Do::UseHere(vendor) = act {
-        let taken = use_present(root, vendor);
-        return taken.map(|_| Outcome::Seen).map_err(|e| whole_line(&e));
+    if let Do::Select { boxes, stop } = act {
+        let done = accounts::select(root, &boxes, stop);
+        return done.map(|()| Outcome::Selected).map_err(|e| whole_line(&e));
+    }
+    if let Do::Keeper(who) = act {
+        let done = choose_keeper(
+            root,
+            &KeeperChoice {
+                who,
+                at: Utc::now(),
+            },
+        );
+        return done.map(|()| Outcome::Seen).map_err(|e| whole_line(&e));
     }
     let home = view.home.as_deref().ok_or(NO_ANSWER)?;
     let decide = |decision| OwnerCommand::Decide { decision };
@@ -756,7 +1098,12 @@ fn carry_out(root: &Path, project: &Path, view: &View, act: Do) -> Result<Outcom
             send(home, decide(OwnerDecision::End))?;
             Ok(Outcome::Seen)
         }
-        Do::Leave | Do::SignIn { .. } | Do::UseHere(_) | Do::Start(_) => Ok(Outcome::Seen),
+        Do::Leave
+        | Do::SignIn { .. }
+        | Do::Select { .. }
+        | Do::AskModels
+        | Do::Keeper(_)
+        | Do::Start(_) => Ok(Outcome::Seen),
     }
 }
 

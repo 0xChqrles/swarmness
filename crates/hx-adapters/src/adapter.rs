@@ -2,9 +2,10 @@
 //! (`06-adapters.md` §3.2), and process-group helpers.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Default timeout for `--version` and quota probe subprocesses (15 seconds).
@@ -15,8 +16,9 @@ pub const DEFAULT_PROBE_TIMEOUT_MS: u64 = 15_000;
 pub const MAX_PROBE_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 
 use chrono::{DateTime, Utc};
+use serde_json::Value;
 
-use crate::error::Result;
+use crate::error::{AdapterError, Result};
 use crate::types::{
     EndClass, LegStartSpec, LimitWhat, NormalEventKind, ParsedStream, PreflightOutcome,
     QuotaProbeRow, SessionHandle, StopReason,
@@ -527,6 +529,104 @@ pub(crate) fn read_bounded_to_eof<R: Read>(mut reader: R, max_bytes: usize) -> V
         }
     }
     captured
+}
+
+/// How long a tool may take to end by itself once its input is closed.
+const LAST_WORDS: Duration = Duration::from_secs(5);
+
+/// A tool that is spoken to in lines of JSON.
+pub(crate) struct Talk<'a> {
+    name: &'a str,
+    stdin: ChildStdin,
+    lines: mpsc::Receiver<Value>,
+    timeout: Duration,
+    deadline: Instant,
+}
+
+impl Talk<'_> {
+    pub(crate) fn send(&mut self, message: &Value) -> Result<()> {
+        let sent = writeln!(self.stdin, "{message}");
+        sent.map_err(|e| AdapterError::ProbeFailed(format!("failed writing to {}: {e}", self.name)))
+    }
+
+    /// The next message that is the one; others are passed over.
+    pub(crate) fn hear(&self, is_it: impl Fn(&Value) -> bool) -> Result<Value> {
+        loop {
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            let why = match self.lines.recv_timeout(left) {
+                Ok(message) if is_it(&message) => return Ok(message),
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    format!("timed out after {}ms", self.timeout.as_millis())
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => "gave no answer".to_string(),
+            };
+            return Err(AdapterError::ProbeFailed(format!("{} {why}", self.name)));
+        }
+    }
+}
+
+/// Starts a tool, talks with it, and lets it end. What it says in an error is added to ours.
+pub(crate) fn talk_in_json(
+    cmd: &mut Command,
+    name: &str,
+    timeout: Duration,
+    grace: Duration,
+    talk: impl FnOnce(&mut Talk) -> Result<Value>,
+) -> Result<Value> {
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = spawn_in_process_group(cmd)
+        .map_err(|e| AdapterError::ProbeFailed(format!("failed to spawn {name}: {e}")))?;
+    let pgid = child.id();
+
+    // Both are read at once, so that a noisy tool never waits for a full pipe.
+    let stderr = child.stderr.take();
+    let stderr = std::thread::spawn(move || {
+        stderr
+            .map(|p| read_bounded_to_eof(p, 64 * 1024))
+            .unwrap_or_default()
+    });
+    let stdout = child.stdout.take();
+    let (tell, lines) = mpsc::channel::<Value>();
+    let stdout = std::thread::spawn(move || {
+        let lines = stdout.map(|p| BufReader::new(p).lines());
+        for line in lines.into_iter().flatten().map_while(|line| line.ok()) {
+            if let Ok(message) = serde_json::from_str::<Value>(&line) {
+                // Nobody listens any more once the answer is in; keep draining.
+                let _ = tell.send(message);
+            }
+        }
+    });
+
+    let stdin = child.stdin.take();
+    let answer = stdin
+        .ok_or_else(|| AdapterError::ProbeFailed(format!("{name} has no stdin")))
+        // `stdin` is closed at the end of this: that is how the tool is told to end.
+        .and_then(|stdin| {
+            talk(&mut Talk {
+                name,
+                stdin,
+                lines,
+                timeout,
+                deadline: Instant::now() + timeout,
+            })
+        });
+    // It may still have a renewed sign-in to save.
+    if answer.is_ok() {
+        let deadline = Instant::now() + LAST_WORDS;
+        while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let _ = stop_child_process_group(&mut child, pgid, grace);
+    let _ = stdout.join();
+    let said = stderr.join().unwrap_or_default();
+    answer.map_err(|e| match String::from_utf8_lossy(&said).trim() {
+        "" => e,
+        said => AdapterError::ProbeFailed(format!("{e}: {said}")),
+    })
 }
 
 /// Spawns `cmd` in its own process group, drains stdout and stderr concurrently with bounded

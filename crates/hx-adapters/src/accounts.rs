@@ -16,11 +16,12 @@ use chrono::{DateTime, TimeDelta, Utc};
 use fs2::FileExt;
 use hx_core::keeper::SessionEnd;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
-use crate::adapter::{run_command_with_timeout, Adapter};
-use crate::agy::{AgyAdapter, AgyAdapterConfig};
+use crate::adapter::{run_command_with_timeout, talk_in_json, Adapter};
+use crate::agy::{is_gemini_pool_model, AgyAdapter, AgyAdapterConfig};
 use crate::claude::{extract_version_token, ClaudeAdapter, ClaudeAdapterConfig, QuotaProbeMode};
-use crate::codex::{CodexAdapter, CodexAdapterConfig};
+use crate::codex::{ask_app_server, CodexAdapter, CodexAdapterConfig};
 use crate::env::{is_forbidden_api_key_var, AllowListEnvBuilder, EnvConfig};
 use crate::error::{AdapterError, Result};
 use crate::types::{
@@ -36,6 +37,10 @@ const REST: TimeDelta = TimeDelta::minutes(10);
 
 /// Why an account rests after a session that failed.
 pub const FAILED_LAST: &str = "the last session failed";
+
+/// How long a tool may take to answer a question about itself, and then to end.
+const ANSWER: Duration = Duration::from_secs(30);
+const END: Duration = Duration::from_secs(2);
 
 /// From this part on a window counts as used up; the vendors round.
 const USED_UP: f64 = 0.995;
@@ -54,7 +59,18 @@ pub struct Account {
     /// name the usual one is not the same.
     #[serde(default)]
     pub already_here: bool,
+    /// Whether hx may use it: the owner's choice.
+    #[serde(default = "yes")]
+    pub selected: bool,
+    /// It was taken out of use, and what runs on it, in any goal, ends at once.
+    #[serde(default)]
+    pub stop: bool,
     pub limits: Limits,
+}
+
+/// Every account of an earlier hx was in use.
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -70,7 +86,8 @@ pub struct Limits {
     /// The vendor said then that it would bill usage beyond the plan.
     #[serde(default)]
     pub is_paid: bool,
-    /// By model as it was named; `""` when none was named.
+    /// By model as it was named; `""` when none was named. A failure of a session with an effort
+    /// closes only `MODEL@EFFORT`: it may be the effort that the tool did not take.
     pub closed: BTreeMap<String, Closed>,
 }
 
@@ -83,6 +100,17 @@ pub struct Closed {
 impl Account {
     fn closed(&self, model: &str, now: DateTime<Utc>) -> Option<&Closed> {
         self.limits.closed.get(model).filter(|c| c.until > now)
+    }
+
+    /// For a model, and for the effort if one is named: whichever lasts longer.
+    fn closed_for(&self, want: Option<&Want>, now: DateTime<Utc>) -> Option<&Closed> {
+        let model = want.and_then(|w| w.model.as_deref()).unwrap_or("");
+        let effort = want.and_then(|w| w.effort.as_deref());
+        let with_effort = effort.and_then(|e| self.closed(&format!("{model}@{e}"), now));
+        self.closed(model, now)
+            .into_iter()
+            .chain(with_effort)
+            .max_by_key(|c| c.until)
     }
 
     /// Until when hx does not even ask again whether paid usage is still on.
@@ -104,17 +132,27 @@ impl Account {
     }
 }
 
-/// What a session is asked to be: a vendor or one account, with a model if one was named.
+/// What a session is asked to be: a vendor or one account, with a model and an effort if they were
+/// named.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Want {
     pub vendor: ProviderKind,
     pub account: Option<String>,
     pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 impl Want {
-    /// `claude` or `claude-2`, with `/NAME` for a model.
+    /// `claude` or `claude-2`, with `/NAME` for a model and `@EFFORT` at the end.
     pub fn read(words: &str) -> Option<Self> {
+        let (words, effort) = match words.rsplit_once('@') {
+            Some((words, effort)) => (words, Some(effort)),
+            None => (words, None),
+        };
+        let is_word = |e: &str| !e.is_empty() && e.bytes().all(|b| b.is_ascii_alphanumeric());
+        if !effort.is_none_or(is_word) {
+            return None;
+        }
         let (who, model) = match words.split_once('/') {
             Some((who, model)) => (who, Some(model)),
             None => (words, None),
@@ -124,10 +162,26 @@ impl Want {
         }
         let vendor = VENDORS.into_iter().find(|v| v.as_str() == who);
         Some(Self {
-            vendor: vendor.or_else(|| read_id(who).map(|(place, _)| VENDORS[place]))?,
+            vendor: vendor.or_else(|| place(who).map(|(vendor, _)| VENDORS[vendor]))?,
             account: vendor.is_none().then(|| who.to_string()),
             model: model.map(str::to_string),
+            effort: effort.map(str::to_string),
         })
+    }
+
+    /// The words that [`Want::read`] reads.
+    pub fn words(&self) -> String {
+        let mut words = match &self.account {
+            Some(account) => account.clone(),
+            None => self.vendor.to_string(),
+        };
+        for (sign, part) in [('/', &self.model), ('@', &self.effort)] {
+            if let Some(part) = part {
+                words.push(sign);
+                words += part;
+            }
+        }
+        words
     }
 
     /// Whether the account `id` is one of those that are asked for.
@@ -164,7 +218,6 @@ pub fn pick(
     want: Option<&Want>,
     now: DateTime<Utc>,
 ) -> Pick {
-    let model = want.and_then(|w| w.model.as_deref()).unwrap_or("");
     let suited: Vec<&Account> = all
         .iter()
         .filter(|a| want.is_none_or(|w| w.fits(&a.id)))
@@ -173,9 +226,9 @@ pub fn pick(
         return Pick::Never(match want {
             Some(Want {
                 account: Some(id), ..
-            }) => format!("there is no account {id}"),
-            Some(w) => format!("no account of {} is connected", w.vendor),
-            None => "no account is connected".to_string(),
+            }) => format!("there is no account {id} that the owner selected"),
+            Some(w) => format!("no account of {} is selected", w.vendor),
+            None => "no account is selected".to_string(),
         });
     };
     let wait = |until, why: &str| Pick::Wait {
@@ -197,7 +250,7 @@ pub fn pick(
         return wait(next, "paid extra usage is on");
     }
     let sessions = |a: &Account| running.get(&a.id).copied().unwrap_or_default();
-    let open = unpaid.iter().filter(|a| a.closed(model, now).is_none());
+    let open = unpaid.iter().filter(|a| a.closed_for(want, now).is_none());
     let next = open.min_by(|a, b| {
         sessions(a)
             .cmp(&sessions(b))
@@ -207,7 +260,7 @@ pub fn pick(
     if let Some(next) = next {
         return Pick::Use(next.id.clone());
     }
-    let closed = unpaid.iter().filter_map(|a| a.closed(model, now));
+    let closed = unpaid.iter().filter_map(|a| a.closed_for(want, now));
     let next = closed.min_by_key(|c| c.until);
     wait(next.map(|c| c.until), next.map_or("", |c| &c.why))
 }
@@ -347,7 +400,7 @@ fn shortened(words: &str) -> String {
     words.trim().chars().take(500).collect()
 }
 
-/// All connected accounts, Claude first, then by number.
+/// All accounts on record, also those that are not selected. Claude first, then by number.
 pub fn load(root: &Path) -> Result<Vec<Account>> {
     let entries = match fs::read_dir(root.join("accounts")) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -357,7 +410,7 @@ pub fn load(root: &Path) -> Result<Vec<Account>> {
     for entry in entries {
         let name = entry?.file_name();
         let id = name.to_str().and_then(|n| n.strip_suffix(".json"));
-        if let Some((id, order)) = id.and_then(|id| Some((id, read_id(id)?))) {
+        if let Some((id, order)) = id.and_then(|id| Some((id, place(id)?))) {
             found.push((order, read_account(root, id)?));
         }
     }
@@ -391,10 +444,13 @@ fn locked<T>(root: &Path, change: impl FnOnce() -> Result<T>) -> Result<T> {
 }
 
 fn write_account(root: &Path, a: &Account) -> Result<()> {
-    let file = account_folder(root, &a.id).with_extension("json");
+    write_json(&account_folder(root, &a.id).with_extension("json"), a)
+}
+
+fn write_json(file: &Path, content: &impl Serialize) -> Result<()> {
     let new = file.with_extension("json.new");
-    fs::write(&new, serde_json::to_vec_pretty(a)?)?;
-    Ok(fs::rename(&new, &file)?)
+    fs::write(&new, serde_json::to_vec_pretty(content)?)?;
+    Ok(fs::rename(&new, file)?)
 }
 
 fn account_folder(root: &Path, id: &str) -> PathBuf {
@@ -402,7 +458,7 @@ fn account_folder(root: &Path, id: &str) -> PathBuf {
 }
 
 /// `claude-2` is the vendor's place in `VENDORS` and 2. Ids become file names: nothing else passes.
-fn read_id(id: &str) -> Option<(usize, u32)> {
+pub fn place(id: &str) -> Option<(usize, u32)> {
     let (vendor, number) = id.split_once('-')?;
     let place = VENDORS.iter().position(|v| v.as_str() == vendor)?;
     let number = number.parse().ok()?;
@@ -410,7 +466,7 @@ fn read_id(id: &str) -> Option<(usize, u32)> {
 }
 
 fn is_account_of(vendor: ProviderKind, id: &str) -> bool {
-    read_id(id).is_some_and(|(place, _)| VENDORS[place] == vendor)
+    place(id).is_some_and(|(at, _)| VENDORS[at] == vendor)
 }
 
 /// The names that the owner reads.
@@ -430,28 +486,72 @@ pub struct Connecting {
     root: PathBuf,
 }
 
-/// Takes the sign-in that the tool already has on this Mac. There is one at most for each tool.
-pub fn use_present(root: &Path, vendor: ProviderKind) -> Result<Account> {
-    let is_it = |a: &Account| a.vendor == vendor && a.already_here;
-    if let Some(known) = load(root)?.into_iter().find(is_it) {
-        return Ok(known);
+/// Notes the sign-ins that the tools have on this Mac anyway, one at most for each tool, so that the
+/// owner finds them in the list. None is used before they select it.
+pub fn find_present(root: &Path) -> Result<()> {
+    let known = load(root)?;
+    let is_known = |vendor| known.iter().any(|a| a.vendor == vendor && a.already_here);
+    let found = std::thread::scope(|all| {
+        let asked: Vec<_> = VENDORS
+            .into_iter()
+            .filter(|vendor| !is_known(*vendor))
+            .filter_map(|vendor| Some((vendor, tool_path(vendor)?)))
+            .map(|(vendor, tool)| all.spawn(move || is_here(&tool, vendor).then_some(vendor)))
+            .collect();
+        let answers = asked.into_iter().filter_map(|asked| asked.join().ok());
+        answers.flatten().collect::<Vec<_>>()
+    });
+    if found.is_empty() {
+        return Ok(());
     }
-    let tool = installed(vendor)?;
-    let account = Account {
-        id: new_id(root, vendor),
+    locked(root, || {
+        // Another window may have found the same.
+        let known = load(root)?;
+        for vendor in found {
+            if !known.iter().any(|a| a.vendor == vendor && a.already_here) {
+                write_account(root, &present(unused_id(root, vendor), vendor))?;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn present(id: String, vendor: ProviderKind) -> Account {
+    Account {
+        id,
         vendor,
         signed_in: true,
         signed_in_at: None,
         already_here: true,
+        selected: false,
+        stop: false,
         limits: Limits::default(),
-    };
-    if !is_signed_in(&tool, &account, root)? {
-        let name = shown(vendor);
-        let words = format!("{name} is not signed in on this Mac yet. Choose Add {name}.");
-        return Err(AdapterError::Plain(words));
     }
-    locked(root, || write_account(root, &account))?;
-    Ok(account)
+}
+
+/// Whether a tool is signed in on this Mac without hx. One that gives no answer is not.
+fn is_here(tool: &Path, vendor: ProviderKind) -> bool {
+    let account = present(String::new(), vendor);
+    is_signed_in(tool, &account, Path::new("/")).unwrap_or(false)
+}
+
+/// Which accounts hx may use from now on. One that is not named stays as it is. What runs on one
+/// that is taken out of use finishes, or ends at once with `stop`.
+pub fn select(root: &Path, choice: &BTreeMap<String, bool>, stop: bool) -> Result<()> {
+    locked(root, || {
+        for (id, selected) in choice {
+            let account = read_account(root, id)?;
+            write_account(
+                root,
+                &Account {
+                    selected: *selected,
+                    stop: stop && !selected,
+                    ..account
+                },
+            )?;
+        }
+        Ok(())
+    })
 }
 
 /// A call is the owner's yes. `id` is an account that is there; without one a new account is made.
@@ -473,6 +573,8 @@ pub fn connect(root: &Path, vendor: ProviderKind, id: Option<&str>) -> Result<Co
         signed_in: true,
         signed_in_at: None,
         already_here,
+        selected: true,
+        stop: false,
         limits: Limits::default(),
     };
     let folder = account_folder(root, &account.id);
@@ -505,9 +607,131 @@ pub fn connect(root: &Path, vendor: ProviderKind, id: Option<&str>) -> Result<Co
     })
 }
 
+/// `keeper.json`: who the owner wants as the keeper, in every project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeeperChoice {
+    /// As [`Want::read`] reads it. `None`: any account, with the model that its tool is set to.
+    pub who: Option<String>,
+    /// What a keeper said before this about who comes next does not count.
+    pub at: DateTime<Utc>,
+}
+
+pub fn keeper_choice(root: &Path) -> Result<Option<KeeperChoice>> {
+    match fs::read(root.join("keeper.json")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        file => Ok(Some(serde_json::from_slice(&file?)?)),
+    }
+}
+
+pub fn choose_keeper(root: &Path, choice: &KeeperChoice) -> Result<()> {
+    locked(root, || write_json(&root.join("keeper.json"), choice))
+}
+
+/// A model that a tool offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Model {
+    /// What the tool is given.
+    pub name: String,
+    /// What the owner reads.
+    pub shown: String,
+    pub efforts: Vec<String>,
+}
+
+/// The models that the tool of this account lists: a question to the tool, and no model call.
+pub fn models(root: &Path, account: &Account) -> Result<Vec<Model>> {
+    let mut ask = Command::new(installed(account.vendor)?);
+    // Not in a project: its settings could start programs.
+    ask.current_dir("/");
+    let folder = account_folder(root, &account.id);
+    let mut found = match account.vendor {
+        ProviderKind::Claude => {
+            ask.args(["-p", "--input-format", "stream-json"]);
+            ask.args(["--output-format", "stream-json", "--verbose"]);
+            ask.arg("--no-session-persistence");
+            as_account(&mut ask, account, &folder)?;
+            let hello = json!({"type": "control_request", "request_id": "1",
+                "request": {"subtype": "initialize"}});
+            let answer = talk_in_json(&mut ask, "claude", ANSWER, END, |talk| {
+                talk.send(&hello)?;
+                talk.hear(|message| message["type"] == "control_response")
+            })?;
+            let all = &answer["response"]["response"]["models"];
+            read_models(all, "value", |m| &m["supportedEffortLevels"], |e| e)
+        }
+        ProviderKind::Codex => {
+            ask.arg("app-server");
+            as_account(&mut ask, account, &folder)?;
+            let request = json!({"method": "model/list", "params": {}});
+            let answer = ask_app_server(&mut ask, request, ANSWER, END)?;
+            let all = &answer["result"]["data"];
+            read_models(
+                all,
+                "model",
+                |m| &m["supportedReasoningEfforts"],
+                |e| &e["reasoningEffort"],
+            )
+        }
+        ProviderKind::Agy => {
+            let answer = ask_tool(ask.arg("models"), account, &folder)?;
+            let lines = String::from_utf8_lossy(&answer.stdout).into_owned();
+            // Here the effort is a part of the name.
+            let models = lines.lines().filter_map(|line| line.split_once('\t'));
+            let models = models.filter(|(name, _)| is_gemini_pool_model(name));
+            models
+                .map(|(name, shown)| Model {
+                    name: name.trim().to_string(),
+                    shown: shown.trim().to_string(),
+                    efforts: Vec::new(),
+                })
+                .collect()
+        }
+    };
+    // It stands for naming none.
+    found.retain(|m| m.name != "default");
+    if found.is_empty() {
+        let vendor = account.vendor;
+        return Err(AdapterError::ProbeFailed(format!(
+            "{vendor} listed no model"
+        )));
+    }
+    Ok(found)
+}
+
+fn read_models(
+    all: &Value,
+    name: &str,
+    efforts: impl Fn(&Value) -> &Value,
+    effort: impl Fn(&Value) -> &Value,
+) -> Vec<Model> {
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let models = list(all).into_iter().filter(|m| m["hidden"] != true);
+    models
+        .filter_map(|m| {
+            let name = m[name].as_str()?.to_string();
+            let words = list(efforts(&m));
+            let words = words.iter().filter_map(|e| effort(e).as_str());
+            Some(Model {
+                shown: m["displayName"].as_str().unwrap_or(&name).to_string(),
+                efforts: words.map(str::to_string).collect(),
+                name,
+            })
+        })
+        .collect()
+}
+
 /// The first number without an account.
 fn new_id(root: &Path, vendor: ProviderKind) -> String {
     let is_free = |id: &String| !account_folder(root, id).with_extension("json").exists();
+    let mut ids = (1..).map(|number| format!("{vendor}-{number}"));
+    ids.find(is_free).unwrap_or_default()
+}
+
+/// The first number that no sign-in under way has taken either: that one has a folder already.
+fn unused_id(root: &Path, vendor: ProviderKind) -> String {
+    let is_free = |id: &String| {
+        let folder = account_folder(root, id);
+        !folder.exists() && !folder.with_extension("json").exists()
+    };
     let mut ids = (1..).map(|number| format!("{vendor}-{number}"));
     ids.find(is_free).unwrap_or_default()
 }
@@ -666,14 +890,21 @@ fn account_env(account: &Account, folder: &Path, home: &Path) -> BTreeMap<String
     vars
 }
 
-/// One short question to a tool, such as its version: no model call.
-fn ask_tool(command: &mut Command, account: &Account, folder: &Path) -> Result<Output> {
-    let vendor = account.vendor;
+/// Gives a command the environment in which its tool uses this account.
+fn as_account(command: &mut Command, account: &Account, folder: &Path) -> Result<()> {
     let owner = owner_env()?;
     let mut vars = AllowListEnvBuilder::from_config(&owner);
     vars.extend(account_env(account, folder, Path::new(&owner.home)));
-    command.env_clear().envs(vars.build(vendor.as_str())?);
-    run_command_with_timeout(command, Duration::from_secs(30), Duration::from_secs(2))
+    let vars = vars.build(account.vendor.as_str())?;
+    command.env_clear().envs(vars);
+    Ok(())
+}
+
+/// One short question to a tool, such as its version: no model call.
+fn ask_tool(command: &mut Command, account: &Account, folder: &Path) -> Result<Output> {
+    let vendor = account.vendor;
+    as_account(command, account, folder)?;
+    run_command_with_timeout(command, ANSWER, END)
         .map_err(|e| AdapterError::SpawnFailed(format!("{vendor}: {e}")))
 }
 
@@ -686,8 +917,12 @@ fn make_folder(folder: &Path) -> Result<()> {
 
 /// The only seam that the tests of the loop replace.
 pub trait Tools: Send + Sync {
+    /// Those that the owner selected.
     fn accounts(&self) -> Result<Vec<Account>>;
-    fn adapter(&self, a: &Account) -> Result<Box<dyn Adapter>>;
+    /// The ids of those on which nothing may run any more.
+    fn to_stop(&self) -> Result<Vec<String>>;
+    fn keeper_choice(&self) -> Result<Option<KeeperChoice>>;
+    fn adapter(&self, a: &Account, effort: Option<&str>) -> Result<Box<dyn Adapter>>;
     /// Changes what is on record of an account, and returns it as it is then.
     fn change(&self, id: &str, how: &mut dyn FnMut(&mut Account)) -> Result<Account>;
 }
@@ -698,11 +933,22 @@ pub struct RealTools {
 
 impl Tools for RealTools {
     fn accounts(&self) -> Result<Vec<Account>> {
-        load(&self.root)
+        let mut all = load(&self.root)?;
+        all.retain(|a| a.selected);
+        Ok(all)
+    }
+
+    fn to_stop(&self) -> Result<Vec<String>> {
+        let all = load(&self.root)?.into_iter();
+        Ok(all.filter(|a| a.stop).map(|a| a.id).collect())
+    }
+
+    fn keeper_choice(&self) -> Result<Option<KeeperChoice>> {
+        keeper_choice(&self.root)
     }
 
     /// Every agent has full access to this Mac, as the owner decided.
-    fn adapter(&self, a: &Account) -> Result<Box<dyn Adapter>> {
+    fn adapter(&self, a: &Account, effort: Option<&str>) -> Result<Box<dyn Adapter>> {
         let binary_path = installed(a.vendor)?;
         let folder = account_folder(&self.root, &a.id);
         let mut ask = Command::new(&binary_path);
@@ -722,6 +968,7 @@ impl Tools for RealTools {
         // Read from the vendor before a session starts (`note_limits`), and not asked of the owner.
         let overflow_attested_off = true;
         let signed_in = a.signed_in;
+        let effort = effort.map(str::to_string);
         let env_config = owner_env()?;
         let extra_env = account_env(a, &folder, Path::new(&env_config.home));
         Ok(match a.vendor {
@@ -735,6 +982,7 @@ impl Tools for RealTools {
                 extra_env,
                 disable_web_search: false,
                 full_access: true,
+                effort,
                 quota_probe_mode: QuotaProbeMode::Usage,
                 ..Default::default()
             })),
@@ -748,6 +996,7 @@ impl Tools for RealTools {
                 extra_env,
                 disable_web_search: false,
                 full_access: true,
+                effort,
                 read_paid_usage: true,
                 ..Default::default()
             })),
@@ -760,6 +1009,7 @@ impl Tools for RealTools {
                 env_config,
                 extra_env,
                 use_no_server: true,
+                effort,
                 dangerously_skip_permissions: true,
                 // The default would end every session after 15 minutes.
                 print_timeout: None,

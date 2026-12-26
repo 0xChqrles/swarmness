@@ -26,6 +26,10 @@ case "$*" in
       esac
     done
     exit ;;
+  "-p --input-format stream-json "*)
+    read -r line
+    echo '{"type":"control_response","response":{"response":{"models":[{"value":"default"},{"value":"big","displayName":"Big 5","supportedEffortLevels":["low","high"]}]}}}'
+    exit ;;
   "usage --json")
     echo '{"command":{"data":{"groups":[{"id":"gemini_pool","buckets":[{"id":"gemini_week","window":"week","remaining_fraction":0.9}]}]}}}'
     exit ;;

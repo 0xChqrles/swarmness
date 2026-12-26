@@ -9,7 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use hx_adapters::accounts::{Account, Closed, Limits};
+use hx_adapters::accounts::{Account, Closed, Limits, Model};
 use hx_adapters::ProviderKind;
 use hx_core::keeper::{Instrument, SessionState, TaskState, GOAL};
 use hx_core::{record_charter, Ledger};
@@ -141,8 +141,31 @@ pub fn account(id: &str, used: Option<f64>) -> Account {
         signed_in: true,
         signed_in_at: None,
         already_here: false,
+        selected: true,
+        stop: false,
         limits,
     }
+}
+
+/// The sign-in that a tool had on this Mac before hx, not selected yet.
+pub fn here(id: &str) -> Account {
+    Account {
+        already_here: true,
+        selected: false,
+        ..account(id, None)
+    }
+}
+
+pub fn models() -> Vec<Model> {
+    let model = |name: &str, shown: &str, efforts: &[&str]| Model {
+        name: name.to_string(),
+        shown: shown.to_string(),
+        efforts: efforts.iter().map(|e| e.to_string()).collect(),
+    };
+    vec![
+        model("big", "Big 5", &["low", "high", "max"]),
+        model("small", "Small 5", &["low"]),
+    ]
 }
 
 pub fn closed(mut a: Account, until: DateTime<Utc>) -> Account {
@@ -235,14 +258,34 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     let mut out = account("codex-1", None);
     out.signed_in = false;
     let mut first = no_goal(vec![]);
-    first.here = vec![ProviderKind::Claude, ProviderKind::Codex];
-    all.push(("accounts-first", app(first)));
+    first.others = vec![here("claude-1"), here("codex-1")];
+    let mut a = app(first.clone());
+    a.show_looking(true);
+    all.push(("accounts-looking", a));
+    all.push(("accounts-first", app(first.clone())));
+    let mut a = app(first);
+    press(&mut a, &[KeyCode::Char(' ')]);
+    all.push(("accounts-selected", a));
     let mut a = app(no_goal(vec![account("claude-1", Some(0.61)), out.clone()]));
     press(
         &mut a,
         &[KeyCode::Esc, KeyCode::Down, KeyCode::Enter, KeyCode::Down],
     );
     all.push(("accounts", a));
+    for (name, keys) in [
+        ("keeper", &[][..]),
+        (
+            "keeper-set",
+            &[KeyCode::Right, KeyCode::Down, KeyCode::Right],
+        ),
+    ] {
+        let mut a = app(no_goal(one()));
+        press(&mut a, &[KeyCode::Esc]);
+        press(&mut a, &[KeyCode::Down, KeyCode::Down, KeyCode::Enter]);
+        a.show_models(ProviderKind::Claude, Some(models()));
+        press(&mut a, keys);
+        all.push((name, a));
+    }
     all.push(("goal", app(no_goal(one()))));
     let mut a = app(no_goal(one()));
     a.composer.insert(GOAL_WORDS);
@@ -262,6 +305,14 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     let mut a = app(h.view());
     press(&mut a, &[KeyCode::Esc, KeyCode::Down]);
     all.push(("menu", a));
+    let mut a = app(h.view());
+    press(&mut a, &[KeyCode::Esc]);
+    press(&mut a, &[KeyCode::Down; 3]);
+    press(
+        &mut a,
+        &[KeyCode::Enter, KeyCode::Char(' '), KeyCode::Enter],
+    );
+    all.push(("leaving", a));
     // A night: the keeper asked, the owner answered, and it asked again before it went on.
     h.message(
         "n2",
