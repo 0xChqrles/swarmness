@@ -1,0 +1,78 @@
+# The window
+
+`hx` opens one window on one goal in the current project. Until there is a goal it asks one question at a time. From the first message on it has parts, on the word of the owner: "once you send the keeper first prompt you enter the real UI, you have all the tabs available to see the settings, the usage on the right or somewhere else whatever, the workers too on a sidebar, the dashboard pinned somewhere too".
+
+**What it may do.** The owner says something, stops and goes on, connects and selects accounts, picks the keeper, starts something new, or leaves. There is nothing to approve: the owner said "I'm not approving anything, the keeper is me basically, I trust him, and if I want to be more involved I ask him to delegate me more decisions". What is said and the end of a goal go to the engine, or under its lock when none runs, as an event with `by: owner` ([processes](processes.md#how-the-window-reaches-the-engine)). The window starts the engine of an open goal when none runs, unless the goal is stopped. Closing the window changes nothing. After a login the work goes on without it ([processes](processes.md)).
+
+## Rules
+
+- **Looking never writes.** Moving, scrolling and changing parts add nothing to the ledger.
+- **Paste is text.** It goes into the field. It is never a command and never sends anything.
+- **Text from the ledger or a tool** loses its control characters before it reaches the terminal.
+- **Typing always talks to the keeper.** No letter is a command. In Workers, Instruments and Settings a letter or a paste opens the chat and goes into the field. Only where something is chosen by itself, such as the boxes of the accounts and the keeper page, letters do nothing.
+- **Enter on the empty field does what the screen offers**, and only what has been in sight for 0.6 s: an Enter meant for the screen before does nothing.
+- **Nothing that was typed is lost.** While something is on its way the owner can write on, and what did not arrive comes back into the field. A paste that is longer than the field holds is said to be. Up and Down move in the text, and from its first and last line in the talk.
+- **hx says what an instrument printed and never what it means.** It shows the last line, word for word.
+- **Colour** marks what is blocked or failed, the lines that come into a file and those that go, and code within a text. Each vendor has one, on its accounts and on what is at work with them. A used part of 75 % and of 90 % stands out (PROPOSED). The words say the same, and `NO_COLOR` counts.
+- **Something turns** beside the sentence while an agent is at work.
+- **The mouse** opens what it presses: a part at the top, a worker, an account list, the dashboard; in the settings a first press chooses and a second one does it. The wheel scrolls. What is marked in the talk or in the work of a worker is copied when the button is let go. The terminal's own selection still works with its key for that (Option in iTerm2). The keyboard can do all of it.
+
+**Esc** on the chat stops the keeper, when it is at work: no worker and no call. It says "I stopped thinking. Tell me how to go on." and waits for the owner ([keeper](keeper.md#the-owner)). **Esc twice**, within 2 s (PROPOSED), lists what the owner has said, the newest first and the goal last. Enter on one puts it into the field to be changed, and the talk shows only what stays; Enter then sends it from there, and Esc leaves everything as it was, with what stood in the field before. Everywhere else Esc goes back one step, and from a part to the chat.
+
+**A new line** is Shift and Enter where the terminal can tell it from Enter: hx asks it once and then switches the keyboard protocol of kitty on. Elsewhere it is Ctrl+J. The keys at the foot name the one that works.
+
+**Tab** goes to the next part, and Shift and Tab to the one before. While there is no goal it opens a small panel instead: `Go back`, `Accounts`, `Keeper`, `Leave`.
+
+**Stop** ends every agent and every call at once. Then each instrument in use may run its `stop`, for at most 2 minutes, and its service ends ([services](instruments.md#services)). So the page is offline while the goal is stopped, and back at the same link when the owner goes on.
+
+## Screens
+
+| Screen | When | Shows |
+|---|---|---|
+| Accounts | none is selected, from the panel, or as a part | "Which accounts may I use?", "Switch off paid extra usage in the settings of each account first: hx cannot do that for you.", and two parts. "Your accounts": every account on record with a box, `[x]` or `[ ]`, with the address that it is signed in with, and a bar of what is used of its fullest limit. Before the tool has said the address it is "connected", or "on this Mac" for the sign-in that a tool had here before hx. The tools are asked when the list is in sight, and again after 5 minutes (PROPOSED). In a narrow window the bar goes first, then the address is cut. "Add an account": one row for each vendor. Under them what agents can do: "Agents work under your own user, with full access to this Mac and the network. Nothing asks you first." The space bar selects and deselects, Enter goes on; on a row to add, and on a selected account that is signed out, Enter opens the sign-in. A new account is selected, and the cursor is on it. Boxes count when the owner goes on, and one account that is signed in has to be selected. Esc goes back without a change when the owner opened the list. Boxes that are not saved wait when the owner looks at another part, and it says so. A keeper that was chosen and not saved is dropped then, and it says that too |
+| Taking an account out during work | the owner goes on, and agents of this goal are at work on an account that they deselected | "The keeper and 2 workers are at work with Claude 1. What they have done is kept either way.", and `Let them finish`, `Stop them now, in every project`, `Go back`. What stops is in [accounts](accounts.md) |
+| Keeper | from the panel or the settings | "Who is the keeper?", with what holds now, also when the keeper named it, in three rows: the account (any, any of a vendor, or one), the model and the effort. Left and Right change a row, Enter saves, Esc goes back. The models and efforts are those that the tool lists, asked when the screen opens; "The usual one" names none. In Antigravity the effort is a part of the model's name |
+| Goal | no open goal | "What do you want?", the field, where the work starts, with what is not in it, and who the keeper is. While something is typed the keys name the one for a new line |
+| The parts | there is a goal | a line at the top with `Chat`, `Workers` (with the number of those at work), `Instruments`, `Accounts` and `Settings`, and at its right the link of the dashboard; under it the part in front |
+
+**The dashboard** is an instrument `page` with a `serve` that is in use while the goal is not stopped. Its link, `http://localhost:4711`, stands at the top of every part, or only "Dashboard" where there is no room for it; a press opens it in the browser. When `services/page/trouble` has a line, "Dashboard is down" stands there and the line itself in the settings: a page is optional, so its trouble hides nothing of the work.
+
+**Chat.** The talk takes the whole width, the oldest first, and the end is in sight. The wheel, Page Up and the arrows go up in it; what comes meanwhile moves nothing that is read, and a small sign says how much is below. End, or what the owner says, brings the end back. In it stand, in their order:
+
+- the goal and what the owner said, on a lighter ground, and what the keeper said, with its lists, headings and code;
+- what the keeper did, read from the raw stream of its tool while it grows ([tools](tools.md#what-a-session-does)): "Ran cargo test" with the first 3 lines that it printed, or the last 6 when it failed; "Edited app.py +3 −1" with up to 12 lines of the change; "Wrote notes.md 42 lines"; "Read 5 files" for files that were read one after the other; any other tool by its name. What still goes on is in the present, "Running cargo test", in the colour of the account. **Ctrl+O** shows all of what was printed and changed, and less again, and keeps the step in sight. The command with which the keeper told the owner something is left out when it does nothing else: its words are there. A step has no time in the stream that hx trusts: it stands after what was there when the window first saw it, or after what was said before it when the window was closed;
+- how each session of the keeper ended: "Claude 1 worked for 3m 12s, 24.1k tokens and 310.0k from its cache.", and why, when the owner stopped it, it failed, or the account was used up. What woke the keeper stands before it, when it was not the owner;
+- each task that ended, with the first lines of what its worker said, and each instrument that was set or dropped, in one line.
+
+What the owner took back by going back is not shown, nor what the keeper did after it; a window that was closed meanwhile leaves out every step of which it cannot tell. Of the sessions before the last 5 only what was said is shown (all numbers PROPOSED). Tokens are as the tool counts them: read anew and written, and apart from them what came from the cache.
+
+Under the talk stand the [sentence](#the-sentence), with the time and the tokens of the keeper while it thinks, and the field. **Beside it**, in a window of at least 104 columns (PROPOSED): the keeper with its account, model and effort; each worker at work (`●`) with what it does right now, and each task that waits (`○`); how much of each account is used; and the last result, "Last result, t3.2: 41 of 44 checks pass": the last call that had a version and ended by itself, and no other. In a narrower window the tasks, the last result and how much of each account is used stand under the sentence.
+
+**Workers.** Every task: those at work, those that wait, and those that are over, the newest first. Beside the list, or under it in a narrow window: who is on the chosen one, for how long and with how many tokens, what it was asked, and what it does, in the same words as the talk.
+
+**Settings.** The keeper, `Stop` or `Go on`, `Open the dashboard`, `End this, start something new` (it cannot be undone, so its words say it), `Leave, work goes on`. What is chosen stays chosen when a row appears; when it is gone, Enter does nothing.
+
+**Instruments.** Every set, the newest first, each with its name, its time and the text that came with it, those of dropped ones too. Enter on one shows what changed since the set before of the same name, as `diff -ru` says it, and then its files as text. A link is shown as `-> ` and where it leads, and is not followed: it may lead out of the instrument. It only reads. The owner: "I just have to be aware of that, but I'm not accepting or refusing at harness level, but at the agent level".
+
+## The sentence
+
+The first row that applies.
+
+| When | Sentence |
+|---|---|
+| stopped | "Stopped. Enter goes on." |
+| trouble | the line in `log/trouble` while no engine runs, else "Less than 1 GB is free. I go on when there is room." (PROPOSED: the window looks at the disk itself) |
+| an agent is at work, whatever the accounts say: others may share the one that is closed | "2 workers are on it.", or "The keeper is thinking." when it runs alone. After the owner stopped the keeper, "2 workers are on it. The keeper waits for you." |
+| no account can start a session, and one is signed out | "Claude 1 is signed out. Enter signs in." |
+| the same, and a vendor would bill extra usage | "Paid extra usage is on for Claude 1. Switch it off in its settings; I check again." |
+| the same, and the accounts are closed | "Every account is used up until 14:20. I go on then." |
+| the same, and the first to open rests after a session that failed | "The last session of Claude 1 failed: connection reset. I try again at 14:20." with the words of the tool: it is not used up (PROPOSED) |
+| every open task names an account that only the owner can make usable | the sentence above on that account being signed out or billing extra usage, or "Claude 2 is not selected. Select it under Accounts, or tell me how to go on.", or "Claude 2 is not connected. Tell me how to go on." when it is gone |
+| the owner stopped the keeper and has not written since | "I stopped thinking. Tell me how to go on." |
+| nothing is left, and a version was given | "It is on branch hx/csv-export.", or "It is in the folder shop-csv-export. ..." |
+| nothing is left | "No agent is at work. Tell me how to go on." A service may still run |
+| else | what comes by itself |
+
+PROPOSED: three sentences for the last row: "An instrument is at work." (while a call runs), "I go on at 07:10." (the keeper's time, or the next limit that ends) and "I go on in a moment."
+
+`cargo run -p hx-tui --example alpha -- 80x24` prints all of them on made-up records.

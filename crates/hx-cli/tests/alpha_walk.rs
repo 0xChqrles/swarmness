@@ -15,11 +15,11 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use hx_bench::morning::{is_supervisor_running, open_verified_ledger};
+use hx_bench::records::{is_engine_running, open_verified_ledger};
 use hx_core::keeper::{
     calls, in_use, instruments, sessions, versions, SessionEnd, SessionState, GOAL,
 };
-use hx_core::Ledger;
+use hx_core::{load_charter, CharterState, Ledger};
 use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
 use rustix::termios::{tcsetwinsize, Winsize};
 use tempfile::TempDir;
@@ -531,11 +531,9 @@ fn choose_row(w: &mut Window, row: &str) {
 fn ends_it(place: &Place, mut w: Window) {
     w.chooses("End this, start something new");
     w.sees(&["What do you want?"]);
-    place.until("the engine has ended", || {
-        !is_supervisor_running(&place.home())
-    });
-    let state = place.with_ledger(|l| l.goal_state(GOAL));
-    assert_eq!(state.as_deref(), Some("ended"));
+    place.until("the engine has ended", || !is_engine_running(&place.home()));
+    let (state, _) = place.with_ledger(|l| load_charter(l, GOAL));
+    assert_eq!(state, CharterState::Ended);
     place.until("the parent has ended", || {
         place.processes("_goal").is_empty()
     });
@@ -767,9 +765,7 @@ fn a_call_and_a_queue_wake_the_keeper_and_a_page_shows_it() {
     w.chooses("Stop");
     w.sees(&["Stopped. Enter goes on."]);
     w.sees_no_more("localhost");
-    place.until("the engine has ended", || {
-        !is_supervisor_running(&place.home())
-    });
+    place.until("the engine has ended", || !is_engine_running(&place.home()));
     assert_eq!(page(), "");
     let home = place.home();
     let work = place.root().join("work");

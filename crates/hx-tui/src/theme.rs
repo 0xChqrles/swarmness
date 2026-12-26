@@ -31,8 +31,6 @@ pub const MUTE: Color = Color::Rgb(164, 164, 166);
 pub const INK: Color = Color::Rgb(238, 238, 234);
 /// A real gain.
 pub const GAIN: Color = Color::Rgb(158, 214, 72);
-/// A result nobody expected.
-pub const SURPRISE: Color = Color::Rgb(188, 130, 255);
 /// Waiting for the owner.
 pub const SIGNAL: Color = Color::Rgb(255, 92, 26);
 /// Stopped, refused, over a limit.
@@ -48,16 +46,6 @@ pub const GEMINI: Color = Color::Rgb(104, 156, 255);
 pub const IN: Color = Color::Rgb(70, 160, 90);
 pub const OUT: Color = Color::Rgb(205, 85, 90);
 pub const CODE: Color = Color::Rgb(125, 140, 215);
-
-const HEAT: [(u8, u8, u8); 7] = [
-    (38, 70, 235),
-    (20, 148, 196),
-    (22, 184, 110),
-    (190, 214, 40),
-    (255, 196, 20),
-    (255, 104, 16),
-    (255, 236, 220),
-];
 
 pub fn rgb(c: Color) -> (u8, u8, u8) {
     match c {
@@ -78,21 +66,4 @@ pub fn mix(a: Color, b: Color, t: f64) -> Color {
 pub fn luma(c: Color) -> f64 {
     let (r, g, b) = rgb(c);
     0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b)
-}
-
-fn ramp(stops: &[(u8, u8, u8)], t: f64) -> Color {
-    let last = stops.len() - 1;
-    let p = t.clamp(0.0, 1.0) * last as f64;
-    let i = (p.floor() as usize).min(last - 1);
-    let (a, b) = (stops[i], stops[i + 1]);
-    mix(
-        Color::Rgb(a.0, a.1, a.2),
-        Color::Rgb(b.0, b.1, b.2),
-        p - i as f64,
-    )
-}
-
-/// Colour of a measured value, from the floor (0) to the top of the scale (1).
-pub fn heat(t: f64) -> Color {
-    ramp(&HEAT, t)
 }

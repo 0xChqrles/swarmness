@@ -1,38 +1,15 @@
-//! Shared adapter data types matching `06-adapters.md`, `07-quota.md`, and `02-data-model.md`.
+//! Shared adapter data types of the tools (`docs/spec/tools.md`).
 
-use std::collections::BTreeMap;
-use std::fmt;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::{fmt, fs};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-/// Confidentiality clearance class (`08-privacy-and-release.md`, `02-data-model.md` §2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Clearance {
-    Open,
-    Private,
-    Sealed,
-}
+use crate::error::{AdapterError, Result};
 
-impl Clearance {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Open => "open",
-            Self::Private => "private",
-            Self::Sealed => "sealed",
-        }
-    }
-}
-
-impl fmt::Display for Clearance {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Official vendor tools / providers (`02-data-model.md` §2).
+/// Official vendor tools / providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
@@ -49,23 +26,6 @@ impl ProviderKind {
             Self::Agy => "agy",
         }
     }
-
-    pub fn family(&self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Codex => "gpt",
-            Self::Agy => "gemini",
-        }
-    }
-
-    /// Documented session ceiling (`06-adapters.md` §7).
-    pub fn default_session_ceiling(&self) -> u32 {
-        match self {
-            Self::Claude => 4,
-            Self::Codex => 2,
-            Self::Agy => 2,
-        }
-    }
 }
 
 impl fmt::Display for ProviderKind {
@@ -74,19 +34,14 @@ impl fmt::Display for ProviderKind {
     }
 }
 
-/// Refusal reasons from `preflight()` (`06-adapters.md` §2.1).
+/// Refusal reasons from `preflight()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreflightRefusalReason {
     BinaryMissing,
     VersionChanged,
-    DoctorMissing,
-    DoctorFailed,
     ApiKeyPresent,
-    OverflowNotAttested,
     NotSignedIn,
-    Quarantined,
-    Disabled,
     BareFlagForbidden,
 }
 
@@ -95,32 +50,10 @@ impl PreflightRefusalReason {
         match self {
             Self::BinaryMissing => "binary_missing",
             Self::VersionChanged => "version_changed",
-            Self::DoctorMissing => "doctor_missing",
-            Self::DoctorFailed => "doctor_failed",
             Self::ApiKeyPresent => "api_key_present",
-            Self::OverflowNotAttested => "overflow_not_attested",
             Self::NotSignedIn => "not_signed_in",
-            Self::Quarantined => "quarantined",
-            Self::Disabled => "disabled",
             Self::BareFlagForbidden => "bare_flag_forbidden",
         }
-    }
-
-    /// Whether this refusal must raise an owner alert (`06-adapters.md` §2.1).
-    pub fn should_alert(&self) -> bool {
-        matches!(
-            self,
-            Self::ApiKeyPresent
-                | Self::OverflowNotAttested
-                | Self::VersionChanged
-                | Self::NotSignedIn
-                | Self::BareFlagForbidden
-        )
-    }
-
-    /// Whether this refusal places the adapter in quarantine (`06-adapters.md` §2.1, §8).
-    pub fn should_quarantine(&self) -> bool {
-        matches!(self, Self::VersionChanged | Self::DoctorFailed)
     }
 }
 
@@ -130,15 +63,13 @@ impl fmt::Display for PreflightRefusalReason {
     }
 }
 
-/// Output of `Adapter::preflight()` (`06-adapters.md` §2.1).
+/// Output of `Adapter::preflight()`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreflightOutcome {
     pub ok: bool,
     pub tool: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_version: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub clearance: Option<Clearance>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<PreflightRefusalReason>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -147,17 +78,27 @@ pub struct PreflightOutcome {
 }
 
 impl PreflightOutcome {
+    /// The version of the tool, or the refusal as an error.
+    pub(crate) fn into_version(self) -> Result<String> {
+        match self.reason {
+            None => Ok(self.tool_version.unwrap_or_default()),
+            Some(reason) => Err(AdapterError::PreflightRefused {
+                tool: self.tool,
+                reason,
+                detail: self.detail,
+            }),
+        }
+    }
+
     pub fn ok(
         tool: impl Into<String>,
         tool_version: impl Into<String>,
-        clearance: Clearance,
         checked_at: DateTime<Utc>,
     ) -> Self {
         Self {
             ok: true,
             tool: tool.into(),
             tool_version: Some(tool_version.into()),
-            clearance: Some(clearance),
             reason: None,
             detail: None,
             checked_at,
@@ -174,7 +115,6 @@ impl PreflightOutcome {
             ok: false,
             tool: tool.into(),
             tool_version: None,
-            clearance: None,
             reason: Some(reason),
             detail,
             checked_at,
@@ -185,7 +125,7 @@ impl PreflightOutcome {
 /// The `window` of a row that says one thing only: the vendor would bill usage beyond the plan.
 pub const PAID_USAGE: &str = "paid extra usage";
 
-/// One row returned by `Adapter::probe_quota()` (`06-adapters.md` §2.2).
+/// One row returned by `Adapter::probe_quota()`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaProbeRow {
     pub provider: String,
@@ -216,96 +156,53 @@ impl QuotaProbeRow {
     }
 }
 
-/// Ceilings supplied to `Adapter::start()` (`06-adapters.md` §2.3).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LegCeilings {
-    /// Agent-time ceiling in seconds (default 5400 = 90 minutes, D15).
-    pub agent_seconds: u64,
-    #[serde(default)]
-    pub input_tokens: Option<u64>,
-    #[serde(default)]
-    pub quota_points: Option<f64>,
-}
-
-impl Default for LegCeilings {
-    fn default() -> Self {
-        Self {
-            agent_seconds: 5400,
-            input_tokens: None,
-            quota_points: None,
-        }
-    }
-}
-
-/// Input to `Adapter::start()` (`06-adapters.md` §2.3).
+/// A session to start.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LegStartSpec {
+    /// Its ID.
     pub leg: String,
-    pub question: String,
-    pub tool: String,
     pub model: String,
-    /// Root directory of the leg's local clone in zone W.
+    /// The folder that the session works in.
     pub clone: PathBuf,
-    /// Path to `brief.md` (relative to `clone` or absolute).
+    /// The file with the prompt, relative to `clone` or absolute.
     pub brief: PathBuf,
-    /// Harness-owned directory for raw audit stdout/stderr capture.
+    /// Where what the tool prints goes.
     pub raw_dir: PathBuf,
-    #[serde(default)]
-    pub ceilings: LegCeilings,
-    /// Pack-declared build environment variables (checked against the API-key guard).
-    #[serde(default)]
-    pub pack_env: BTreeMap<String, String>,
 }
 
-/// Why the harness itself stopped a running leg (`06-adapters.md` §2.6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StopReason {
-    Ceiling,
-    Verdict,
-    Hung,
-    OwnerStop,
-    Limit,
-}
-
-impl StopReason {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Ceiling => "ceiling",
-            Self::Verdict => "verdict",
-            Self::Hung => "hung",
-            Self::OwnerStop => "owner_stop",
-            Self::Limit => "limit",
-        }
+impl LegStartSpec {
+    pub(crate) fn prompt(&self) -> Result<String> {
+        Ok(fs::read_to_string(self.clone.join(&self.brief))?)
     }
 }
 
-/// Handle returned by `Adapter::start()` and `Adapter::resume()` (`06-adapters.md` §2.3).
+/// A session that was started.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionHandle {
-    pub leg: String,
-    pub tool: String,
     pub tool_version: String,
     pub pid: u32,
     pub pgid: u32,
-    pub session: Option<String>,
-    #[serde(default)]
-    pub clone: PathBuf,
     pub raw_stdout: PathBuf,
     pub raw_stderr: PathBuf,
     pub started_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stopped_by_harness: Option<StopReason>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<i32>,
-    /// Pack-declared build environment variables preserved across `resume()` calls.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub pack_env: BTreeMap<String, String>,
 }
 
-/// Token counts by type (`02-data-model.md` §5.4, §9.3).
+impl SessionHandle {
+    /// What the tool has printed so far: stdout and stderr. A byte that is no text hides nothing.
+    pub(crate) fn what_it_wrote(&self) -> Result<(String, String)> {
+        let read = |file: &Path| match fs::read(file) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(String::new()),
+            read => read.map(|raw| String::from_utf8_lossy(&raw).into_owned()),
+        };
+        Ok((read(&self.raw_stdout)?, read(&self.raw_stderr)?))
+    }
+}
+
+/// Token counts by type.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenCounts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -333,19 +230,6 @@ impl TokenCounts {
             && self.output.is_none()
             && self.reasoning.is_none()
     }
-
-    pub fn add_assign(&mut self, other: &TokenCounts) {
-        fn add_opt(a: &mut Option<u64>, b: Option<u64>) {
-            if let Some(bv) = b {
-                *a = Some(a.unwrap_or(0) + bv);
-            }
-        }
-        add_opt(&mut self.input, other.input);
-        add_opt(&mut self.cached_input, other.cached_input);
-        add_opt(&mut self.cache_creation, other.cache_creation);
-        add_opt(&mut self.output, other.output);
-        add_opt(&mut self.reasoning, other.reasoning);
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,7 +247,7 @@ pub enum LimitWhat {
     Unknown,
 }
 
-/// The five normalised event variants (`02-data-model.md` §9.3, `06-adapters.md` §2.4).
+/// The five normalised event variants.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NormalEventKind {
@@ -397,7 +281,7 @@ pub enum NormalEventKind {
     },
 }
 
-/// One line in `normal.stream.jsonl` (`02-data-model.md` §9.3).
+/// One line in `normal.stream.jsonl`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NormalEvent {
     pub v: u32,
@@ -423,8 +307,6 @@ pub struct ParsedStream {
     pub malformed_lines: usize,
     pub session_id: Option<String>,
     pub auth_error: Option<String>,
-    pub refused_error: Option<String>,
-    pub context_error: Option<String>,
     /// The tool's own words for its last error, also when no rule knows them (a wrong model name).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
@@ -463,65 +345,5 @@ impl ParsedStream {
             .iter()
             .filter(|ev| matches!(ev.kind, NormalEventKind::Limit { .. }))
             .collect()
-    }
-
-    /// Serializes normalised events to JSONL format.
-    pub fn to_jsonl(&self) -> crate::error::Result<String> {
-        let mut out = String::new();
-        for ev in &self.events {
-            out.push_str(&serde_json::to_string(ev)?);
-            out.push('\n');
-        }
-        Ok(out)
-    }
-}
-
-/// The ten outcome classes returned by `Adapter::classify()` (`06-adapters.md` §3).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum EndClass {
-    Ok,
-    Quota(Option<DateTime<Utc>>),
-    Throttle,
-    Context,
-    Auth,
-    Denied,
-    Refused,
-    Hung,
-    NoArtifact,
-    Error,
-}
-
-impl EndClass {
-    /// Short uppercase class name matching `06-adapters.md` and `fixtures/README.md`.
-    pub fn code(&self) -> &'static str {
-        match self {
-            Self::Ok => "OK",
-            Self::Quota(_) => "QUOTA",
-            Self::Throttle => "THROTTLE",
-            Self::Context => "CONTEXT",
-            Self::Auth => "AUTH",
-            Self::Denied => "DENIED",
-            Self::Refused => "REFUSED",
-            Self::Hung => "HUNG",
-            Self::NoArtifact => "NO_ARTIFACT",
-            Self::Error => "ERROR",
-        }
-    }
-
-    pub fn resets_at(&self) -> Option<DateTime<Utc>> {
-        match self {
-            Self::Quota(ts) => *ts,
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Display for EndClass {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Quota(Some(ts)) => write!(f, "QUOTA({})", ts.to_rfc3339()),
-            Self::Quota(None) => f.write_str("QUOTA(null)"),
-            _ => f.write_str(self.code()),
-        }
     }
 }

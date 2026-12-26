@@ -1,4 +1,4 @@
-//! What a session does, read from its raw stream while it grows (`06-adapters.md` §12).
+//! What a session does, read from its raw stream while it grows (`docs/spec/tools.md`).
 
 use std::collections::HashMap;
 

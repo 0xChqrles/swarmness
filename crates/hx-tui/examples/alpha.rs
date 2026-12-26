@@ -30,12 +30,7 @@ impl Home {
     pub fn new(goal: &str) -> Self {
         let dir = TempDir::new().expect("folder");
         let mut l = Ledger::open(dir.path()).expect("ledger");
-        let text = json!(goal);
-        let charter = format!(
-            "[goal]\nstatement = {text}\ntaste_of = \"owner\"\n[done]\ntext = {text}\n\
-             [budget]\nowner_minutes_per_week = 30\n"
-        );
-        record_charter(&mut l, GOAL, &charter, "owner").expect("charter");
+        record_charter(&mut l, GOAL, goal).expect("charter");
         let file = json!({"project": "shop"});
         std::fs::write(dir.path().join("goal.json"), file.to_string()).expect("goal.json");
         let mut home = Self { dir, l };

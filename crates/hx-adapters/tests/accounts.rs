@@ -696,22 +696,12 @@ fn what_one_goal_notes_another_does_not_undo() {
 fn codex_drops_its_own_sandbox_only_with_full_access() {
     let mut cfg = CodexAdapterConfig::default();
     let bypass = "--dangerously-bypass-approvals-and-sandbox".to_string();
-    let both = |cfg: &CodexAdapterConfig| {
-        [
-            CodexAdapter::build_start_args(cfg, "do it", ""),
-            CodexAdapter::build_resume_args(cfg, "s1", "go on"),
-        ]
-    };
-    for args in both(&cfg) {
-        let args = args.unwrap();
-        assert!(args.contains(&"workspace-write".to_string()) && !args.contains(&bypass));
-    }
+    let args = CodexAdapter::build_start_args(&cfg, "do it", "").unwrap();
+    assert!(args.contains(&"workspace-write".to_string()) && !args.contains(&bypass));
     cfg.full_access = true;
-    for args in both(&cfg) {
-        let args = args.unwrap();
-        assert!(!args.contains(&"--sandbox".to_string()) && args.contains(&bypass));
-        assert!(args.contains(&"--skip-git-repo-check".to_string()));
-    }
+    let args = CodexAdapter::build_start_args(&cfg, "do it", "").unwrap();
+    assert!(!args.contains(&"--sandbox".to_string()) && args.contains(&bypass));
+    assert!(args.contains(&"--skip-git-repo-check".to_string()));
 }
 
 fn hx_stub() -> PathBuf {
@@ -1167,14 +1157,10 @@ fn a_session_of_each_tool_has_full_access() {
         let mut handle = adapter
             .start(&LegStartSpec {
                 leg: "w1".to_string(),
-                question: String::new(),
-                tool: vendor.to_string(),
                 model: String::new(),
                 clone: folder.clone(),
                 brief: session.join("prompt.md"),
                 raw_dir: session.join("raw"),
-                ceilings: Default::default(),
-                pack_env: BTreeMap::new(),
             })
             .unwrap();
         let start = Instant::now();

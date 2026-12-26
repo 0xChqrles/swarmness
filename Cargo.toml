@@ -2,11 +2,9 @@
 resolver = "2"
 members = [
     "crates/hx-core",
-    "crates/hx-judge",
     "crates/hx-bench",
     "crates/hx-adapters",
     "crates/hx-cli",
-    "crates/hx-release",
     "crates/hx-tui",
 ]
 
@@ -16,14 +14,11 @@ edition = "2021"
 
 [workspace.dependencies]
 hx-core = { path = "crates/hx-core" }
-hx-judge = { path = "crates/hx-judge" }
 hx-bench = { path = "crates/hx-bench" }
 hx-adapters = { path = "crates/hx-adapters" }
-hx-release = { path = "crates/hx-release" }
 hx-tui = { path = "crates/hx-tui" }
 
 chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 fs2 = "0.4"
 hex = "0.4"

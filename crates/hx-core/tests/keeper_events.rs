@@ -1,4 +1,4 @@
-//! The records of a goal with a keeper and workers (`docs/spec/02-data-model.md` §14).
+//! The records of a goal with a keeper and workers (`docs/spec/records.md`).
 
 use hx_core::keeper::*;
 use hx_core::Ledger;
@@ -419,7 +419,7 @@ fn one_line_is_the_last_one_with_words_and_it_is_cut() {
 }
 
 #[test]
-fn ids_count_from_these_records_only_and_lists_follow_the_number() {
+fn ids_count_on_and_lists_follow_the_number() {
     let mut h = Home::new();
     for (prefix, first) in [
         ("t", "t1"),
@@ -433,14 +433,6 @@ fn ids_count_from_these_records_only_and_lists_follow_the_number() {
     }
     assert!(next_id(&h.l, "s").is_err());
 
-    // Another record with the same letter moves the ledger's own counter, not this one.
-    h.add(
-        "observation.recorded",
-        "watcher",
-        json!({"id": "o40", "metric": "m", "value": 1, "source": "import"}),
-    );
-    assert_eq!(h.l.next_id("o").unwrap(), "o41");
-    assert_eq!(next_id(&h.l, "o").unwrap(), "o1");
     for n in [2, 10, 9] {
         h.add(
             "message.said",

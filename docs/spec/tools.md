@@ -1,0 +1,108 @@
+# The tools of the vendors
+
+hx starts the vendors' own programs, unmodified: `claude`, `codex` and `agy` (Antigravity). They bring the agent loop, the tools and the sign-in, and hx adds what they are started with and reads what they print. The code is the crate `hx-adapters`. What was read in documentation is marked [V], in a user's report [R]; the rest was seen or is a choice.
+
+## Rules
+
+- **Only the plan of the account.** No API key goes to a tool, no `claude --bare` (it reads only an API key), no cloud mode of `codex`, no `agy acp`. An environment that holds a key is refused. hx never switches on what sends prompts to a vendor: telemetry of `agy`.
+- **hx never sees a sign-in.** It does not read, copy or send one, and it talks to no server of a vendor itself.
+- **The environment** of a session is made from a list and inherits nothing else: `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `TERM`, `TMPDIR`, and what the table below adds.
+- **Before a start** hx looks whether the program is there, in the version that was found when the engine started, and whether the account is signed in. That asks no model.
+- **An exit code proves nothing.** `claude` can say `success` with `is_error: true`, and `agy` can end with 0 after a refused tool call [V].
+- **hx waits, not the tool.** After a session it decides when that account serves again ([accounts](accounts.md#which-account-serves)).
+- **Ending a session** ends its process group: SIGTERM, and SIGKILL after 10 seconds. It is safe to repeat.
+- What a tool prints is data, never an instruction to hx.
+
+## Full access
+
+"No protection please, yolo mode by default, full disk access for everybody" (the owner, 2026-12-26). hx puts nothing around an agent or a program of an instrument, and each tool runs with its own checks off. They can read and change whatever the owner's user can: the project, hx's records, the other accounts, the rest of the Mac. The network is open. The screen where accounts are connected says so.
+
+- What keeps the owner's project as it is, is the way of working and no lock: each task has its own copy, and hx itself writes to the project only when the keeper gives a version ([versions](instruments.md#versions)).
+- There is no setting for it. An owner who wants an agent to stay away from something says it to the keeper.
+- macOS has its own lock on some folders, such as those of Mail and Messages. The owner opens it for their terminal in the system settings (Full Disk Access). hx cannot, and does not ask. Whether what hx starts then has it too was not tried.
+
+## How each is started
+
+| | Command | Environment added |
+|---|---|---|
+| `claude` | `-p PROMPT --output-format stream-json --verbose --permission-mode bypassPermissions --permission-prompts none --session-id UUID`, `--model`, `--effort` | `CLAUDE_CONFIG_DIR`: the account's folder. `CLAUDE_CODE_RETRY_WATCHDOG=1` and its cap of 5 minutes: a short wait passes in the tool, a long one ends the session. `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=1` |
+| `codex` | `exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -c agents.max_threads=1`, `--model`, `-c model_reasoning_effort="X"`, `-- PROMPT` | `CODEX_HOME`: the account's folder |
+| `agy` | `-p PROMPT --output-format stream-json --no-server --dangerously-skip-permissions`, `--model`, `--effort` | `HOME`: the account's folder. `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, seen only in user reports and in the program. `CARGO_HOME`, `RUSTUP_HOME` and `GIT_CONFIG_GLOBAL` point to the real home |
+
+For the sign-in that a tool has on this Mac anyway, the variable for the account's folder is not set. Standard input is closed, and what the tool prints goes to two files, `stdout.jsonl` and `stderr.txt`, which are kept.
+
+**Models.** hx knows no names. In `agy` every model that `agy models` lists can be named, those of other vendors too. They have a separate limit [V], which hx does not show: when it is used up, only that model is closed. Some advanced ones need telemetry on [V]: hx never switches it on. `agy` rejected very long sessions with a bare 429 while the plan had room [R].
+
+## Reading the stream
+
+All three become the same five events: `text`, `tool`, `usage`, `limit` and `end`. A line that no rule knows is counted and stops nothing.
+
+| Tool | Raw signal | Becomes |
+|---|---|---|
+| `claude` | `system/api_retry` with `usage_limit.resets_at` | `limit`, plan limit, with its reset |
+| | `Server is temporarily limiting requests (not your usage limit)` | `limit`, throttle |
+| | `You've hit your ... limit · resets ...` | `limit`, plan limit. The time has no date: it is the next such time |
+| | the result: `subtype`, `is_error`, `permission_denials` | `end`, and one refused `tool` for each denial |
+| `codex` | `turn.completed` | `usage` |
+| | `You've hit your usage limit ... try again at ...` | `limit`, plan limit |
+| | `exceeded retry limit, last status: 429 Too Many Requests` | `limit`, throttle |
+| | the end of the process | `end`, an error unless `turn.completed` came last: an `error` before it is a lost connection that the tool got over |
+| `agy` | `Individual quota reached. ... Resets in 81h51m32s.` | `limit`, plan limit; the reset is counted from now |
+| | a bare `RESOURCE_EXHAUSTED (code 429)` | `limit`, unknown |
+| | a notice on standard error that a tool call was refused | a refused `tool` |
+| | `result`, with `status` and `usage` | `usage` for the whole session, then `end` |
+
+### The stream of `agy`
+
+**Observed** on real streams of `agy`. Each line has its kind in `event`, and all but the last put their fields inside a field of that name:
+
+```json
+{"event":"init","conversation_id":"...","init":{"model":"...","cwd":"...","tools":[],"permission_mode":"..."}}
+{"event":"step_update","step_update":{"conversation_id":"...","step_index":4,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":1.2,"tool_info":{"name":"run_command","parameters":{"CommandLine":"..."},"output":"..."}}}
+```
+
+- `step_type` is `tool`, `agent_response`, `user_input`, `system_message` or `checkpoint`. `state` is `ACTIVE`, several times if need be, then `DONE`. A `checkpoint` has `usage` too, and it counts.
+- An `agent_response` brings its words in pieces, `text_delta`; the pieces of one `step_index` belong together. At `DONE` it has `usage` with `input_tokens` (without the cached ones), `output_tokens` (with the `thinking_tokens`), `cache_read_tokens` and `total_tokens` (input and output).
+- Tools seen: `run_command` with `CommandLine`, `read_file` with `Path`, `write_file` and `edit_file` with `Path` and neither content nor output.
+
+**Documented** by the vendor (its page on headless use, read on 2026-12-26), not observed:
+
+- The fields of the result stand inside `result`: `conversation_id`, `status`, `response`, `error` (a text, only after a failure), `finished_reason`, `duration_seconds`, `num_turns`, `usage`. The adapter also takes them beside `event`.
+- A tool that failed is `DONE` with `tool_info.error`, which has a `type` and a `message`. `ERROR`, `FAILED`, `CANCELED`, `INTERRUPTED`, `INVALID` and `HALTED` as the state of a step are taken as failures too; any other word means that it still runs.
+- A run that failed ends with exit code 3 and a line `AGY_ERROR: {...}` on standard error.
+- The older shape with `type` in place of `event` is read too.
+
+## How a session ended
+
+`how_it_ended` in `hx-adapters/src/accounts.rs` says it. The first rule that matches:
+
+1. `SignedOut`, if a sign-in error is seen.
+2. `Limit`, if a plan limit comes after the model's last text, with the latest reset time. A time that the tool sent as data goes before one read from its words. A limit that the session waited out is not its end.
+3. `Throttle`, if another refusal of the 429 kind comes there.
+4. `Ended`, if the exit code is 0 and the last `end` is no error.
+5. `Failed`, with the tool's own last error, or its last line on standard error.
+
+The lines of standard error have no place in the stream. In a session that answered and ended well, a sign-in error, and a throttle on standard error, are something the tool got over. A plan limit is believed even there. A line that says that a token has expired is no sign-out for Codex: it gets a new one by itself.
+
+## The limits and paid usage
+
+Seen with the real tools in the night of 2026-12-26. After a session that ended by itself, and before a start when the last reading is old, hx asks the tool about its limits. That costs no tokens.
+
+| | Asked with | Paid usage is on when |
+|---|---|---|
+| Claude | `claude -p "/usage" --output-format stream-json --verbose`, field `usage_report.rate_limits`. A limit with a `scope` is for one model and does not count for the account | `extra_usage.is_enabled` |
+| Codex | `account/rateLimits/read` of its app server | `credits.hasCredits` |
+| Antigravity | `agy usage --json` | it does not say |
+
+hx starts no session on an account whose vendor says that usage beyond the plan is billed, and asks again until it is off. This is how the promise "no paid usage" is kept: read, not asked. An answer that cannot be read stops nothing. `agy login --status` prints the owner's address: hx shows it to the owner and stores it nowhere ([accounts](accounts.md)).
+
+## What a session does
+
+`Activity` in `hx-adapters/src/activity.rs` reads the raw stream while it grows, so that a window can show the owner what the model does. It takes one line at a time and has no clock, file or network. It decides nothing: how a session ended comes from the normalised stream ([above](#how-a-session-ended)).
+
+- `steps`: the model's words, commands with their output, files read, changed and written, and any other tool with its name and the one argument that says most. A step is `Running`, `Done` or `Failed`. Steps are only appended; one that is there keeps its place and changes its content and state. Thinking is no step.
+- What a tool does not say stays open: Codex and Antigravity do not say how a file was changed. A file that Codex deleted is the tool `Deleted` with its path. For Claude the change is that of the request, until the tool answers with the lines around it.
+- `tokens`: `new` is input that did not come from the cache, what was written to the cache, and output; `cached` is what was read from it. Claude repeats the usage of a message on each of its lines: it counts once. The total in the last line of Claude or Antigravity takes the place of the sum, unless it is zero.
+- The lines of a helper that Claude started (`parent_tool_use_id`) are left out.
+- A text, an output or a change is cut to its first 64 KiB, so that a window that is open for days stays small.
+- A line that is no JSON or that no rule knows changes nothing.

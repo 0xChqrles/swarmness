@@ -1,4 +1,4 @@
-//! The calls of instruments (`docs/spec/03-pack-interface.md` §13): each is one start of a `run`,
+//! The calls of instruments (`docs/spec/instruments.md`): each is one start of a `run`,
 //! and as many run at once as the agents like. hx never starts one again by itself: a second start
 //! could do a thing in the world twice.
 
@@ -13,7 +13,6 @@ use hx_core::keeper::{calls, next_id, one_line, Call, CUT_OFF, ENDED, FAILED, ST
 use hx_core::Ledger;
 
 use crate::ask::{named_version, Run};
-use crate::bench::BenchService;
 use crate::common::{plain, Result};
 use crate::instrument::{
     begin, find_in_use, fresh_output, instrument_dir, last_bytes, program, short, shorten,
@@ -22,6 +21,7 @@ use crate::instrument::{
 use crate::keeper_loop::{
     end_leftover, fresh_dir, record, refused, remove, KeeperLoop, BROKE_OFF, STOP_GRACE,
 };
+use crate::records::Records;
 
 pub(crate) struct Running {
     call: Call,
@@ -43,13 +43,13 @@ pub(crate) struct Waiting {
 }
 
 /// `$HX_CALL`: a folder for the program, which stays.
-pub(crate) fn call_dir(bench: &BenchService, id: &str) -> PathBuf {
-    bench.home_dir().join("calls").join(id)
+pub(crate) fn call_dir(records: &Records, id: &str) -> PathBuf {
+    records.home_dir().join("calls").join(id)
 }
 
 /// What hx keeps of a call, in the same folder.
-pub(crate) fn call_desk(bench: &BenchService, id: &str) -> PathBuf {
-    call_dir(bench, id).join(".hx")
+pub(crate) fn call_desk(records: &Records, id: &str) -> PathBuf {
+    call_dir(records, id).join(".hx")
 }
 
 /// The copy of a version that a call works in.
@@ -73,13 +73,13 @@ impl KeeperLoop {
     /// Starts a call for the worker of `task`, or for the keeper.
     pub(crate) fn run(
         &mut self,
-        bench: &mut BenchService,
+        records: &mut Records,
         task: Option<&str>,
         asked: Run,
         now: DateTime<Utc>,
     ) -> Result<String> {
-        let set = find_in_use(bench.ledger(), &asked.name)?;
-        if !can_start(&instrument_dir(bench, &set.id).join("run")) {
+        let set = find_in_use(records.ledger(), &asked.name)?;
+        if !can_start(&instrument_dir(records, &set.id).join("run")) {
             let words = format!("{} has no run that can start", set.name);
             return Err(refused(&words));
         }
@@ -89,12 +89,12 @@ impl KeeperLoop {
             ));
         }
         let version = match (asked.version.as_deref(), task) {
-            (Some("."), Some(task)) => Some(self.keep(bench, task, None)?.id),
-            (Some(id), _) => Some(named_version(bench.ledger(), id)?.id),
+            (Some("."), Some(task)) => Some(self.keep(records, task, None)?.id),
+            (Some(id), _) => Some(named_version(records.ledger(), id)?.id),
             (None, _) => None,
         };
         let call = Call {
-            id: next_id(bench.ledger(), "c")?,
+            id: next_id(records.ledger(), "c")?,
             instrument: set.name,
             set: set.id,
             task: task.map(String::from),
@@ -106,9 +106,9 @@ impl KeeperLoop {
             ended_at: None,
         };
         // Before its program: after a crash in between, somebody still hears of this call.
-        record(bench, "call.changed", &call)?;
+        record(records, "call.changed", &call)?;
         let id = call.id.clone();
-        match self.start_call(bench, &call, &asked) {
+        match self.start_call(records, &call, &asked) {
             Ok(child) => {
                 self.calls.push(Running { call, child });
                 // As each of them has it from the folder it works in.
@@ -118,16 +118,16 @@ impl KeeperLoop {
             }
             Err(e) => {
                 let end = format!("{FAILED}, it could not be started: {}", plain(e));
-                self.close_call(bench, call, end.clone(), now)?;
+                self.close_call(records, call, end.clone(), now)?;
                 Err(refused(&format!("{id} {end}")))
             }
         }
     }
 
-    fn start_call(&self, bench: &BenchService, call: &Call, asked: &Run) -> Result<Child> {
-        let (dir, desk) = (call_dir(bench, &call.id), call_desk(bench, &call.id));
+    fn start_call(&self, records: &Records, call: &Call, asked: &Run) -> Result<Child> {
+        let (dir, desk) = (call_dir(records, &call.id), call_desk(records, &call.id));
         fresh_dir(&dir)?;
-        let file = instrument_dir(bench, &call.set).join("run");
+        let file = instrument_dir(records, &call.set).join("run");
         let mut run = program(&self.config, &call.instrument, &file, &desk)?;
         run.args(&asked.args)
             .env("HX_CALL", &dir)
@@ -145,14 +145,10 @@ impl KeeperLoop {
     }
 
     /// Hears what the programs ask, and takes note of those that have ended.
-    pub(crate) fn see_to_calls(
-        &mut self,
-        bench: &mut BenchService,
-        now: DateTime<Utc>,
-    ) -> Result<()> {
+    pub(crate) fn see_to_calls(&mut self, records: &mut Records, now: DateTime<Utc>) -> Result<()> {
         let (mut ended, mut groups) = (Vec::new(), Vec::new());
         for Running { call, child } in &mut self.calls {
-            let desk = call_desk(bench, &call.id);
+            let desk = call_desk(records, &call.id);
             match child.try_wait()? {
                 Some(status) => {
                     ended.push((call.id.clone(), how_it_ended(status)));
@@ -164,34 +160,34 @@ impl KeeperLoop {
             }
         }
         for Running { call, .. } in &self.calls {
-            let desk = call_desk(bench, &call.id);
-            self.answer_program(bench, &desk, &call.instrument, Some(&call.id), now)?;
+            let desk = call_desk(records, &call.id);
+            self.answer_program(records, &desk, &call.instrument, Some(&call.id), now)?;
         }
         end_groups(&groups);
         for (id, end) in ended {
-            self.end_call(bench, &id, end, now)?;
+            self.end_call(records, &id, end, now)?;
         }
         Ok(())
     }
 
     pub(crate) fn stop_call(
         &mut self,
-        bench: &mut BenchService,
+        records: &mut Records,
         id: &str,
         why: &str,
         now: DateTime<Utc>,
     ) -> Result<String> {
-        if find_call(bench.ledger(), id)?.end.is_some() {
+        if find_call(records.ledger(), id)?.end.is_some() {
             return Err(refused(&format!("{id} has already ended")));
         }
-        self.end_call(bench, id, format!("{STOPPED}{why}"), now)?;
+        self.end_call(records, id, format!("{STOPPED}{why}"), now)?;
         Ok(format!("{id} is stopped"))
     }
 
     /// Ends what is left of its processes, and then the call. `true` when nothing of it runs.
     fn end_call(
         &mut self,
-        bench: &mut BenchService,
+        records: &mut Records,
         id: &str,
         end: String,
         now: DateTime<Utc>,
@@ -202,35 +198,35 @@ impl KeeperLoop {
         let Running { call, mut child } = self.calls.remove(n);
         let gone = stop_process_group(child.id(), STOP_GRACE);
         let _ = child.try_wait();
-        self.close_call(bench, call, end, now)?;
+        self.close_call(records, call, end, now)?;
         Ok(gone)
     }
 
     /// Writes how a call ended whose processes have gone, and tells those who wait for it.
     fn close_call(
         &mut self,
-        bench: &mut BenchService,
+        records: &mut Records,
         mut call: Call,
         end: String,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        let (id, desk) = (call.id.clone(), call_desk(bench, &call.id));
+        let (id, desk) = (call.id.clone(), call_desk(records, &call.id));
         // Once more: it may have ended right after it said something.
-        self.answer_program(bench, &desk, &call.instrument, Some(&id), now)?;
+        self.answer_program(records, &desk, &call.instrument, Some(&id), now)?;
         // A folder that stays costs room, and nothing else.
         let _ = remove(&copy_in(&desk));
         let printed = |name: &str| one_line(&last_bytes(&desk.join(name)));
         let complaint = end.starts_with(FAILED).then(|| printed("err")).flatten();
         call.line = complaint.or_else(|| printed("out"));
         call.end = Some(end);
-        record(bench, "call.changed", &call)?;
+        record(records, "call.changed", &call)?;
 
         let all = std::mem::take(&mut self.waits);
         let (told, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|w| w.call == id);
         self.waits = others;
         for wait in told {
-            let done = self.look(bench, Some(&id), true, now);
-            self.reply(bench, &wait.session, wait.request, done, true)?;
+            let done = self.look(records, Some(&id), true, now);
+            self.reply(records, &wait.session, wait.request, done, true)?;
         }
         Ok(())
     }
@@ -238,7 +234,7 @@ impl KeeperLoop {
     /// Ends every call. `why` says what became of hx.
     pub(crate) fn cut_off_calls(
         &mut self,
-        bench: &mut BenchService,
+        records: &mut Records,
         why: &str,
         now: DateTime<Utc>,
     ) -> Result<bool> {
@@ -247,7 +243,7 @@ impl KeeperLoop {
         let mut gone = true;
         while let Some(Running { call, .. }) = self.calls.first() {
             let id = call.id.clone();
-            gone &= self.end_call(bench, &id, format!("{CUT_OFF}{why}"), now)?;
+            gone &= self.end_call(records, &id, format!("{CUT_OFF}{why}"), now)?;
         }
         Ok(gone)
     }
@@ -255,14 +251,14 @@ impl KeeperLoop {
     /// After a crash: a call that has no end gets one, and nothing of it goes on.
     pub(crate) fn recover_calls(
         &mut self,
-        bench: &mut BenchService,
+        records: &mut Records,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        let mut open = calls(bench.ledger())?;
+        let mut open = calls(records.ledger())?;
         open.retain(|c| c.end.is_none());
         for call in open {
-            end_leftover(&call_desk(bench, &call.id));
-            self.close_call(bench, call, format!("{CUT_OFF}{BROKE_OFF}"), now)?;
+            end_leftover(&call_desk(records, &call.id));
+            self.close_call(records, call, format!("{CUT_OFF}{BROKE_OFF}"), now)?;
         }
         Ok(())
     }

@@ -1,7 +1,7 @@
-//! The services of a goal (`docs/spec/03-pack-interface.md` §13): the `serve` of each instrument in
+//! The services of a goal (`docs/spec/instruments.md`): the `serve` of each instrument in
 //! use, that hx keeps running at one address, and the `stop` that it starts before such an
 //! instrument ends for good. The service named `page` is the one that the owner's window shows
-//! (`docs/spec/12-strategist-and-owner-loop.md` §15).
+//! (`docs/spec/keeper.md`).
 
 use std::fs;
 use std::net::{TcpListener, TcpStream};
@@ -14,12 +14,12 @@ use hx_adapters::accounts::can_start;
 use hx_adapters::stop_process_group;
 use hx_core::keeper::{instruments_in_use, GoalFile, Instrument};
 
-use crate::bench::BenchService;
 use crate::common::{atomic_write_bytes, atomic_write_json, plain, Result};
 use crate::instrument::{begin, instrument_dir, last_bytes, program, shorten, MOST_OUTPUT};
 use crate::keeper_loop::{
     end_leftover, entries, forget_leader, remove, KeeperConfig, KeeperLoop, STOP_GRACE,
 };
+use crate::records::Records;
 
 const AGAIN_AFTER: StdDuration = StdDuration::from_secs(10);
 /// How long a `stop` may take.
@@ -38,9 +38,9 @@ pub(crate) struct Service {
 }
 
 impl Service {
-    fn new(bench: &BenchService, set: &Instrument) -> Self {
+    fn new(records: &Records, set: &Instrument) -> Self {
         Self {
-            desk: service_desk(bench, &set.name),
+            desk: service_desk(records, &set.name),
             set: set.id.clone(),
             serve: None,
             again_at: None,
@@ -75,8 +75,8 @@ impl Service {
 }
 
 /// What hx keeps of a service: `out`, `pid.json`, its `ask`, and `trouble` for the owner's window.
-fn service_desk(bench: &BenchService, name: &str) -> PathBuf {
-    bench.home_dir().join("services").join(name)
+fn service_desk(records: &Records, name: &str) -> PathBuf {
+    records.home_dir().join("services").join(name)
 }
 
 /// The same for its `stop`.
@@ -89,8 +89,8 @@ pub fn address(port: u16) -> String {
 }
 
 /// The port of an instrument, which it keeps for as long as the goal lives.
-pub(crate) fn port_of(bench: &BenchService, name: &str) -> Result<u16> {
-    let file = bench.home_dir().join("goal.json");
+pub(crate) fn port_of(records: &Records, name: &str) -> Result<u16> {
+    let file = records.home_dir().join("goal.json");
     let mut goal: GoalFile = serde_json::from_slice(&fs::read(&file)?)?;
     if let Some(port) = goal.ports.get(name) {
         return Ok(*port);
@@ -106,18 +106,18 @@ impl KeeperLoop {
     /// or closed.
     pub(crate) fn see_to_services(
         &mut self,
-        bench: &mut BenchService,
+        records: &mut Records,
         goes_on: bool,
         now: DateTime<Utc>,
         mono: StdDuration,
     ) -> Result<()> {
         let sets = match goes_on {
-            true => instruments_in_use(bench.ledger())?,
+            true => instruments_in_use(records.ledger())?,
             false => Vec::new(),
         };
         for set in &sets {
             let service = self.services.entry(set.name.clone());
-            service.or_insert_with(|| Service::new(bench, set));
+            service.or_insert_with(|| Service::new(records, set));
         }
         let mut over = Vec::new();
         for (name, service) in &mut self.services {
@@ -127,7 +127,7 @@ impl KeeperLoop {
             let set = sets.iter().find(|set| set.name == *name);
             // One that is put in use again while it ends has to end first.
             let Some(set) = set.filter(|_| service.stop.is_none()) else {
-                if service.end(&self.config, bench, name, mono) {
+                if service.end(&self.config, records, name, mono) {
                     remove(&desk.join("trouble"))?;
                     over.push(name.clone());
                 }
@@ -137,14 +137,14 @@ impl KeeperLoop {
                 // The next pass starts the new one, when what this one has asked is answered.
                 service.end_now();
                 remove(&desk.join("trouble"))?;
-                *service = Service::new(bench, set);
+                *service = Service::new(records, set);
             } else {
-                service.keep_up(&self.config, bench, name, self.has_room, mono)?;
+                service.keep_up(&self.config, records, name, self.has_room, mono)?;
             }
         }
         for (name, service) in &self.services {
             for desk in [&stop_desk(&service.desk), &service.desk] {
-                self.answer_program(bench, desk, name, None, now)?;
+                self.answer_program(records, desk, name, None, now)?;
             }
         }
         self.services.retain(|name, _| !over.contains(name));
@@ -161,17 +161,17 @@ impl KeeperLoop {
         self.services.clear();
     }
 
-    pub(crate) fn recover_services(&self, bench: &BenchService) {
-        for desk in entries(&bench.home_dir().join("services")) {
+    pub(crate) fn recover_services(&self, records: &Records) {
+        for desk in entries(&records.home_dir().join("services")) {
             end_leftover(&desk);
             end_leftover(&stop_desk(&desk));
         }
     }
 
     /// `running` or `has ended`, for an instrument in use that has a `serve`.
-    pub(crate) fn service_state(&self, bench: &BenchService, set: &Instrument) -> Option<&str> {
+    pub(crate) fn service_state(&self, records: &Records, set: &Instrument) -> Option<&str> {
         let runs = |s: &Service| s.serve.is_some() && s.set == set.id;
-        can_start(&instrument_dir(bench, &set.id).join("serve")).then(|| {
+        can_start(&instrument_dir(records, &set.id).join("serve")).then(|| {
             match self.services.get(&set.name).is_some_and(runs) {
                 true => "running",
                 false => "has ended",
@@ -182,18 +182,18 @@ impl KeeperLoop {
     /// The same in full, with the end of what it printed.
     pub(crate) fn look_at_service(
         &self,
-        bench: &BenchService,
+        records: &Records,
         set: &Instrument,
     ) -> Result<Option<String>> {
-        let Some(state) = self.service_state(bench, set) else {
+        let Some(state) = self.service_state(records, set) else {
             return Ok(None);
         };
-        let desk = service_desk(bench, &set.name);
+        let desk = service_desk(records, &set.name);
         let state = match fs::read_to_string(desk.join("trouble")) {
             Ok(trouble) => trouble,
             Err(_) => format!(
                 "its serve, {}: {state}",
-                address(port_of(bench, &set.name)?)
+                address(port_of(records, &set.name)?)
             ),
         };
         let printed = last_bytes(&desk.join("out"));
@@ -206,7 +206,7 @@ impl Service {
     fn keep_up(
         &mut self,
         config: &KeeperConfig,
-        bench: &BenchService,
+        records: &Records,
         name: &str,
         has_room: bool,
         mono: StdDuration,
@@ -218,14 +218,14 @@ impl Service {
             self.end_now();
             self.again_at = Some(mono + AGAIN_AFTER);
         }
-        let file = instrument_dir(bench, &self.set).join("serve");
+        let file = instrument_dir(records, &self.set).join("serve");
         let is_due = self.again_at.is_none_or(|at| at <= mono);
         if !is_due || !has_room || !can_start(&file) {
             return Ok(());
         }
         self.again_at = Some(mono + AGAIN_AFTER);
         let desk = &self.desk;
-        let port = port_of(bench, name)?;
+        let port = port_of(records, name)?;
         let start = || -> Result<Child> {
             let mut serve = program(config, name, &file, desk)?;
             begin(serve.env("PORT", port.to_string()), desk)
@@ -251,11 +251,11 @@ impl Service {
     fn end(
         &mut self,
         config: &KeeperConfig,
-        bench: &BenchService,
+        records: &Records,
         name: &str,
         mono: StdDuration,
     ) -> bool {
-        let file = instrument_dir(bench, &self.set).join("stop");
+        let file = instrument_dir(records, &self.set).join("stop");
         if self.stop.is_none() && can_start(&file) {
             let desk = stop_desk(&self.desk);
             let started =

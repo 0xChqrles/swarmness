@@ -1,9 +1,9 @@
-//! What the supervisor does for a goal with a keeper and workers, in place of its scheduler
-//! (`docs/spec/12-strategist-and-owner-loop.md` §15, `docs/spec/07-quota.md` §13).
+//! What the engine does for the keeper and the workers of a goal
+//! (`docs/spec/keeper.md`, `docs/spec/accounts.md`).
 //!
 //! The ledger holds everything that has to outlive this process. What is only in memory (the live
 //! sessions, their clocks, the calls and services of the instruments) is made again by
-//! [`Supervisor::with_keeper`].
+//! [`Engine::with_keeper`].
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,32 +19,29 @@ use chrono::{DateTime, Utc};
 use hx_adapters::accounts::{
     after, how_it_ended, note_limits, pick, Account, KeeperChoice, Pick, Tools, Want,
 };
-use hx_adapters::types::{
-    LegCeilings, LegStartSpec, NormalEventKind, ParsedStream, SessionHandle, StopReason,
-};
+use hx_adapters::types::{LegStartSpec, NormalEventKind, ParsedStream, SessionHandle};
 use hx_adapters::{is_process_group_alive, stop_process_group, Adapter};
 use hx_core::keeper::{
     calls, instruments_in_use, messages, next_id, sessions, talk, tasks, versions, wakes,
     went_back, Call, Instrument, Message, Role, Session, SessionEnd, SessionState, Task, TaskState,
     Version, Wake, WentBack, Who, CUT_OFF, ENDED, GOAL, PAGE, SAID_MAX_BYTES, START,
 };
-use hx_core::Ledger;
+use hx_core::{is_open, Ledger};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::alerts::AlertSink;
 use crate::ask;
-use crate::bench::BenchService;
 use crate::calls::{by_end, Running, Waiting};
 use crate::common::{
     atomic_write_bytes, atomic_write_json, plain, remove_tree_force, truncate_str_chars,
     BenchError, Result,
 };
+use crate::engine::Engine;
 use crate::instrument::{copy_folder, instrument_dir};
 use crate::keeper_prompt::{keeper_prompt, worker_prompt};
 use crate::leftovers::end_leftovers;
+use crate::records::Records;
 use crate::services::Service;
-use crate::supervisor::{run_until, Supervisor};
 use crate::versions::Versions;
 
 /// Without new output for this long, a worker is a reason to wake the keeper. PROPOSED.
@@ -129,11 +126,11 @@ struct Leader {
     started: Option<String>,
 }
 
-impl<S: AlertSink> Supervisor<S> {
+impl Engine {
     /// Takes up a goal, after a crash too: no session is taken over, and no work is lost.
     pub fn with_keeper(mut self, config: KeeperConfig) -> Result<Self> {
         let mut keeper = KeeperLoop {
-            versions: Versions::open(self.bench.home_dir()),
+            versions: Versions::open(self.records.home_dir()),
             config,
             live: BTreeMap::new(),
             calls: Vec::new(),
@@ -146,37 +143,36 @@ impl<S: AlertSink> Supervisor<S> {
             last_pass: None,
             is_cleared: false,
         };
-        keeper.recover(&mut self.bench, self.clock.now())?;
+        keeper.recover(&mut self.records, self.clock.now())?;
         self.keeper = Some(keeper);
         Ok(self)
     }
 
     pub(crate) fn tick_keeper(&mut self, now: DateTime<Utc>, now_mono: StdDuration) -> Result<()> {
-        let may_start = !self.disk_above_watermark && !self.host_faults.leases_suspended();
         let Some(keeper) = self.keeper.as_mut() else {
             return Ok(());
         };
-        if !is_open(self.bench.ledger())? {
+        if !is_open(self.records.ledger(), GOAL)? {
             if !keeper.is_cleared {
-                keeper.stop_all(&mut self.bench, WAS_STOPPED, now);
-                keeper.clear_all(&mut self.bench)?;
+                keeper.stop_all(&mut self.records, WAS_STOPPED, now);
+                keeper.clear_all(&mut self.records)?;
                 keeper.is_cleared = true;
             }
             return Ok(());
         }
-        keeper.has_room = !self.disk_above_watermark;
-        keeper.go_back(&mut self.bench, now)?;
-        keeper.answer_requests(&mut self.bench, now)?;
-        keeper.collect_ended(&mut self.bench, now)?;
-        keeper.end_taken_away(&mut self.bench, now)?;
-        keeper.watch_silence(&mut self.bench, now, now_mono)?;
-        keeper.see_to_calls(&mut self.bench, now)?;
+        keeper.has_room = self.has_room;
+        keeper.go_back(&mut self.records, now)?;
+        keeper.answer_requests(&mut self.records, now)?;
+        keeper.collect_ended(&mut self.records, now)?;
+        keeper.end_taken_away(&mut self.records, now)?;
+        keeper.watch_silence(&mut self.records, now, now_mono)?;
+        keeper.see_to_calls(&mut self.records, now)?;
         let mut is_wanted = false;
-        if may_start {
-            is_wanted = keeper.start_keeper(&mut self.bench, now, now_mono)?;
-            keeper.start_workers(&mut self.bench, now, now_mono)?;
+        if self.has_room {
+            is_wanted = keeper.start_keeper(&mut self.records, now, now_mono)?;
+            keeper.start_workers(&mut self.records, now, now_mono)?;
         }
-        let is_needed = is_wanted || keeper.has_work(self.bench.ledger())?;
+        let is_needed = is_wanted || keeper.has_work(self.records.ledger())?;
         keeper.keep_awake(is_needed);
         Ok(())
     }
@@ -184,7 +180,7 @@ impl<S: AlertSink> Supervisor<S> {
     /// The owner stops the keeper. The workers and the calls go on.
     pub fn interrupt_keeper(&mut self, now: DateTime<Utc>) -> Result<()> {
         match self.keeper.as_mut() {
-            Some(keeper) => keeper.end_keeper(&mut self.bench, SessionEnd::Interrupted, now),
+            Some(keeper) => keeper.end_keeper(&mut self.records, SessionEnd::Interrupted, now),
             None => Ok(()),
         }
     }
@@ -198,8 +194,8 @@ impl<S: AlertSink> Supervisor<S> {
         let Some(keeper) = self.keeper.as_mut() else {
             return Ok(());
         };
-        let goes_on = !self.stopped && is_open(self.bench.ledger())?;
-        keeper.see_to_services(&mut self.bench, goes_on, now, now_mono)
+        let goes_on = !self.stopped && is_open(self.records.ledger(), GOAL)?;
+        keeper.see_to_services(&mut self.records, goes_on, now, now_mono)
     }
 
     /// Ends every session and every call. The services end in the passes that follow.
@@ -210,7 +206,7 @@ impl<S: AlertSink> Supervisor<S> {
     fn stop_agents(&mut self, why: &str) -> bool {
         let now = self.clock.now();
         match self.keeper.as_mut() {
-            Some(keeper) => keeper.stop_all(&mut self.bench, why, now),
+            Some(keeper) => keeper.stop_all(&mut self.records, why, now),
             None => true,
         }
     }
@@ -220,19 +216,19 @@ impl<S: AlertSink> Supervisor<S> {
         let Some(keeper) = &self.keeper else {
             return true;
         };
-        let is_open = is_open(self.bench.ledger()).unwrap_or(false);
+        let is_open = is_open(self.records.ledger(), GOAL).unwrap_or(false);
         let is_quiet = keeper.live.is_empty() && keeper.calls.is_empty();
         is_quiet && keeper.services.is_empty() && (self.stopped || !is_open)
     }
 }
 
 /// Runs until nothing is left to do. Whatever ends it, no agent and no program goes on without it.
-pub fn run_goal<S: AlertSink>(sup: &mut Supervisor<S>, stop: &AtomicBool) -> Result<()> {
-    let done = run_until(sup, stop, Supervisor::nothing_left_to_do);
-    if let Some(keeper) = &mut sup.keeper {
+pub fn run_goal(engine: &mut Engine, stop: &AtomicBool) -> Result<()> {
+    let done = engine.run(stop);
+    if let Some(keeper) = &mut engine.keeper {
         keeper.end_services();
     }
-    sup.stop_agents(match done {
+    engine.stop_agents(match done {
         Ok(()) => WAS_STOPPED,
         Err(_) => BROKE_OFF,
     });
@@ -241,25 +237,25 @@ pub fn run_goal<S: AlertSink>(sup: &mut Supervisor<S>, stop: &AtomicBool) -> Res
 
 impl KeeperLoop {
     /// Ends what an earlier supervisor left behind.
-    fn recover(&mut self, bench: &mut BenchService, now: DateTime<Utc>) -> Result<()> {
-        self.recover_calls(bench, now)?;
-        self.recover_services(bench);
+    fn recover(&mut self, records: &mut Records, now: DateTime<Utc>) -> Result<()> {
+        self.recover_calls(records, now)?;
+        self.recover_services(records);
         // A session that was started just before a crash is not in the ledger yet.
-        end_leftover(&self.session_dir(bench, &next_id(bench.ledger(), "w")?));
-        let all = sessions(bench.ledger())?;
+        end_leftover(&self.session_dir(records, &next_id(records.ledger(), "w")?));
+        let all = sessions(records.ledger())?;
         for mut session in all.into_iter().filter(|s| s.state == SessionState::Started) {
-            end_leftover(&self.session_dir(bench, &session.id));
+            end_leftover(&self.session_dir(records, &session.id));
             session.state = SessionState::Ended;
             session.end = Some(SessionEnd::Lost);
             if let Some(task) = &session.task {
                 self.end_rest(&self.config.work.join(task));
-                session.words = self.keep(bench, task, None).err().map(|e| not_kept(&e));
+                session.words = self.keep(records, task, None).err().map(|e| not_kept(&e));
             }
-            record(bench, "session.changed", &session)?;
+            record(records, "session.changed", &session)?;
         }
-        for task in tasks(bench.ledger())? {
+        for task in tasks(records.ledger())? {
             if task.state == TaskState::Running {
-                self.put_back(bench, task)?;
+                self.put_back(records, task)?;
             }
         }
         Ok(())
@@ -267,36 +263,36 @@ impl KeeperLoop {
 
     fn end_keeper(
         &mut self,
-        bench: &mut BenchService,
+        records: &mut Records,
         end: SessionEnd,
         now: DateTime<Utc>,
     ) -> Result<()> {
         let keeper = self.live.values().find(|l| l.session.role == Role::Keeper);
         if let Some(id) = keeper.map(|l| l.session.id.clone()) {
-            self.end_session(bench, &id, Over::Hx(end), now)?;
+            self.end_session(records, &id, Over::Hx(end), now)?;
         }
         Ok(())
     }
 
     /// When the owner has gone back in the talk, the keeper goes back too: the one at work ends, and
     /// its notes are again as they were. The workers go on, and all that was made stays.
-    fn go_back(&mut self, bench: &mut BenchService, now: DateTime<Utc>) -> Result<()> {
-        let last = last_keeper(bench.ledger())?;
+    fn go_back(&mut self, records: &mut Records, now: DateTime<Utc>) -> Result<()> {
+        let last = last_keeper(records.ledger())?;
         let since = last.map_or(DateTime::UNIX_EPOCH, |s| s.started_at);
-        let to = went_back(bench.ledger(), since)?;
+        let to = went_back(records.ledger(), since)?;
         if to.is_none() || to == self.back_at {
             self.back_at = to;
             return Ok(());
         }
         let Some(back) = to else { return Ok(()) };
-        self.end_keeper(bench, SessionEnd::Stopped, now)?;
+        self.end_keeper(records, SessionEnd::Stopped, now)?;
         // The first one that heard what is taken back.
         let heard = |s: &Session| {
             let was_there = !back.is_reworded && s.ended_at.is_none_or(|end| end >= back.at);
             s.role == Role::Keeper && (was_there || s.started_at >= back.at)
         };
-        let all = sessions(bench.ledger())?.into_iter().filter(heard);
-        let mut kept = all.map(|s| self.session_dir(bench, &s.id).join("notes"));
+        let all = sessions(records.ledger())?.into_iter().filter(heard);
+        let mut kept = all.map(|s| self.session_dir(records, &s.id).join("notes"));
         if let Some(kept) = kept.find(|kept| kept.is_dir()) {
             let own = self.keeper_dir();
             remove(&own.join("notes.md"))?;
@@ -319,7 +315,7 @@ impl KeeperLoop {
         Ok(())
     }
 
-    fn answer_requests(&mut self, bench: &mut BenchService, now: DateTime<Utc>) -> Result<()> {
+    fn answer_requests(&mut self, records: &mut Records, now: DateTime<Utc>) -> Result<()> {
         for session in self.live.keys().cloned().collect::<Vec<_>>() {
             // An answer to another session may have ended this one.
             let Some(live) = self.live.get(&session) else {
@@ -327,16 +323,16 @@ impl KeeperLoop {
             };
             let folder = live.folder.clone();
             for request in ask::take_requests(&folder) {
-                let done = self.answer(bench, &session, &request.id, request.ask, now);
+                let done = self.answer(records, &session, &request.id, request.ask, now);
                 if let Some(done) = done.transpose() {
-                    self.reply(bench, &session, request.id, done, false)?;
+                    self.reply(records, &session, request.id, done, false)?;
                 }
             }
         }
         Ok(())
     }
 
-    fn collect_ended(&mut self, bench: &mut BenchService, now: DateTime<Utc>) -> Result<()> {
+    fn collect_ended(&mut self, records: &mut Records, now: DateTime<Utc>) -> Result<()> {
         let mut ended = Vec::new();
         for (id, live) in &mut self.live {
             if live.adapter.try_wait(&mut live.handle).unwrap_or(true) {
@@ -344,18 +340,18 @@ impl KeeperLoop {
             }
         }
         for id in ended {
-            self.end_session(bench, &id, Over::Itself, now)?;
+            self.end_session(records, &id, Over::Itself, now)?;
         }
         Ok(())
     }
 
     /// Ends what runs on an account that the owner took away at once. A task goes on elsewhere.
-    fn end_taken_away(&mut self, bench: &mut BenchService, now: DateTime<Utc>) -> Result<()> {
+    fn end_taken_away(&mut self, records: &mut Records, now: DateTime<Utc>) -> Result<()> {
         let gone = self.config.tools.to_stop()?;
         let on_it = self.live.values().map(|l| &l.session);
         let on_it = on_it.filter(|s| gone.contains(&s.account));
         for id in on_it.map(|s| s.id.clone()).collect::<Vec<_>>() {
-            self.end_session(bench, &id, Over::Hx(SessionEnd::Stopped), now)?;
+            self.end_session(records, &id, Over::Hx(SessionEnd::Stopped), now)?;
         }
         Ok(())
     }
@@ -364,7 +360,7 @@ impl KeeperLoop {
     /// when nothing of it runs any more.
     pub(crate) fn end_session(
         &mut self,
-        bench: &mut BenchService,
+        records: &mut Records,
         id: &str,
         over: Over,
         now: DateTime<Utc>,
@@ -373,7 +369,7 @@ impl KeeperLoop {
             return Ok(true);
         };
         if !matches!(over, Over::Itself) {
-            let _ = live.adapter.stop(&mut live.handle, StopReason::OwnerStop);
+            let _ = live.adapter.stop(&mut live.handle);
         }
         // What the session started goes with it: it could still write in the folder that is kept.
         let gone = stop_process_group(live.handle.pgid, STOP_GRACE);
@@ -418,7 +414,7 @@ impl KeeperLoop {
         let said = last_words(&parsed);
         let mut is_kept = true;
         if let Some(task) = &session.task {
-            let failed = self.keep(bench, task, said.as_deref()).err();
+            let failed = self.keep(records, task, said.as_deref()).err();
             is_kept = failed.is_none();
             words.extend(failed.map(|e| not_kept(&e)));
         }
@@ -427,18 +423,18 @@ impl KeeperLoop {
         session.end = Some(end);
         session.words = (!words.is_empty()).then(|| words.join("; "));
         forget_who_failed(&mut session);
-        record(bench, "session.changed", &session)?;
+        record(records, "session.changed", &session)?;
         match &session.task {
             Some(id) => {
-                let mut task = find_task(bench.ledger(), id)?;
+                let mut task = find_task(records.ledger(), id)?;
                 task.said = said.or(task.said);
                 let is_over = if let Over::Keeper(why) = over {
                     task.state = TaskState::Stopped;
                     task.why = Some(why);
-                    record(bench, "task.changed", &task)?;
+                    record(records, "task.changed", &task)?;
                     true
                 } else {
-                    self.put_back(bench, task)?
+                    self.put_back(records, task)?
                 };
                 if is_over && is_kept {
                     let _ = remove(&live.folder);
@@ -455,8 +451,8 @@ impl KeeperLoop {
 
     /// Writes what becomes of a task whose session has ended. It is over when the worker ended by
     /// itself, or when two sessions in a row failed: a third would fail too. `true` when it is over.
-    fn put_back(&self, bench: &mut BenchService, mut task: Task) -> Result<bool> {
-        let mut last = sessions(bench.ledger())?;
+    fn put_back(&self, records: &mut Records, mut task: Task) -> Result<bool> {
+        let mut last = sessions(records.ledger())?;
         last.retain(|s| s.task.as_ref() == Some(&task.id));
         let ends: Vec<_> = last.iter().rev().filter_map(|s| s.end).take(2).collect();
         let has_ended = ends.first() == Some(&SessionEnd::Ended);
@@ -467,7 +463,7 @@ impl KeeperLoop {
         } else {
             task.state = TaskState::Open;
         }
-        record(bench, "task.changed", &task)?;
+        record(records, "task.changed", &task)?;
         Ok(is_over)
     }
 
@@ -475,13 +471,13 @@ impl KeeperLoop {
     /// the last one is the same. `said` are the last words of the worker.
     pub(crate) fn keep(
         &self,
-        bench: &mut BenchService,
+        records: &mut Records,
         task: &str,
         said: Option<&str>,
     ) -> Result<Version> {
         let folder = self.config.work.join(task).join("project");
-        let task = find_task(bench.ledger(), task)?;
-        let mut mine = versions(bench.ledger())?;
+        let task = find_task(records.ledger(), task)?;
+        let mut mine = versions(records.ledger())?;
         mine.retain(|v| v.task == task.id);
         let id = format!("{}.{}", task.id, mine.len() + 1);
         let last = mine.pop();
@@ -501,24 +497,24 @@ impl KeeperLoop {
             left_out: kept.left_out,
             at: DateTime::UNIX_EPOCH,
         };
-        record(bench, "version.kept", &version)?;
+        record(records, "version.kept", &version)?;
         Ok(version)
     }
 
     /// Removes the folder of a task that does not go on, unless keeping it failed.
-    pub(crate) fn clear(&self, bench: &mut BenchService, task: &str) {
+    pub(crate) fn clear(&self, records: &mut Records, task: &str) {
         let folder = self.config.work.join(task);
         let is_empty = fs::symlink_metadata(folder.join("project")).is_err();
-        if is_empty || self.keep(bench, task, None).is_ok() {
+        if is_empty || self.keep(records, task, None).is_ok() {
             let _ = remove(&folder);
         }
     }
 
     /// The same for the whole goal, when it is closed. The keeper's notes and instruments stay.
-    fn clear_all(&self, bench: &mut BenchService) -> Result<()> {
-        for task in tasks(bench.ledger())? {
+    fn clear_all(&self, records: &mut Records) -> Result<()> {
+        for task in tasks(records.ledger())? {
             if matches!(task.state, TaskState::Open | TaskState::Running) {
-                self.clear(bench, &task.id);
+                self.clear(records, &task.id);
             }
         }
         remove(&self.keeper_dir().join("project"))
@@ -550,7 +546,7 @@ impl KeeperLoop {
 
     fn watch_silence(
         &mut self,
-        bench: &mut BenchService,
+        records: &mut Records,
         now: DateTime<Utc>,
         mono: StdDuration,
     ) -> Result<()> {
@@ -571,7 +567,7 @@ impl KeeperLoop {
         let is_stuck = |l: &&Live| l.session.role == Role::Keeper && l.is_silent(mono, TOO_LONG);
         let stuck = self.live.values().find(is_stuck);
         if let Some(id) = stuck.map(|l| l.session.id.clone()) {
-            self.end_session(bench, &id, Over::Hx(SessionEnd::Silent), now)?;
+            self.end_session(records, &id, Over::Hx(SessionEnd::Silent), now)?;
         }
         Ok(())
     }
@@ -579,7 +575,7 @@ impl KeeperLoop {
     /// `true` when there is a reason for a keeper, even if none could be started.
     fn start_keeper(
         &mut self,
-        bench: &mut BenchService,
+        records: &mut Records,
         now: DateTime<Utc>,
         mono: StdDuration,
     ) -> Result<bool> {
@@ -593,11 +589,11 @@ impl KeeperLoop {
             .map(|task| format!("{task} has said nothing for a long time"))
             .collect();
         let all = self.config.tools.accounts()?;
-        let Some(why) = wake_reason(bench.ledger(), &all, &silent, now)? else {
+        let Some(why) = wake_reason(records.ledger(), &all, &silent, now)? else {
             return Ok(false);
         };
         let choice = self.config.tools.keeper_choice()?;
-        let before = last_keeper(bench.ledger())?;
+        let before = last_keeper(records.ledger())?;
         let who = who_is_next(before.as_ref(), choice.as_ref());
         let (named, named_at) = before.map_or((None, None), |s| (s.next_keeper, s.named_at));
         let mut want = who.as_deref().and_then(Want::read);
@@ -613,9 +609,9 @@ impl KeeperLoop {
             why: Some(why),
             next_keeper: named,
             named_at,
-            ..new_session(bench, Role::Keeper, account, want)?
+            ..new_session(records, Role::Keeper, account, want)?
         };
-        if self.start(bench, session, None, now, mono)? {
+        if self.start(records, session, None, now, mono)? {
             for live in self.live.values_mut() {
                 live.silence_said |= live.is_silent(mono, SILENT);
             }
@@ -626,11 +622,11 @@ impl KeeperLoop {
     /// One in each pass: a start takes seconds, and nobody is answered meanwhile.
     fn start_workers(
         &mut self,
-        bench: &mut BenchService,
+        records: &mut Records,
         now: DateTime<Utc>,
         mono: StdDuration,
     ) -> Result<()> {
-        for task in tasks(bench.ledger())? {
+        for task in tasks(records.ledger())? {
             if task.state != TaskState::Open {
                 continue;
             }
@@ -640,9 +636,9 @@ impl KeeperLoop {
             };
             let session = Session {
                 task: Some(task.id.clone()),
-                ..new_session(bench, Role::Worker, account, want)?
+                ..new_session(records, Role::Worker, account, want)?
             };
-            if self.start(bench, session, Some(task), now, mono)? {
+            if self.start(records, session, Some(task), now, mono)? {
                 break;
             }
         }
@@ -675,36 +671,36 @@ impl KeeperLoop {
     /// a session that failed. `true` when it runs.
     fn start(
         &mut self,
-        bench: &mut BenchService,
+        records: &mut Records,
         mut session: Session,
         task: Option<Task>,
         now: DateTime<Utc>,
         mono: StdDuration,
     ) -> Result<bool> {
-        let launched = match self.launch(bench, &mut session, task.as_ref(), now) {
+        let launched = match self.launch(records, &mut session, task.as_ref(), now) {
             Ok(Some(launched)) => launched,
             // Paid usage is on: the task has not failed, and the next pass takes another account.
             Ok(None) => return Ok(false),
             Err(e) => {
-                self.note_failed_start(bench, session, plain(e), now)?;
+                self.note_failed_start(records, session, plain(e), now)?;
                 if let Some(task) = task {
                     let id = task.id.clone();
-                    if self.put_back(bench, task)? {
-                        self.clear(bench, &id);
+                    if self.put_back(records, task)? {
+                        self.clear(records, &id);
                     }
                 }
                 return Ok(false);
             }
         };
-        record(bench, "session.changed", &session)?;
+        record(records, "session.changed", &session)?;
         match task {
             Some(mut task) => {
                 task.state = TaskState::Running;
                 task.why = None;
-                record(bench, "task.changed", &task)?;
+                record(records, "task.changed", &task)?;
             }
             None => {
-                self.told = last_of_owner(&messages(bench.ledger())?);
+                self.told = last_of_owner(&messages(records.ledger())?);
                 self.back_at = None;
             }
         }
@@ -724,7 +720,7 @@ impl KeeperLoop {
 
     fn note_failed_start(
         &self,
-        bench: &mut BenchService,
+        records: &mut Records,
         mut session: Session,
         words: String,
         now: DateTime<Utc>,
@@ -737,19 +733,19 @@ impl KeeperLoop {
             after(account, &closes, now, SessionEnd::Failed, None, &[], now);
         })?;
         forget_who_failed(&mut session);
-        record(bench, "session.changed", &session)
+        record(records, "session.changed", &session)
     }
 
     /// `None` when the account would cost more than its plan.
     fn launch(
         &self,
-        bench: &BenchService,
+        records: &Records,
         session: &mut Session,
         task: Option<&Task>,
         now: DateTime<Utc>,
     ) -> Result<Option<Launched>> {
         let tools = &self.config.tools;
-        let dir = self.session_dir(bench, &session.id);
+        let dir = self.session_dir(records, &session.id);
         fresh_dir(&dir)?;
         let folder = self.config.work.join(task.map_or("keeper", |t| &t.id));
         fs::create_dir_all(&folder)?;
@@ -782,10 +778,10 @@ impl KeeperLoop {
         let (cwd, prompt) = match task {
             Some(task) => (
                 folder.join("project"),
-                self.worker_folder(bench, &folder, task)?,
+                self.worker_folder(records, &folder, task)?,
             ),
             None => {
-                let prompt = self.keeper_folder(bench, &folder, session)?;
+                let prompt = self.keeper_folder(records, &folder, session)?;
                 // Notes that cannot be copied hold up nobody: going back then leaves them.
                 if self.keep_notes(&dir).is_err() {
                     remove(&dir.join("notes"))?;
@@ -797,18 +793,14 @@ impl KeeperLoop {
         fs::write(dir.join("prompt.md"), prompt)?;
         let mut handle = adapter.start(&LegStartSpec {
             leg: session.id.clone(),
-            question: String::new(),
-            tool: adapter.tool_name().to_string(),
             model: session.model.clone().unwrap_or_default(),
             clone: cwd,
             brief: dir.join("prompt.md"),
             raw_dir: dir.join("raw"),
-            ceilings: LegCeilings::default(),
-            pack_env: BTreeMap::new(),
         })?;
         // From here on a crash must find the process.
         if let Err(e) = note_leader(&dir, handle.pgid) {
-            let _ = adapter.stop(&mut handle, StopReason::OwnerStop);
+            let _ = adapter.stop(&mut handle);
             return Err(e);
         }
         Ok(Some((adapter, handle, folder)))
@@ -816,27 +808,22 @@ impl KeeperLoop {
 
     /// The folder of a worker, and its prompt. One that is there already goes on as it is: what git
     /// ignores would not be in a new copy.
-    fn worker_folder(&self, bench: &BenchService, folder: &Path, task: &Task) -> Result<String> {
+    fn worker_folder(&self, records: &Records, folder: &Path, task: &Task) -> Result<String> {
         if fs::symlink_metadata(folder.join("project")).is_err() {
             self.versions.copy(&task.from, &folder.join("project"))?;
         }
-        let ledger = bench.ledger();
+        let ledger = records.ledger();
         let cut_off = versions(ledger)?.iter().any(|v| v.task == task.id);
         let mut sets = instruments_in_use(ledger)?;
         sets.retain(|_| !task.no_instrument);
-        let place = |set: Instrument| (instrument_dir(bench, &set.id), set);
+        let place = |set: Instrument| (instrument_dir(records, &set.id), set);
         let instruments: Vec<_> = sets.into_iter().map(place).collect();
         Ok(worker_prompt(&task.text, cut_off, &instruments))
     }
 
     /// The folder of the keeper, with a new copy of the project, and its prompt.
-    fn keeper_folder(
-        &self,
-        bench: &BenchService,
-        folder: &Path,
-        session: &Session,
-    ) -> Result<String> {
-        let ledger = bench.ledger();
+    fn keeper_folder(&self, records: &Records, folder: &Path, session: &Session) -> Result<String> {
+        let ledger = records.ledger();
         remove(&folder.join("project"))?;
         self.versions.copy(START, &folder.join("project"))?;
         fs::create_dir_all(folder.join("instruments"))?;
@@ -851,10 +838,10 @@ impl KeeperLoop {
 
     /// Ends every call and every session, with what the sessions left running, and puts the tasks
     /// back. `true` when nothing of them runs any more.
-    fn stop_all(&mut self, bench: &mut BenchService, why: &str, now: DateTime<Utc>) -> bool {
-        let mut gone = self.cut_off_calls(bench, why, now).unwrap_or(false);
+    fn stop_all(&mut self, records: &mut Records, why: &str, now: DateTime<Utc>) -> bool {
+        let mut gone = self.cut_off_calls(records, why, now).unwrap_or(false);
         for id in self.live.keys().cloned().collect::<Vec<_>>() {
-            let ended = self.end_session(bench, &id, Over::Hx(SessionEnd::Stopped), now);
+            let ended = self.end_session(records, &id, Over::Hx(SessionEnd::Stopped), now);
             gone &= ended.unwrap_or(false);
         }
         self.end_rest(&self.config.work);
@@ -881,8 +868,8 @@ impl KeeperLoop {
         });
     }
 
-    fn session_dir(&self, bench: &BenchService, id: &str) -> PathBuf {
-        bench.home_dir().join("sessions").join(id)
+    fn session_dir(&self, records: &Records, id: &str) -> PathBuf {
+        records.home_dir().join("sessions").join(id)
     }
 
     pub(crate) fn keeper_dir(&self) -> PathBuf {
@@ -900,13 +887,13 @@ impl Live {
 }
 
 fn new_session(
-    bench: &BenchService,
+    records: &Records,
     role: Role,
     account: String,
     want: Option<Want>,
 ) -> Result<Session> {
     Ok(Session {
-        id: next_id(bench.ledger(), "w")?,
+        id: next_id(records.ledger(), "w")?,
         role,
         task: None,
         account,
@@ -1063,7 +1050,7 @@ fn what_happened(
     Ok((!something_comes && !said_so && !gave).then(|| NOTHING_PLANNED.to_string()))
 }
 
-/// `c7 (bench, t3.2) ended: LINE`
+/// `c7 (records, t3.2) ended: LINE`
 fn how_a_call_ended(call: &Call) -> String {
     let version = call.version.iter().map(|v| format!(", {v}"));
     let what = format!("{}{}", call.instrument, version.collect::<String>());
@@ -1124,15 +1111,10 @@ fn is_work_open(l: &Ledger, all: &[Account]) -> Result<bool> {
     Ok(tasks(l)?.iter().any(is_open) || calls(l)?.iter().any(|c| c.end.is_none()))
 }
 
-pub(crate) fn is_open(l: &Ledger) -> Result<bool> {
-    let state = l.goal_state(GOAL)?;
-    Ok(matches!(state.as_deref(), Some("draft" | "active")))
-}
-
 /// Appends a record as the runner. The structs of [`hx_core::keeper`] leave the times out.
-pub(crate) fn record(bench: &mut BenchService, event: &str, data: &impl Serialize) -> Result<()> {
+pub(crate) fn record(records: &mut Records, event: &str, data: &impl Serialize) -> Result<()> {
     let data: Value = serde_json::to_value(data)?;
-    bench.ledger_mut().append(event, "runner", data)?;
+    records.ledger_mut().append(event, "runner", data)?;
     Ok(())
 }
 

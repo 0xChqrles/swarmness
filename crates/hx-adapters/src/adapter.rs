@@ -1,11 +1,11 @@
-//! The seven-operation `Adapter` trait (`06-adapters.md` §2), pure outcome classifier
-//! (`06-adapters.md` §3.2), and process-group helpers.
+//! What every tool of a vendor can be asked ([`Adapter`]), and the start and end of its processes.
 
-use std::fs::{self, File, OpenOptions};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Output, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Default timeout for `--version` and quota probe subprocesses (15 seconds).
@@ -18,31 +18,20 @@ pub const MAX_PROBE_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
+use crate::claude::extract_version_token;
+use crate::env::{scan_env_for_api_keys, scan_process_env_for_api_keys};
 use crate::error::{AdapterError, Result};
 use crate::types::{
-    EndClass, LegStartSpec, LimitWhat, NormalEventKind, ParsedStream, PreflightOutcome,
-    QuotaProbeRow, SessionHandle, StopReason,
+    LegStartSpec, ParsedStream, PreflightOutcome, PreflightRefusalReason, QuotaProbeRow,
+    SessionHandle,
 };
 
-/// Runner-supplied context for `Adapter::classify()` (`06-adapters.md` §2.7).
-#[derive(Debug, Clone, Default)]
-pub struct ClassifyContext {
-    /// True ONLY when `result.json` validates AND the commit it names exists (D31).
-    pub artifact_valid: bool,
-    /// True when the runner accepted `done` with `state: waiting` (needs no `result.json`).
-    pub parked_waiting: bool,
-    /// Optional pre-fetched quota probe (used for pure replay tests). When `None` and the
-    /// stream leaves quota vs throttle undecided, `Adapter::classify` invokes `probe_quota()`.
-    pub quota_probe: Option<Vec<QuotaProbeRow>>,
-}
-
-/// The uniform contract every vendor adapter implements (`06-adapters.md` §2).
+/// What hx does with the tool of a vendor (`docs/spec/tools.md`).
 pub trait Adapter: Send + Sync {
     /// Short provider/tool name (`"claude"`, `"codex"`, `"agy"`).
     fn tool_name(&self) -> &str;
 
-    /// Checks binary presence, version/hash pin, doctor record, API-key absence,
-    /// overflow attestation, sign-in, and quarantine status. Makes no model call.
+    /// Whether a session can start. It asks no model.
     fn preflight(&self) -> PreflightOutcome;
 
     /// Reads current usage per plan window without starting a conversation where supported.
@@ -55,250 +44,166 @@ pub trait Adapter: Send + Sync {
     /// Reads the raw vendor audit files for `handle` and returns the normalised stream.
     fn events(&self, handle: &SessionHandle) -> Result<ParsedStream>;
 
-    /// Continues the same vendor session inside one leg only (e.g. `NO_ARTIFACT` continuation
-    /// or resuming a parked leg).
-    fn resume(&self, handle: &SessionHandle, msg: &str) -> Result<SessionHandle>;
-
-    /// Terminates the entire process group of `handle` (SIGTERM then SIGKILL) and records
-    /// `reason` on `handle.stopped_by_harness`. Safe to repeat.
-    fn stop(&self, handle: &mut SessionHandle, reason: StopReason) -> Result<()>;
+    /// Ends the session with everything it started: politely, then for good. Safe to repeat.
+    fn stop(&self, handle: &mut SessionHandle) -> Result<()>;
 
     /// Non-blocking check whether the session process has exited, reaping it and updating
     /// `handle.exit_code` / `handle.signal` when tracked. Returns `Ok(true)` when exited.
     fn try_wait(&self, handle: &mut SessionHandle) -> Result<bool> {
         Ok(!is_process_group_alive(handle.pgid))
     }
-
-    /// Classifies how a finished session ended into one of the ten `EndClass` variants.
-    fn classify(&self, handle: &SessionHandle, ctx: &ClassifyContext) -> Result<EndClass>;
 }
 
-/// Pure inputs to `classify_pure()` (`06-adapters.md` §2.7 & §3.2).
-#[derive(Debug, Clone)]
-pub struct ClassifyInput {
-    pub parsed: ParsedStream,
-    pub stderr: String,
-    pub exit_code: Option<i32>,
-    pub signal: Option<i32>,
-    pub stopped_by_harness: Option<StopReason>,
-    pub artifact_valid: bool,
-    pub parked_waiting: bool,
-    pub quota_probe: Option<Vec<QuotaProbeRow>>,
-    /// Input-token threshold separating `CONTEXT` from `THROTTLE` on a bare 429 with quota left.
-    pub context_limit_tokens: Option<u64>,
-}
+/// The sessions that an adapter has started and that have not ended.
+#[derive(Default)]
+pub(crate) struct Sessions(Mutex<HashMap<u32, Child>>);
 
-/// Determines whether a parsed stream contains an undecided bare-429 (`LimitWhat::Unknown`)
-/// that requires a fresh `probe_quota()` to distinguish `QUOTA`, `CONTEXT`, and `THROTTLE`.
-pub fn needs_quota_probe(parsed: &ParsedStream) -> bool {
-    let has_explicit_quota = parsed.events.iter().any(|e| {
-        matches!(
-            e.kind,
-            NormalEventKind::Limit {
-                what: LimitWhat::Quota,
-                ..
-            }
-        )
-    });
-    if has_explicit_quota {
-        return false;
-    }
-    parsed.events.iter().any(|e| {
-        matches!(
-            e.kind,
-            NormalEventKind::Limit {
-                what: LimitWhat::Unknown,
-                ..
-            }
-        )
-    })
-}
-
-/// Threshold at or above which a window is treated as exhausted (`used_fraction >= 0.995`).
-const QUOTA_EXHAUSTED_THRESHOLD: f64 = 0.995;
-
-/// Pure deterministic outcome classifier following `06-adapters.md` §3.2 exact rule order:
-///
-/// 1. `AUTH`
-/// 2. `DENIED` (outranks `OK`)
-/// 3. `OK` (valid artifact + commit, parked leg, or harness stop for ceiling/verdict/owner/limit)
-/// 4. `QUOTA`
-/// 5. `CONTEXT`
-/// 6. `THROTTLE`
-/// 7. `REFUSED`
-/// 8. `HUNG`
-/// 9. `NO_ARTIFACT`
-/// 10. `ERROR`
-pub fn classify_pure(input: &ClassifyInput) -> EndClass {
-    // 1. AUTH
-    if input.parsed.auth_error.is_some() || stderr_indicates_auth(&input.stderr) {
-        return EndClass::Auth;
+impl Sessions {
+    fn all(&self) -> MutexGuard<'_, HashMap<u32, Child>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    // 2. DENIED (outranks OK per spec 06 §3.2)
-    let any_denied = input
-        .parsed
-        .events
-        .iter()
-        .any(|ev| matches!(ev.kind, NormalEventKind::Tool { denied: true, .. }));
-    if any_denied {
-        return EndClass::Denied;
+    /// Starts `tool` in a process group of its own, with what it prints in two files.
+    pub(crate) fn start(
+        &self,
+        tool: &mut Command,
+        spec: &LegStartSpec,
+        tool_version: String,
+        started_at: DateTime<Utc>,
+    ) -> Result<SessionHandle> {
+        fs::create_dir_all(&spec.raw_dir)?;
+        let raw_stdout = spec.raw_dir.join("stdout.jsonl");
+        let raw_stderr = spec.raw_dir.join("stderr.txt");
+        tool.current_dir(&spec.clone)
+            .stdin(Stdio::null())
+            .stdout(File::create(&raw_stdout)?)
+            .stderr(File::create(&raw_stderr)?);
+        let child =
+            spawn_in_process_group(tool).map_err(|e| AdapterError::SpawnFailed(e.to_string()))?;
+        let pid = child.id();
+        self.all().insert(pid, child);
+        Ok(SessionHandle {
+            tool_version,
+            pid,
+            pgid: pid,
+            raw_stdout,
+            raw_stderr,
+            started_at,
+            exit_code: None,
+            signal: None,
+        })
     }
 
-    // 3. OK (artifact_valid + commit, parked waiting, or intentional harness stop other than Hung)
-    let harness_non_hung_stop = matches!(
-        input.stopped_by_harness,
-        Some(StopReason::Ceiling | StopReason::Verdict | StopReason::OwnerStop | StopReason::Limit)
-    );
-    if input.artifact_valid || input.parked_waiting || harness_non_hung_stop {
-        return EndClass::Ok;
+    /// Whether this one has ended. Then `handle` says how.
+    pub(crate) fn have_ended(&self, handle: &mut SessionHandle) -> Result<bool> {
+        let mut all = self.all();
+        let Some(child) = all.get_mut(&handle.pid) else {
+            return Ok(!is_process_group_alive(handle.pgid));
+        };
+        let Some(status) = child.try_wait()? else {
+            return Ok(false);
+        };
+        all.remove(&handle.pid);
+        note_end(handle, &status);
+        Ok(true)
     }
 
-    // Gather limit events from the stream.
-    // Prefer structured quota reset timestamps (backed by `parsed.quota_samples`, e.g.
-    // `system/api_retry`, `rate_limit_event`, `account/rateLimits/updated`, or structured
-    // `codexErrorInfo`) over wall-clock text fallbacks regardless of arrival order, and
-    // within each tier prefer the latest window reset timestamp (`06-adapters.md` §4.1–§4.2).
-    let mut saw_explicit_quota = false;
-    let mut best_structured_reset: Option<DateTime<Utc>> = None;
-    let mut best_text_reset: Option<DateTime<Utc>> = None;
-    let mut has_explicit_throttle = false;
-    let mut has_unknown_limit = false;
-
-    for ev in &input.parsed.events {
-        if let NormalEventKind::Limit {
-            what, resets_at, ..
-        } = &ev.kind
-        {
-            match what {
-                LimitWhat::Quota => {
-                    saw_explicit_quota = true;
-                    if let Some(ts) = resets_at {
-                        let is_structured = input
-                            .parsed
-                            .quota_samples
-                            .iter()
-                            .any(|s| s.resets_at == Some(*ts));
-                        if is_structured {
-                            best_structured_reset =
-                                Some(best_structured_reset.map_or(*ts, |prev| prev.max(*ts)));
-                        } else {
-                            best_text_reset =
-                                Some(best_text_reset.map_or(*ts, |prev| prev.max(*ts)));
-                        }
-                    }
+    pub(crate) fn stop(&self, handle: &mut SessionHandle, grace: Duration) {
+        // Taken out first: nobody else may ask how it ended meanwhile.
+        let child = self.all().remove(&handle.pid);
+        match child {
+            Some(mut child) => {
+                let (_, status) = stop_child_process_group(&mut child, handle.pgid, grace);
+                if let Some(status) = status {
+                    note_end(handle, &status);
                 }
-                LimitWhat::Throttle => has_explicit_throttle = true,
-                LimitWhat::Unknown => has_unknown_limit = true,
             }
-        }
-    }
-
-    // 4. QUOTA (explicit quota limit event)
-    if saw_explicit_quota {
-        return EndClass::Quota(best_structured_reset.or(best_text_reset));
-    }
-
-    // 4/5/6 resolution for bare 429 / LimitWhat::Unknown using quota_probe + last usage.
-    if has_unknown_limit {
-        match &input.quota_probe {
             None => {
-                // Probe unavailable / undecided -> cautious reading QUOTA(None).
-                return EndClass::Quota(None);
-            }
-            Some(rows) if rows.is_empty() => {
-                return EndClass::Quota(None);
-            }
-            Some(rows) => {
-                // Any window exhausted -> QUOTA(resets_at).
-                if let Some(exhausted) = rows.iter().find(|r| {
-                    r.used_fraction
-                        .is_some_and(|u| u >= QUOTA_EXHAUSTED_THRESHOLD)
-                }) {
-                    return EndClass::Quota(exhausted.resets_at);
-                }
-                // Any window with unknown used_fraction -> cautious reading QUOTA(None).
-                if rows.iter().any(|r| r.used_fraction.is_none()) {
-                    return EndClass::Quota(None);
-                }
-                // Quota is confirmed left on every window! Distinguish CONTEXT vs THROTTLE.
-                if let Some(limit_tokens) = input.context_limit_tokens {
-                    if input.parsed.effective_input_tokens() > limit_tokens {
-                        return EndClass::Context;
-                    }
-                }
-                return EndClass::Throttle;
+                stop_process_group(handle.pgid, grace);
             }
         }
     }
-
-    // 5. CONTEXT (explicit vendor context-too-large signal)
-    if input.parsed.context_error.is_some() {
-        return EndClass::Context;
-    }
-
-    // 6. THROTTLE (explicit throttle signal)
-    if has_explicit_throttle {
-        return EndClass::Throttle;
-    }
-
-    // 7. REFUSED (model safeguard refusal)
-    if input.parsed.refused_error.is_some() {
-        return EndClass::Refused;
-    }
-
-    // 8. HUNG (stopped by runner for silence)
-    if input.stopped_by_harness == Some(StopReason::Hung) {
-        return EndClass::Hung;
-    }
-
-    // 9. NO_ARTIFACT (tool reported a clean end, but artifact is missing/invalid)
-    // D31: is_error == true is NEVER a clean end, regardless of exit_code or subtype!
-    let end_event = input
-        .parsed
-        .events
-        .iter()
-        .rev()
-        .find_map(|ev| match &ev.kind {
-            NormalEventKind::End {
-                exit_code,
-                signal,
-                reported,
-                is_error,
-            } => Some((*exit_code, *signal, reported.as_deref(), *is_error)),
-            _ => None,
-        });
-
-    let is_clean_end = match end_event {
-        Some((ev_code, ev_sig, _reported, is_error)) => {
-            if is_error {
-                false
-            } else {
-                let effective_code = ev_code.or(input.exit_code);
-                let effective_sig = ev_sig.or(input.signal);
-                effective_sig.is_none() && effective_code == Some(0)
-            }
-        }
-        None => input.signal.is_none() && input.exit_code == Some(0),
-    };
-
-    if is_clean_end {
-        return EndClass::NoArtifact;
-    }
-
-    // 10. ERROR
-    EndClass::Error
 }
 
-fn stderr_indicates_auth(stderr: &str) -> bool {
-    let lower = stderr.to_ascii_lowercase();
-    lower.contains("not logged in")
-        || lower.contains("please run /login")
-        || lower.contains("oauth token expired")
-        || lower.contains("authentication_error")
-        || lower.contains("authentication failed")
-        || lower.contains("sign-in expired")
-        || lower.contains("session token revoked")
+fn note_end(handle: &mut SessionHandle, status: &ExitStatus) {
+    handle.exit_code = status.code();
+    handle.signal = exit_status_signal(status);
+}
+
+/// What the tool says to `--version`, or why it said nothing.
+fn version_of(ask: &mut Command, timeout: Duration) -> std::result::Result<String, String> {
+    let output = run_command_with_timeout(ask, timeout, Duration::from_secs(2))
+        .map_err(|e| format!("--version failed: {e}"))?;
+    if !output.status.success() {
+        let said = String::from_utf8_lossy(&output.stderr);
+        let code = output.status.code();
+        return Err(format!("--version ended with {code:?}: {}", said.trim()));
+    }
+    let said = String::from_utf8_lossy(&output.stdout);
+    Ok(extract_version_token(&said))
+}
+
+/// What is looked at before a session starts.
+pub(crate) struct Check<'a> {
+    pub(crate) tool: &'a str,
+    pub(crate) binary: &'a Path,
+    pub(crate) version: &'a str,
+    pub(crate) flags: Result<()>,
+    pub(crate) extra_args: &'a [String],
+    /// For its answer to `--version`.
+    pub(crate) timeout: Duration,
+    /// In place of the environment of hx.
+    pub(crate) parent_env: Option<&'a BTreeMap<String, String>>,
+    /// The environment of the session.
+    pub(crate) env: Result<BTreeMap<String, String>>,
+    pub(crate) signed_in: bool,
+    pub(crate) now: DateTime<Utc>,
+}
+
+/// Whether a session can start: the tool is there in the version that was found first, no API key
+/// is near it, since that would be billed, and the account is signed in. It asks no model.
+pub(crate) fn check_tool(c: Check) -> PreflightOutcome {
+    let found = || -> std::result::Result<(), (PreflightRefusalReason, String)> {
+        c.flags
+            .map_err(|e| (PreflightRefusalReason::BareFlagForbidden, e.to_string()))?;
+        if !c.binary.is_file() {
+            let words = format!("binary not found at {}", c.binary.display());
+            return Err((PreflightRefusalReason::BinaryMissing, words));
+        }
+        let keys = match c.parent_env {
+            Some(env) => scan_env_for_api_keys(env),
+            None => scan_process_env_for_api_keys(),
+        };
+        if !keys.is_empty() {
+            return Err((PreflightRefusalReason::ApiKeyPresent, keys.join(",")));
+        }
+        let env = match c.env {
+            Err(AdapterError::PreflightRefused { reason, detail, .. }) => {
+                return Err((reason, detail.unwrap_or_default()))
+            }
+            env => env.unwrap_or_default(),
+        };
+        let mut ask = Command::new(c.binary);
+        ask.args(c.extra_args)
+            .arg("--version")
+            .env_clear()
+            .envs(env);
+        let version = version_of(&mut ask, c.timeout)
+            .map_err(|words| (PreflightRefusalReason::BinaryMissing, words))?;
+        if version != c.version {
+            let words = format!("it was {}, now it is {version}", c.version);
+            return Err((PreflightRefusalReason::VersionChanged, words));
+        }
+        if !c.signed_in {
+            let words = format!("no sign-in for {}", c.tool);
+            return Err((PreflightRefusalReason::NotSignedIn, words));
+        }
+        Ok(())
+    };
+    match found() {
+        Ok(()) => PreflightOutcome::ok(c.tool, c.version, c.now),
+        Err((reason, words)) => PreflightOutcome::refused(c.tool, reason, Some(words), c.now),
+    }
 }
 
 /// Spawns `cmd` in its own dedicated process group (`pgid == pid`).
@@ -689,43 +594,6 @@ pub fn run_command_with_timeout(
                 io::ErrorKind::TimedOut,
                 format!("subprocess timed out after {}ms", timeout.as_millis()),
             ))
-        }
-    }
-}
-
-/// Allocates the next non-colliding sequence-numbered resume audit file pair
-/// (`resume_1_stdout.jsonl` / `resume_1_stderr.txt`, `resume_2_stdout.jsonl` / `resume_2_stderr.txt`, ...)
-/// using `create_new(true)` so earlier resumes are never truncated (`06-adapters.md` §2.4).
-pub fn allocate_resume_audit_files(raw_dir: &Path) -> io::Result<(PathBuf, File, PathBuf, File)> {
-    fs::create_dir_all(raw_dir)?;
-    let mut seq: u64 = 1;
-    loop {
-        let out_path = raw_dir.join(format!("resume_{seq}_stdout.jsonl"));
-        let err_path = raw_dir.join(format!("resume_{seq}_stderr.txt"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&out_path)
-        {
-            Ok(out_file) => match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&err_path)
-            {
-                Ok(err_file) => return Ok((out_path, out_file, err_path, err_file)),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    let _ = fs::remove_file(&out_path);
-                    seq += 1;
-                }
-                Err(e) => {
-                    let _ = fs::remove_file(&out_path);
-                    return Err(e);
-                }
-            },
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                seq += 1;
-            }
-            Err(e) => return Err(e),
         }
     }
 }

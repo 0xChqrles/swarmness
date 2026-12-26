@@ -1,3 +1,0 @@
-#!/bin/sh
-# There is no official side.
-echo '{"v":1,"none":true}'

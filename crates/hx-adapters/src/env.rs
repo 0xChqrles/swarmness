@@ -1,4 +1,4 @@
-//! Strict allow-list environment builder and API-key guard (D30, `06-adapters.md` §2.1 & §2.8).
+//! Strict allow-list environment builder and API-key guard (`docs/spec/tools.md`).
 
 use std::collections::BTreeMap;
 
@@ -22,7 +22,7 @@ const FORBIDDEN_EXACT_VARS: &[&str] = &[
 /// Returns `true` if `name` is an API-key or forbidden credential environment variable.
 ///
 /// Matches any variable whose name contains `API_KEY` or `APIKEY` in any letter case,
-/// plus the vendor-specific forbidden names (`06-adapters.md` §2.1).
+/// plus the vendor-specific forbidden names.
 pub fn is_forbidden_api_key_var(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     if upper.contains("API_KEY") || upper.contains("APIKEY") {
@@ -63,7 +63,7 @@ pub fn scan_process_env_for_api_keys() -> Vec<String> {
     scan_env_for_api_keys(std::env::vars())
 }
 
-/// Base allow-list configuration for worker leg environments (`06-adapters.md` §2.8).
+/// Base allow-list configuration for the environment of a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvConfig {
     pub path: String,
@@ -99,7 +99,7 @@ pub struct AllowListEnvBuilder {
 }
 
 impl AllowListEnvBuilder {
-    /// Initializes the allow-listed base variables (`06-adapters.md` §2.8).
+    /// Initializes the allow-listed base variables.
     pub fn from_config(cfg: &EnvConfig) -> Self {
         let mut vars = BTreeMap::new();
         vars.insert("PATH".to_string(), cfg.path.clone());

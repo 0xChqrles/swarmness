@@ -1,6 +1,6 @@
 //! `hx` with no argument opens the window. Three hidden words run the processes behind it
-//! (`docs/spec/01-architecture.md` §4.5): `_goal` is the parent, which stays when the window
-//! closes and starts `_engine` again when that breaks. `_engine` is the supervisor of one goal.
+//! (`docs/spec/processes.md`): `_goal` is the parent, which stays when the window
+//! closes and starts `_engine` again when that breaks. `_engine` runs one goal.
 //! `_login` starts the parents when the owner logs in, so that a restart of the Mac ends no goal.
 
 use std::env;
@@ -18,18 +18,14 @@ use std::time::{Duration, Instant};
 use hx_adapters::accounts::RealTools;
 use hx_adapters::clock::SystemClock;
 use hx_adapters::env::is_forbidden_api_key_var;
-use hx_bench::alerts::FileAlertSink;
 use hx_bench::common::{atomic_write_bytes, plain, BenchError, Result};
+use hx_bench::engine::{Engine, RealDisk};
 use hx_bench::goal::{check_place, find_goal};
-use hx_bench::host_faults::{DiskSpaceProbe, SystemDiskSpaceProbe, SystemHostClock};
-use hx_bench::keeper_loop::{run_goal, KeeperConfig, DISK_LEFT};
-use hx_bench::supervisor::{Supervisor, SupervisorConfig};
+use hx_bench::keeper_loop::{run_goal, KeeperConfig};
 use hx_bench::versions::project_of;
 use hx_core::keeper::GoalFile;
 use hx_tui::alpha::{run_window, Window};
 use signal_hook::consts::{SIGINT, SIGTERM};
-
-use crate::supervisor_cmd::NoNetworkNeeded;
 
 /// How the engine ends when another one has the goal.
 const TAKEN: i32 = 3;
@@ -37,8 +33,8 @@ const AGAIN_AFTER: Duration = Duration::from_secs(10);
 /// An engine that has run this long is well: what went wrong before is no trouble any more.
 const IS_WELL: Duration = Duration::from_secs(60);
 
-/// The exit code when there is no argument or one of the hidden words. `None`: another command.
-pub fn early(args: &[OsString]) -> Option<i32> {
+/// The exit code. `None`: these arguments mean nothing here.
+pub fn run(args: &[OsString]) -> Option<i32> {
     let done = match args {
         [] => window(),
         [word] if word == "_login" => login(),
@@ -293,7 +289,7 @@ fn run_engine(home: &Path) -> Result<()> {
     let root = home.ancestors().nth(3).unwrap_or(home);
     let place = home.strip_prefix(root.join("goals")).unwrap_or(home);
     let work = root.join("work").join(place);
-    let mut supervisor = start(home, &work)?.with_keeper(KeeperConfig {
+    let mut engine = start(home)?.with_keeper(KeeperConfig {
         work,
         project: goal_file(home)?.project,
         tools: Arc::new(RealTools {
@@ -301,33 +297,20 @@ fn run_engine(home: &Path) -> Result<()> {
         }),
         ask_program: beside("hx-ask-goal")?,
     })?;
-    run_goal(&mut supervisor, &stop)
+    run_goal(&mut engine, &stop)
 }
 
 fn goal_file(home: &Path) -> Result<GoalFile> {
     Ok(serde_json::from_slice(&fs::read(home.join("goal.json"))?)?)
 }
 
-fn start(home: &Path, work: &Path) -> Result<Supervisor<FileAlertSink>> {
-    let (pack, versions) = (home.join("pack"), home.join("versions.git"));
-    let mut config = SupervisorConfig::new(home, work, pack, versions, home.join("eval"));
-    config.require_charter = true;
-    let disk = SystemDiskSpaceProbe.usage(home)?;
-    config.disk_watermark_config.high_watermark = 1.0 - DISK_LEFT as f64 / disk.total_bytes as f64;
+fn start(home: &Path) -> Result<Engine> {
     let mut tries = 0;
     loop {
-        let started = Supervisor::start_multi(
-            config.clone(),
-            Vec::new(),
-            Arc::new(SystemClock),
-            Arc::new(SystemHostClock::new()),
-            Arc::new(NoNetworkNeeded),
-            Arc::new(SystemDiskSpaceProbe),
-            FileAlertSink::new(home.join("log/alerts.jsonl")),
-        );
+        let started = Engine::start(home, Arc::new(SystemClock), Arc::new(RealDisk));
         tries += 1;
         match started {
-            // A window that looks or writes holds the lock for a moment.
+            // A window that writes holds the lock for a moment.
             Err(BenchError::SupervisorAlreadyRunning) if tries < 3 => {
                 sleep(Duration::from_secs(1));
             }

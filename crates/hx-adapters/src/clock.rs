@@ -1,7 +1,7 @@
-//! Clock abstraction and deterministic `TestClock` for virtual-time tests (M1-04).
+//! The time: the real one, and one that tests move.
 
-use std::sync::{Arc, Mutex};
-use std::time::Duration as StdDuration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Utc};
 
@@ -10,9 +10,8 @@ pub trait Clock: Send + Sync {
     /// Current UTC timestamp stamped by the harness.
     fn now(&self) -> DateTime<Utc>;
 
-    /// Waits for `dur`. Production clocks sleep wall time; `TestClock` advances
-    /// virtual time instantaneously so multi-hour waits execute in milliseconds.
-    fn sleep(&self, dur: StdDuration);
+    /// Time since some fixed moment. It never goes back, whatever happens to the date.
+    fn monotonic(&self) -> StdDuration;
 }
 
 /// Real wall-clock implementation for production runs.
@@ -24,15 +23,14 @@ impl Clock for SystemClock {
         Utc::now()
     }
 
-    fn sleep(&self, dur: StdDuration) {
-        std::thread::sleep(dur);
+    fn monotonic(&self) -> StdDuration {
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now).elapsed()
     }
 }
 
 /// Controllable virtual clock for deterministic tests.
-///
-/// Cloning a `TestClock` shares the same underlying instant so tests, adapters,
-/// stub drivers, and quota pacers observe synchronized virtual time.
+/// Its clones share the same time.
 #[derive(Debug, Clone)]
 pub struct TestClock {
     inner: Arc<Mutex<TestClockState>>,
@@ -40,20 +38,15 @@ pub struct TestClock {
 
 #[derive(Debug)]
 struct TestClockState {
+    start: DateTime<Utc>,
     now: DateTime<Utc>,
-    sleep_advances: bool,
-    total_slept: Duration,
 }
 
 impl TestClock {
     /// Creates a new `TestClock` fixed at `start`.
     pub fn new(start: DateTime<Utc>) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(TestClockState {
-                now: start,
-                sleep_advances: true,
-                total_slept: Duration::zero(),
-            })),
+            inner: Arc::new(Mutex::new(TestClockState { start, now: start })),
         }
     }
 
@@ -69,21 +62,10 @@ impl TestClock {
         guard.now = instant;
     }
 
-    /// Controls whether `Clock::sleep` advances virtual time automatically.
-    pub fn set_sleep_advances(&self, enabled: bool) {
-        let mut guard = self.inner.lock().expect("TestClock mutex poisoned");
-        guard.sleep_advances = enabled;
-    }
-
     /// Advances the virtual clock by `delta`.
     pub fn advance(&self, delta: Duration) {
         let mut guard = self.inner.lock().expect("TestClock mutex poisoned");
         guard.now += delta;
-    }
-
-    /// Advances the virtual clock by `ms` milliseconds.
-    pub fn advance_ms(&self, ms: i64) {
-        self.advance(Duration::milliseconds(ms));
     }
 
     /// Advances the virtual clock by `secs` seconds.
@@ -100,17 +82,6 @@ impl TestClock {
     pub fn advance_hours(&self, hours: i64) {
         self.advance(Duration::hours(hours));
     }
-
-    /// Simulates a sudden host wall-clock jump (e.g., laptop sleep/resume).
-    pub fn jump_wall(&self, delta: Duration) {
-        self.advance(delta);
-    }
-
-    /// Total virtual duration elapsed via `Clock::sleep`.
-    pub fn total_slept(&self) -> Duration {
-        let guard = self.inner.lock().expect("TestClock mutex poisoned");
-        guard.total_slept
-    }
 }
 
 impl Clock for TestClock {
@@ -119,12 +90,8 @@ impl Clock for TestClock {
         guard.now
     }
 
-    fn sleep(&self, dur: StdDuration) {
-        let mut guard = self.inner.lock().expect("TestClock mutex poisoned");
-        let delta = Duration::from_std(dur).unwrap_or(Duration::MAX);
-        if guard.sleep_advances {
-            guard.now += delta;
-        }
-        guard.total_slept += delta;
+    fn monotonic(&self) -> StdDuration {
+        let guard = self.inner.lock().expect("TestClock mutex poisoned");
+        (guard.now - guard.start).to_std().unwrap_or_default()
     }
 }

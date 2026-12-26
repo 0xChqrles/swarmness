@@ -21,7 +21,7 @@ use hx_bench::ask::clock;
 use hx_tui::alpha::data::{papers, read_goal, start_line, View};
 use hx_tui::alpha::screens::{screen_of, sentence, Screen};
 use hx_tui::alpha::{App, Do};
-use hx_tui::text::is_clean;
+use hx_tui::is_clean;
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use serde_json::json;
@@ -168,7 +168,7 @@ fn one_screen_for_each_state() {
     assert_eq!(screen_of(&h.view()), Screen::Work);
 }
 
-/// One case for each row of the table in `docs/spec/09-owner-controls.md` §14.3, in its order:
+/// One case for each row of the table in `docs/spec/window.md`, in its order:
 /// each view also has what the later rows ask for.
 #[test]
 fn the_first_row_that_applies_is_said() {

@@ -8,10 +8,10 @@ use std::process::Command;
 use chrono::{DateTime, Utc};
 use hx_adapters::accounts::{self, can_start, Account};
 use hx_bench::ask::clock;
+use hx_bench::engine::{Disk, RealDisk};
 use hx_bench::goal::find_goal;
-use hx_bench::host_faults::{DiskSpaceProbe, SystemDiskSpaceProbe};
 use hx_bench::keeper_loop::{who_is_next, DISK_LEFT};
-use hx_bench::morning::{is_supervisor_running, open_verified_ledger};
+use hx_bench::records::{is_engine_running, open_verified_ledger};
 use hx_bench::versions::what_it_starts_from;
 use hx_core::keeper::{
     self, Call, GoalFile, Instrument, InstrumentState, Message, Role, Session, Task, PAGE,
@@ -75,13 +75,12 @@ pub fn read_goal(home: &Path) -> io::Result<View> {
     let page = in_use.into_iter().find(|o| o.name == PAGE).filter(serves);
     let port = file.ports.get(PAGE).copied();
     view.port = port.filter(|_| page.is_some() && !view.stopped);
-    view.running = is_supervisor_running(home);
+    view.running = is_engine_running(home);
     let trouble = |file: &str| {
         let said = fs::read_to_string(home.join(file)).unwrap_or_default();
         Some(said.trim().to_string()).filter(|t| !t.is_empty())
     };
-    let disk = SystemDiskSpaceProbe.usage(home);
-    let is_full = disk.is_ok_and(|disk| disk.available_bytes < DISK_LEFT);
+    let is_full = RealDisk.free(home).is_ok_and(|free| free < DISK_LEFT);
     let full = "Less than 1 GB is free. I go on when there is room.".to_string();
     // What broke is over once an engine runs again.
     view.trouble = trouble("log/trouble")

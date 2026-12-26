@@ -4,8 +4,6 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 
-use hx_release::rule::{THRESHOLD_NEVER_BELOW, THRESHOLD_RELEASE_NOW};
-
 use crate::composer::Composer;
 use crate::text::{self, cut, width};
 use crate::theme;
@@ -41,14 +39,6 @@ pub fn row(area: Rect, y: u16) -> Rect {
 /// `area` without `by` cells on the left and on the right.
 pub fn inset(area: Rect, by: u16) -> Rect {
     column(area, by, area.width.saturating_sub(2 * by))
-}
-
-/// A thin line along the first row of `area`.
-pub fn hairline(buf: &mut Buffer, area: Rect) {
-    let area = row(area, 0).intersection(buf.area);
-    for x in area.x..area.right() {
-        buf[(x, area.y)].set_symbol("─").set_fg(theme::HAIR);
-    }
 }
 
 pub fn bold(c: Color) -> Style {
@@ -185,19 +175,6 @@ pub fn bar(buf: &mut Buffer, area: Rect, value: f64, mark: Option<f64>, color: C
     }
 }
 
-/// The chance to pass, with the two limits the release rule reads it against.
-pub fn chance(buf: &mut Buffer, area: Rect, p: f64, color: Color) {
-    let area = row(area, 0).intersection(buf.area);
-    if area.is_empty() {
-        return;
-    }
-    bar(buf, area, p, None, color);
-    for limit in [THRESHOLD_NEVER_BELOW, THRESHOLD_RELEASE_NOW] {
-        let i = ((f64::from(area.width) * limit) as u16).min(area.width - 1);
-        buf[(area.x + i, area.y)].set_symbol("╎").set_fg(theme::INK);
-    }
-}
-
 /// Where a scrolled text stands, on the column right of `area`. Nothing when all of it shows.
 pub fn scrollbar(buf: &mut Buffer, area: Rect, offset: usize, total: usize) {
     let seen = area.height as usize;
@@ -221,32 +198,6 @@ pub fn scrollbar(buf: &mut Buffer, area: Rect, offset: usize, total: usize) {
         }
     }
 }
-
-/// A verdict in plain words.
-pub fn outcome(name: &str) -> &'static str {
-    match name {
-        "accepted" => "a real gain",
-        "worse" => "a real loss",
-        "level" => "no useful gain",
-        "stopped" => "dropped early",
-        "unresolved" => "could not tell",
-        "rider" => "carried, not measurable here",
-        _ => "",
-    }
-}
-
-/// The same in the narrow column of a list.
-pub fn short_outcome(name: &str) -> String {
-    match name {
-        "level" => "no gain".to_string(),
-        "stopped" => "dropped early".to_string(),
-        "unresolved" => "could not tell".to_string(),
-        other => text::plain(other),
-    }
-}
-
-/// What is said of a result that may not be read yet.
-pub const SEALED: &str = "sealed until the judge has ruled";
 
 /// A key and what it does. Returns the cells used, with the gap after it.
 pub fn hint(buf: &mut Buffer, area: Rect, x: u16, key: &str, label: &str, ink_key: Color) -> u16 {
@@ -379,8 +330,8 @@ mod tests {
             for h in 0..5 {
                 let area = Rect::new(0, 0, w, h);
                 let mut buf = Buffer::empty(area);
-                let inner = pane(&mut buf, area, "Title", "12");
-                bar(&mut buf, inner, 0.5, Some(1.0), theme::INK);
+                let inner = inset(area, 1);
+                lift(&mut buf, inner);
                 scrollbar(&mut buf, inner, 3, 50);
                 paragraph(&mut buf, inner, 0, 0, "some words to wrap", ink(theme::INK));
                 hint(&mut buf, inner, 0, "q", "quit", theme::INK);

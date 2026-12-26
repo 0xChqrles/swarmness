@@ -1,19 +1,10 @@
-//! Antigravity (`agy`) CLI adapter (M2-03, `06-adapters.md` §6, `EVIDENCE.md` §4.3).
-//!
-//! Implements the seven-operation `Adapter` contract for `agy`:
-//! - Spawns `agy -p --output-format stream-json` with any model that `agy models` lists
-//! - Quota probe via `agy usage --json` (Gemini pool only, five-hour + weekly windows, `used = 1 - remaining`)
-//! - Always inspects stderr for soft-denied tool calls that exit 0 -> `EndClass::Denied` (NEVER `Ok`, D31)
-//! - Short context ceiling (`150_000` input tokens) separating `CONTEXT` from `THROTTLE` on bare 429s with quota left
-//! - Default session ceiling = 1; unlocked to 2 ONLY when `AgyIsolationRecord` passes 20/20 trials
-//!   for the current pinned version; version bump clears the record and resets ceiling to 1 (M2-04/M2-T04)
-//! - Quota jump detection helper for hidden background quota consumption (`06-adapters.md` §6, `07-quota.md` §2.3).
+//! `agy` (`docs/spec/tools.md`): how a session is started and read, and what is left of the
+//! plan. A tool call that it refused is told on stderr only, and the session still ends with 0.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{self, File};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -21,89 +12,38 @@ use serde_json::Value;
 
 use crate::activity::{about, StepState};
 use crate::adapter::{
-    allocate_resume_audit_files, classify_pure, exit_status_signal, is_process_group_alive,
-    needs_quota_probe, run_command_with_timeout, spawn_in_process_group, stop_child_process_group,
-    stop_process_group, Adapter, ClassifyContext, ClassifyInput, DEFAULT_PROBE_TIMEOUT_MS,
+    check_tool, run_command_with_timeout, Adapter, Check, Sessions, DEFAULT_PROBE_TIMEOUT_MS,
 };
-use crate::agy_isolation::AgyIsolationRecord;
-use crate::claude::{
-    extract_version_token, parse_quota_probe_json, parse_relative_duration, parse_timestamp_value,
-    DEFAULT_STOP_GRACE_MS,
-};
+use crate::claude::{parse_relative_duration, parse_timestamp_value, DEFAULT_STOP_GRACE_MS};
 use crate::clock::{Clock, SystemClock};
-use crate::env::{
-    scan_env_for_api_keys, scan_process_env_for_api_keys, AllowListEnvBuilder, EnvConfig,
-};
+use crate::env::{AllowListEnvBuilder, EnvConfig};
 use crate::error::{AdapterError, Result};
-use crate::quota::{AdapterAlert, JUMP_ALERT_MEDIAN_MULTIPLIER};
 use crate::types::{
-    Clearance, EndClass, LegStartSpec, LimitWhat, NormalEvent, NormalEventKind, ParsedStream,
-    PreflightOutcome, PreflightRefusalReason, QuotaProbeRow, SessionHandle, StopReason,
-    TokenCounts, ToolPhase,
+    LegStartSpec, LimitWhat, NormalEvent, NormalEventKind, ParsedStream, PreflightOutcome,
+    QuotaProbeRow, SessionHandle, TokenCounts, ToolPhase,
 };
 
-/// Default pinned Antigravity CLI version (`06-adapters.md` §6, `EVIDENCE.md` §4.3).
+/// Default pinned Antigravity CLI version.
 pub const DEFAULT_AGY_VERSION: &str = "1.6.3";
 
-/// Short context input-token ceiling for `agy` (`06-adapters.md` §6: 150k tokens).
-/// Headless sessions reaching ~180k-240k input tokens were rejected with bare 429s while quota remained.
-pub const DEFAULT_AGY_CONTEXT_LIMIT_TOKENS: u64 = 150_000;
-
-/// Default session ceiling for `agy` before D-11 / M2-T04 passes (`06-adapters.md` §6).
-pub const DEFAULT_AGY_SESSION_CEILING: u32 = 1;
-
-/// Maximum session ceiling for `agy` once two-process isolation passes 20/20 for the pinned version.
-pub const UNLOCKED_AGY_SESSION_CEILING: u32 = 2;
-
-/// How `AgyAdapter::probe_quota()` reads Antigravity usage (`06-adapters.md` §6.2).
-#[derive(Debug, Clone)]
-pub enum AgyQuotaProbeMode {
-    /// Runs `<binary> [extra_args...] usage --json` and parses Gemini-pool buckets.
-    AgyUsageJson,
-    /// Runs `<binary> [extra_args...] <probe_args...>` and parses either `agy usage --json`
-    /// or generic quota probe rows.
-    SubprocessArgs(Vec<String>),
-    /// Returns static readings (for pure unit tests).
-    Static(Vec<QuotaProbeRow>),
-    /// No external probe source configured.
-    None,
-}
-
-/// Configuration for `AgyAdapter` (`06-adapters.md` §6).
+/// Configuration for `AgyAdapter`.
 #[derive(Clone)]
 pub struct AgyAdapterConfig {
     /// Path to the pinned `agy` binary (or `hx-stub` in tests).
     pub binary_path: PathBuf,
     /// Pinned semantic version expected from `<binary> --version` (e.g. `"1.6.3"`).
     pub pinned_version: String,
-    /// Optional expected lowercase SHA-256 hex digest of the binary (`06-adapters.md` §8).
-    pub pinned_sha256: Option<String>,
-    /// Version for which `hx doctor` passed (`None` -> `DoctorMissing`).
-    pub doctor_passed_version: Option<String>,
-    /// Owner attestation that paid overages are switched off (D-02).
-    pub overflow_attested_off: bool,
-    /// Whether the worker sign-in works under the worker OS user (D-03).
+    /// Whether the worker sign-in works under the worker OS user.
     pub signed_in: bool,
-    /// Adapter quarantine flag (set on version drift or `DENIED`).
-    pub quarantined: bool,
-    /// Provider disabled flag (set on `AUTH` or by owner).
-    pub disabled: bool,
-    /// Highest confidentiality class cleared for Google/Antigravity (`Open` only per D36).
-    pub clearance: Clearance,
-    /// D-11: pass `--no-server` to run with an embedded language server instead of a shared one.
+    /// Passes `--no-server`, to run with an embedded language server instead of a shared one.
     pub use_no_server: bool,
-    /// Only used if worker settings allow-list cannot run builds (`06-adapters.md` §6). Default false.
+    /// Only used if worker settings allow-list cannot run builds. Default false.
     pub dangerously_skip_permissions: bool,
     /// Optional `--effort` value.
     pub effort: Option<String>,
     /// Optional `--print-timeout` value (e.g. `"15m"`).
     pub print_timeout: Option<String>,
-    /// Input-token ceiling separating `CONTEXT` from `THROTTLE` on bare 429 with quota left (150k).
-    pub context_limit_tokens: u64,
-    /// Recorded M2-T04 two-process isolation test result. Unlocks ceiling=2 ONLY when
-    /// `passed == true` AND `tool_version == pinned_version`.
-    pub isolation_record: Option<AgyIsolationRecord>,
-    /// Base allow-listed environment configuration (`06-adapters.md` §2.8).
+    /// Base allow-listed environment configuration.
     pub env_config: EnvConfig,
     /// Optional parent-environment override for hermetic API-key refusal tests.
     pub parent_env_override: Option<BTreeMap<String, String>>,
@@ -114,36 +54,10 @@ pub struct AgyAdapterConfig {
     pub extra_env: BTreeMap<String, String>,
     /// Grace window in milliseconds between SIGTERM and SIGKILL in `stop()`.
     pub stop_grace_ms: u64,
-    /// Quota probe source (`agy usage --json`).
-    pub quota_probe_mode: AgyQuotaProbeMode,
+    /// How long the tool may take to answer a question about itself.
+    pub probe_timeout: Duration,
     /// Harness clock (never vendor-printed timestamps).
     pub clock: Arc<dyn Clock>,
-}
-
-impl std::fmt::Debug for AgyAdapterConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AgyAdapterConfig")
-            .field("binary_path", &self.binary_path)
-            .field("pinned_version", &self.pinned_version)
-            .field("pinned_sha256", &self.pinned_sha256)
-            .field("doctor_passed_version", &self.doctor_passed_version)
-            .field("overflow_attested_off", &self.overflow_attested_off)
-            .field("signed_in", &self.signed_in)
-            .field("quarantined", &self.quarantined)
-            .field("disabled", &self.disabled)
-            .field("clearance", &self.clearance)
-            .field("use_no_server", &self.use_no_server)
-            .field(
-                "dangerously_skip_permissions",
-                &self.dangerously_skip_permissions,
-            )
-            .field("context_limit_tokens", &self.context_limit_tokens)
-            .field(
-                "isolation_passed",
-                &self.isolation_record.as_ref().map(|r| r.passed),
-            )
-            .finish()
-    }
 }
 
 impl Default for AgyAdapterConfig {
@@ -151,222 +65,41 @@ impl Default for AgyAdapterConfig {
         Self {
             binary_path: PathBuf::from("agy"),
             pinned_version: DEFAULT_AGY_VERSION.to_string(),
-            pinned_sha256: None,
-            doctor_passed_version: None,
-            overflow_attested_off: false,
             signed_in: false,
-            quarantined: false,
-            disabled: false,
-            clearance: Clearance::Open,
             use_no_server: true,
             dangerously_skip_permissions: false,
             effort: None,
             print_timeout: Some("15m".to_string()),
-            context_limit_tokens: DEFAULT_AGY_CONTEXT_LIMIT_TOKENS,
-            isolation_record: None,
             env_config: EnvConfig::default(),
             parent_env_override: None,
             extra_args: Vec::new(),
             extra_env: BTreeMap::new(),
             stop_grace_ms: DEFAULT_STOP_GRACE_MS,
-            quota_probe_mode: AgyQuotaProbeMode::AgyUsageJson,
+            probe_timeout: Duration::from_millis(DEFAULT_PROBE_TIMEOUT_MS),
             clock: Arc::new(SystemClock),
         }
     }
 }
 
-#[derive(Default)]
-struct AgyProcessState {
-    children: HashMap<u32, Child>,
-    /// Leg slots reserved during `start`, `resume`, or `stop` to eliminate TOCTOU races
-    /// against `effective_session_ceiling()` (M2-T04).
-    pending_slots: usize,
-    /// In-flight `probe_quota` calls (serialized against legs when ceiling <= 1).
-    active_probes: usize,
-}
-
-struct AgyLegSlotGuard<'a> {
-    state: &'a Mutex<AgyProcessState>,
-    released: bool,
-}
-
-impl<'a> AgyLegSlotGuard<'a> {
-    fn commit_child(mut self, pid: u32, child: Child) {
-        let mut guard = self.state.lock().expect("agy process state mutex poisoned");
-        guard.children.insert(pid, child);
-        guard.pending_slots = guard.pending_slots.saturating_sub(1);
-        self.released = true;
-    }
-}
-
-impl Drop for AgyLegSlotGuard<'_> {
-    fn drop(&mut self) {
-        if !self.released {
-            if let Ok(mut guard) = self.state.lock() {
-                guard.pending_slots = guard.pending_slots.saturating_sub(1);
-            }
-            self.released = true;
-        }
-    }
-}
-
-struct AgyProbeSlotGuard<'a> {
-    state: &'a Mutex<AgyProcessState>,
-}
-
-impl Drop for AgyProbeSlotGuard<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.state.lock() {
-            guard.active_probes = guard.active_probes.saturating_sub(1);
-        }
-    }
-}
-
-/// Antigravity (`agy`) CLI adapter (`06-adapters.md` §6).
+/// Antigravity (`agy`) CLI adapter.
 pub struct AgyAdapter {
-    config: Mutex<AgyAdapterConfig>,
-    state: Mutex<AgyProcessState>,
-    probe_timeout: Mutex<Duration>,
+    config: AgyAdapterConfig,
+    sessions: Sessions,
 }
 
 impl AgyAdapter {
     pub fn new(config: AgyAdapterConfig) -> Self {
         Self {
-            config: Mutex::new(config),
-            state: Mutex::new(AgyProcessState::default()),
-            probe_timeout: Mutex::new(Duration::from_millis(DEFAULT_PROBE_TIMEOUT_MS)),
+            config,
+            sessions: Sessions::default(),
         }
-    }
-
-    /// Sets the bounded timeout used for `--version` and subprocess quota probes.
-    pub fn set_probe_timeout(&self, timeout: Duration) {
-        *self
-            .probe_timeout
-            .lock()
-            .expect("probe_timeout mutex poisoned") = timeout;
-    }
-
-    fn probe_timeout(&self) -> Duration {
-        *self
-            .probe_timeout
-            .lock()
-            .expect("probe_timeout mutex poisoned")
-    }
-
-    pub fn config_snapshot(&self) -> AgyAdapterConfig {
-        self.config.lock().expect("config mutex poisoned").clone()
-    }
-
-    pub fn set_quarantined(&self, quarantined: bool) {
-        let mut cfg = self.config.lock().expect("config mutex poisoned");
-        cfg.quarantined = quarantined;
-    }
-
-    pub fn set_disabled(&self, disabled: bool) {
-        let mut cfg = self.config.lock().expect("config mutex poisoned");
-        cfg.disabled = disabled;
-    }
-
-    /// Returns the effective session ceiling for the current pinned version (`06-adapters.md` §6, M2-04):
-    /// - `2` ONLY when an `AgyIsolationRecord` passed 20/20 trials for `cfg.pinned_version`
-    /// - `1` in all other cases (missing record, failed trial, or different version).
-    pub fn effective_session_ceiling(&self) -> u32 {
-        let cfg = self.config.lock().expect("config mutex poisoned");
-        match &cfg.isolation_record {
-            Some(rec) => rec.ceiling_for_version(&cfg.pinned_version),
-            None => DEFAULT_AGY_SESSION_CEILING,
-        }
-    }
-
-    /// Stores an M2-T04 isolation test record and returns the resulting effective ceiling (1 or 2).
-    pub fn apply_isolation_record(&self, record: AgyIsolationRecord) -> u32 {
-        let mut cfg = self.config.lock().expect("config mutex poisoned");
-        let ceiling = record.ceiling_for_version(&cfg.pinned_version);
-        cfg.isolation_record = Some(record);
-        ceiling
-    }
-
-    /// Updates the pinned `agy` version (e.g. after an upgrade).
-    ///
-    /// Per M2-04 & `06-adapters.md` §6 & §8:
-    /// - Clears any isolation record that does not match the new version, resetting ceiling to `1`
-    /// - Places the adapter in quarantine until `hx doctor` passes for the new version.
-    pub fn update_pinned_version(&self, new_version: impl Into<String>) -> u32 {
-        let new_ver = new_version.into();
-        let mut cfg = self.config.lock().expect("config mutex poisoned");
-        if cfg.pinned_version != new_ver {
-            cfg.pinned_version = new_ver.clone();
-            if cfg
-                .isolation_record
-                .as_ref()
-                .is_some_and(|r| r.tool_version != new_ver)
-            {
-                cfg.isolation_record = None;
-            }
-            cfg.quarantined = true;
-        }
-        match &cfg.isolation_record {
-            Some(rec) => rec.ceiling_for_version(&cfg.pinned_version),
-            None => DEFAULT_AGY_SESSION_CEILING,
-        }
-    }
-
-    /// Atomically checks M2-T04 session ceiling and reserves a leg slot under mutex.
-    fn acquire_leg_slot(
-        &self,
-        on_full: impl FnOnce(usize, usize) -> AdapterError,
-    ) -> Result<AgyLegSlotGuard<'_>> {
-        // Read ceiling BEFORE locking `self.state` to maintain consistent lock order.
-        let ceiling = self.effective_session_ceiling() as usize;
-        let mut guard = self.state.lock().expect("agy process state mutex poisoned");
-        guard
-            .children
-            .retain(|_pid, child| matches!(child.try_wait(), Ok(None)));
-        let occupied = guard.children.len()
-            + guard.pending_slots
-            + if ceiling <= 1 { guard.active_probes } else { 0 };
-        if occupied >= ceiling {
-            return Err(on_full(occupied, ceiling));
-        }
-        guard.pending_slots += 1;
-        Ok(AgyLegSlotGuard {
-            state: &self.state,
-            released: false,
-        })
-    }
-
-    /// Atomically reserves a quota-probe slot, serializing against legs & other probes
-    /// whenever the M2-T04 session ceiling is 1.
-    fn acquire_probe_slot(&self) -> Result<AgyProbeSlotGuard<'_>> {
-        let ceiling = self.effective_session_ceiling() as usize;
-        let mut guard = self.state.lock().expect("agy process state mutex poisoned");
-        guard
-            .children
-            .retain(|_pid, child| matches!(child.try_wait(), Ok(None)));
-        if ceiling <= 1 && (guard.children.len() + guard.pending_slots + guard.active_probes) > 0 {
-            return Err(AdapterError::ProbeFailed(
-                "cannot probe agy quota while a leg or probe is running at session ceiling 1"
-                    .to_string(),
-            ));
-        }
-        guard.active_probes += 1;
-        Ok(AgyProbeSlotGuard { state: &self.state })
-    }
-
-    /// Reaps exited children and returns the number of currently live or reserved `agy` legs.
-    pub fn active_leg_count(&self) -> usize {
-        let mut guard = self.state.lock().expect("agy process state mutex poisoned");
-        guard
-            .children
-            .retain(|_pid, child| matches!(child.try_wait(), Ok(None)));
-        guard.children.len() + guard.pending_slots
     }
 
     /// Builds the exact CLI argument vector for `agy -p <prompt> --output-format stream-json ...`.
     ///
     /// Enforces:
     /// - Never `acp` or `--bare`
-    /// - Optional `--no-server` (D-11), `--effort`, `--print-timeout`, `--dangerously-skip-permissions`.
+    /// - Optional `--no-server`, `--effort`, `--print-timeout`, `--dangerously-skip-permissions`.
     pub fn build_start_args(
         cfg: &AgyAdapterConfig,
         prompt: &str,
@@ -403,112 +136,11 @@ impl AgyAdapter {
         Ok(args)
     }
 
-    /// Builds the exact CLI argument vector for `agy -p <msg> --conversation <id> --output-format stream-json`.
-    pub fn build_resume_args(
-        cfg: &AgyAdapterConfig,
-        conversation_id: &str,
-        msg: &str,
-    ) -> Result<Vec<String>> {
-        ensure_no_forbidden_agy_flags(&cfg.extra_args)?;
-
-        let mut args = Vec::new();
-        args.extend(cfg.extra_args.iter().cloned());
-        args.push("-p".to_string());
-        args.push(msg.to_string());
-        args.push("--conversation".to_string());
-        args.push(conversation_id.to_string());
-        args.push("--output-format".to_string());
-        args.push("stream-json".to_string());
-        if let Some(timeout) = &cfg.print_timeout {
-            args.push("--print-timeout".to_string());
-            args.push(timeout.clone());
-        }
-        if cfg.use_no_server {
-            args.push("--no-server".to_string());
-        }
-        if cfg.dangerously_skip_permissions {
-            args.push("--dangerously-skip-permissions".to_string());
-        }
-
-        ensure_no_forbidden_agy_flags(&args)?;
-        Ok(args)
-    }
-
-    /// Builds the strict allow-listed environment for an `agy` leg (D30).
-    pub fn build_leg_env(
-        cfg: &AgyAdapterConfig,
-        pack_env: &BTreeMap<String, String>,
-    ) -> Result<BTreeMap<String, String>> {
+    /// Builds the strict allow-listed environment.
+    pub fn build_env(cfg: &AgyAdapterConfig) -> Result<BTreeMap<String, String>> {
         let mut builder = AllowListEnvBuilder::from_config(&cfg.env_config);
-        builder.extend(pack_env.iter().map(|(k, v)| (k.clone(), v.clone())));
         builder.extend(cfg.extra_env.iter().map(|(k, v)| (k.clone(), v.clone())));
         builder.build("agy")
-    }
-
-    /// Waits for a spawned `agy` child process to exit (up to `timeout`) and updates
-    /// `handle.exit_code`, `handle.signal`, and `handle.session`.
-    pub fn wait_for_exit(&self, handle: &mut SessionHandle, timeout: Duration) -> Result<bool> {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            let mut guard = self.state.lock().expect("agy process state mutex poisoned");
-            if let Some(child) = guard.children.get_mut(&handle.pid) {
-                if let Some(status) = child.try_wait()? {
-                    handle.exit_code = status.code();
-                    handle.signal = exit_status_signal(&status);
-                    guard.children.remove(&handle.pid);
-                    drop(guard);
-                    self.hydrate_session_id(handle);
-                    return Ok(true);
-                }
-            } else {
-                drop(guard);
-                self.hydrate_session_id(handle);
-                return Ok(!is_process_group_alive(handle.pgid));
-            }
-            drop(guard);
-
-            if std::time::Instant::now() >= deadline {
-                return Ok(false);
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    fn hydrate_session_id(&self, handle: &mut SessionHandle) {
-        if handle.session.is_none() {
-            if let Ok(parsed) = self.events(handle) {
-                if let Some(sid) = parsed.session_id {
-                    handle.session = Some(sid);
-                }
-            }
-        }
-    }
-
-    fn query_binary_version(cfg: &AgyAdapterConfig, timeout: Duration) -> Result<String> {
-        let mut builder = AllowListEnvBuilder::from_config(&cfg.env_config);
-        builder.extend(cfg.extra_env.iter().map(|(k, v)| (k.clone(), v.clone())));
-        builder.strip_api_keys();
-        let env = builder.build("agy")?;
-
-        let mut cmd = Command::new(&cfg.binary_path);
-        cmd.args(&cfg.extra_args)
-            .arg("--version")
-            .env_clear()
-            .envs(env);
-
-        let grace = Duration::from_millis(cfg.stop_grace_ms.min(2_000));
-        let output = run_command_with_timeout(&mut cmd, timeout, grace)
-            .map_err(|e| AdapterError::SpawnFailed(format!("agy --version failed: {e}")))?;
-        if !output.status.success() {
-            let err_txt = String::from_utf8_lossy(&output.stderr);
-            return Err(AdapterError::SpawnFailed(format!(
-                "agy --version exited with {:?}: {}",
-                output.status.code(),
-                err_txt.trim()
-            )));
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        Ok(extract_version_token(&stdout))
     }
 }
 
@@ -518,488 +150,71 @@ impl Adapter for AgyAdapter {
     }
 
     fn preflight(&self) -> PreflightOutcome {
-        let cfg = self.config_snapshot();
-        let now = cfg.clock.now();
-
-        if cfg.disabled {
-            return PreflightOutcome::refused(
-                "agy",
-                PreflightRefusalReason::Disabled,
-                Some("provider disabled".to_string()),
-                now,
-            );
-        }
-
-        if cfg.quarantined {
-            return PreflightOutcome::refused(
-                "agy",
-                PreflightRefusalReason::Quarantined,
-                Some("adapter quarantined until hx doctor passes".to_string()),
-                now,
-            );
-        }
-
-        if let Err(err) = ensure_no_forbidden_agy_flags(&cfg.extra_args) {
-            return PreflightOutcome::refused(
-                "agy",
-                PreflightRefusalReason::BareFlagForbidden,
-                Some(err.to_string()),
-                now,
-            );
-        }
-
-        // 1. Binary exists at pinned path.
-        if !cfg.binary_path.is_file() {
-            return PreflightOutcome::refused(
-                "agy",
-                PreflightRefusalReason::BinaryMissing,
-                Some(format!("binary not found at {}", cfg.binary_path.display())),
-                now,
-            );
-        }
-
-        // 2. Binary SHA-256 check (if pinned) — mismatch clears isolation record & quarantines!
-        if let Some(expected_sha) = &cfg.pinned_sha256 {
-            match fs::read(&cfg.binary_path) {
-                Ok(bytes) => {
-                    let actual_sha = hx_core::sha256_hex(&bytes);
-                    if !actual_sha.eq_ignore_ascii_case(expected_sha) {
-                        {
-                            let mut guard = self.config.lock().expect("config mutex poisoned");
-                            guard.isolation_record = None;
-                            guard.quarantined = true;
-                        }
-                        return PreflightOutcome::refused(
-                            "agy",
-                            PreflightRefusalReason::VersionChanged,
-                            Some(format!(
-                                "binary sha256 mismatch: expected {expected_sha}, got {actual_sha}"
-                            )),
-                            now,
-                        );
-                    }
-                }
-                Err(e) => {
-                    return PreflightOutcome::refused(
-                        "agy",
-                        PreflightRefusalReason::BinaryMissing,
-                        Some(format!("failed reading binary: {e}")),
-                        now,
-                    );
-                }
-            }
-        }
-
-        // 3. `--version` equals pinned version (mismatch resets isolation ceiling & quarantines!).
-        match Self::query_binary_version(&cfg, self.probe_timeout()) {
-            Ok(actual_version) => {
-                if actual_version != cfg.pinned_version {
-                    {
-                        let mut guard = self.config.lock().expect("config mutex poisoned");
-                        guard.isolation_record = None;
-                        guard.quarantined = true;
-                    }
-                    return PreflightOutcome::refused(
-                        "agy",
-                        PreflightRefusalReason::VersionChanged,
-                        Some(format!(
-                            "tool_version_changed: pinned {}, found {actual_version}",
-                            cfg.pinned_version
-                        )),
-                        now,
-                    );
-                }
-            }
-            Err(e) => {
-                return PreflightOutcome::refused(
-                    "agy",
-                    PreflightRefusalReason::BinaryMissing,
-                    Some(e.to_string()),
-                    now,
-                );
-            }
-        }
-
-        // 4. Passing `hx doctor` record for this exact pinned version.
-        match &cfg.doctor_passed_version {
-            None => {
-                return PreflightOutcome::refused(
-                    "agy",
-                    PreflightRefusalReason::DoctorMissing,
-                    Some(format!(
-                        "no passing hx doctor record for agy {}",
-                        cfg.pinned_version
-                    )),
-                    now,
-                );
-            }
-            Some(ver) if ver != &cfg.pinned_version => {
-                return PreflightOutcome::refused(
-                    "agy",
-                    PreflightRefusalReason::DoctorFailed,
-                    Some(format!(
-                        "hx doctor record is for {ver}, pinned version is {}",
-                        cfg.pinned_version
-                    )),
-                    now,
-                );
-            }
-            Some(_) => {}
-        }
-
-        // 5. Parent environment API-key check (D30).
-        let parent_keys = match &cfg.parent_env_override {
-            Some(env_map) => scan_env_for_api_keys(env_map),
-            None => scan_process_env_for_api_keys(),
-        };
-        if !parent_keys.is_empty() {
-            return PreflightOutcome::refused(
-                "agy",
-                PreflightRefusalReason::ApiKeyPresent,
-                Some(parent_keys.join(",")),
-                now,
-            );
-        }
-
-        // 6. Second barrier: allow-listed child environment check.
-        if let Err(AdapterError::PreflightRefused { reason, detail, .. }) =
-            Self::build_leg_env(&cfg, &BTreeMap::new())
-        {
-            return PreflightOutcome::refused("agy", reason, detail, now);
-        }
-
-        // 7. Paid overflow attestation off (D-02).
-        if !cfg.overflow_attested_off {
-            return PreflightOutcome::refused(
-                "agy",
-                PreflightRefusalReason::OverflowNotAttested,
-                Some("owner attestation that paid overflow is off is missing".to_string()),
-                now,
-            );
-        }
-
-        // 8. Sign-in valid under worker user (D-03).
-        if !cfg.signed_in {
-            return PreflightOutcome::refused(
-                "agy",
-                PreflightRefusalReason::NotSignedIn,
-                Some("worker user is not signed in to agy plan".to_string()),
-                now,
-            );
-        }
-
-        PreflightOutcome::ok("agy", &cfg.pinned_version, cfg.clearance, now)
+        let cfg = &self.config;
+        check_tool(Check {
+            tool: "agy",
+            binary: &cfg.binary_path,
+            version: &cfg.pinned_version,
+            flags: ensure_no_forbidden_agy_flags(&cfg.extra_args),
+            extra_args: &cfg.extra_args,
+            timeout: cfg.probe_timeout,
+            parent_env: cfg.parent_env_override.as_ref(),
+            env: Self::build_env(cfg),
+            signed_in: cfg.signed_in,
+            now: cfg.clock.now(),
+        })
     }
 
     fn probe_quota(&self) -> Result<Vec<QuotaProbeRow>> {
-        // Until M2-T04 unlocks ceiling=2, probe_quota runs strictly between legs (`06-adapters.md` §6).
-        let _probe_slot = self.acquire_probe_slot()?;
-
-        let cfg = self.config_snapshot();
+        let cfg = &self.config;
         let now = cfg.clock.now();
-        let timeout = self.probe_timeout();
+        let timeout = cfg.probe_timeout;
         let grace = Duration::from_millis(cfg.stop_grace_ms.min(2_000));
 
-        match &cfg.quota_probe_mode {
-            AgyQuotaProbeMode::None => Ok(Vec::new()),
-            AgyQuotaProbeMode::Static(rows) => Ok(rows
-                .iter()
-                .cloned()
-                .map(|mut r| {
-                    r.observed_at = now;
-                    r
-                })
-                .collect()),
-            AgyQuotaProbeMode::AgyUsageJson => {
-                let env = Self::build_leg_env(&cfg, &BTreeMap::new())?;
-                let mut cmd = Command::new(&cfg.binary_path);
-                cmd.args(&cfg.extra_args)
-                    .arg("usage")
-                    .arg("--json")
-                    .env_clear()
-                    .envs(env);
-                let output = run_command_with_timeout(&mut cmd, timeout, grace).map_err(|e| {
-                    AdapterError::ProbeFailed(format!("agy usage --json failed: {e}"))
-                })?;
-                if !output.status.success() {
-                    return Err(AdapterError::ProbeFailed(format!(
-                        "agy usage --json exited with {:?}: {}",
-                        output.status.code(),
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    )));
-                }
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                parse_agy_usage_json(&stdout, now)
-            }
-            AgyQuotaProbeMode::SubprocessArgs(probe_args) => {
-                ensure_no_forbidden_agy_flags(probe_args)?;
-                let env = Self::build_leg_env(&cfg, &BTreeMap::new())?;
-                let mut cmd = Command::new(&cfg.binary_path);
-                cmd.args(&cfg.extra_args)
-                    .args(probe_args)
-                    .env_clear()
-                    .envs(env);
-                let output = run_command_with_timeout(&mut cmd, timeout, grace).map_err(|e| {
-                    AdapterError::ProbeFailed(format!("agy quota probe failed: {e}"))
-                })?;
-                if !output.status.success() {
-                    return Err(AdapterError::ProbeFailed(format!(
-                        "agy quota probe exited with {:?}: {}",
-                        output.status.code(),
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    )));
-                }
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                parse_agy_usage_json(&stdout, now)
-                    .or_else(|_| parse_quota_probe_json(&stdout, "agy", now))
-            }
+        let env = Self::build_env(cfg)?;
+        let mut cmd = Command::new(&cfg.binary_path);
+        cmd.args(&cfg.extra_args)
+            .arg("usage")
+            .arg("--json")
+            .env_clear()
+            .envs(env);
+        let output = run_command_with_timeout(&mut cmd, timeout, grace)
+            .map_err(|e| AdapterError::ProbeFailed(format!("agy usage --json failed: {e}")))?;
+        if !output.status.success() {
+            return Err(AdapterError::ProbeFailed(format!(
+                "agy usage --json exited with {:?}: {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
         }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        parse_agy_usage_json(&stdout, now)
     }
 
-    fn start(&self, leg: &LegStartSpec) -> Result<SessionHandle> {
-        let pf = self.preflight();
-        if !pf.ok {
-            return Err(AdapterError::PreflightRefused {
-                tool: pf.tool,
-                reason: pf.reason.unwrap_or(PreflightRefusalReason::Disabled),
-                detail: pf.detail,
-            });
-        }
-
-        // Enforce M2-T04 session ceiling atomically across check + spawn + registration.
-        let slot = self.acquire_leg_slot(|active, ceiling| {
-            AdapterError::InvalidConfig(format!(
-                "agy session ceiling reached ({active}/{ceiling}); concurrent agy leg refused (M2-T04)"
-            ))
-        })?;
-
-        let cfg = self.config_snapshot();
-        let env = Self::build_leg_env(&cfg, &leg.pack_env)?;
-
-        let brief_path = if leg.brief.is_absolute() {
-            leg.brief.clone()
-        } else {
-            leg.clone.join(&leg.brief)
-        };
-        let prompt = fs::read_to_string(&brief_path)?;
-
-        let args = Self::build_start_args(&cfg, &prompt, &leg.model)?;
-
-        fs::create_dir_all(&leg.raw_dir)?;
-        let raw_stdout = leg.raw_dir.join("stdout.jsonl");
-        let raw_stderr = leg.raw_dir.join("stderr.txt");
-        let stdout_file = File::create(&raw_stdout)?;
-        let stderr_file = File::create(&raw_stderr)?;
-
-        let mut cmd = Command::new(&cfg.binary_path);
-        cmd.args(&args)
-            .current_dir(&leg.clone)
-            .env_clear()
-            .envs(env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(stdout_file))
-            .stderr(Stdio::from(stderr_file));
-
-        let child = spawn_in_process_group(&mut cmd)
-            .map_err(|e| AdapterError::SpawnFailed(e.to_string()))?;
-        let pid = child.id();
-        let pgid = pid;
-        let started_at = cfg.clock.now();
-
-        slot.commit_child(pid, child);
-
-        Ok(SessionHandle {
-            leg: leg.leg.clone(),
-            tool: "agy".to_string(),
-            tool_version: cfg.pinned_version,
-            pid,
-            pgid,
-            session: None,
-            clone: leg.clone.clone(),
-            raw_stdout,
-            raw_stderr,
-            started_at,
-            stopped_by_harness: None,
-            exit_code: None,
-            signal: None,
-            pack_env: leg.pack_env.clone(),
-        })
+    fn start(&self, spec: &LegStartSpec) -> Result<SessionHandle> {
+        let version = self.preflight().into_version()?;
+        let cfg = &self.config;
+        let args = Self::build_start_args(cfg, &spec.prompt()?, &spec.model)?;
+        let mut tool = Command::new(&cfg.binary_path);
+        tool.args(args).env_clear().envs(Self::build_env(cfg)?);
+        self.sessions
+            .start(&mut tool, spec, version, cfg.clock.now())
     }
 
     fn events(&self, handle: &SessionHandle) -> Result<ParsedStream> {
-        let cfg = self.config_snapshot();
-        let stdout_raw = if handle.raw_stdout.exists() {
-            String::from_utf8_lossy(&fs::read(&handle.raw_stdout)?).into_owned()
-        } else {
-            String::new()
-        };
-        let stderr_raw = if handle.raw_stderr.exists() {
-            String::from_utf8_lossy(&fs::read(&handle.raw_stderr)?).into_owned()
-        } else {
-            String::new()
-        };
-        Ok(parse_agy_stream(
-            &stdout_raw,
-            &stderr_raw,
-            handle.exit_code,
-            handle.signal,
-            cfg.clock.as_ref(),
-        ))
+        let (stdout, stderr) = handle.what_it_wrote()?;
+        let (code, signal, clock) = (handle.exit_code, handle.signal, &*self.config.clock);
+        Ok(parse_agy_stream(&stdout, &stderr, code, signal, clock))
     }
 
-    fn resume(&self, handle: &SessionHandle, msg: &str) -> Result<SessionHandle> {
-        let conversation_id = match handle.session.as_deref().filter(|s| !s.is_empty()) {
-            Some(s) => s.to_string(),
-            None => self
-                .events(handle)?
-                .session_id
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    AdapterError::ResumeFailed(
-                        "cannot resume agy leg without conversation id".to_string(),
-                    )
-                })?,
-        };
-
-        let pf = self.preflight();
-        if !pf.ok {
-            return Err(AdapterError::PreflightRefused {
-                tool: pf.tool,
-                reason: pf.reason.unwrap_or(PreflightRefusalReason::Disabled),
-                detail: pf.detail,
-            });
-        }
-
-        let slot = self.acquire_leg_slot(|_active, ceiling| {
-            AdapterError::ResumeFailed(format!(
-                "agy session ceiling reached ({ceiling}) during resume"
-            ))
-        })?;
-
-        let cfg = self.config_snapshot();
-        let env = Self::build_leg_env(&cfg, &handle.pack_env)?;
-        let args = Self::build_resume_args(&cfg, &conversation_id, msg)?;
-
-        let raw_dir = handle
-            .raw_stdout
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
-        let (resume_stdout, stdout_file, resume_stderr, stderr_file) =
-            allocate_resume_audit_files(&raw_dir)?;
-
-        let mut cmd = Command::new(&cfg.binary_path);
-        cmd.args(&args)
-            .env_clear()
-            .envs(env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(stdout_file))
-            .stderr(Stdio::from(stderr_file));
-        if !handle.clone.as_os_str().is_empty() {
-            cmd.current_dir(&handle.clone);
-        }
-
-        let child = spawn_in_process_group(&mut cmd)
-            .map_err(|e| AdapterError::ResumeFailed(e.to_string()))?;
-        let pid = child.id();
-        let pgid = pid;
-        let started_at = cfg.clock.now();
-
-        slot.commit_child(pid, child);
-
-        Ok(SessionHandle {
-            leg: handle.leg.clone(),
-            tool: "agy".to_string(),
-            tool_version: cfg.pinned_version,
-            pid,
-            pgid,
-            session: Some(conversation_id),
-            clone: handle.clone.clone(),
-            raw_stdout: resume_stdout,
-            raw_stderr: resume_stderr,
-            started_at,
-            stopped_by_harness: None,
-            exit_code: None,
-            signal: None,
-            pack_env: handle.pack_env.clone(),
-        })
-    }
-
-    fn stop(&self, handle: &mut SessionHandle, reason: StopReason) -> Result<()> {
-        let cfg = self.config_snapshot();
-        handle.stopped_by_harness = Some(reason);
-        let grace = Duration::from_millis(cfg.stop_grace_ms);
-
-        // Hold a pending slot while terminating the tracked child so concurrent callers cannot
-        // exceed M2-T04 session ceiling before the process group exits.
-        let (tracked_child, _stop_slot) = {
-            let mut guard = self.state.lock().expect("agy process state mutex poisoned");
-            if let Some(child) = guard.children.remove(&handle.pid) {
-                guard.pending_slots += 1;
-                (
-                    Some(child),
-                    Some(AgyLegSlotGuard {
-                        state: &self.state,
-                        released: false,
-                    }),
-                )
-            } else {
-                (None, None)
-            }
-        };
-
-        if let Some(mut child) = tracked_child {
-            let (_gone, status) = stop_child_process_group(&mut child, handle.pgid, grace);
-            if let Some(st) = status {
-                handle.exit_code = st.code();
-                handle.signal = exit_status_signal(&st);
-            }
-        } else {
-            let _ = stop_process_group(handle.pgid, grace);
-        }
+    fn stop(&self, handle: &mut SessionHandle) -> Result<()> {
+        let grace = Duration::from_millis(self.config.stop_grace_ms);
+        self.sessions.stop(handle, grace);
         Ok(())
     }
 
     fn try_wait(&self, handle: &mut SessionHandle) -> Result<bool> {
-        self.wait_for_exit(handle, Duration::ZERO)
-    }
-
-    fn classify(&self, handle: &SessionHandle, ctx: &ClassifyContext) -> Result<EndClass> {
-        let cfg = self.config_snapshot();
-        let parsed = self.events(handle)?;
-
-        // `06-adapters.md` §6 PROPOSED: on resume, compare the conversation id in the new stream
-        // with the one requested. A mismatch is `ERROR` (never trusted as a valid continuation).
-        if let (Some(expected_id), Some(actual_id)) = (&handle.session, &parsed.session_id) {
-            if expected_id != actual_id {
-                return Ok(EndClass::Error);
-            }
-        }
-
-        let stderr = if handle.raw_stderr.exists() {
-            fs::read_to_string(&handle.raw_stderr)?
-        } else {
-            String::new()
-        };
-
-        let quota_probe = match &ctx.quota_probe {
-            Some(rows) => Some(rows.clone()),
-            None if needs_quota_probe(&parsed) => self.probe_quota().ok(),
-            None => None,
-        };
-
-        let input = ClassifyInput {
-            parsed,
-            stderr,
-            exit_code: handle.exit_code,
-            signal: handle.signal,
-            stopped_by_harness: handle.stopped_by_harness,
-            artifact_valid: ctx.artifact_valid,
-            parked_waiting: ctx.parked_waiting,
-            quota_probe,
-            context_limit_tokens: Some(cfg.context_limit_tokens),
-        };
-        Ok(classify_pure(&input))
+        self.sessions.have_ended(handle)
     }
 }
 
@@ -1008,91 +223,25 @@ pub fn ensure_no_forbidden_agy_flags(args: &[String]) -> Result<()> {
     for arg in args {
         if arg == "--bare" || arg.starts_with("--bare=") {
             return Err(AdapterError::InvalidConfig(
-                "--bare is strictly forbidden by D30".to_string(),
+                "--bare is never passed".to_string(),
             ));
         }
         if arg == "acp" {
             return Err(AdapterError::InvalidConfig(
-                "agy acp is not used by hx (06-adapters.md §6)".to_string(),
+                "agy acp is not used by hx".to_string(),
             ));
         }
         if arg == "--enable-telemetry" || arg == "--telemetry" {
             return Err(AdapterError::InvalidConfig(
-                "enabling telemetry is forbidden by 06-adapters.md §6".to_string(),
+                "telemetry is never switched on".to_string(),
             ));
         }
     }
     Ok(())
 }
 
-/// Verifies that a resumed `agy` stream answered on the exact conversation ID requested
-/// (`06-adapters.md` §6 PROPOSED).
-pub fn verify_resumed_conversation_id(requested_id: &str, parsed: &ParsedStream) -> Result<()> {
-    if let Some(actual) = &parsed.session_id {
-        if actual != requested_id {
-            return Err(AdapterError::ResumeFailed(format!(
-                "agy conversation id mismatch on resume: requested '{requested_id}', got '{actual}'"
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Returns `true` if the leg's cumulative input tokens exceed `agy`'s short context ceiling
-/// (default `150_000`, `06-adapters.md` §6).
-pub fn exceeds_agy_context_ceiling(parsed: &ParsedStream, ceiling_tokens: u64) -> bool {
-    parsed.effective_input_tokens() > ceiling_tokens
-}
-
-/// Detects an anomalous quota jump on a leg relative to historical points for `(provider, kind)`
-/// (`06-adapters.md` §6: hidden background safety pre-check quota drain; `07-quota.md` §2.3: > 3x median).
-pub fn detect_quota_jump(
-    provider: &str,
-    kind: &str,
-    leg_points: f64,
-    historical_kind_points: &[f64],
-    multiplier: f64,
-) -> Option<AdapterAlert> {
-    if historical_kind_points.is_empty() || leg_points <= 0.0 || multiplier <= 0.0 {
-        return None;
-    }
-    let mut sorted = historical_kind_points.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let mid = sorted.len() / 2;
-    let median = if sorted.len() % 2 == 1 {
-        sorted[mid]
-    } else {
-        (sorted[mid - 1] + sorted[mid]) / 2.0
-    };
-    if median > 0.0 && leg_points > median * multiplier {
-        Some(AdapterAlert {
-            code: "quota_jump_detected".to_string(),
-            message: format!(
-                "provider={provider} kind={kind} spent {leg_points:.2} quota points (> {multiplier:.1}x median {median:.2})"
-            ),
-        })
-    } else {
-        None
-    }
-}
-
-/// Default jump detector using `JUMP_ALERT_MEDIAN_MULTIPLIER` (3.0x median, `07-quota.md` §2.3).
-pub fn detect_agy_quota_jump(
-    kind: &str,
-    leg_points: f64,
-    historical_kind_points: &[f64],
-) -> Option<AdapterAlert> {
-    detect_quota_jump(
-        "agy",
-        kind,
-        leg_points,
-        historical_kind_points,
-        JUMP_ALERT_MEDIAN_MULTIPLIER,
-    )
-}
-
 /// Parses `agy usage --json` output (`command.data.groups[].buckets[]`) into `QuotaProbeRow`s
-/// (`06-adapters.md` §6.2, `EVIDENCE.md` §4.3).
+///.
 ///
 /// - Reads ONLY buckets of the Gemini pool (non-Gemini vendor pools are skipped).
 /// - Computes `used_fraction = (1.0 - remaining_fraction).clamp(0.0, 1.0)`.
@@ -1240,7 +389,7 @@ fn is_gemini_pool_name(name: &str) -> bool {
     lower.contains("gemini")
 }
 
-/// Explicit Gemini pool allow-list (`06-adapters.md` §6.2):
+/// Explicit Gemini pool allow-list:
 /// Either the group ID or the bucket ID MUST explicitly identify Gemini, and neither may
 /// reference another vendor/model family (`claude`, `opus`, `sonnet`, `haiku`, `codex`, `gpt`, etc.).
 fn is_gemini_pool_bucket(group_id: &str, bucket_id: &str) -> bool {
@@ -1252,7 +401,7 @@ fn is_gemini_pool_bucket(group_id: &str, bucket_id: &str) -> bool {
     g.contains("gemini") || b.contains("gemini")
 }
 
-/// Maps Antigravity bucket IDs to canonical window names (`07-quota.md` §2.1).
+/// Maps Antigravity bucket IDs to canonical window names.
 pub fn map_agy_window_name(bucket_id: &str) -> String {
     let lower = bucket_id.to_ascii_lowercase();
     if lower.contains("five_hour")
@@ -1274,14 +423,13 @@ pub fn map_agy_window_name(bucket_id: &str) -> String {
 }
 
 /// Parses Antigravity's `agy -p --output-format stream-json` raw stdout + stderr into a
-/// normalised stream (`06-adapters.md` §6.1, `EVIDENCE.md` §4.3).
+/// normalised stream.
 ///
 /// Key classification rules:
 /// - Always inspects stderr for soft-denied tool notices (even with exit 0 and `status: "SUCCESS"`)
-///   -> `NormalEventKind::Tool { denied: true, .. }` -> `EndClass::Denied` (NEVER `Ok`, D31).
+///   -> `NormalEventKind::Tool { denied: true, .. }`
 /// - `"Individual quota reached. ... Resets in 81h51m32s."` -> `LimitWhat::Quota` with computed `resets_at`.
-/// - Bare `"RESOURCE_EXHAUSTED (code 429)"` -> `LimitWhat::Unknown` (so `classify_pure` resolves
-///   `QUOTA` vs `CONTEXT` vs `THROTTLE` using `probe_quota()` and the 150k input-token ceiling).
+/// - Bare `"RESOURCE_EXHAUSTED (code 429)"` -> `LimitWhat::Unknown`.
 /// - The real stream names its lines in `event`; the older shape with `type`,
 ///   which only the made-up fixtures have, is read too.
 /// - `result` event reports cumulative `usage` (`cumulative: true`) and `status` (`SUCCESS`, `ERROR`,
@@ -1539,8 +687,6 @@ pub fn parse_agy_stream(
                                     txt,
                                     clock.now(),
                                     &mut parsed.auth_error,
-                                    &mut parsed.refused_error,
-                                    &mut parsed.context_error,
                                     &mut push_event,
                                 );
                             }
@@ -1575,8 +721,6 @@ pub fn parse_agy_stream(
                         err_txt,
                         clock.now(),
                         &mut parsed.auth_error,
-                        &mut parsed.refused_error,
-                        &mut parsed.context_error,
                         &mut push_event,
                     );
                 }
@@ -1610,8 +754,6 @@ pub fn parse_agy_stream(
                                 msg,
                                 clock.now(),
                                 &mut parsed.auth_error,
-                                &mut parsed.refused_error,
-                                &mut parsed.context_error,
                                 &mut push_event,
                             );
                         }
@@ -1654,8 +796,6 @@ pub fn parse_agy_stream(
             trimmed,
             clock.now(),
             &mut parsed.auth_error,
-            &mut parsed.refused_error,
-            &mut parsed.context_error,
             &mut push_event,
         );
     }
@@ -1704,7 +844,7 @@ fn text_event(text: String) -> Option<NormalEventKind> {
     })
 }
 
-/// Detects Antigravity soft-denial notices printed to stderr (`06-adapters.md` §6, `EVIDENCE.md` §4.3).
+/// Detects Antigravity soft-denial notices printed to stderr.
 pub fn stderr_line_is_agy_soft_denial(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     lower.contains("soft-denied")
@@ -1724,8 +864,6 @@ fn classify_agy_error_text_into<F>(
     text: &str,
     now: DateTime<Utc>,
     auth_error: &mut Option<String>,
-    refused_error: &mut Option<String>,
-    context_error: &mut Option<String>,
     push_event: &mut F,
 ) where
     F: FnMut(NormalEventKind),
@@ -1750,7 +888,7 @@ fn classify_agy_error_text_into<F>(
         return;
     }
 
-    // 2. Documented Antigravity quota limit text (`06-adapters.md` §3.1, §6.1, `EVIDENCE.md` §4.3):
+    // 2. Documented Antigravity quota limit text:
     //    "Individual quota reached. ... Resets in 81h51m32s."
     if lower.contains("individual quota reached") {
         let resets_at = parse_agy_quota_reset_duration(text, now);
@@ -1764,8 +902,7 @@ fn classify_agy_error_text_into<F>(
         return;
     }
 
-    // 3. Bare `RESOURCE_EXHAUSTED (code 429)` -> LimitWhat::Unknown so `classify_pure`
-    //    resolves QUOTA vs CONTEXT (>150k input tokens) vs THROTTLE using `probe_quota()`!
+    // 3. Bare `RESOURCE_EXHAUSTED (code 429)` -> LimitWhat::Unknown
     if lower.contains("resource_exhausted")
         || lower.contains("code 429")
         || lower.contains("http 429")
@@ -1779,36 +916,11 @@ fn classify_agy_error_text_into<F>(
             resets_at: None,
             raw_text: text.to_string(),
         });
-        return;
-    }
-
-    // 4. Explicit context-too-large
-    if lower.contains("context_length_exceeded")
-        || lower.contains("context window exceeded")
-        || lower.contains("input token count exceeds")
-        || lower.contains("prompt is too long")
-    {
-        if context_error.is_none() {
-            *context_error = Some(text.to_string());
-        }
-        return;
-    }
-
-    // 5. Safeguard / safety refusal
-    if ((lower.contains("safety") && lower.contains("refus"))
-        || lower.contains("safeguard refusal")
-        || lower.contains("content_policy")
-        || lower.contains("usage policy")
-        || lower.contains("blocked by safety filters")
-        || lower.contains("finish_reason: safety"))
-        && refused_error.is_none()
-    {
-        *refused_error = Some(text.to_string());
     }
 }
 
 /// Parses `"Resets in 81h51m32s."` from Antigravity's `"Individual quota reached."` text
-/// and computes `now + duration` on the harness clock (`06-adapters.md` §6.1).
+/// and computes `now + duration` on the harness clock.
 pub fn parse_agy_quota_reset_duration(text: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let lower = text.to_ascii_lowercase();
     let idx = lower.find("resets in ")?;

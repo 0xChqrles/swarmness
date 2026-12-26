@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 
 use crate::adapter::{run_command_with_timeout, talk_in_json, Adapter};
 use crate::agy::{AgyAdapter, AgyAdapterConfig};
-use crate::claude::{extract_version_token, ClaudeAdapter, ClaudeAdapterConfig, QuotaProbeMode};
+use crate::claude::{extract_version_token, ClaudeAdapter, ClaudeAdapterConfig};
 use crate::codex::{ask_app_server, CodexAdapter, CodexAdapterConfig};
 use crate::env::{is_forbidden_api_key_var, AllowListEnvBuilder, EnvConfig};
 use crate::error::{AdapterError, Result};
@@ -1008,10 +1008,7 @@ impl Tools for RealTools {
         }
         // The tools update themselves: the version is noted, not demanded.
         let pinned_version = extract_version_token(&String::from_utf8_lossy(&answer.stdout));
-        let doctor_passed_version = Some(pinned_version.clone());
 
-        // Read from the vendor before a session starts (`note_limits`), and not asked of the owner.
-        let overflow_attested_off = true;
         let signed_in = a.signed_in;
         let effort = effort.map(str::to_string);
         let env_config = owner_env()?;
@@ -1020,22 +1017,17 @@ impl Tools for RealTools {
             ProviderKind::Claude => Box::new(ClaudeAdapter::new(ClaudeAdapterConfig {
                 binary_path,
                 pinned_version,
-                doctor_passed_version,
-                overflow_attested_off,
                 signed_in,
                 env_config,
                 extra_env,
                 disable_web_search: false,
                 full_access: true,
                 effort,
-                quota_probe_mode: QuotaProbeMode::Usage,
                 ..Default::default()
             })),
             ProviderKind::Codex => Box::new(CodexAdapter::new(CodexAdapterConfig {
                 binary_path,
                 pinned_version,
-                doctor_passed_version,
-                overflow_attested_off,
                 signed_in,
                 env_config,
                 extra_env,
@@ -1048,8 +1040,6 @@ impl Tools for RealTools {
             ProviderKind::Agy => Box::new(AgyAdapter::new(AgyAdapterConfig {
                 binary_path,
                 pinned_version,
-                doctor_passed_version,
-                overflow_attested_off,
                 signed_in,
                 env_config,
                 extra_env,
