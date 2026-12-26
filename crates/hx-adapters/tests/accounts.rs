@@ -12,9 +12,11 @@ use std::sync::{Arc, OnceLock};
 use chrono::{DateTime, TimeDelta, Utc};
 use hx_adapters::accounts::{
     address, after, connect, find_present, how_it_ended, load, models, note_limits, pick,
-    read_limits, select, Account, Closed, Limits, Pick, RealTools, Tools, Want, VENDORS,
+    read_limits, select, Account, Closed, Limits, Pick, RealTools, Tools, Want, FIVE_HOURS,
+    VENDORS, WEEK,
 };
 use hx_adapters::adapter::run_command_with_timeout;
+use hx_adapters::agy::parse_agy_usage_json;
 use hx_adapters::claude::parse_claude_usage;
 use hx_adapters::codex::{CodexAdapter, CodexAdapterConfig};
 use hx_adapters::{
@@ -322,6 +324,48 @@ fn the_used_part_is_that_of_the_fullest_window() {
         (a.limits.used, a.limits.resets_at),
         (Some(0.6), Some(at(900)))
     );
+}
+
+/// What `agy usage --json` really said, with other numbers: the owner reads the same two there.
+#[test]
+fn every_limit_is_kept_by_its_name() {
+    let bucket = |id: &str, left: f64, reset: i64| json!({"id": id, "remaining_fraction": left, "reset_time": at(reset)});
+    let said = json!({"command": {"data": {"groups": [
+        {"name": "Gemini Models", "buckets": [bucket("gemini-weekly", 0.7, 90), bucket("gemini-5h", 0.25, 45)]},
+        {"name": "Claude and GPT models", "buckets": [bucket("3p-weekly", 0.0, 90)]},
+    ]}}});
+    let mut a = account("agy-1", None);
+    let rows = parse_agy_usage_json(&said.to_string(), at(0)).unwrap();
+    note_limits(&mut a, &rows, at(0));
+    let known = |a: &Account, minutes| {
+        let known = a.limits.known(at(minutes)).into_iter();
+        let part = |used: f64| (used * 100.0).round() as i64;
+        known
+            .map(|(name, w)| (name.to_string(), part(w.used)))
+            .collect::<Vec<_>>()
+    };
+    let is = |five: i64, week: i64| [(FIVE_HOURS.to_string(), five), (WEEK.to_string(), week)];
+    assert_eq!(known(&a, 0), is(75, 30));
+    assert_eq!(a.limits.fullest(at(0)).unwrap().0, FIVE_HOURS);
+    // When one has begun again the other still counts, also for the choice.
+    assert_eq!(known(&a, 50), is(75, 30)[1..]);
+    let less = account("claude-1", Some(0.2));
+    let two = [a.clone(), less];
+    assert_eq!(pick(&two, &BTreeMap::new(), None, at(50)), used("claude-1"));
+
+    // A session that heard of one limit says nothing about the other.
+    let seen = [row("session", Some(0.8), Some(at(45)))];
+    after(&mut a, "", at(-9), SessionEnd::Ended, None, &seen, at(1));
+    assert_eq!(known(&a, 1), is(80, 30));
+    let seen = [row("weekly_all", Some(0.31), Some(at(90)))];
+    after(&mut a, "", at(-9), SessionEnd::Ended, None, &seen, at(1));
+    assert_eq!(known(&a, 1), is(80, 31));
+    // An hx from before reads the fullest where it always was.
+    assert_eq!(a.limits.used, Some(0.8));
+    assert_eq!(a.limits.resets_at, Some(at(45)));
+    // The limit of one model is another one. A whole answer takes the place of all.
+    note_limits(&mut a, &[row("seven_day_opus", Some(0.1), None)], at(2));
+    assert_eq!(known(&a, 2), [("seven_day_opus".to_string(), 10)]);
 }
 
 // --- how a session ended ---------------------------------------------------------------------

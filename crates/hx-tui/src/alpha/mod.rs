@@ -273,6 +273,13 @@ impl AccountRow {
             Self::Add(vendor) => format!("add {vendor}"),
         }
     }
+
+    fn there(&self) -> Option<&Account> {
+        match self {
+            Self::There(account) => Some(account),
+            Self::Add(_) => None,
+        }
+    }
 }
 
 /// Who brought the accounts to the front. Only an owner who opened them has a place to go back to.

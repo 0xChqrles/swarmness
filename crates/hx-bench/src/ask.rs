@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Local, Utc};
-use hx_adapters::accounts::{pick, Account, Pick, Want};
+use hx_adapters::accounts::{pick, Account, Pick, Want, FIVE_HOURS};
 use hx_core::keeper::{
     calls, in_use, instruments, messages, next_id, sessions, talk, tasks, versions, wakes, Call,
     Instrument, InstrumentState, Message, Role, SessionState, Task, TaskState, Version, Who,
@@ -989,16 +989,21 @@ fn account_lines(account: &Account, now: DateTime<Utc>) -> String {
     if is_closed {
         return lines;
     }
-    let resets_at = limits.resets_at.filter(|t| *t > now);
-    let used = match limits.used {
-        // After the reset the last reading says nothing any more.
-        Some(used) if limits.resets_at.is_none() || resets_at.is_some() => {
-            format!("{:.0} % used", used * 100.0)
-        }
-        _ => "not known how much is used".to_string(),
+    let each = limits.known(now).into_iter().map(|(name, w)| {
+        let of = match name {
+            "" => String::new(),
+            FIVE_HOURS => " of 5 hours".to_string(),
+            name => format!(" of the {}", name.replace('_', " ")),
+        };
+        let resets = w.resets_at.map(|t| format!(", resets {}", clock(t, now)));
+        let resets = resets.unwrap_or_default();
+        format!("{:.0} % used{of}{resets}", w.used * 100.0)
+    });
+    let used = match each.collect::<Vec<_>>().join("; ") {
+        nothing if nothing.is_empty() => "not known how much is used".to_string(),
+        used => used,
     };
-    let resets = resets_at.map(|t| format!(", resets {}", clock(t, now)));
-    format!("  {id}  {used}{}\n{lines}", resets.unwrap_or_default())
+    format!("  {id}  {used}\n{lines}")
 }
 
 /// The time of day, with the day when it is not today.
