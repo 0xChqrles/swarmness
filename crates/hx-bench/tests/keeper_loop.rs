@@ -1595,7 +1595,7 @@ fn look_lists_what_an_account_offers_and_holds_up_nobody() {
     });
     assert_eq!(
         models,
-        "account\n  claude-1  not known how much is left\n  its tool did not say how much is left now: \
+        "account\n  claude-1  not known how much is left; 1 at work\n  its tool did not say how much is left now: \
          a number here is the last reading\nmodels, and their efforts\n  \
          big (Big 5): low, high\n  old\nThe owner wrote: \"Use blue.\""
     );
@@ -2414,7 +2414,7 @@ fn the_answers_to_the_keeper() {
     assert_eq!(instruments(r.l()).unwrap(), []);
     let look = r.asks(&k, &["look"]);
     for line in [
-        "accounts\n  claude-1  not known how much is left\n",
+        "accounts\n  claude-1  not known how much is left; 1 at work\n",
         "\nno instrument is in use\n",
         "\nended\n  t1  stopped: wrong direction",
     ] {
@@ -3416,7 +3416,7 @@ fn a_look_says_how_much_of_each_limit_is_left() {
         "agy-1  25 % left of 5 hours; 70 % left of the week\n  \
          agy-1 for models of other vendors  100 % left of the week\n",
         "codex-1  50 % left\n",
-        "claude-1  not known how much is left\n",
+        "claude-1  not known how much is left; 1 at work\n",
         "claude-2  47 % left of the week; no 5-hour limit\n",
     ] {
         assert!(look.contains(line), "{look}");
@@ -3429,6 +3429,60 @@ fn a_look_says_how_much_of_each_limit_is_left() {
     assert!(agy.contains(line), "{look}");
 }
 
+/// The owner: with the same left, an account that resets in 24 hours is to be used twice as much as one
+/// that resets in 48, and after its reset it is shared anew.
+#[test]
+fn the_keeper_sees_at_each_start_how_much_an_hour_each_account_has() {
+    let mut r = Rig::new(&["claude-1", "claude-2", "codex-1"]);
+    let has = |r: &Rig, id: &str, used, hours| {
+        let resets_at = Some(r.clock.now() + Duration::hours(hours));
+        let mut all = r.tools.accounts.lock().unwrap();
+        let account = all.iter_mut().find(|a| a.id == id).unwrap();
+        account.limits.read_at = Some(r.clock.now());
+        account.limits.windows = [
+            (WEEK.to_string(), Window { used, resets_at }),
+            (FIVE_HOURS.to_string(), Window { used, resets_at }),
+        ]
+        .into();
+    };
+    has(&r, "claude-1", 0.4, 24);
+    has(&r, "claude-2", 0.4, 48);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let prompt = r.prompt(&keeper);
+    let of = |text: &str, id: &str| {
+        let start = format!("  {id}  ");
+        let line = text.lines().find(|l| l.starts_with(&start));
+        line.unwrap_or_else(|| panic!("{id}: {text}")).to_string()
+    };
+    assert!(
+        of(&prompt, "claude-1").contains(": 2.50 % an hour"),
+        "{prompt}"
+    );
+    assert!(
+        of(&prompt, "claude-2").contains(": 1.25 % an hour"),
+        "{prompt}"
+    );
+    for id in ["claude-1", "claude-2"] {
+        let line = of(&prompt, id);
+        assert_eq!(line.matches("an hour").count(), 1, "only the week: {line}");
+    }
+    assert!(of(&prompt, "codex-1").ends_with("not known how much is left"));
+    let look = r.asks(&keeper, &["look"]);
+    assert!(
+        of(&look, &keeper.account).ends_with("; 1 at work"),
+        "{look}"
+    );
+    // After the reset it is full, with a week to go.
+    has(&r, "claude-1", 0.0, 7 * 24);
+    let look = r.asks(&keeper, &["look"]);
+    assert!(of(&look, "claude-1").contains(": 0.60 % an hour"), "{look}");
+    // Close to the reset it is no more than what is left.
+    has(&r, "claude-1", 0.4, 0);
+    let look = r.asks(&keeper, &["look"]);
+    assert!(!look.contains("inf") && !look.contains("NaN"), "{look}");
+}
+
 /// The last reading is from the last start or end of a session: with long ones it is old.
 #[test]
 fn a_look_at_an_account_asks_how_much_is_left_now() {
@@ -3437,19 +3491,22 @@ fn a_look_at_an_account_asks_how_much_is_left_now() {
     let keeper = r.keeper().unwrap();
     r.tools.used.lock().unwrap().insert("claude-1".into(), 0.71);
     let look = r.asks(&keeper, &["look"]);
-    assert!(look.contains("claude-1  not known how much is left\n"));
+    assert!(look.contains("claude-1  not known how much is left; 1 at work\n"));
     let ask = |r: &mut Rig| {
         let answer = r.sends(&keeper, &["look", "claude-1"]);
         r.until("it has an answer", |_| answer.exists());
         let reply: Reply = serde_json::from_slice(&fs::read(answer).unwrap()).unwrap();
         reply.text
     };
-    let left = "account\n  claude-1  29 % left of 5 hours\n";
+    let left = "account\n  claude-1  29 % left of 5 hours; 1 at work\n";
     let text = ask(&mut r);
     assert!(text.starts_with(&format!("{left}models, ")), "{text}");
     // It is noted for everybody.
     let look = r.asks(&keeper, &["look"]);
-    assert!(look.contains("claude-1  29 % left of 5 hours\n"), "{look}");
+    assert!(
+        look.contains("claude-1  29 % left of 5 hours; 1 at work\n"),
+        "{look}"
+    );
     // The tool answers, but without a number.
     r.tools.used.lock().unwrap().clear();
     let text = ask(&mut r);

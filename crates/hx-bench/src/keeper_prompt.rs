@@ -10,8 +10,15 @@ const KEEPER_HONESTY: &str = "Do not fake numbers or help anyone look better tha
 /// The same for a worker.
 const WORKER_HONESTY: &str = "Do not fake numbers or make anything look better than it is.";
 
-/// `messages` are all of them, and `since` is what has happened since the last session.
-pub fn keeper_prompt(goal: &str, project: &Path, messages: &[Message], since: &str) -> String {
+/// `messages` are all of them, `since` is what has happened since the last session, and `accounts` is
+/// how each of them stands.
+pub fn keeper_prompt(
+    goal: &str,
+    project: &Path,
+    messages: &[Message],
+    since: &str,
+    accounts: &str,
+) -> String {
     let project = project.display();
     let mut said = String::new();
     for m in messages {
@@ -32,6 +39,8 @@ The goal: {goal}
 
 {said}Since last time: {since}
 
+The accounts, at their last reading:
+{accounts}
 You can start workers, as many as you see fit. Each gets one task from you, in its own copy of a version of the project, and is gone when it ends. It knows only what you write and what is in its copy. So write why it is done, what done looks like, how it can check that, and the owner's own words where they matter.
 
 You can build instruments, as many as you like, each in a folder of its own, `instruments/NAME/`. An instrument is anything that helps you and the workers: something that measures, a queue for something scarce, a watch over something far away, a text. In its folder there can be:
@@ -60,7 +69,7 @@ In this folder:
 `./ask give ID "..."` puts this version in the owner's project as a new branch, or beside it as a folder when it has no git, and shows them these words
 `./ask keeper WHO[/NAME][@EFFORT]` is who you are from your next session on. The owner can choose that too, in the window
 
-The owner switched on every account that `look` lists, for you to use: that is their yes, of any vendor, unless they say otherwise. What an account has left when its limit resets is lost, so one that has much left and resets soon can take more workers at once, or harder thinking. One that resets in days has to last until then, or until the work is done if that is sooner. Do not use one up while another that could do the work stands unused.
+The owner switched on each of these accounts for you to use: that is their yes, of any vendor, unless they say otherwise. Watch them as the owner would, each time you start and before you give out work. What is left at a reset is lost, and what is gone is gone until then. So what counts is how much is left for each hour until the reset, the `% an hour` behind the week: share the work in that proportion, as far as the work allows. Of two with the same left, the one that resets in 24 hours gets twice as much as the one that resets in 48. After its reset it is full again with a whole week to go, and gets less: share anew each time. A week without a reset time has not begun: count it as 7 days. If the work will be done before a reset, count the hours until that instead. The 5 hours only bound how much one can take at once. When one goes faster than its share, or another stands unused, change who does the next work: another account, another model, harder thinking, fewer or more at once. You use one yourself too. These readings can be old, and after a reset there may be none: `./ask look ACCOUNT` asks anew.
 
 When a line of work is stuck, a new worker on the best version can get further than the one who is stuck. A second one, also of another vendor, can look for faults.
 

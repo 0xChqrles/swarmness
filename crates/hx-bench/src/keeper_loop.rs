@@ -802,7 +802,7 @@ impl KeeperLoop {
                 self.worker_folder(records, &folder, task)?,
             ),
             None => {
-                let prompt = self.keeper_folder(records, &folder, session)?;
+                let prompt = self.keeper_folder(records, &folder, session, now)?;
                 // Notes that cannot be copied hold up nobody: going back then leaves them.
                 if self.keep_notes(&dir).is_err() {
                     remove(&dir.join("notes"))?;
@@ -853,7 +853,13 @@ impl KeeperLoop {
     }
 
     /// The folder of the keeper, with a new copy of the project, and its prompt.
-    fn keeper_folder(&self, records: &Records, folder: &Path, session: &Session) -> Result<String> {
+    fn keeper_folder(
+        &self,
+        records: &Records,
+        folder: &Path,
+        session: &Session,
+        now: DateTime<Utc>,
+    ) -> Result<String> {
         let ledger = records.ledger();
         remove(&folder.join("project"))?;
         self.versions.copy(START, &folder.join("project"))?;
@@ -864,7 +870,14 @@ impl KeeperLoop {
         let talk = talk(ledger)?;
         let since = session.why.as_deref().unwrap_or_default();
         let project = &self.config.project;
-        Ok(keeper_prompt(&talk.goal, project, &talk.messages, since))
+        let accounts = self.how_they_stand(&self.config.tools.accounts()?, now);
+        Ok(keeper_prompt(
+            &talk.goal,
+            project,
+            &talk.messages,
+            since,
+            &accounts,
+        ))
     }
 
     /// Ends every call and every session, with what the sessions left running, and puts the tasks
