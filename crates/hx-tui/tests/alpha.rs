@@ -2881,7 +2881,7 @@ fn the_tabs_stand_in_every_window() {
 /// sidebar".
 #[test]
 fn the_dashboard_has_a_square_above_the_sidebar() {
-    let (large, asks) = ((160, 44), "Ask the keeper for it");
+    let (large, asks) = ((160, 44), "A web page to follow this goal.");
     let square = |name: &str, size| {
         let all = rows(&mut scene(name), size);
         let side = |r: &String| r.chars().skip(usize::from(size.0) - 39).collect::<String>();
@@ -2889,54 +2889,32 @@ fn the_dashboard_has_a_square_above_the_sidebar() {
     };
     let (free, up) = (square("work-many", large), square("page", large));
     assert!(
-        free[0].starts_with("╭╴╶─╴") && free[9].starts_with("╰╴╶─╴"),
+        free[0].starts_with("╭╴╶─╴") && free[3].starts_with("╰╴╶─╴"),
         "{free:#?}"
     );
     assert!(
-        up[0].starts_with("▗▄▄▄") && up[9].starts_with("▝▀▀▀"),
+        up[0].starts_with("▗▄▄▄") && up[3].starts_with("▝▀▀▀"),
         "{up:#?}"
     );
-    // Nothing moves when it is there.
-    let dots = |row: &String| row.chars().map(|c| c == '●').collect::<Vec<_>>();
-    for (free, up) in free[..10].iter().zip(&up) {
-        assert_eq!(dots(free), dots(up));
-    }
-    for (all, words) in [
-        (
-            &free,
-            ["+ Dashboard", "A web page to follow this goal.", "", asks],
-        ),
-        (
-            &up,
-            [
-                "Dashboard",
-                "http://localhost:4711",
-                "",
-                "Open in the browser",
-            ],
-        ),
+    // It has its name, a line and a button, no picture, and nothing moves when it is there.
+    for (all, name, does, words) in [
+        (&free, "+ Dashboard", "Ask for it", asks),
+        (&up, "Dashboard", "Open", "http://localhost:4711"),
         (
             &square("page-trouble", large),
-            [
-                "Dashboard is down",
-                "It cannot be opened now.",
-                "",
-                "See why",
-            ],
+            "Dashboard is down",
+            "See why",
+            "It cannot be opened now.",
         ),
     ] {
-        for (row, words) in all[5..].iter().zip(words) {
-            assert!(row.contains(words), "{words}: {all:#?}");
-        }
-        assert!(
-            all[1..4].iter().all(|r| r.contains("● ● ● ● ●")),
-            "{all:#?}"
-        );
-        assert!(all[11].contains("Keeper"), "{all:#?}");
+        assert!(all[1].contains(name) && all[1].contains(does), "{all:#?}");
+        assert!(all[2].contains(words), "{all:#?}");
+        assert!(all[..4].iter().all(|r| !r.contains('●')), "{all:#?}");
+        assert!(all[5].contains("Keeper"), "{all:#?}");
     }
 
     // The whole of it takes the press.
-    for y in 0..10 {
+    for y in 0..4 {
         for x in [121, 140, 157] {
             let press = |name| {
                 let mut a = scene(name);
@@ -2977,8 +2955,7 @@ fn the_dashboard_has_a_square_above_the_sidebar() {
             .position(|r| r.starts_with('╰'))
             .map_or(1, |y| y + 1);
         let expected = match h {
-            44 => 10,
-            36 | 26 => 5,
+            44 | 36 | 26 => 4,
             32 => 3,
             _ => 1,
         };
@@ -3061,7 +3038,7 @@ fn the_top_can_be_read_without_colours() {
                 }
             }
             let all = rows(&mut a, (160, 44));
-            assert!(all[5].contains(says), "{all:#?}");
+            assert!(all[1].contains(says), "{all:#?}");
             // Dashes are a free place, and a whole edge is a thing that is there.
             let edge = if name == "work-many" {
                 "╭╴╶─╴"
@@ -3069,8 +3046,6 @@ fn the_top_can_be_read_without_colours() {
                 "╭─────"
             };
             assert!(all[0].contains(edge), "{all:#?}");
-            let unlit = all[3].contains("○ ○ ○");
-            assert_eq!(unlit, name != "page", "{all:#?}");
         }
     }
 }

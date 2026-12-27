@@ -54,11 +54,11 @@ One rule holds for it, for the tabs and for the tiles of the accounts: **dashes 
 
 | | The square at the top of the sidebar | A press |
 |---|---|---|
-| there is none | a frame of dashes, with a chart of faint dots, "+ Dashboard", "A web page to follow this goal." and `Ask the keeper for it` | opens the chat with the words for it in the field, to change and to send: "Build me a dashboard: a web page that shows how it is going. Keep it up to date." |
-| it runs | the same place as a tile, the chart lit, "Dashboard", its link `http://localhost:4711` and `Open in the browser` | opens it in the browser |
-| `services/page/trouble` has a line | the tile without light, "Dashboard is down", "It cannot be opened now." and `See why` | opens the settings, where the line itself stands. A page is optional, so its trouble hides nothing of the work |
+| there is none | a frame of dashes, with "+ Dashboard", `Ask for it` at its right, and "A web page to follow this goal." under it | opens the chat with the words for it in the field, to change and to send: "Build me a dashboard: a web page that shows how it is going. Keep it up to date." |
+| it runs | the same place as a tile, with "Dashboard", `Open` at its right, and its link `http://localhost:4711` under it | opens it in the browser |
+| `services/page/trouble` has a line | the tile without light, with "Dashboard is down", `See why` at its right, and "It cannot be opened now." under it | opens the settings, where the line itself stands. A page is optional, so its trouble hides nothing of the work |
 
-The chart is a picture and no number of the goal. The square has the same size in all three, so nothing moves when the dashboard comes. It is the first thing that gives way: it loses the air above its button, then the chart, then all but one line in its frame, where the keeper below has one line too if that is wide enough, and then the frame, until the workers, the accounts and the last result are in sight as far as they can be.
+It has two lines of words and no picture: the owner found one of dots "useless and ugly". It has the same size in all three, so nothing moves when the dashboard comes. It is the first thing that gives way: it loses its second line, where the keeper below has one line too if that is wide enough, and then the frame, until the workers, the accounts and the last result are in sight as far as they can be.
 
 Where there is no sidebar, on every other part and in a window under 104 columns, a small one stands at the right of the tabs, and never both: "+ Dashboard", "Dashboard" with its address where there is room, or "Dashboard is down", which is "Dashboard !" in little room. In the narrowest windows only the settings have it, as `Ask for a dashboard` or `Open the dashboard`. While the goal is stopped and there is none it stands nowhere: nobody would build it.
 
