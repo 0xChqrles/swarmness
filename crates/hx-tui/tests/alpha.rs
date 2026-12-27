@@ -1683,7 +1683,7 @@ fn how_much_is_left_of_every_account_is_in_sight_at_once() {
         let small = all.iter().map(|r| r.matches(" % left").count());
         assert_eq!(small.sum::<usize>(), accounts, "the week of each: {all:#?}");
     }
-    // A week that is nearly used up weighs as much as the 5 hours: it has their bar.
+    // A week that is nearly used up weighs more than others: it has a thicker bar.
     let mut a = scene("accounts-eight");
     for size in [(160, 44), (80, 24)] {
         let all = rows(&mut a, size);
@@ -1693,13 +1693,8 @@ fn how_much_is_left_of_every_account_is_in_sight_at_once() {
             let end = all[y + 1].chars().take(end + 1).last();
             end.unwrap()
         };
-        let (heavy, light) = if size.1 == 44 {
-            ('▄', '━')
-        } else {
-            ('━', '─')
-        };
-        assert_eq!(under(" 8 % left"), heavy, "{size:?}: {all:#?}");
-        assert_eq!(under(" 80 % left"), light, "{size:?}: {all:#?}");
+        assert_eq!(under(" 8 % left"), '▄', "{size:?}: {all:#?}");
+        assert_eq!(under(" 80 % left"), '━', "{size:?}: {all:#?}");
     }
 }
 
@@ -1946,7 +1941,7 @@ fn the_sidebar_has_a_bar_for_each_limit() {
         let row = |y| (w - 36..w).map(|x| buf[(x, y)].symbol()).collect();
         let side: Vec<String> = (0..h).map(row).collect();
         // How much of a bar is left is only a colour.
-        let text = side.join(" ").replace(['●', '━', '─'], " ");
+        let text = side.join(" ").replace(['●', '━', '▄'], " ");
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         (buf, side, text)
     };
@@ -1955,8 +1950,8 @@ fn the_sidebar_has_a_bar_for_each_limit() {
                 5 hours 100 % left Week 91 % left ChatGPT 2 off 5 hours 18 % left Week 24 % left \
                 Antigravity 1 5 hours Used up until ";
     assert!(text.contains(left), "{text}");
-    // A week has the light bar, also where the plan has no 5 hours.
-    for (words, bar) in [("39 % left", '━'), ("80 % left", '─'), ("47 % left", '─')] {
+    // A week has the thinner bar, also where the plan has no 5 hours.
+    for (words, bar) in [("39 % left", '▄'), ("80 % left", '━'), ("47 % left", '━')] {
         let row = all.iter().find(|r| r.contains(words)).unwrap();
         assert!(row.contains(bar), "{row}");
     }
