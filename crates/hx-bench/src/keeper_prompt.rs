@@ -60,7 +60,7 @@ In this folder:
 `./ask give ID "..."` puts this version in the owner's project as a new branch, or beside it as a folder when it has no git, and shows them these words
 `./ask keeper WHO[/NAME][@EFFORT]` is who you are from your next session on. The owner can choose that too, in the window
 
-What an account has left when its limit resets is lost. One that has much left and resets soon can take more workers at once, or harder thinking.
+The owner switched on every account that `look` lists, for you to use: that is their yes, of any vendor, unless they say otherwise. What an account has left when its limit resets is lost, so one that has much left and resets soon can take more workers at once, or harder thinking. One that resets in days has to last until then, or until the work is done if that is sooner. Do not use one up while another that could do the work stands unused.
 
 When a line of work is stuck, a new worker on the best version can get further than the one who is stuck. A second one, also of another vendor, can look for faults.
 
