@@ -43,9 +43,10 @@ const PLUS: [&str; 5] = [
 ];
 /// With so many percent left a week is nearly used up (PROPOSED).
 const NEAR: u32 = 15;
-/// The bars, the heavier for the 5 hours and the lighter for a week: the first two in a large tile, and
-/// the last two elsewhere.
-const BLOCK: &str = "▄";
+/// The bars: of the 5 hours on the page and beside the talk, and of a week. The last two tell what is
+/// left from what is gone where there are no colours.
+const FULL: &str = "█";
+const HALF: &str = "▄";
 const THICK: &str = "━";
 const THIN: &str = "─";
 const NO_LIMIT: &str = "no limit";
@@ -460,6 +461,8 @@ struct Form {
     name: u16,
     label: u16,
     bar: u16,
+    /// The lines of the bar.
+    rows: u16,
     week: u16,
     /// Where it says how to remove it. 0: nowhere.
     foot: u16,
@@ -478,6 +481,7 @@ impl Form {
                 name: 0,
                 label: if has_times { 3 } else { 1 },
                 bar: if has_times { 4 } else { 2 },
+                rows: 1,
                 week: if has_times { 6 + gap } else { 3 },
                 foot: 0,
                 high: if has_times { 9 + gap } else { 5 },
@@ -487,20 +491,22 @@ impl Form {
         // Eleven rows are needed, and one of air under it. What is left over is given out in this
         // order.
         let mut free = high - 12;
-        let [week_gap, top, end, name_gap, foot] = [1, 1, 1, 1, 2].map(|most| {
-            let taken = if free >= most { most } else { 0 };
-            free -= taken;
-            taken
-        });
+        let [week_gap, top, row, bar_gap, end, name_gap, foot] =
+            [1, 1, 1, 1, 1, 1, 2].map(|most| {
+                let taken = if free >= most { most } else { 0 };
+                free -= taken;
+                taken
+            });
         let label = top + 3 + name_gap;
-        let bar = label + 5;
-        let week = bar + 1 + week_gap;
+        let bar = label + 4 + bar_gap;
+        let week = bar + 2 + row + week_gap;
         Self {
             is_large: true,
             has_times: true,
             name: top,
             label,
             bar,
+            rows: 2 + row,
             week,
             foot: if foot > 0 { week + 3 } else { 0 },
             high: week + 2 + foot + end,
@@ -541,10 +547,10 @@ impl Layout {
         let rows = all.div_ceil(across);
         let room = area.height - 4;
         let seen = rows.min(usize::from(room / LEAST)).max(1);
-        // A tile has a use for 18 lines or for 16, and what is over is air above all of them.
+        // A tile has a use for 20 lines or for 18, and what is over is air above all of them.
         let high = match room / seen as u16 {
-            18.. if room > 18 * seen as u16 => 18,
-            16.. => 16,
+            20.. if room > 20 * seen as u16 => 20,
+            18.. => 18,
             high => high,
         };
         let has_air = room > seen as u16 * high;
@@ -760,16 +766,16 @@ impl Tile<'_> {
         if let Some(limit) = limit.filter(|_| is_used_up) {
             return self.used_up(form.bar, limit, is_on);
         }
-        self.meter(form.bar, limit, is_on, true);
+        // Without a line of air under the number half a line of it stands there.
+        let has_air = !form.is_large || form.bar > form.label + 4;
+        for y in 0..form.rows {
+            let sign = if y == 0 && !has_air { HALF } else { FULL };
+            self.meter(form.bar + y, limit, is_on, sign);
+        }
     }
 
     /// Nothing where nothing is known: an empty bar would say that all is used.
-    fn meter(&mut self, y: u16, limit: Option<&Limit>, is_on: bool, is_heavy: bool) {
-        let sign = match (self.form.is_large, is_heavy) {
-            (true, true) => BLOCK,
-            (false, false) => THIN,
-            _ => THICK,
-        };
+    fn meter(&mut self, y: u16, limit: Option<&Limit>, is_on: bool, sign: &'static str) {
         if let Some(limit) = limit {
             let meter = Meter::new(limit, is_on, sign, self.inside.width, self.app.depth);
             let at = self.row(y);
@@ -827,7 +833,8 @@ impl Tile<'_> {
         if let Some(limit) = limit.filter(|_| is_used_up) {
             return self.used_up(form.week + 1, limit, is_on);
         }
-        self.meter(form.week + 1, limit, is_on, is_near);
+        let sign = if is_near { HALF } else { THICK };
+        self.meter(form.week + 1, limit, is_on, sign);
     }
 
     fn number(&mut self, y: u16, limit: Option<&Limit>, is_on: bool, asks: &str) {
@@ -861,13 +868,16 @@ impl Tile<'_> {
         }
     }
 
-    /// Used up: one red field down to the week, and no bar.
+    /// Used up: one red field and no bar.
     fn empty(&mut self, limit: &Limit, is_on: bool) {
         let form = self.form;
-        let field = level(self.inside, form.label + 1, form.week - form.label - 1);
+        // Its words have a line of air under them where there is one before the week.
+        let end = (form.bar + form.rows).max(form.label + 7).min(form.week);
+        let field = level(self.inside, form.label + 1, end - form.label - 1);
         self.reds(field, is_on);
-        let at = inset(field, 2);
-        self.large(at, 0, limit.used, (WHITE, WHITE));
+        let air = field.height.saturating_sub(5) / 2;
+        let at = inset(field, 1 + air);
+        self.large(at, air, limit.used, (WHITE, WHITE));
         let mut words = limit.used_up();
         if let Some((_, left)) = &limit.again {
             let left = format!(", resets in {left}");
@@ -875,7 +885,7 @@ impl Tile<'_> {
                 words += &left;
             }
         }
-        line(self.buf, at, 4, &words, bold(WHITE));
+        line(self.buf, at, air + 4, &words, bold(WHITE));
     }
 
     /// The same where there is little room.
@@ -1119,7 +1129,7 @@ pub(super) fn accounts(app: &mut App, buf: &mut Buffer, area: Rect) {
         flow(&spaced.collect::<Vec<_>>(), wide.into())
     };
     // They take no room from the tiles that would cost these what they hold.
-    let holds = |form: &Form| (form.is_large, form.has_times, form.foot > 0);
+    let holds = |form: &Form| (form.is_large, form.has_times, form.rows, form.foot > 0);
     let (layout, form) = of(area.height);
     let longest = (0..=all.len()).map(|i| says(i, &layout, &form).len()).max();
     let most = (area.height - 4 - LEAST).clamp(1, area.height / 5);
@@ -1660,7 +1670,7 @@ fn with_limits(app: &App, a: &Account, wide: usize, has_limits: bool) -> Vec<Lin
             }
             Some(limit) => {
                 let is_small = name == "Week";
-                let sign = if is_small { THIN } else { THICK };
+                let sign = if is_small { THICK } else { HALF };
                 let meter = Meter::new(&limit, is_on, sign, (wide - first - 11) as u16, app.depth);
                 let tone = limit.tone(is_on);
                 let style = if is_small { ink(tone) } else { bold(tone) };
@@ -1731,7 +1741,7 @@ mod tests {
     fn meter(used: f64, wide: u16) -> Meter {
         let resets_at = None;
         let limit = Limit::new(&Window { used, resets_at }, Utc::now());
-        Meter::new(&limit, true, BLOCK, wide, Depth::True)
+        Meter::new(&limit, true, FULL, wide, Depth::True)
     }
 
     #[test]
