@@ -4,7 +4,7 @@ This is not legal advice, and not a statement that any use is permitted. Two of 
 
 The pages were read on 2026-12-24. They are mostly undated, and several were read through a summary, so a quotation may not be exact to the letter: read the page before you rely on one. [V] is a vendor's own page, [R] a user's report. The sources are in [EVIDENCE.md](../EVIDENCE.md).
 
-What `hx` does about it: it runs the official programs unmodified, on the owner's own sign-ins, for one person on their own Mac. It hands no sign-in to anything, hides nothing from a vendor, and starts nothing on an account that would bill extra usage. Several accounts of one vendor in one swarm are the owner's decision ([decisions](../decisions.md)).
+What `hx` does about it: it runs the official programs unmodified, on the owner's own sign-ins, for one person on their own computer. It hands no sign-in to anything, hides nothing from a vendor, and starts nothing on an account that would bill extra usage. Several accounts of one vendor in one swarm are the owner's decision ([decisions](../decisions.md)).
 
 ## Google (Antigravity)
 

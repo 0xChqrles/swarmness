@@ -316,7 +316,7 @@ fn a_row_is_its_events_laid_over_each_other() {
     let now = tasks(&h.l).unwrap().remove(0);
     let last = h.l.all_events().unwrap().pop().unwrap();
     assert_eq!(
-        now.at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        now.at.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
         last.ts
     );
     assert_eq!(

@@ -10,7 +10,6 @@ use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
@@ -21,6 +20,8 @@ use hx_adapters::accounts::{
     Tools, Want, VENDORS,
 };
 use hx_adapters::activity::Activity;
+#[cfg(target_os = "linux")]
+use hx_adapters::proc::started_at;
 use hx_adapters::types::{
     is_same_model, LegStartSpec, Models, NormalEventKind, ParsedStream, SessionHandle,
 };
@@ -35,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ask;
+use crate::awake::Awake;
 use crate::calls::{by_end, Running, Waiting};
 use crate::common::{
     atomic_write_bytes, atomic_write_json, plain, remove_tree_force, truncate_str_chars,
@@ -52,7 +54,7 @@ use crate::versions::Versions;
 const SILENT: StdDuration = StdDuration::from_secs(45 * 60);
 /// How long a keeper may be silent. PROPOSED.
 const TOO_LONG: StdDuration = StdDuration::from_secs(2 * 3600);
-/// A longer time between two passes means that the Mac slept: nobody was silent then.
+/// A longer time between two passes means that the computer slept: nobody was silent then.
 const SLEPT: StdDuration = StdDuration::from_secs(120);
 /// Below this many free bytes nothing starts. PROPOSED.
 pub const DISK_LEFT: u64 = 1_000_000_000;
@@ -95,8 +97,7 @@ pub(crate) struct KeeperLoop {
     pub(crate) told: Option<String>,
     /// To where the keeper was taken back, until the next one starts.
     back_at: Option<WentBack>,
-    /// While it runs, the Mac does not go to sleep by itself.
-    awake: Option<Child>,
+    awake: Awake,
     last_pass: Option<StdDuration>,
     /// The goal is closed, and what it no longer needs is gone.
     is_cleared: bool,
@@ -128,7 +129,7 @@ pub(crate) enum Over {
 #[derive(Serialize, Deserialize)]
 struct Leader {
     group: u32,
-    /// When it started, as `ps` says it: a number alone may belong to somebody else by then.
+    /// When it started, as the system says it: a number alone may belong to somebody else by then.
     started: Option<String>,
 }
 
@@ -145,7 +146,7 @@ impl Engine {
             has_room: true,
             told: None,
             back_at: None,
-            awake: None,
+            awake: Awake::default(),
             last_pass: None,
             is_cleared: false,
         };
@@ -179,7 +180,10 @@ impl Engine {
             keeper.start_workers(&mut self.records, now, now_mono)?;
         }
         let is_needed = is_wanted || keeper.has_work(self.records.ledger())?;
-        keeper.keep_awake(is_needed);
+        match is_needed {
+            true => keeper.awake.hold(now_mono),
+            false => keeper.awake.let_go(),
+        }
         Ok(())
     }
 
@@ -551,19 +555,6 @@ impl KeeperLoop {
         Ok(is_at_work || is_work_open(l, &all)? || is_waited_for)
     }
 
-    fn keep_awake(&mut self, is_needed: bool) {
-        if !is_needed {
-            if let Some(mut awake) = self.awake.take() {
-                let _ = awake.kill();
-                let _ = awake.wait();
-            }
-        } else if self.awake.is_none() {
-            let mut awake = Command::new("/usr/bin/caffeinate");
-            awake.args(["-i", "-w", &std::process::id().to_string()]);
-            self.awake = awake.spawn().ok();
-        }
-    }
-
     fn watch_silence(
         &mut self,
         records: &mut Records,
@@ -889,7 +880,7 @@ impl KeeperLoop {
             gone &= ended.unwrap_or(false);
         }
         self.end_rest(&self.config.work);
-        self.keep_awake(false);
+        self.awake.let_go();
         gone
     }
 
@@ -1323,8 +1314,9 @@ pub(crate) fn forget_leader(dir: &Path) -> std::io::Result<()> {
 }
 
 /// When a process started, as `ps` says it.
+#[cfg(not(target_os = "linux"))]
 fn started_at(pid: u32) -> Option<String> {
-    let mut ps = Command::new("/bin/ps");
+    let mut ps = std::process::Command::new("/bin/ps");
     ps.env("LC_ALL", "C")
         .args(["-o", "lstart=", "-p", &pid.to_string()]);
     let said = String::from_utf8(ps.output().ok()?.stdout).ok()?;

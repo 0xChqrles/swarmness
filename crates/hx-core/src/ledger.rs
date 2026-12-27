@@ -282,7 +282,7 @@ impl Ledger {
         let record = EventRecord {
             v: EVENT_FORMAT_VERSION,
             seq: self.last_seq + 1,
-            ts: now_utc_iso8601_ms(),
+            ts: now_utc_iso8601(),
             event_type: event_type.to_string(),
             by: by.to_string(),
             data,
@@ -412,8 +412,9 @@ impl Ledger {
     }
 }
 
-fn now_utc_iso8601_ms() -> String {
-    Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+fn now_utc_iso8601() -> String {
+    // Two events can come within one millisecond, and their order is read from this.
+    Utc::now().format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
 }
 
 fn validate_writer(by: &str) -> Result<()> {
@@ -559,7 +560,7 @@ fn scan_and_repair_log(
         let repair_event = EventRecord {
             v: EVENT_FORMAT_VERSION,
             seq: next_seq,
-            ts: now_utc_iso8601_ms(),
+            ts: now_utc_iso8601(),
             event_type: "ledger.repaired".to_string(),
             by: "supervisor".to_string(),
             data: json!({

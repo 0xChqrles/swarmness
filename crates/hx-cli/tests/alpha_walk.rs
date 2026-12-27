@@ -7,6 +7,7 @@
 //!
 //! `HX_WALK_SHOW=1 cargo test -p hx-cli --test alpha_walk -- --nocapture <name>` prints each screen.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::mem::take;
@@ -281,7 +282,7 @@ impl Drop for Window {
 
 // --- the place -----------------------------------------------------------------------------------
 
-/// A Mac of its own in a temporary folder: a home, the tools, a project and the folder of hx.
+/// A computer of its own in a temporary folder: a home, the tools, a project and the folder of hx.
 struct Place {
     dir: TempDir,
     /// The folder of hx in it.
@@ -301,6 +302,41 @@ fn copy(from: &Path, to: &Path) {
     assert!(done.unwrap().success());
 }
 
+type Login = (Vec<String>, BTreeMap<String, String>);
+
+/// The program that launchd starts at login, and its environment.
+fn read_agent(file: &Path) -> Login {
+    let mut plutil = Command::new("/usr/bin/plutil");
+    plutil.args(["-convert", "json", "-o", "-"]);
+    let out = plutil.arg(file).output().unwrap();
+    let mut file: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let program = file["ProgramArguments"].take();
+    let vars = file["EnvironmentVariables"].take();
+    let program = serde_json::from_value(program).unwrap();
+    (program, serde_json::from_value(vars).unwrap())
+}
+
+/// The same for systemd, whose line is one for a shell when each `$$` is a `$`. No path of a walk
+/// has another sign that is written in another way there.
+fn read_unit(file: &Path) -> Login {
+    let unit = fs::read_to_string(file).unwrap();
+    let all = |key: &str| {
+        let lines = unit.lines().filter_map(|l| l.strip_prefix(key));
+        lines.map(str::to_string).collect::<Vec<_>>()
+    };
+    // Else what it started would end with it.
+    assert_eq!(all("KillMode="), ["process"]);
+    let vars = all("Environment=").into_iter();
+    let var = |v: String| {
+        v.trim_matches('"')
+            .split_once('=')
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+    };
+    let start = all("ExecStart=").concat().replace("$$", "$");
+    let program = ["/bin/sh", "-c", &start].map(str::to_string).into();
+    (program, vars.filter_map(var).collect())
+}
+
 impl Place {
     fn new(name: &str) -> Self {
         let dir = TempDir::new().unwrap();
@@ -308,12 +344,17 @@ impl Place {
         for folder in ["home", "tools"] {
             fs::create_dir(place.top().join(folder)).unwrap();
         }
-        // The owner uses Claude on this Mac already.
+        // The owner uses Claude on this computer already.
         fs::create_dir(place.top().join("home/.stub-claude")).unwrap();
         fs::write(place.top().join("home/.stub-claude/signed-in"), "").unwrap();
         for tool in ["claude", "codex", "agy"] {
             copy(&story("tool.sh"), &place.top().join("tools").join(tool));
         }
+        // Only Linux has this name for it, and not every one has somebody who listens to it.
+        copy(
+            &story("awake.sh"),
+            &place.top().join("tools/systemd-inhibit"),
+        );
         copy(&story(name).join("story"), &place.top().join("tools/story"));
         match story(name).join("project") {
             project if project.exists() => copy(&project, &place.project()),
@@ -353,33 +394,31 @@ impl Place {
     }
 
     fn login_file(&self) -> PathBuf {
-        let folder = self.top().join("home/Library/LaunchAgents");
-        folder.join("dev.swarmness.hx.plist")
+        self.top().join(match cfg!(target_os = "macos") {
+            true => "home/Library/LaunchAgents/dev.swarmness.hx.plist",
+            false => "home/.config/systemd/user/default.target.wants/dev.swarmness.hx.service",
+        })
     }
 
-    /// What the Mac does when the owner logs in: it starts what the file says, and gives it little
+    /// What the computer does when the owner logs in: it starts what the file says, and gives it little
     /// more than what stands there.
     fn log_in(&self) {
-        let mut plutil = Command::new("/usr/bin/plutil");
-        plutil.args(["-convert", "json", "-o", "-"]);
-        let out = plutil.arg(self.login_file()).output().unwrap();
-        let file: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        let words = |v: &serde_json::Value| v.as_str().unwrap().to_string();
-        let program = file["ProgramArguments"].as_array().unwrap();
-        let program: Vec<String> = program.iter().map(words).collect();
-        let vars = file["EnvironmentVariables"].as_object().unwrap();
+        let (program, vars) = match cfg!(target_os = "macos") {
+            true => read_agent(&self.login_file()),
+            false => read_unit(&self.login_file()),
+        };
         let tools = self.top().join("tools").display().to_string();
-        assert!(words(&vars["PATH"]).starts_with(&tools), "only stand-ins");
+        assert!(vars["PATH"].starts_with(&tools), "only stand-ins");
         let mut login = Command::new(&program[0]);
         login
             .args(&program[1..])
             .env_clear()
             .env("HOME", self.top().join("home"))
-            .envs(vars.iter().map(|(name, value)| (name, words(value))));
+            .envs(vars);
         assert!(login.status().unwrap().success());
     }
 
-    /// Ends every process of this place at once, as a restart of the Mac does.
+    /// Ends every process of this place at once, as a restart of the computer does.
     fn restart(&self) {
         let mut kill = Command::new("/usr/bin/pkill");
         let _ = kill.args(["-9", "-f"]).arg(self.top()).status();
@@ -446,12 +485,15 @@ impl Place {
         ids.lines().map(str::to_string).collect()
     }
 
-    /// Whether the engine keeps the Mac from going to sleep.
+    /// Whether the engine keeps the computer from going to sleep.
     fn is_kept_awake(&self) -> bool {
         let engine = self.processes("_engine").concat();
-        let awake = format!("caffeinate -i -w {engine}$");
         let mut pgrep = Command::new("/usr/bin/pgrep");
-        let found = pgrep.args(["-f", &awake]).output().unwrap();
+        let found = match cfg!(target_os = "macos") {
+            true => pgrep.args(["-f", &format!("caffeinate -i -w {engine}$")]),
+            false => pgrep.args(["-P", &engine, "-f", "systemd-inhibit --what=idle .* cat$"]),
+        };
+        let found = found.output().unwrap();
         found.status.success()
     }
 
@@ -484,13 +526,13 @@ fn walk(place: &Place, name: &str, add: &[&str]) -> Window {
     w
 }
 
-/// Turns on the account that this Mac has anyway, adds others, and goes on.
+/// Turns on the account that this computer has anyway, adds others, and goes on.
 fn connect(place: &Place, add: &[&str]) -> Window {
     let mut w = Window::open(place);
     // The tool has said how much of it is left.
     w.sees(&[
         "Which accounts may I use?",
-        "this Mac's own sign-in",
+        "signed in without hx",
         "space turn on now",
         "80 % left",
         "no limit",
@@ -789,8 +831,8 @@ fn a_call_and_a_queue_wake_the_keeper_and_a_page_shows_it() {
     assert_eq!(used(), "bench page");
     let result = "42 steps in 12.5 s";
     assert_eq!(place.results("t1.1"), [("o1".into(), result.into())]);
-    // Nothing but the page is left: the Mac may go to sleep.
-    place.until("the Mac may sleep", || !place.is_kept_awake());
+    // Nothing but the page is left: the computer may go to sleep.
+    place.until("the computer may sleep", || !place.is_kept_awake());
     let port = port_of(&mut w);
     let page = || place.page(&port);
     assert_eq!(page(), "Results: t1.1\n");
@@ -815,9 +857,9 @@ fn a_call_and_a_queue_wake_the_keeper_and_a_page_shows_it() {
     assert_eq!(closed(), "the page is closed\n".repeat(2));
 }
 
-/// The owner restarts the Mac in the middle of a call, and logs in: nobody has to open a window.
+/// The owner restarts the computer in the middle of a call, and logs in: nobody has to open a window.
 #[test]
-fn a_goal_goes_on_after_a_restart_of_the_mac() {
+fn a_goal_goes_on_after_a_restart_of_the_computer() {
     let mut place = Place::new("scarce");
     place.root = USUAL;
     let mut w = walk(&place, "scarce", &["ChatGPT"]);

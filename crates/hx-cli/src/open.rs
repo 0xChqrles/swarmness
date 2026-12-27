@@ -1,13 +1,14 @@
 //! `hx` with no argument opens the window. Three hidden words run the processes behind it
 //! (`docs/spec/processes.md`): `_goal` is the parent, which stays when the window
 //! closes and starts `_engine` again when that breaks. `_engine` runs one goal.
-//! `_login` starts the parents when the owner logs in, so that a restart of the Mac ends no goal.
+//! `_login` starts the parents when the owner logs in, so that a restart of the computer ends no goal.
 
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Seek, SeekFrom};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{symlink, DirBuilderExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::AtomicBool;
@@ -56,8 +57,8 @@ pub fn run(args: &[OsString]) -> Option<i32> {
 type Said = std::result::Result<(), String>;
 
 fn window() -> Said {
-    if !cfg!(target_os = "macos") {
-        return Err("This first version of hx only runs on a Mac.".to_string());
+    if !cfg!(any(target_os = "macos", target_os = "linux")) {
+        return Err("hx only runs on a Mac and on Linux.".to_string());
     }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err("hx needs a terminal.".to_string());
@@ -71,14 +72,14 @@ fn window() -> Said {
     let project = project.map_err(|e| format!("I could not read this folder: {}.", plain(e)))?;
     check_place(&root, &project).map_err(plain)?;
     if find_goal(&root, &project).is_ok_and(|goal| goal.is_some()) {
-        start_with_the_mac();
+        start_at_login();
     }
     run_window(Window {
         root,
         project,
         ensure_running: Box::new(|home| {
             // Also for a goal that began after the window had opened.
-            start_with_the_mac();
+            start_at_login();
             start_parent(home)
         }),
     })
@@ -105,12 +106,27 @@ fn make_root() -> io::Result<PathBuf> {
 
 /// A program of hx, in the real folder of this one.
 fn beside(name: &str) -> io::Result<PathBuf> {
-    Ok(fs::canonicalize(env::current_exe()?)?.with_file_name(name))
+    Ok(fs::canonicalize(this_program()?)?.with_file_name(name))
+}
+
+/// Where this program is. After an update another one stands there, and that one is meant.
+fn this_program() -> io::Result<PathBuf> {
+    env::current_exe().map(where_it_was)
+}
+
+/// Linux writes " (deleted)" behind the name of a program that was replaced while it runs.
+fn where_it_was(program: PathBuf) -> PathBuf {
+    let name = program.file_name().map(|name| name.as_bytes());
+    let name = name.and_then(|name| name.strip_suffix(b" (deleted)"));
+    match name.map(|name| program.with_file_name(OsStr::from_bytes(name))) {
+        Some(before) if !program.exists() => before,
+        _ => program,
+    }
 }
 
 fn start_parent(home: &Path) -> io::Result<()> {
     let log = open_log(home)?;
-    let mut parent = Command::new(env::current_exe()?)
+    let mut parent = Command::new(this_program()?)
         .arg("_goal")
         .arg(home)
         .current_dir(home)
@@ -125,28 +141,78 @@ fn start_parent(home: &Path) -> io::Result<()> {
 
 // --- the login -----------------------------------------------------------------------------------
 
-/// Has the Mac start `hx _login` from the next login on. What cannot be written stops nothing.
-fn start_with_the_mac() {
+/// Has the computer start `hx _login` from the next login on. What cannot be written stops nothing.
+fn start_at_login() {
     let home = env::var_os("HOME").filter(|_| env::var_os("HX_ROOT").is_none());
-    let (Some(home), Ok(hx)) = (home, env::current_exe()) else {
+    let (Some(home), Ok(hx)) = (home, this_program()) else {
         return;
     };
-    let file = Path::new(&home).join("Library/LaunchAgents/dev.swarmness.hx.plist");
-    let words = login_file(&hx.to_string_lossy(), |name| env::var(name).ok());
-    if fs::read(&file).ok().as_deref() != Some(words.as_bytes()) {
-        let _ = atomic_write_bytes(&file, words.as_bytes());
+    let (home, hx) = (Path::new(&home), hx.to_string_lossy());
+    let var = |name: &str| env::var(name).ok();
+    let write = |file: &Path, words: String| {
+        if fs::read(file).ok().as_deref() != Some(words.as_bytes()) {
+            let _ = atomic_write_bytes(file, words.as_bytes());
+        }
+    };
+    if cfg!(target_os = "macos") {
+        let file = home.join("Library/LaunchAgents/dev.swarmness.hx.plist");
+        return write(&file, launch_agent(&hx, var));
     }
+    let units = home.join(".config/systemd/user");
+    write(&units.join(UNIT), systemd_unit(&hx, var));
+    // systemd starts what this folder names. A link that is there stays.
+    let wanted = units.join("default.target.wants");
+    let _ = fs::create_dir_all(&wanted);
+    let _ = symlink(Path::new("..").join(UNIT), wanted.join(UNIT));
 }
 
-/// At login there is no PATH of a shell, and the tools are found by it. Without
-/// `AbandonProcessGroup` launchd would end what `_login` has started, and without a `ProcessType` it
-/// would slow all of it down, also an instrument that measures a time.
-fn login_file(hx: &str, var: impl Fn(&str) -> Option<String>) -> String {
+const UNIT: &str = "dev.swarmness.hx.service";
+
+/// At login there is no PATH of a shell, and the tools are found by it.
+fn login_vars(var: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, String)> {
+    let vars = ["PATH", "LANG"].into_iter();
+    vars.filter_map(|name| Some((name, var(name)?))).collect()
+}
+
+/// Without `KillMode` systemd would end what `_login` has started as soon as that is done, and all
+/// agents together would share one limit on how many processes they are.
+fn systemd_unit(hx: &str, var: impl Fn(&str) -> Option<String>) -> String {
+    let quoted = |text: &str| {
+        let text = text.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{}\"", text.replace('%', "%%").replace('\n', "\\n"))
+    };
+    let vars = login_vars(var).into_iter();
+    let vars = vars.map(|(name, value)| {
+        let var = quoted(&format!("{name}={value}"));
+        format!("Environment={var}\n")
+    });
+    let vars: String = vars.collect();
+    // systemd takes no program with a quote in its path, and it reads a `$` in what it hands on.
+    let hx = quoted(hx).replace('$', "$$");
+    format!(
+        r#"[Unit]
+Description=Goes on with the open goals of hx
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'exec "$$0" _login' {hx}
+{vars}KillMode=process
+TasksMax=infinity
+
+[Install]
+WantedBy=default.target
+"#
+    )
+}
+
+/// Without `AbandonProcessGroup` launchd would end what `_login` has started, and without a
+/// `ProcessType` it would slow all of it down, also an instrument that measures a time.
+fn launch_agent(hx: &str, var: impl Fn(&str) -> Option<String>) -> String {
     let escaped = |text: &str| text.replace('&', "&amp;").replace('<', "&lt;");
     let hx = escaped(hx);
-    let vars = ["PATH", "LANG"].into_iter().filter_map(|name| {
-        let value = escaped(&var(name)?);
-        Some(format!("<key>{name}</key><string>{value}</string>\n"))
+    let vars = login_vars(var).into_iter().map(|(name, value)| {
+        let value = escaped(&value);
+        format!("<key>{name}</key><string>{value}</string>\n")
     });
     let vars: String = vars.collect();
     format!(
@@ -217,7 +283,7 @@ fn watch(home: &Path) -> io::Result<()> {
     loop {
         let log = open_log(home)?;
         let before = log.metadata()?.len();
-        let mut engine = Command::new(env::current_exe()?)
+        let mut engine = Command::new(this_program()?)
             .arg("_engine")
             .arg(home)
             .env("RUST_BACKTRACE", "0")
@@ -326,6 +392,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_unit_for_systemd_holds_any_path() {
+        let path = r#"/a "b"/50%\bin:/usr/bin"#;
+        let vars = |name: &str| (name == "PATH").then(|| path.to_string());
+        let unit = systemd_unit("/R&D $5%/hx", vars);
+        let lines: Vec<&str> = unit.lines().collect();
+        let start = r#"ExecStart=/bin/sh -c 'exec "$$0" _login' "/R&D $$5%%/hx""#;
+        assert!(lines.contains(&start), "{unit}");
+        let var = r#"Environment="PATH=/a \"b\"/50%%\\bin:/usr/bin""#;
+        assert!(lines.contains(&var), "{unit}");
+        assert!(!unit.contains("LANG"));
+    }
+
+    #[test]
+    fn a_program_that_was_replaced_is_found_where_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let [hx, gone] = ["hx", "hx (deleted)"].map(|name| dir.path().join(name));
+        assert_eq!(where_it_was(gone.clone()), hx);
+        assert_eq!(where_it_was(hx.clone()), hx);
+        fs::write(&gone, "").unwrap();
+        assert_eq!(where_it_was(gone.clone()), gone);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn the_login_file_holds_any_path() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("hx.plist");
@@ -345,7 +435,7 @@ mod tests {
             "ProcessType": "Interactive",
             "EnvironmentVariables": {"PATH": path},
         });
-        assert_eq!(read(login_file("/R&D <new>/hx", vars)), expected);
+        assert_eq!(read(launch_agent("/R&D <new>/hx", vars)), expected);
     }
 
     #[test]

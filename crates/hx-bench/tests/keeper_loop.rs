@@ -368,7 +368,7 @@ impl Rig {
         run_goal(self.sup(), &is_told_to_end.into()).unwrap();
     }
 
-    /// Lets time pass as it does for a Mac that is awake.
+    /// Lets time pass as it does for a computer that is awake.
     fn pass(&mut self, minutes: i64) {
         for _ in 0..minutes {
             self.clock.advance_mins(1);
@@ -1898,7 +1898,7 @@ fn a_silent_worker_wakes_the_keeper_once_and_goes_on() {
 fn a_silent_keeper_is_ended_and_woken_again() {
     let mut r = Rig::new(&["claude-1"]);
     r.tick();
-    // The Mac slept: nobody was silent then.
+    // The computer slept: nobody was silent then.
     r.clock.advance_hours(5);
     r.tick();
     assert_eq!(r.sessions().len(), 1);
@@ -1956,13 +1956,12 @@ fn number_in(file: &Path) -> u32 {
     }
 }
 
+/// One that has ended can keep its number, as a zombie, until somebody asks how it ended.
 fn lives(pid: u32) -> bool {
     let mut ps = Command::new("/bin/ps");
-    ps.args(["-p", &pid.to_string()])
-        .output()
-        .unwrap()
-        .status
-        .success()
+    let out = ps.args(["-o", "stat=", "-p", &pid.to_string()]).output();
+    let state = String::from_utf8(out.unwrap().stdout).unwrap();
+    !matches!(state.trim().chars().next(), None | Some('Z'))
 }
 
 #[test]
@@ -1977,10 +1976,18 @@ fn what_a_worker_leaves_running_ends_with_its_task_and_a_terminal_is_not_touched
     let of_another = leaves_behind(&other, &r.top().join("other"));
     // The owner looks around in a terminal of their own.
     let shell = r.top().join("shell");
-    let mut terminal = Command::new("/usr/bin/script")
-        .args(["-q", "/dev/null", "/bin/sh", "-c"])
-        .arg("cd \"$0\" && echo $$ > \"$1\" && sleep 60")
-        .args([&deep, &shell])
+    let looks = "cd \"$DEEP\" && echo $$ > \"$SHELL_ID\" && sleep 60";
+    let mut terminal = Command::new("/usr/bin/script");
+    // The same program takes what it starts in another way on each system.
+    match cfg!(target_os = "macos") {
+        true => terminal.args(["-q", "/dev/null", "/bin/sh", "-c", looks]),
+        false => terminal.args(["-q", "-c", looks, "/dev/null"]),
+    };
+    let mut terminal = terminal
+        .env("DEEP", &deep)
+        // On Linux it reads the line with this one.
+        .env("SHELL", "/bin/sh")
+        .env("SHELL_ID", &shell)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()

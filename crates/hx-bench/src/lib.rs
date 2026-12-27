@@ -2,6 +2,7 @@
 //! versions, and what agents and the owner's window ask of them.
 
 pub mod ask;
+mod awake;
 mod calls;
 pub mod common;
 pub mod control;

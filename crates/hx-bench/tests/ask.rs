@@ -307,7 +307,8 @@ fn an_input_that_is_no_text_is_refused_with_a_way_out() {
 #[test]
 fn a_wrong_line_asks_nothing() {
     let tmp = TempDir::new().unwrap();
-    let long = "x".repeat(300 * 1024);
+    // Linux takes no longer argument, and each of these signs is two in a request.
+    let long = "\"".repeat(128 * 1024 - 1);
     for (line, said) in [
         (vec!["wait", "soon"], "ask wait c7, or ask wait 30m"),
         (vec!["say", long.as_str()], "that is too long"),

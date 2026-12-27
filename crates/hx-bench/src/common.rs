@@ -68,6 +68,14 @@ pub fn truncate_str_chars(s: &str, max_bytes: usize) -> &str {
     &s[..idx]
 }
 
+/// How a program that every Mac has at `path` is started. On Linux it is found by the PATH.
+pub fn usual(path: &'static str) -> &'static str {
+    match cfg!(target_os = "macos") {
+        true => path,
+        false => path.rsplit('/').next().unwrap_or(path),
+    }
+}
+
 /// A temporary folder that is gone when this value is.
 pub struct ScratchDir {
     path: PathBuf,

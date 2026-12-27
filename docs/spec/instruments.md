@@ -41,7 +41,7 @@ It runs as the owner, with everything the owner's user can, as every agent ([ful
 | `$HX_DATA` | all | the whole path of `data/` |
 | `$HX_CALL` | `run` | `calls/c7` in the home of the goal, a folder for this one call. It stays, and the last part of its path is the ID |
 | `$HX_VERSION` | `run` with a version | the ID of that version |
-| `$PORT` | `serve` | a port of this Mac, picked once for each name and written in `goal.json` (`ports`) |
+| `$PORT` | `serve` | a port of this computer, picked once for each name and written in `goal.json` (`ports`) |
 | `ask` | all | a command, first on the `PATH`: `ask look [ID or NAME]` and `ask wake "..."`, nothing else ([requests](keeper.md#requests)) |
 | working folder | all | for `run` the copy of the version, else `$HX_CALL`; for `serve` and `stop` `$HX_DATA` |
 | standard input | all | for `run` what `--stdin` passed on, else nothing |
@@ -79,6 +79,6 @@ The service named `page` is the owner's ([keeper](keeper.md#a-page-for-the-owner
 
 ## What this does not hold
 
-- A version that is run for a call runs as the owner. It can write to the whole Mac, hx's records included, and it has the network.
+- A version that is run for a call runs as the owner. It can write to the whole computer, hx's records included, and it has the network.
 - A version that finds out how an instrument measures can print what it wants to see. That is for the keeper to think of when it builds one.
 - `stop` is no promise. It does not run after a crash, nor when hx is started again while the goal is stopped: something far away that costs money can stay on.

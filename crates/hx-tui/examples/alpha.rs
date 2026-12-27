@@ -226,7 +226,7 @@ pub fn unnamed(mut a: Account) -> Account {
     a
 }
 
-/// The sign-in that a tool had on this Mac before hx, not turned on yet.
+/// The sign-in that a tool had on this computer before hx, not turned on yet.
 pub fn here(id: &str) -> Account {
     Account {
         already_here: true,

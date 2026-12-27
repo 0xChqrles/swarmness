@@ -442,14 +442,14 @@ fn each_screen_says_what_the_specification_says() {
         (
             "accounts-none",
             "Claude ChatGPT Antigravity enter sign in Before you sign in, switch off paid usage at \
-             the vendor. Agents have full access to this Mac. hx does not see your password. You \
+             the vendor. Agents have full access to this computer. hx does not see your password. You \
              can add several, one for work and one of your own. arrows choose enter opens its \
              sign-in tab menu",
         ),
-        ("accounts-looking", "Looking for accounts on this Mac "),
+        ("accounts-looking", "Looking for accounts on this computer "),
         (
             "accounts-first",
-            "Which accounts may I use? Claude 1 off ChatGPT 1 off this Mac's own sign-in",
+            "Which accounts may I use? Claude 1 off ChatGPT 1 off signed in without hx",
         ),
         ("accounts-first", "+ Add an account a"),
         (
@@ -459,7 +459,7 @@ fn each_screen_says_what_the_specification_says() {
         (
             "accounts-first",
             "Can be turned off, not removed. Switch off paid usage at the vendor. Agents have \
-             full access to this Mac.",
+             full access to this computer.",
         ),
         ("accounts", "Claude 1 on ChatGPT 1 paused"),
         ("accounts", "ChatGPT 1 paused "),
@@ -509,7 +509,7 @@ fn each_screen_says_what_the_specification_says() {
         ),
         (
             "accounts-here",
-            "me@home.example, this Mac's own sign-in. Can be turned off, not removed.",
+            "me@home.example, signed in without hx. Can be turned off, not removed.",
         ),
         (
             "accounts-going",
@@ -517,7 +517,7 @@ fn each_screen_says_what_the_specification_says() {
         ),
         (
             "accounts-add",
-            "Switch off paid usage at the vendor. Agents have full access to this Mac.",
+            "Switch off paid usage at the vendor. Agents have full access to this computer.",
         ),
         ("accounts-add", "Add an account "),
         (
@@ -1340,7 +1340,7 @@ fn an_account_is_removed_after_a_question() {
     a.show(going);
     assert!(!page(&mut a, (80, 24)).contains("Claude 1"));
 
-    // The sign-in of this Mac stays.
+    // The sign-in of this computer stays.
     let mut v = no_goal(&["claude-1"]);
     v.others = vec![here("codex-1")];
     let mut a = app(v);
@@ -1793,7 +1793,7 @@ fn all_that_is_said_about_an_account_can_be_reached() {
     all.insert("one-model", a);
     let notes = [
         "Switch off paid usage at the vendor.",
-        "Agents have full access to this Mac.",
+        "Agents have full access to this computer.",
     ];
     for (name, says) in [
         (

@@ -230,11 +230,23 @@ pub fn is_process_group_alive(pgid: u32) -> bool {
     // without delivering any signal.
     let rc = unsafe { kill(neg_pgid, 0) };
     if rc == 0 {
-        true
+        has_living_member(pgid)
     } else {
         // EPERM (1) means a process in the group exists.
         io::Error::last_os_error().raw_os_error() == Some(1)
     }
+}
+
+/// In a container nobody may collect what has ended, and it keeps its place in the group for ever.
+#[cfg(target_os = "linux")]
+fn has_living_member(pgid: u32) -> bool {
+    let all = crate::proc::all().into_iter().filter_map(crate::proc::stat);
+    all.into_iter().any(|s| s.group == pgid && !s.has_ended)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn has_living_member(_pgid: u32) -> bool {
+    true
 }
 
 #[cfg(not(unix))]
@@ -608,4 +620,24 @@ pub fn exit_status_signal(status: &std::process::ExitStatus) -> Option<i32> {
 #[cfg(not(unix))]
 pub fn exit_status_signal(_status: &std::process::ExitStatus) -> Option<i32> {
     None
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_group_of_programs_that_have_ended_is_not_alive() {
+        let mut child = spawn_in_process_group(Command::new("/bin/sleep").arg("60")).unwrap();
+        assert!(is_process_group_alive(child.id()));
+        child.kill().unwrap();
+        // Nobody has asked how it ended yet, so its number is still there.
+        let start = Instant::now();
+        while is_process_group_alive(child.id()) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(crate::proc::stat(child.id()).is_some_and(|s| s.has_ended));
+        child.wait().unwrap();
+    }
 }

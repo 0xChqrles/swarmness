@@ -23,7 +23,9 @@ use crate::adapter::{run_command_with_timeout, talk_in_json, Adapter};
 use crate::agy::{AgyAdapter, AgyAdapterConfig};
 use crate::claude::{extract_version_token, ClaudeAdapter, ClaudeAdapterConfig};
 use crate::codex::{ask_app_server, CodexAdapter, CodexAdapterConfig};
-use crate::env::{is_forbidden_api_key_var, AllowListEnvBuilder, EnvConfig};
+use crate::env::{
+    has_browser, is_forbidden_api_key_var, session_vars, AllowListEnvBuilder, EnvConfig,
+};
 use crate::error::{AdapterError, Result};
 use crate::folders::remove_tree_force;
 use crate::types::{
@@ -63,7 +65,7 @@ pub struct Account {
     /// When the owner signed in here last. A session from before then says nothing about it.
     #[serde(default)]
     pub signed_in_at: Option<DateTime<Utc>>,
-    /// The sign-in that the tool has on this Mac anyway. hx names no folder to the tool then: to
+    /// The sign-in that the tool has on this computer anyway. hx names no folder to the tool then: to
     /// name the usual one is not the same.
     #[serde(default)]
     pub already_here: bool,
@@ -650,7 +652,7 @@ pub struct Connecting {
     root: PathBuf,
 }
 
-/// Notes the sign-ins that the tools have on this Mac anyway, one at most for each tool, so that the
+/// Notes the sign-ins that the tools have on this computer anyway, one at most for each tool, so that the
 /// owner finds them in the list. None is used before they select it.
 pub fn find_present(root: &Path) -> Result<()> {
     let known = load(root)?;
@@ -694,7 +696,7 @@ fn present(id: String, vendor: ProviderKind) -> Account {
     }
 }
 
-/// Whether a tool is signed in on this Mac without hx. One that gives no answer is not.
+/// Whether a tool is signed in on this computer without hx. One that gives no answer is not.
 fn is_here(tool: &Path, vendor: ProviderKind) -> bool {
     let account = present(String::new(), vendor);
     is_signed_in(tool, &account, Path::new("/")).unwrap_or(false)
@@ -723,7 +725,7 @@ pub fn remove(root: &Path, id: &str, is_at_work: impl Fn() -> bool) -> Result<()
         let account = read_account(root, id)?;
         if account.already_here {
             return Err(plain(
-                "The sign-in of this Mac can be turned off, not removed.",
+                "The sign-in of this computer can be turned off, not removed.",
             ));
         }
         // A sign-in that was still under way can bring the folder of one that is gone back.
@@ -840,6 +842,8 @@ pub fn connect(root: &Path, vendor: ProviderKind, id: Option<&str>) -> Result<Co
     let mut login = own_command(&tool, &account, &folder)?;
     match vendor {
         ProviderKind::Claude => login.args(["auth", "login"]),
+        // Its usual sign-in waits for a browser of this computer.
+        ProviderKind::Codex if !has_browser() => login.args(["login", "--device-auth"]),
         ProviderKind::Codex | ProviderKind::Agy => login.arg("login"),
     };
 
@@ -1147,13 +1151,21 @@ pub fn owner_env() -> Result<EnvConfig> {
         home: real_home()?.to_string_lossy().into_owned(),
         logname: user.clone(),
         user,
-        lang: var("LANG", "en_US.UTF-8"),
+        // The first is on every Mac, the second on every Linux.
+        lang: var(
+            "LANG",
+            match cfg!(target_os = "macos") {
+                true => "en_US.UTF-8",
+                false => "C.UTF-8",
+            },
+        ),
         term: "dumb".to_string(),
         tmpdir: user_temp_dir(),
+        session: session_vars(),
     })
 }
 
-/// Not the present TMPDIR, which is that of hx itself.
+/// Not the present TMPDIR, which is that of hx itself. Only a Mac has one for each user.
 fn user_temp_dir() -> String {
     Command::new("/usr/bin/getconf")
         .arg("DARWIN_USER_TEMP_DIR")
@@ -1256,7 +1268,7 @@ impl Tools for RealTools {
         keeper_choice(&self.root)
     }
 
-    /// Every agent has full access to this Mac, as the owner decided.
+    /// Every agent has full access to this computer, as the owner decided.
     fn adapter(&self, a: &Account, effort: Option<&str>) -> Result<Box<dyn Adapter>> {
         let binary_path = installed(a.vendor)?;
         let folder = account_folder(&self.root, &a.id);

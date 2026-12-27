@@ -2,12 +2,18 @@
 //! end with it; one that made a group of its own is found by its working folder.
 
 use std::fs;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "linux"))]
 use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_os = "linux"))]
 use hx_adapters::adapter::run_command_with_timeout;
+#[cfg(target_os = "linux")]
+use hx_adapters::proc;
 
 use crate::keeper_loop::STOP_GRACE;
 
@@ -18,6 +24,7 @@ pub(crate) fn end_leftovers(folder: &Path, is_spared: impl Fn(u32, &Path) -> boo
         return;
     };
     let mut inside = working_folders();
+    // Linux writes " (deleted)" behind a folder that is gone: what was inside still is.
     inside.retain(|p| p.folder.starts_with(&folder) && !is_spared(p.group, &p.folder));
     let ids: Vec<i32> = inside.iter().map(|p| p.id).collect();
     let left = without_terminal(&ids);
@@ -36,6 +43,30 @@ struct Program {
 }
 
 /// The programs of this user, each with its working folder.
+#[cfg(target_os = "linux")]
+fn working_folders() -> Vec<Program> {
+    // SAFETY: it takes nothing and cannot fail.
+    let user = unsafe { libc::getuid() };
+    let program = |id: u32| {
+        let about = proc::folder(id);
+        let is_ours = fs::metadata(&about).ok()?.uid() == user;
+        Some(Program {
+            id: i32::try_from(id).ok().filter(|id| is_ours && *id > 1)?,
+            group: proc::stat(id)?.group,
+            folder: fs::read_link(about.join("cwd")).ok()?,
+        })
+    };
+    proc::all().into_iter().filter_map(program).collect()
+}
+
+#[cfg(target_os = "linux")]
+fn without_terminal(ids: &[i32]) -> Vec<i32> {
+    let has_none = |id: &i32| proc::stat(*id as u32).is_some_and(|s| !s.has_terminal);
+    ids.iter().copied().filter(has_none).collect()
+}
+
+/// The programs of this user, each with its working folder.
+#[cfg(not(target_os = "linux"))]
 fn working_folders() -> Vec<Program> {
     // SAFETY: it takes nothing and cannot fail.
     let user = unsafe { libc::getuid() }.to_string();
@@ -64,6 +95,7 @@ fn working_folders() -> Vec<Program> {
     found
 }
 
+#[cfg(not(target_os = "linux"))]
 fn without_terminal(ids: &[i32]) -> Vec<i32> {
     if ids.is_empty() {
         return Vec::new();
@@ -77,12 +109,19 @@ fn without_terminal(ids: &[i32]) -> Vec<i32> {
     without.filter_map(|(id, _)| id.parse().ok()).collect()
 }
 
+#[cfg(not(target_os = "linux"))]
 fn said(command: &mut Command) -> String {
     let answer = run_command_with_timeout(command, Duration::from_secs(10), STOP_GRACE);
     let printed = answer.map(|a| a.stdout).unwrap_or_default();
     String::from_utf8_lossy(&printed).into_owned()
 }
 
+#[cfg(target_os = "linux")]
+fn is_alive(id: i32) -> bool {
+    proc::stat(id as u32).is_some_and(|s| !s.has_ended)
+}
+
+#[cfg(not(target_os = "linux"))]
 fn is_alive(id: i32) -> bool {
     // SAFETY: signal 0 only asks.
     unsafe { libc::kill(id, 0) == 0 }

@@ -9,7 +9,7 @@ How `hx` works, in the order to read it. A detail marked PROPOSED was a builder'
 | [instruments.md](instruments.md) | the versions of the project, and the programs that the keeper builds |
 | [accounts.md](accounts.md) | connecting and selecting accounts, and which one serves |
 | [tools.md](tools.md) | how `claude`, `codex` and `agy` are started and read, and what is known of their limits |
-| [processes.md](processes.md) | what runs on the Mac, and how the window reaches the engine |
+| [processes.md](processes.md) | what runs on the computer, and how the window reaches the engine |
 | [records.md](records.md) | the ledger of a goal and its events |
 | [terms.md](terms.md) | what the vendors' terms say and leave open |
 
@@ -17,7 +17,7 @@ How `hx` works, in the order to read it. A detail marked PROPOSED was a builder'
 
 | Word | Meaning |
 |---|---|
-| owner | the person whose Mac, accounts and goals these are |
+| owner | the person whose computer, accounts and goals these are |
 | goal | what the owner wants, in their words. A project has one open goal at most |
 | keeper | the agent that stays with a goal and talks with the owner |
 | worker | an agent that does one task |

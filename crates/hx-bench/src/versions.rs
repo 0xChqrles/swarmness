@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use hx_core::keeper::START;
 
-use crate::common::{BenchError, Result, ScratchDir};
+use crate::common::{usual, BenchError, Result, ScratchDir};
 
 /// A folder of loose data can have thousands of ignored files; nobody reads that many names.
 const NAMES_MAX: usize = 100;
@@ -82,7 +82,7 @@ impl Versions {
 
     /// A repository of its own in `folder`, at `version`, with every version as a tag. `folder` must
     /// not exist: it may hold the work of an agent that was cut off. A copy shares the disk of what
-    /// it is made from until it changes.
+    /// it is made from until it changes, where the file system can do that.
     pub fn copy(&self, version: &str, folder: &Path) -> Result<()> {
         make_whole(folder, |new| {
             let here = || {
@@ -90,8 +90,12 @@ impl Versions {
                 git.arg("-C").arg(new);
                 git
             };
-            run(Command::new("/bin/cp")
-                .arg("-cRp")
+            let shared = match cfg!(target_os = "macos") {
+                true => "-c",
+                false => "--reflink=auto",
+            };
+            run(Command::new(usual("/bin/cp"))
+                .args([shared, "-Rp"])
                 .arg(self.files())
                 .arg(new.join(".git")))?;
             run(here().args(["config", "core.bare", "false"]))?;
@@ -408,7 +412,7 @@ fn tag(id: &str) -> String {
 /// The one way in which hx starts git: without the owner's settings, which could leave files out
 /// (`work/` in an ignore file for all projects) or start programs, and without hooks.
 fn git() -> Command {
-    let mut git = Command::new("/usr/bin/git");
+    let mut git = Command::new(usual("/usr/bin/git"));
     for (name, _) in std::env::vars_os() {
         if name.as_bytes().starts_with(b"GIT_") {
             git.env_remove(name);

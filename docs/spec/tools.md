@@ -6,7 +6,7 @@ hx starts the vendors' own programs, unmodified: `claude`, `codex` and `agy` (An
 
 - **Only the plan of the account.** No API key goes to a tool, no `claude --bare` (it reads only an API key), no cloud mode of `codex`, no `agy acp`. An environment that holds a key is refused. hx never switches on what sends prompts to a vendor: telemetry of `agy`.
 - **hx never sees a sign-in.** It does not read, copy or send one, and it talks to no server of a vendor itself.
-- **The environment** of a session is made from a list and inherits nothing else: `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `TERM`, `TMPDIR`, and what the table below adds.
+- **The environment** of a session is made from a list and inherits nothing else: `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `TERM`, `TMPDIR`, on Linux also those by which a program finds the services and the screen of the login (`XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`; they are those that the engine was started with, so after a login, where it starts before the desktop, the screen is missing until the goal is stopped and goes on), and what the table below adds.
 - **Before a start** hx looks whether the program is there, in the version that was found when the engine started, and whether the account is signed in. That asks no model.
 - **An exit code proves nothing.** `claude` can say `success` with `is_error: true`, and `agy` can end with 0 after a refused tool call [V].
 - **hx waits, not the tool.** After a session it decides when that account serves again ([accounts](accounts.md#which-account-serves)).
@@ -15,7 +15,7 @@ hx starts the vendors' own programs, unmodified: `claude`, `codex` and `agy` (An
 
 ## Full access
 
-"No protection please, yolo mode by default, full disk access for everybody" (the owner, 2026-12-26). hx puts nothing around an agent or a program of an instrument, and each tool runs with its own checks off. They can read and change whatever the owner's user can: the project, hx's records, the other accounts, the rest of the Mac. The network is open. The screen where accounts are connected says so.
+"No protection please, yolo mode by default, full disk access for everybody" (the owner, 2026-12-26). hx puts nothing around an agent or a program of an instrument, and each tool runs with its own checks off. They can read and change whatever the owner's user can: the project, hx's records, the other accounts, the rest of the computer. The network is open. The screen where accounts are connected says so.
 
 - What keeps the owner's project as it is, is the way of working and no lock: each task has its own copy, and hx itself writes to the project only when the keeper gives a version ([versions](instruments.md#versions)).
 - There is no setting for it. An owner who wants an agent to stay away from something says it to the keeper.
@@ -29,9 +29,11 @@ hx starts the vendors' own programs, unmodified: `claude`, `codex` and `agy` (An
 | `codex` | `exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -c agents.max_threads=1`, `--model`, `-c model_reasoning_effort="X"`, `-- PROMPT` | `CODEX_HOME`: the account's folder |
 | `agy` | `-p PROMPT --output-format stream-json --no-server --dangerously-skip-permissions`, `--model`, `--effort` | `HOME`: the account's folder. `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, seen only in user reports and in the program. `CARGO_HOME`, `RUSTUP_HOME` and `GIT_CONFIG_GLOBAL` point to the real home |
 
-For the sign-in that a tool has on this Mac anyway, the variable for the account's folder is not set. Standard input is closed, and what the tool prints goes to two files, `stdout.jsonl` and `stderr.txt`, which are kept.
+For the sign-in that a tool has on this computer anyway, the variable for the account's folder is not set. Standard input is closed, and what the tool prints goes to two files, `stdout.jsonl` and `stderr.txt`, which are kept.
 
-**Effort.** When nobody named one, `claude` and `codex` get `high`, on every account, also on the one that the tool has on this Mac anyway: there it goes before what the owner saved in the tool. What the keeper or the owner names always wins. By themselves the tools take `medium` for the newest models of Claude, and `low` for the first ones in the list of Codex [V].
+**A long prompt.** Linux starts no program with an argument of 128 KiB or more. There such a prompt is replaced by a sentence that names its file, `prompt.md` of the session, and asks to read all of it first.
+
+**Effort.** When nobody named one, `claude` and `codex` get `high`, on every account, also on the one that the tool has on this computer anyway: there it goes before what the owner saved in the tool. What the keeper or the owner names always wins. By themselves the tools take `medium` for the newest models of Claude, and `low` for the first ones in the list of Codex [V].
 
 - A model that does not have the level gets the highest one below it, from its tool: [Claude's documentation](https://code.claude.com/docs/en/model-config#adjust-effort-level) says so, and [the source of Codex](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/session/model_catalog_settings.rs) does it with the list of models that its server sent. In the list inside Codex 0.177.4 every model has `high`. To a model that knows no effort, such as Haiku 4.5 or Sonnet 4.5, Claude Code sends none, so that the request does not fail ([V](https://code.claude.com/docs/en/env-vars), at `CLAUDE_CODE_ALWAYS_ENABLE_EFFORT`; not tried). hx shows what it passed all the same.
 - For a model whose usual level is higher, such as Opus 4.7 with `xhigh`, this is less than the tool would take.

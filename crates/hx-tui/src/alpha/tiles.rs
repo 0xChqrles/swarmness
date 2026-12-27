@@ -30,9 +30,9 @@ const LEAST: u16 = 6;
 /// The two things to know before hx uses an account.
 const NOTES: [&str; 2] = [
     "Switch off paid usage at the vendor.",
-    "Agents have full access to this Mac.",
+    "Agents have full access to this computer.",
 ];
-const HERE: &str = "this Mac's own sign-in";
+const HERE: &str = "signed in without hx";
 /// The sign of something to add.
 const PLUS: [&str; 5] = [
     "    ██    ",
@@ -1092,7 +1092,7 @@ pub(super) fn accounts(app: &mut App, buf: &mut Buffer, area: Rect) {
     }
     let looks = |app: &App, buf: &mut Buffer, y: u16| {
         if app.looks {
-            let words = "Looking for accounts on this Mac";
+            let words = "Looking for accounts on this computer";
             let at = (area.x + 3, area.y + y);
             put(buf, at, area.width - 4, words, ink(theme::QUIET));
         }

@@ -63,6 +63,31 @@ pub fn scan_process_env_for_api_keys() -> Vec<String> {
     scan_env_for_api_keys(std::env::vars())
 }
 
+/// Whether the owner has a browser here. On Linux there may be none, as on a computer that they
+/// reach over SSH; `BROWSER` can name one all the same.
+pub fn has_browser() -> bool {
+    let is_set = |name: &&str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    let screen = ["DISPLAY", "WAYLAND_DISPLAY", "BROWSER"];
+    cfg!(target_os = "macos") || screen.iter().any(is_set)
+}
+
+/// On Linux a program finds the services and the screen of the owner's login by these. A Mac needs
+/// none.
+const SESSION_VARS: &[&str] = &[
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+];
+
+/// Those of `SESSION_VARS` that are set here.
+pub fn session_vars() -> BTreeMap<String, String> {
+    let names = SESSION_VARS.iter().filter(|_| cfg!(target_os = "linux"));
+    let set = names.filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?)));
+    set.collect()
+}
+
 /// Base allow-list configuration for the environment of a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvConfig {
@@ -73,6 +98,9 @@ pub struct EnvConfig {
     pub lang: String,
     pub term: String,
     pub tmpdir: String,
+    /// How programs reach what belongs to the login of the owner, such as their screen.
+    #[serde(default)]
+    pub session: BTreeMap<String, String>,
 }
 
 impl Default for EnvConfig {
@@ -85,6 +113,7 @@ impl Default for EnvConfig {
             lang: "C.UTF-8".to_string(),
             term: "dumb".to_string(),
             tmpdir: "/tmp/hx-worker-tmp".to_string(),
+            session: BTreeMap::new(),
         }
     }
 }
@@ -101,7 +130,7 @@ pub struct AllowListEnvBuilder {
 impl AllowListEnvBuilder {
     /// Initializes the allow-listed base variables.
     pub fn from_config(cfg: &EnvConfig) -> Self {
-        let mut vars = BTreeMap::new();
+        let mut vars = cfg.session.clone();
         vars.insert("PATH".to_string(), cfg.path.clone());
         vars.insert("HOME".to_string(), cfg.home.clone());
         vars.insert("USER".to_string(), cfg.user.clone());
