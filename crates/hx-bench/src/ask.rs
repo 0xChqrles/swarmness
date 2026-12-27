@@ -595,6 +595,7 @@ impl KeeperLoop {
         now: DateTime<Utc>,
     ) {
         let (tools, folder) = (self.config.tools.clone(), folder.to_path_buf());
+        let at_work = self.running().get(&account.id).copied().unwrap_or_default();
         std::thread::spawn(move || {
             let asked = tools.adapter(&account, None).and_then(|a| a.probe_quota());
             // A tool can answer without a number, and the last one stays.
@@ -609,7 +610,7 @@ impl KeeperLoop {
                 true => "",
                 false => "  its tool did not say how much is left now: a number here is the last reading\n",
             };
-            let used = account_lines(&noted.unwrap_or(account.clone()), now);
+            let used = account_lines(&noted.unwrap_or(account.clone()), at_work, now);
             let models = model_lines(tools.models(&account));
             let text = format!("account\n{used}{is_old}{models}{more}");
             // Else the one who asked has ended, and its folder may be gone.
@@ -844,13 +845,18 @@ impl KeeperLoop {
         }
     }
 
+    /// How much of each account is left, when it resets, and how many of this goal work with it.
+    pub(crate) fn how_they_stand(&self, accounts: &[Account], now: DateTime<Utc>) -> String {
+        let running = self.running();
+        let at_work = |a: &Account| running.get(&a.id).copied().unwrap_or_default();
+        let lines = accounts.iter().map(|a| account_lines(a, at_work(a), now));
+        lines.collect()
+    }
+
     fn overview(&self, records: &Records, has_all: bool, now: DateTime<Utc>) -> Result<String> {
         let l = records.ledger();
         let accounts = self.config.tools.accounts()?;
-        let mut out = String::from("accounts\n");
-        for account in &accounts {
-            out += &account_lines(account, now);
-        }
+        let mut out = format!("accounts\n{}", self.how_they_stand(&accounts, now));
         if has_all {
             let all = instruments(l)?;
             let lines = in_use(&all).into_iter().map(|set| {
@@ -1146,7 +1152,7 @@ fn minutes_since(then: DateTime<Utc>, now: DateTime<Utc>) -> i64 {
 
 /// One line for the account, one for each model that is closed on it, and one for the models of other
 /// vendors in it when they have limits of their own: they can be open when the account is closed.
-fn account_lines(account: &Account, now: DateTime<Utc>) -> String {
+fn account_lines(account: &Account, at_work: usize, now: DateTime<Utc>) -> String {
     let (id, limits) = (&account.id, &account.limits);
     if !account.signed_in {
         return format!("  {id}  signed out\n");
@@ -1185,10 +1191,16 @@ fn account_lines(account: &Account, now: DateTime<Utc>) -> String {
         true => "; no 5-hour limit",
         false => "",
     };
-    format!("  {id}  {left}{none}\n{lines}")
+    let at_work = match at_work {
+        0 => String::new(),
+        n => format!("; {n} at work"),
+    };
+    format!("  {id}  {left}{none}{at_work}\n{lines}")
 }
 
-/// `60 % left of 5 hours, resets 14:00; 80 % left of the week`
+/// `60 % left of 5 hours, resets 14:00; 80 % left of the week, resets 2 Jan 14:00: 0.55 % an hour`. The
+/// last is what can be used in each hour so that nothing is left at the reset, and nothing is missing
+/// before it. The 5 hours have none: they only bound what is used at once.
 fn left_of(limits: Vec<(&str, Window)>, now: DateTime<Utc>) -> String {
     let each = limits.into_iter().map(|(name, w)| {
         let of = match name {
@@ -1198,7 +1210,14 @@ fn left_of(limits: Vec<(&str, Window)>, now: DateTime<Utc>) -> String {
         };
         let resets = w.resets_at.map(|t| format!(", resets {}", clock(t, now)));
         let resets = resets.unwrap_or_default();
-        format!("{} % left{of}{resets}", percent_left(w.used))
+        let until = w.resets_at.filter(|_| !["", FIVE_HOURS].contains(&name));
+        let hourly = until.map(|t| {
+            let hours = ((t - now).num_minutes() as f64 / 60.0).max(1.0);
+            let left = (1.0 - w.used).clamp(0.0, 1.0) * 100.0;
+            format!(": {:.2} % an hour", left / hours)
+        });
+        let hourly = hourly.unwrap_or_default();
+        format!("{} % left{of}{resets}{hourly}", percent_left(w.used))
     });
     each.collect::<Vec<_>>().join("; ")
 }
