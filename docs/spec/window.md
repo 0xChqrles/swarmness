@@ -13,7 +13,7 @@
 - **Enter on the empty field does what the screen offers**, and only what has been in sight for 0.6 s: an Enter meant for the screen before does nothing.
 - **Nothing that was typed is lost.** While something is on its way the owner can write on, and what did not arrive comes back into the field. A paste that is longer than the field holds is said to be. Up and Down move in the text. From its first line Up brings back what the owner said before, the newest first and the goal last, and from the last line Down goes the other way, to what they were writing. What they change in it is new writing.
 - **hx says what an instrument printed and never what it means.** It shows the last line, word for word.
-- **Colour** marks what is blocked or failed, the lines that come into a file and those that go, and code within a text. Each vendor has one, on its accounts and on what is at work with them. How much of a limit is left goes from blue, when it is whole, over violet and pink to red, and never through green, always with its number. The names of the accounts are plain where that is shown. The words say the same, and `NO_COLOR` counts.
+- **Colour** marks what is blocked or failed, the lines that come into a file and those that go, and code within a text. Each vendor has one, on its accounts and on what is at work with them. How much of a limit is left goes from blue, when it is whole, over violet and pink to red, and never through green, always with its number. The names of the accounts are plain where that is shown. The part in front and a dashboard that runs have a light from blue to pink. The words say the same, and `NO_COLOR` counts.
 - **Something turns** beside the sentence while an agent is at work.
 - **The mouse** opens what it presses: a part at the top, a worker, an account list, the dashboard; in the settings and in a panel a first press chooses and a second one does it. On the page of the accounts a press on a tile chooses it, and one press on a switch, a vendor, an answer or a key does what it says. The wheel scrolls. What is marked in the talk or in the work of a worker is copied when the button is let go. The terminal's own selection still works with its key for that (Option in iTerm2). The keyboard can do all of it.
 
@@ -34,7 +34,33 @@
 | Removing an account | `x` on it | in the place of its tile "Remove Claude 2?", its address, "hx signs it out and forgets it.", who of this goal is at work on it, "What runs on it stops in every project. The work is kept. Your account at the vendor stays as it is.", and `Keep it`, which is chosen, and `Remove it`. Meanwhile its tile says "Being removed", and all else goes on: the owner can write, stop and turn other accounts on and off |
 | Keeper | from the panel or the settings | "Who is the keeper?", with what holds now, also when the keeper named it, in three rows: the account (any, any of a vendor, or one), the model and the effort. Left and Right change a row, Enter saves, Esc goes back. The models and efforts are those that the tool lists, asked when the screen opens; "The usual one" names none; where hx takes an effort then, it says which: "The usual one, high". In Antigravity the effort is a part of the model's name |
 | Goal | no open goal | "What do you want?", the field, where the work starts, with what is not in it, and who the keeper is. While something is typed the keys name the one for a new line |
-| The parts | there is a goal | a line at the top with `Chat`, `Workers` (with the number of those at work), `Instruments`, `Accounts` and `Settings`, and at its right the link of the dashboard; under it the part in front |
+| The parts | there is a goal | [the tabs](#the-tabs) at the top, and under them the part in front; and the place of [the dashboard](#the-dashboard) |
+
+### The tabs
+
+The owner: "it's very basic and minimalist for now, which is cool but it can be a bit more user friendly and beautiful".
+
+`Chat`, `Workers`, `Instruments`, `Accounts` and `Settings` stand at the top as small tiles, and each can be pressed on all of its lines. The one in front is raised, its name is white, and a light from blue to pink lies under it, the same on every part. A number on `Workers` says how many are at work, on a ground that slowly changes meanwhile, and `!` on `Accounts` that a limit of an account that is on is used up, by its number or because a session ended at it. Where nothing goes on there is no sign.
+
+After the tabs stand the keys, "tab next" and "shift+tab previous", where there is room; elsewhere the line at the foot of the chat says "tab next page". It is never in both places, and nowhere while a question is open, because they do nothing then. No letter and no digit changes the part: they go to the keeper.
+
+They take 3 lines in a window of 31 lines or more, 2 from 20 lines on, and else 1 (all sizes PROPOSED). In a narrow window the signs lose their ground, and then the names that are not in front are shortened: `Work`, `Instr`, `Accts`, `Set`. Which form it is does not depend on the dashboard. Without colours the tiles have no ground: the name in front is bold, with the row of `▀` under it, or turned around where there is only one line.
+
+### The dashboard
+
+It is made only when the owner or the keeper wants one. It is an instrument `page` with a `serve` that is in use while the goal is not stopped. Its place is there before it is: the owner did not see that there can be one, and then asked for "a bigger placeholder in a dashed square maybe that would be at the top of the sidebar".
+
+One rule holds for it, for the tabs and for the tiles of the accounts: **dashes are a place that is free, a tile is a thing that is there, and light is what is alive.**
+
+| | The square at the top of the sidebar | A press |
+|---|---|---|
+| there is none | a frame of dashes, with a chart of faint dots, "+ Dashboard", "A web page to follow this goal." and `Ask the keeper for it` | opens the chat with the words for it in the field, to change and to send: "Build me a dashboard: a web page that shows how it is going. Keep it up to date." |
+| it runs | the same place as a tile, the chart lit, "Dashboard", its link `http://localhost:4711` and `Open in the browser` | opens it in the browser |
+| `services/page/trouble` has a line | the tile without light, "Dashboard is down", "It cannot be opened now." and `See why` | opens the settings, where the line itself stands. A page is optional, so its trouble hides nothing of the work |
+
+The chart is a picture and no number of the goal. The square has the same size in all three, so nothing moves when the dashboard comes. It is the first thing that gives way: it loses the air above its button, then the chart, then all but one line in its frame, where the keeper below has one line too if that is wide enough, and then the frame, until the workers, the accounts and the last result are in sight as far as they can be.
+
+Where there is no sidebar, on every other part and in a window under 104 columns, a small one stands at the right of the tabs, and never both: "+ Dashboard", "Dashboard" with its address where there is room, or "Dashboard is down", which is "Dashboard !" in little room. In the narrowest windows only the settings have it, as `Ask for a dashboard` or `Open the dashboard`. While the goal is stopped and there is none it stands nowhere: nobody would build it.
 
 ### The accounts
 
@@ -48,7 +74,7 @@ The owner: "it's now important to make sure we understand in a ms if 10% means 1
 
 **In the place of the limits** stands what only the owner can change: "Signed out", where Enter opens the sign-in, or "Paid usage is on", with where to switch it off. "checking…" stands while a tool is asked and nothing is known yet, and "not known yet" for a limit that the tool gave no number for: its dots are only points, because dots that are out would say that all is used. An hx from before noted only the fullest limit, and not which it is: "5 hours or week", "not known which". Before the tool has said the address of an account it is "signed in", and the sign-in that a tool has here anyway is "this Mac's own sign-in". The tools are asked when the page is in sight, and again after 5 minutes (PROPOSED).
 
-**Adding.** The last tile is free: `a` or a press on it opens the choice of a vendor there, and Enter its sign-in. The new account is on, and chosen. While there is no account the page is that choice, with a large sign for each vendor.
+**Adding.** The last tile is free, with an edge of dashes: `a` or a press on it opens the choice of a vendor there, and Enter its sign-in. The new account is on, and chosen. While there is no account the page is that choice, with a large sign for each vendor.
 
 **Removing.** `x` asks, and then [removes](accounts.md) the account. This Mac's own sign-in has "Can be turned off, not removed." instead. One whose removal did not come to its end says "Not removed yet", nothing uses it, and `x` tries again.
 
@@ -62,9 +88,9 @@ It begins with the name of the account.
 
 There, on an account that is off and where one is added, stand the two things to know before hx may use it: "Switch off paid usage at the vendor." and "Agents have full access to this Mac."
 
-**Room.** The tiles stand in three columns, in two under 76 and in one under 50 cells, and are as large as there is room for (all sizes PROPOSED). In a low window the number is plain, then the address, the agents and the times go to the line under the keys, and then the page scrolls with the chosen tile in sight. That line scrolls with the wheel and Page Down. The light behind the dots needs a terminal with all colours. Without colours a switch is `[on  █]` or `[█ off]`, a lit dot has another sign than one that is not, and the chosen name or answer is turned around.
+**Room.** The tiles stand in three columns, in two under 76 and in one under 50 cells, and are as large as there is room for (all sizes PROPOSED). Where one line is over it is air between the tabs and the tiles. The chosen tile names the key that removes it only where that costs no dots and no air; the line of keys names it anyway. In a low window the number is plain, then the address, the agents and the times go to the line under the keys, and then the page scrolls with the chosen tile in sight. That line scrolls with the wheel and Page Down. The light behind the dots needs a terminal with all colours. Without colours a switch is `[on  █]` or `[█ off]`, a lit dot has another sign than one that is not, and the chosen name or answer is turned around.
 
-**The dashboard** is made only when the owner or the keeper wants one. Until then "+ Dashboard" stands in its place at the top, where there is room, and `Ask for a dashboard` in the settings. Both open the chat with the words for it in the field, to change and to send: "Build me a dashboard: a web page that shows how it is going. Keep it up to date." Neither stands there while the goal is stopped. It is an instrument `page` with a `serve` that is in use while the goal is not stopped. Its link, `http://localhost:4711`, stands at the top of every part, or only "Dashboard" where there is no room for it; a press opens it in the browser. When `services/page/trouble` has a line, "Dashboard is down" stands there and the line itself in the settings: a page is optional, so its trouble hides nothing of the work.
+### The talk and the other parts
 
 **Chat.** The talk takes the whole width, the oldest first, and the end is in sight. The wheel and Page Up go up in it; what comes meanwhile moves nothing that is read, and a small sign says how much is below. End, or what the owner says, brings the end back. In it stand, in their order:
 
@@ -79,7 +105,7 @@ There, on an account that is off and where one is added, stand the two things to
 
 What the owner took back by going back is not shown, nor what the keeper did after it; a window that was closed meanwhile leaves out every step of which it cannot tell. Of the sessions before the last 5 only what was said is shown (all numbers PROPOSED). Tokens are as the tool counts them: read anew and written, and apart from them what came from the cache.
 
-Under the talk stand the [sentence](#the-sentence), with the time and the tokens of the keeper while it thinks, and the field. **Beside it**, in a window of at least 104 columns (PROPOSED): the keeper with its account, model and effort; each worker at work (`●`) with what it does right now, and each task that waits (`○`); how much of the accounts is left: under the name of each a line for its 5 hours and one for its week, with dots and "39 % left", or what is wrong with it; where there is no room for that, under "Left" one line for each account, "5h 39 %  week 80 %"; and the last result, "Last result, t3.2: 41 of 44 checks pass": the last call that had a version and ended by itself, and no other. Of a plan without a 5-hour limit it says "no limit" there, and on one line only the week. In a narrower window the tasks, the last result and the limit of each account with the least left, "Claude 1 5h 25 % left", stand under the sentence.
+Under the talk stand the [sentence](#the-sentence), with the time and the tokens of the keeper while it thinks, and the field. **Beside it**, in a window of at least 104 columns (PROPOSED), under the square of [the dashboard](#the-dashboard): the keeper with its account, model and effort; each worker at work (`●`) with what it does right now, and each task that waits (`○`); how much of the accounts is left: under the name of each a line for its 5 hours and one for its week, with dots and "39 % left", or what is wrong with it; where there is no room for that, under "Left" one line for each account, "5h 39 %  week 80 %"; and the last result, "Last result, t3.2: 41 of 44 checks pass": the last call that had a version and ended by itself, and no other. Of a plan without a 5-hour limit it says "no limit" there, and on one line only the week. In a narrower window the tasks, the last result and the limit of each account with the least left, "Claude 1 5h 25 % left", stand under the sentence.
 
 **Workers.** Every task: those at work, those that wait, and those that are over, the newest first. Beside the list, or under it in a narrow window: who is on the chosen one, with the model that was named and the effort it was given, for how long and with how many tokens, and under it, only when it happened, that another model answered; what it was asked, and what it does, in the same words as the opened talk; Ctrl+O shows all of what was printed, and less again.
 

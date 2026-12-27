@@ -16,10 +16,11 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
+use super::bar::{self, Page};
 use super::chat::{self, lasted, many, marked};
 use super::data::View;
 use super::tiles;
-use super::{place_of, App, At, Front, Item, KeeperRow, Tab, KEEPER_ROWS, TABS};
+use super::{place_of, App, At, Front, Item, KeeperRow, Tab, KEEPER_ROWS};
 use crate::fx;
 use crate::kit::{
     self, bold, clear, column, editor, hint, ink, inset, level, lift, line, paragraph, right, row,
@@ -33,8 +34,8 @@ const LEAST: (u16, u16) = (40, 12);
 /// Text wider than this is hard to read.
 const WIDEST: u16 = 72;
 /// The sidebar, and the narrowest window that has room for it.
-const SIDE: u16 = 38;
-const WITH_SIDE: u16 = 104;
+pub(super) const SIDE: u16 = 39;
+pub(super) const WITH_SIDE: u16 = 104;
 
 const USUAL: &str = "The usual one";
 /// The most that a sentence holds of a tool's or the keeper's own words.
@@ -263,7 +264,7 @@ pub(super) fn who_with(v: &View, id: &str) -> Option<String> {
     }
 }
 
-fn is_live(s: &Session) -> bool {
+pub(super) fn is_live(s: &Session) -> bool {
     s.state == SessionState::Started
 }
 
@@ -555,57 +556,12 @@ fn goal(app: &mut App, buf: &mut Buffer, page: Rect) {
     start.draw(buf, level(under, high + 1, under.height), 0);
 }
 
-/// The names of the parts at the top, where the dashboard is, and under them the part in front.
+/// The parts as tabs at the top, and under them the one in front.
 fn parts(app: &mut App, buf: &mut Buffer, area: Rect) {
-    let top = row(area, 0);
-    let mut x = 2;
-    for tab in TABS {
-        let mut words = tab.words().to_string();
-        let workers = app.view.sessions.iter().filter(|s| s.role == Role::Worker);
-        let workers = workers.filter(|s| is_live(s) && app.view.running).count();
-        if tab == Tab::Workers && workers > 0 {
-            words += &format!(" {workers}");
-        }
-        let at = column(top, x, width(&words) as u16 + 2);
-        let style = if tab == app.tab() {
-            lift(buf, at);
-            bold(theme::INK)
-        } else {
-            ink(theme::FAINT)
-        };
-        line(buf, inset(at, 1), 0, &words, style);
-        app.places.push((at, At::Tab(tab)));
-        x += at.width;
-    }
-    if let Some(port) = app.view.port {
-        let (words, tone) = match app.view.page_trouble {
-            Some(_) => ("Dashboard is down".to_string(), theme::STOP),
-            None => (address(port), theme::CODE),
-        };
-        let fits = |words: &str| x + width(words) as u16 + 4 <= area.width;
-        let words = if fits(&words) {
-            words
-        } else {
-            "Dashboard".to_string()
-        };
-        let wide = width(&words) as u16;
-        if x + wide + 4 <= area.width {
-            let at = column(top, area.width - wide - 2, wide);
-            line(buf, at, 0, &words, ink(tone));
-            app.places.push((at, At::Page(port)));
-        }
-    } else if app.can_ask_for_page() {
-        let words = "+ Dashboard";
-        let wide = width(words) as u16;
-        if x + wide + 4 <= area.width {
-            let at = column(top, area.width - wide - 2, wide);
-            line(buf, at, 0, words, ink(theme::FAINT));
-            app.places.push((at, At::NoPage));
-        }
-    }
-    let air = u16::from(area.height >= 20);
-    let body = level(area, 1 + air, area.height);
-    let body = level(body, 0, body.height - air);
+    let has_side = app.tab() == Tab::Chat && area.width >= WITH_SIDE;
+    let names_tab = bar::draw(app, buf, area, has_side);
+    let above = level(area, 0, area.height - u16::from(area.height >= 20));
+    let body = level(above, bar::end(area), above.height);
     // Lists and settings are read best in a narrow column.
     let page = column(body, 3, (area.width - 6).min(WIDEST));
     match (app.tab(), app.front.clone()) {
@@ -613,22 +569,27 @@ fn parts(app: &mut App, buf: &mut Buffer, area: Rect) {
         (_, Front::Keeper(row, want)) => keeper(app, buf, page, row, want.as_ref()),
         (Tab::Instruments, Front::History(chosen)) => history(app, buf, page, chosen),
         (Tab::Settings, Front::Settings(chosen)) => settings(app, buf, page, chosen),
-        (Tab::Accounts, _) => tiles::accounts(app, buf, area),
+        (Tab::Accounts, _) => {
+            // A high bar takes one line more than the two that the page leaves free.
+            let more = bar::end(area).saturating_sub(3);
+            tiles::accounts(app, buf, level(area, more, area.height));
+        }
         (Tab::Workers, _) => workers(app, buf, body),
         _ => {
-            let side = if area.width >= WITH_SIDE { SIDE } else { 0 };
+            let side = if has_side { SIDE } else { 0 };
+            // The talk begins with a line of air of its own.
+            let body = level(above, bar::end(area).min(3), above.height);
             let main = column(body, 0, area.width - side);
-            if side > 0 {
-                let at = column(body, area.width - side, side);
-                sidebar(app, buf, at);
+            if has_side {
+                sidebar(app, buf, column(above, area.width - side, side));
             }
-            talk(app, buf, inset(main, 3), side > 0);
+            talk(app, buf, inset(main, 3), has_side, names_tab);
         }
     }
 }
 
 /// The talk, how the goal stands, and the field.
-fn talk(app: &mut App, buf: &mut Buffer, area: Rect, has_side: bool) {
+fn talk(app: &mut App, buf: &mut Buffer, area: Rect, has_side: bool, names_tab: bool) {
     if let Front::Back(chosen) = app.front.clone() {
         let keys = [("↑ ↓", "choose"), ("enter", "select"), ("esc", "cancel")];
         let room = footer(app, buf, area, &keys);
@@ -642,7 +603,8 @@ fn talk(app: &mut App, buf: &mut Buffer, area: Rect, has_side: bool) {
         let room = level(room, 0, room.height.saturating_sub(air(room)));
         return said(app, buf, room);
     }
-    let keys = keys_of_talk(app);
+    let mut keys = keys_of_talk(app);
+    keys.retain(|(key, _)| *key != "tab" || !names_tab);
     let room = footer(app, buf, area, &keys);
     let high = field_height(app, room);
     let at = level(room, room.height - high, high);
@@ -871,12 +833,10 @@ fn task_lines(app: &App, wide: usize, most: usize) -> Vec<Line<'static>> {
     lines
 }
 
-/// Beside the talk: who is at work and on what, how much of the accounts is left, the last result.
-fn sidebar(app: &mut App, buf: &mut Buffer, area: Rect) {
-    for y in area.y..area.bottom() {
-        buf[(area.x, y)].set_symbol("│").set_fg(theme::HAIR);
-    }
-    let area = column(area, 2, area.width - 4);
+/// Beside the talk: the dashboard, who is at work and on what, how much of the accounts is left, the
+/// last result.
+fn sidebar(app: &mut App, buf: &mut Buffer, whole: Rect) {
+    let area = column(whole, 3, whole.width - 5);
     let wide = usize::from(area.width);
     let v = &app.view;
     let head = |words: &str| Line::styled(words.to_string(), ink(theme::FAINT));
@@ -909,7 +869,6 @@ fn sidebar(app: &mut App, buf: &mut Buffer, area: Rect) {
     }
     lines.push((Line::default(), None));
 
-    // The accounts keep their room, and the workers take what is left.
     let result = last_result(v).map(|r| {
         let mut rows = wrap(&r, wide);
         rows.truncate(4);
@@ -920,9 +879,43 @@ fn sidebar(app: &mut App, buf: &mut Buffer, area: Rect) {
         .iter()
         .map(|t| 1 + worker_of(v, t).iter().count())
         .sum();
-    let free = usize::from(area.height)
-        .saturating_sub(lines.len() + 2 + result.as_ref().map_or(0, |r| r.len() + 1));
-    let used = tiles::beside(app, wide, free - with_tasks.clamp(1, SOME_TASKS).min(free));
+    let with_tasks = with_tasks.max(1);
+    let least = with_tasks.min(SOME_TASKS);
+    let others = lines.len() + 2 + result.as_ref().map_or(0, |r| r.len() + 1);
+    let room = usize::from(area.height);
+
+    // The dashboard is the first that gives way: it gets smaller until all of the rest is in sight.
+    let page = Page::of(app);
+    let most = room.saturating_sub(1 + others + least);
+    let accounts = tiles::beside(app, wide, most, false).len();
+    // Under the lowest square the keeper has one line, and what that saves is the air above it.
+    let is_short = lines[0].0.width() + 2 + lines[1].0.width() <= wide;
+    let saves = |high: u16| u16::from(is_short && high == bar::SQUARE[3]);
+    let fits = |lines: u16, tasks| usize::from(lines) + others + tasks + accounts <= room;
+    let fits_whole = |high: &u16| fits(high + 1 - saves(*high), with_tasks);
+    let (high, after) = match bar::SQUARE.into_iter().find(fits_whole) {
+        _ if page.is_none() => (0, 1),
+        Some(high) => (high, 1),
+        None => (1, fits(2, least).into()),
+    };
+    let saved = saves(high);
+    if saved > 0 {
+        let who = lines.remove(1).0;
+        lines[0].0.spans.push("  ".into());
+        lines[0].0.spans.extend(who);
+    }
+    let area = level(area, high + after, area.height);
+    for y in whole.y + if high > 1 { high } else { 0 }..whole.bottom() {
+        buf[(whole.x, y)].set_symbol("│").set_fg(theme::HAIR);
+    }
+
+    // The accounts keep their room, and the workers take what is left.
+    let free = usize::from(area.height).saturating_sub(others - usize::from(saved));
+    let kept = match with_tasks + accounts <= free {
+        true => with_tasks,
+        false => least,
+    };
+    let used = tiles::beside(app, wide, free - kept.min(free), true);
     let room = free.saturating_sub(used.len());
     lines.push((head("Workers"), Some(At::Tab(Tab::Workers))));
     if tasks.is_empty() {
@@ -975,6 +968,10 @@ fn sidebar(app: &mut App, buf: &mut Buffer, area: Rect) {
     let places = lines.into_iter().enumerate();
     let places = places.filter_map(|(y, (_, at))| Some((row(area, y as u16), at?)));
     app.places.extend(places);
+    if let Some(page) = page {
+        let at = level(column(whole, 0, whole.width - 2), 0, high);
+        bar::square(app, buf, at, page);
+    }
 }
 
 /// The fewest lines that the workers keep before the accounts take less room.

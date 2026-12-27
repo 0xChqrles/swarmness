@@ -12,4 +12,5 @@ mod terminal;
 mod text;
 pub mod theme;
 
+pub use fx::Depth;
 pub use text::is_clean;

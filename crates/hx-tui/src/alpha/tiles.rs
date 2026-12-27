@@ -20,7 +20,7 @@ use crate::kit::{bold, clear, column, ink, inset, level, line, right, scrollbar,
 use crate::text::{clean, count, cut, width, wrap};
 use crate::theme::{self, heat, heat_ink, mix, rgb};
 
-const WHITE: Color = Color::Rgb(255, 255, 255);
+pub(super) const WHITE: Color = Color::Rgb(255, 255, 255);
 /// The cells of the switch, and of an answer or a vendor that is chosen.
 const SWITCH: u16 = 7;
 const CHOSEN: Color = Color::Rgb(236, 236, 242);
@@ -414,7 +414,7 @@ impl Dots {
     /// A soft light behind those that are lit, on the ground of the tile.
     fn glow(&self, buf: &mut Buffer, (left, top): (u16, u16), inside: Rect) {
         let lit = self.lit();
-        let lights: Vec<(f64, f64, (u8, u8, u8))> = (0..lit)
+        let lights: Vec<Light> = (0..lit)
             .step_by(if self.step > 1 { 1 } else { 2 })
             .map(|i| {
                 let x = left + self.step * (i / self.rows);
@@ -422,25 +422,33 @@ impl Dots {
                 (x.into(), y.into(), rgb(self.tone(i / self.rows)))
             })
             .collect();
-        for (x, y) in cells(inside.intersection(buf.area)) {
-            let (mut sum, mut light) = (0.0, [0.0; 3]);
-            for (lx, ly, (r, g, b)) in &lights {
-                let far = ((f64::from(x) - lx) / 2.0).powi(2) + (f64::from(y) - ly).powi(2);
-                if far > 12.0 {
-                    continue;
-                }
-                let near = (-far / 1.9).exp();
-                sum += near;
-                for (all, one) in light.iter_mut().zip([r, g, b]) {
-                    *all += f64::from(*one) * near;
-                }
+        glow(buf, &lights, inside, 0.17);
+    }
+}
+
+/// A light: where it is, and its colour.
+pub(super) type Light = (f64, f64, (u8, u8, u8));
+
+/// What `lights` throw on the ground behind them.
+pub(super) fn glow(buf: &mut Buffer, lights: &[Light], inside: Rect, strength: f64) {
+    for (x, y) in cells(inside.intersection(buf.area)) {
+        let (mut sum, mut light) = (0.0, [0.0; 3]);
+        for (lx, ly, (r, g, b)) in lights {
+            let far = ((f64::from(x) - lx) / 2.0).powi(2) + (f64::from(y) - ly).powi(2);
+            if far > 12.0 {
+                continue;
             }
-            if sum > 0.02 {
-                let [r, g, b] = light.map(|all| (all / sum) as u8);
-                let cell = &mut buf[(x, y)];
-                let strength = 0.17 * (sum / 5.2).min(1.0).powf(1.3);
-                cell.bg = mix(cell.bg, Color::Rgb(r, g, b), strength);
+            let near = (-far / 1.9).exp();
+            sum += near;
+            for (all, one) in light.iter_mut().zip([r, g, b]) {
+                *all += f64::from(*one) * near;
             }
+        }
+        if sum > 0.02 {
+            let [r, g, b] = light.map(|all| (all / sum) as u8);
+            let cell = &mut buf[(x, y)];
+            let strength = strength * (sum / 5.2).min(1.0).powf(1.3);
+            cell.bg = mix(cell.bg, Color::Rgb(r, g, b), strength);
         }
     }
 }
@@ -461,12 +469,23 @@ fn red(x: u16, wide: u16, is_on: bool) -> Color {
 }
 
 /// Whether a ground is shown by turning a cell around, and never by its colour.
-fn is_flat(depth: Depth) -> bool {
+pub(super) fn is_flat(depth: Depth) -> bool {
     matches!(depth, Depth::Basic | Depth::None)
 }
 
+/// The ground of a tile. Without many colours it has none.
+pub(super) fn ground_of(depth: Depth, is_raised: bool) -> Color {
+    match (depth, is_raised) {
+        (Depth::Basic | Depth::None, _) => theme::BG,
+        (_, true) => theme::RAISED,
+        // The nearest one that fewer colours have.
+        (Depth::Indexed, _) => theme::LIFT,
+        _ => theme::TILE,
+    }
+}
+
 /// Gives cells another ground, and leaves what is written there.
-fn ground(buf: &mut Buffer, area: Rect, tone: Color) {
+pub(super) fn ground(buf: &mut Buffer, area: Rect, tone: Color) {
     for at in cells(area.intersection(buf.area)) {
         buf[at].set_bg(tone);
     }
@@ -532,8 +551,8 @@ impl Form {
         // Eleven rows are needed, and one of air under it. What is left over is given out in this
         // order.
         let mut free = high - 12;
-        let [top, week_gap, name_gap, dots_gap, end, foot, row] =
-            [1, 1, 1, 1, 1, 2, 1].map(|most| {
+        let [top, week_gap, name_gap, dots_gap, end, row, foot] =
+            [1, 1, 1, 1, 1, 1, 2].map(|most| {
                 let taken = if free >= most { most } else { 0 };
                 free -= taken;
                 taken
@@ -593,8 +612,13 @@ impl Layout {
         let rows = all.div_ceil(across);
         let room = area.height - 4;
         let seen = rows.min(usize::from(room / LEAST)).max(1);
-        let high = (room / seen as u16).min(20);
-        let has_air = room >= seen as u16 * high + 2;
+        // A tile has a use for 20 lines or for 18, and what is over is air above all of them.
+        let high = match room / seen as u16 {
+            20.. if room > 20 * seen as u16 => 20,
+            18.. => 18,
+            high => high,
+        };
+        let has_air = room > seen as u16 * high;
         let row = chosen / across;
         Self {
             across,
@@ -952,7 +976,7 @@ impl Tile<'_> {
             } else {
                 theme::EDGE
             };
-            dotted(self.buf, at, tone);
+            frame(self.buf, at, tone, true);
         }
         let middle = at.x + at.width / 2;
         if !self.is_chosen {
@@ -1024,15 +1048,76 @@ fn fitting(name: &str, room: usize) -> String {
     }
 }
 
-fn dotted(buf: &mut Buffer, at: Rect, tone: Color) {
-    let mut dot = |x, y| _ = put(buf, (x, y), 1, "·", ink(tone));
-    for x in (at.x..at.right()).step_by(2) {
-        dot(x, at.y);
-        dot(x, at.bottom() - 1);
+/// An edge with round corners: a whole one, or in dashes for a place that is free. They are as long
+/// on every side, and one lies around each corner; what is over is in the middle.
+pub(super) fn frame(buf: &mut Buffer, at: Rect, tone: Color, is_dashed: bool) {
+    if at.width < 2 || at.height < 2 {
+        return;
     }
-    for y in at.y..at.bottom() {
-        dot(at.x, y);
-        dot(at.right() - 1, y);
+    // Half cells, from the middle of one corner to the middle of the next. A line is as high as two
+    // cells are wide.
+    let is_lit = |half: u16, cells: u16, unit: u16| {
+        let from = half.min(2 * cells - 3 - half);
+        !is_dashed || (from + unit) % (3 * unit) < 2 * unit
+    };
+    let sign = |i: u16, cells: u16, unit: u16, [both, first, last]: [&'static str; 3]| match (
+        is_lit(2 * i - 1, cells, unit),
+        is_lit(2 * i, cells, unit),
+    ) {
+        (true, true) => both,
+        (true, false) => first,
+        (false, true) => last,
+        (false, false) => " ",
+    };
+    let (right, bottom) = (at.right() - 1, at.bottom() - 1);
+    let mut draw = |x, y, sign| _ = put(buf, (x, y), 1, sign, ink(tone));
+    for (x, y, corner) in [
+        (at.x, at.y, "╭"),
+        (right, at.y, "╮"),
+        (at.x, bottom, "╰"),
+        (right, bottom, "╯"),
+    ] {
+        draw(x, y, corner);
+    }
+    for i in 1..at.width - 1 {
+        let sign = sign(i, at.width, 2, ["─", "╴", "╶"]);
+        draw(at.x + i, at.y, sign);
+        draw(at.x + i, bottom, sign);
+    }
+    for i in 1..at.height - 1 {
+        // A single line would be a hole.
+        let sign = match at.height {
+            3 if is_dashed => "╎",
+            _ => sign(i, at.height, 1, ["│", "╵", "╷"]),
+        };
+        draw(at.x, at.y + i, sign);
+        draw(right, at.y + i, sign);
+    }
+}
+
+/// A tile whose edge runs through the middle of its cells, as that of a [`frame`] does.
+pub(super) fn solid(buf: &mut Buffer, at: Rect, depth: Depth, is_raised: bool) {
+    if is_flat(depth) {
+        return frame(buf, at, theme::SOFT, false);
+    }
+    let tone = ground_of(depth, is_raised);
+    for (x, y) in cells(at.intersection(buf.area)) {
+        let across = (x == at.x, x + 1 == at.right());
+        let sign = match (y == at.y, y + 1 == at.bottom(), across) {
+            (true, _, (true, _)) => "▗",
+            (true, _, (_, true)) => "▖",
+            (true, ..) => "▄",
+            (_, true, (true, _)) => "▝",
+            (_, true, (_, true)) => "▘",
+            (_, true, _) => "▀",
+            (_, _, (true, _)) => "▐",
+            (_, _, (_, true)) => "▌",
+            _ => {
+                buf[(x, y)].set_bg(tone);
+                continue;
+            }
+        };
+        put(buf, (x, y), 1, sign, ink(tone));
     }
 }
 
@@ -1051,7 +1136,8 @@ fn button(buf: &mut Buffer, at: Rect, pad: u16, words: &str, is_chosen: bool, re
 
 // ------------------------------------------------------------------------------------- the page
 
-/// All accounts at once, as large as there is room. `area` is the whole window.
+/// All accounts at once, as large as there is room. `area` is the window, of which the first two
+/// lines are not the tiles'.
 pub(super) fn accounts(app: &mut App, buf: &mut Buffer, area: Rect) {
     let all = app.accounts_in_order();
     // Before the first key the first one is chosen, also when others appear above it.
@@ -1070,17 +1156,17 @@ pub(super) fn accounts(app: &mut App, buf: &mut Buffer, area: Rect) {
             bold(theme::INK),
         );
     }
-    if app.looks {
-        let words = "Looking for accounts on this Mac";
-        put(
-            buf,
-            (area.x + 3, area.y + 1),
-            area.width - 4,
-            words,
-            ink(theme::QUIET),
-        );
-    }
+    let looks = |app: &App, buf: &mut Buffer, y: u16| {
+        if app.looks {
+            let words = "Looking for accounts on this Mac";
+            let at = (area.x + 3, area.y + y);
+            put(buf, at, area.width - 4, words, ink(theme::QUIET));
+        }
+    };
+    // The light of the tabs may be in the second line, and the third is free where there is air.
+    let under_tabs = if has_parts { 2 } else { 1 };
     if all.is_empty() {
+        looks(app, buf, under_tabs);
         return vendors(app, buf, area);
     }
 
@@ -1109,7 +1195,7 @@ pub(super) fn accounts(app: &mut App, buf: &mut Buffer, area: Rect) {
         flow(&spaced.collect::<Vec<_>>(), wide.into())
     };
     // They take no room from the tiles that would cost these what they hold.
-    let holds = |form: &Form| (form.is_large, form.has_times, form.foot > 0);
+    let holds = |form: &Form| (form.is_large, form.has_times, form.rows, form.foot > 0);
     let (layout, form) = of(area.height);
     let longest = (0..=all.len()).map(|i| says(i, &layout, &form).len()).max();
     let most = (area.height - 4 - LEAST).clamp(1, area.height / 5);
@@ -1123,25 +1209,17 @@ pub(super) fn accounts(app: &mut App, buf: &mut Buffer, area: Rect) {
     let lines = says(chosen, &layout, &form);
     app.chosen.top = layout.first;
     app.across = layout.across;
+    if area.y + under_tabs < layout.place.y {
+        looks(app, buf, under_tabs);
+    }
 
     let mut presses = Vec::new();
     for i in 0..=all.len() {
         let Some(place) = layout.at(i) else { continue };
-        let (mut whole, inside) = form.areas(place);
+        let (whole, inside) = form.areas(place);
         let is_chosen = i == chosen;
-        if i == all.len() {
-            // Its edge ends with a dot on both sides.
-            whole.width -= (whole.width + 1) % 2;
-        }
-        let tone = match (app.depth, is_chosen) {
-            (Depth::Basic | Depth::None, _) => theme::BG,
-            (_, true) => theme::RAISED,
-            // The nearest one that fewer colours have.
-            (Depth::Indexed, _) => theme::LIFT,
-            _ => theme::TILE,
-        };
         if i < all.len() || is_chosen {
-            ground(buf, whole, tone);
+            ground(buf, whole, ground_of(app.depth, is_chosen));
         }
         let mut tile = Tile {
             app,
@@ -1181,7 +1259,11 @@ pub(super) fn accounts(app: &mut App, buf: &mut Buffer, area: Rect) {
     };
     let foot = level(area, 0, area.height - under);
     if let (Front::Asking(question), Some(place)) = (app.front.clone(), layout.at(chosen)) {
-        let behind = level(area, 1, foot.height - 2);
+        let behind = Rect {
+            y: layout.place.y,
+            height: foot.bottom() - 1 - layout.place.y,
+            ..area
+        };
         fx::dim(buf, behind, 0.62);
         let whole = form.areas(place).0;
         app.places = ask(app, buf, foot, whole, form.pad, &question);
@@ -1213,18 +1295,11 @@ fn vendors(app: &mut App, buf: &mut Buffer, area: Rect) {
         for (i, vendor) in (0..).zip(VENDORS) {
             let is_chosen = app.vendor == usize::from(i);
             let whole = Rect::new(area.x + 2 + i * wide, area.y + 3, wide - 2, high);
-            let whole = Rect {
-                width: whole.width - (whole.width + 1) % 2,
-                ..whole
-            };
             if is_chosen && !is_flat(depth) {
                 ground(buf, whole, theme::RAISED);
             }
-            dotted(
-                buf,
-                whole,
-                if is_chosen { theme::SOFT } else { theme::EDGE },
-            );
+            let tone = if is_chosen { theme::SOFT } else { theme::EDGE };
+            frame(buf, whole, tone, true);
             let sign = if high >= 13 { &PLUS[..] } else { &PLUS[1..4] };
             let above = sign.len() as u16;
             let y = whole.y + (high - above - 4) / 2;
@@ -1498,7 +1573,7 @@ fn ask(
     let is_flat = is_flat(app.depth);
     clear(buf, at, if is_flat { theme::BG } else { theme::RAISED });
     if is_flat {
-        dotted(buf, at, theme::SOFT);
+        frame(buf, at, theme::SOFT, false);
     }
     let inside = inset(at, pad);
     let air = u16::from(has_air);
@@ -1537,7 +1612,7 @@ fn ask(
 /// How much of the accounts is left, in `most` lines at most: each with its limits under its name.
 /// Where there is no room the air goes first, then the numbers of those that are off, and then each
 /// has one line.
-pub(super) fn beside(app: &App, wide: usize, most: usize) -> Vec<Line<'static>> {
+pub(super) fn beside(app: &App, wide: usize, most: usize, with_air: bool) -> Vec<Line<'static>> {
     let mut all = app.accounts_in_order();
     all.retain(|a| a.removal.is_none());
     for (has_air, has_all) in [(true, true), (false, true), (false, false)] {
@@ -1548,7 +1623,7 @@ pub(super) fn beside(app: &App, wide: usize, most: usize) -> Vec<Line<'static>> 
             }
             lines.extend(with_limits(app, a, wide, has_all || a.selected));
         }
-        if lines.len() <= most {
+        if lines.len() <= most && (!has_air || with_air) {
             return lines;
         }
     }
@@ -1561,6 +1636,22 @@ pub(super) fn beside(app: &App, wide: usize, most: usize) -> Vec<Line<'static>> 
         lines.push(Line::styled(more, ink(theme::FAINT)));
     }
     lines
+}
+
+/// Whether a limit of an account that is on is used up.
+pub(super) fn has_used_up(app: &App) -> bool {
+    let is_over = |a: &Account| match limits_of(app, a) {
+        Limits::One(limit) => limit.is_used_up(),
+        Limits::Week(week) => week.is_some_and(|l| l.is_used_up()),
+        Limits::Both(both) => both.iter().flatten().any(Limit::is_used_up),
+    };
+    // A tool can end a session at a limit before its number says so.
+    let is_closed = |a: &Account| {
+        let closed = a.limits.closed.get("");
+        closed.is_some_and(|c| c.until > app.now && c.why == LIMIT_REACHED)
+    };
+    let mut all = app.view.accounts.iter();
+    all.any(|a| is_over(a) || is_closed(a))
 }
 
 /// Words at both ends of a line.
@@ -1848,6 +1939,39 @@ mod tests {
                     assert_eq!(draw(&mut app, size).1, answer);
                 }
             }
+        }
+    }
+
+    /// The owner's reader: longer dashes with a clear gap, even on all four sides.
+    #[test]
+    fn the_dashes_are_even() {
+        let draw = |w, h| {
+            let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
+            let area = buf.area;
+            frame(&mut buf, area, theme::EDGE, true);
+            let row = |y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>();
+            (0..h).map(row).collect::<Vec<_>>()
+        };
+        let all = draw(10, 7);
+        assert_eq!(all[0], "╭╴╶─╴╶─╴╶╮");
+        let side: String = all.iter().filter_map(|r| r.chars().next()).collect();
+        assert_eq!(side, "╭╷╵│╷╵╰");
+        for (w, h) in (2..60).flat_map(|w| (2..30).map(move |h| (w, h))) {
+            let all = draw(w, h);
+            let swap = |r: &String| {
+                let r = r.chars().rev().map(|c| match c {
+                    '╭' => '╮',
+                    '╮' => '╭',
+                    '╴' => '╶',
+                    '╶' => '╴',
+                    c => c,
+                });
+                r.collect::<String>()
+            };
+            assert_eq!(swap(&all[0]), all[0], "the same from both ends");
+        }
+        for (w, h) in [(0, 0), (1, 1), (1, 9), (9, 1)] {
+            draw(w, h);
         }
     }
 
