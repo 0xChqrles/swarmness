@@ -3,6 +3,7 @@
 //! [`data`] reads, [`screens`] says which screen is shown and draws it. Here is what keys do, and
 //! the loop. Whatever may take a while runs on a thread of its own, so the window always answers.
 
+mod bar;
 pub mod chat;
 pub mod data;
 mod prose;
@@ -31,7 +32,7 @@ use hx_bench::common::{plain, BenchError};
 use hx_bench::control::{send_owner_command, OwnerCommand, OwnerDecision};
 use hx_bench::goal::{is_at_work, start_goal};
 use hx_bench::services::address;
-use hx_core::keeper::{TaskState, Who, GOAL};
+use hx_core::keeper::{Role, TaskState, Who, GOAL};
 use ratatui::layout::{Position, Rect};
 use ratatui::text::Line;
 use ratatui::Frame;
@@ -39,7 +40,7 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use self::chat::{Shown, Streams};
 use self::data::View;
-use self::screens::{account_name, screen_of, standing, who_with, Offers, Screen};
+use self::screens::{account_name, is_live, screen_of, standing, who_with, Offers, Screen};
 use crate::composer::Composer;
 use crate::fx::Depth;
 use crate::kit::{Cursor, Scroll};
@@ -1098,6 +1099,11 @@ impl App {
             );
         }
         Some(want)
+    }
+
+    fn workers_at_work(&self) -> usize {
+        let all = self.view.sessions.iter().filter(|s| s.role == Role::Worker);
+        all.filter(|s| is_live(s) && self.view.running).count()
     }
 
     /// While the goal is stopped nobody would build it.

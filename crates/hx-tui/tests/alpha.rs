@@ -23,8 +23,8 @@ use hx_core::keeper::SessionState;
 use hx_tui::alpha::data::{papers, read_goal, start_line, View};
 use hx_tui::alpha::screens::{screen_of, sentence, Screen};
 use hx_tui::alpha::{App, Do};
-use hx_tui::is_clean;
 use hx_tui::theme::{heat_ink, RAISED};
+use hx_tui::{is_clean, Depth};
 use ratatui::backend::TestBackend;
 use ratatui::style::Modifier;
 use ratatui::Terminal;
@@ -61,13 +61,17 @@ fn words(app: &mut App) -> String {
     let halves = all.iter().map(|r| r.split_once(" │ ").unwrap_or((r, "")));
     let (left, right): (Vec<&str>, Vec<&str>) = halves.unzip();
     let words = left.iter().chain(&right).flat_map(|r| r.split_whitespace());
+    // The light under the tab in front is no word.
+    let words = words.filter(|w| w.contains(|c| c != '▀'));
     words.collect::<Vec<_>>().join(" ")
 }
 
 /// The words of a page without its signs: the dots, the switches, the edges and the bars.
 fn page(app: &mut App, size: (u16, u16)) -> String {
     let all = rows(app, size).join(" ");
-    let all = all.replace(['·', '●', '•', '█', '│', '┃'], " ");
+    let all = all.replace(['·', '●', '•', '█', '┃', '▀'], " ");
+    let is_edge = |c| ('─'..='╿').contains(&c);
+    let all = all.replace(is_edge, " ");
     all.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -102,12 +106,23 @@ fn click(app: &mut App, words: &str) -> Option<Do> {
 /// The same, so many cells after the first of them.
 fn click_after(app: &mut App, words: &str, cells: usize) -> Option<Do> {
     let all = rows(app, (80, 24));
-    let place = |(y, r): (usize, &String)| Some((y, r[..r.find(words)?].chars().count()));
-    let (y, x) = all.iter().enumerate().find_map(place).unwrap();
+    let (x, y) = place_of(&all, words);
+    click_at(app, (x + cells, y))
+}
+
+/// Where these words stand first.
+fn place_of(all: &[String], words: &str) -> (usize, usize) {
+    let place = |(y, r): (usize, &String)| Some((r[..r.find(words)?].chars().count(), y));
+    let place = all.iter().enumerate().find_map(place);
+    place.unwrap_or_else(|| panic!("no {words} in {all:#?}"))
+}
+
+/// The same at a cell of the last frame.
+fn click_at(app: &mut App, (x, y): (usize, usize)) -> Option<Do> {
     let mut mouse = |kind| {
         app.mouse(MouseEvent {
             kind,
-            column: (x + cells) as u16,
+            column: x as u16,
             row: y as u16,
             modifiers: KeyModifiers::NONE,
         })
@@ -563,7 +578,7 @@ fn each_screen_says_what_the_specification_says() {
             "Keeper any account, with its usual model Stop Ask for a dashboard a web page that the keeper builds for you End this",
         ),
         ("dropped", "Not in use any more: It counted one list twice."),
-        ("page", "Settings http://localhost:4711"),
+        ("page", "Settings Dashboard › The day first"),
         ("page-trouble", "Settings Dashboard is down"),
         ("history", "Instruments bench "),
         (
@@ -1014,7 +1029,7 @@ fn the_settings_have_what_can_be_done_now() {
     assert_eq!(shown(h.view()), format!("{first} {page} {last}"));
     let open = Some(Do::OpenPage(4711));
     assert_eq!(choose(&mut app(h.view()), "Open the dashboard"), open);
-    assert_eq!(click(&mut app(h.view()), "http://localhost:4711"), open);
+    assert_eq!(click(&mut app(h.view()), "Dashboard"), open);
     let mut v = quiet.clone();
     v.stopped = true;
     let stopped = shown(v);
@@ -1694,7 +1709,7 @@ fn every_number_says_that_it_is_left() {
         for size in SIZES {
             let all = rows(&mut a, size);
             // Beside the talk in little room the heading says it for all of them.
-            let has_heading = all.iter().any(|r| r.trim_end().ends_with("│ Left"));
+            let has_heading = all.iter().any(|r| r.trim_end().ends_with("│  Left"));
             for row in &all {
                 let signs = row.matches('%').count();
                 let left = row.matches("% left").count();
@@ -2765,6 +2780,299 @@ fn where_the_dashboard_will_be_the_owner_can_ask_for_one() {
     assert!(!is_offered(v.clone()));
     v.port = None;
     assert!(!is_offered(v), "it begins in a moment");
+}
+
+/// The parts are tabs: every one can be pressed on all of its lines, the one in front has its whole
+/// name and a light under it, and the dashboard has one place and not two.
+#[test]
+fn the_tabs_stand_in_every_window() {
+    let names = ["Chat", "Workers", "Instruments", "Accounts", "Settings"];
+    for name in ["work-many", "work-eight", "page", "page-trouble", "stopped"] {
+        let mut a = scene(name);
+        for w in (40..=200).step_by(9).chain([80, 103, 104, 120]) {
+            for h in [12, 19, 20, 30, 31, 44, 60] {
+                for (i, tab) in names.into_iter().enumerate() {
+                    let all = rows(&mut a, (w, h));
+                    let what = format!("{name}, {tab} at {w}x{h}: {all:#?}");
+                    let bar = if h > 30 { 3 } else { 1 + usize::from(h > 19) };
+                    let (x, y) = place_of(&all[..bar], tab);
+                    assert_eq!(y, (bar - 1) / 2, "{what}");
+                    if bar > 1 {
+                        let light = all[bar - 1].chars().nth(x);
+                        assert_eq!(light, Some('▀'), "{what}");
+                    }
+                    let has_side = i == 0 && w >= 104;
+                    let head = if has_side { h.into() } else { bar };
+                    let places = all[..head].join(" ").matches("Dashboard").count();
+                    assert!(places <= 1, "{what}");
+                    if w >= 80 {
+                        assert_eq!(places == 1, name != "stopped", "{what}");
+                    }
+                    // Where it says how to change the part, the foot does not.
+                    let all = all.join(" ");
+                    let hints = [all.contains("tab next page"), all.contains("previous")];
+                    assert!(
+                        hints != [true; 2] && (i > 0 || hints != [false; 2]),
+                        "{what}"
+                    );
+                    press(&mut a, &[KeyCode::Tab]);
+                }
+            }
+        }
+    }
+    let mut a = scene("work-many");
+    for size in [(160, 44), (80, 24), (60, 20), (40, 12)] {
+        for y in 0..3 {
+            for tab in ["Settings", "Accounts", "Instruments", "Workers", "Chat"] {
+                let all = rows(&mut a, size);
+                let bar = if size.1 > 30 {
+                    3
+                } else {
+                    1 + usize::from(size.1 > 19)
+                };
+                let word = if size.0 == 40 { &tab[..3] } else { tab };
+                let word = if tab == "Accounts" { "Acc" } else { word };
+                let (x, _) = place_of(&all[..bar], word);
+                assert_eq!(click_at(&mut a, (x, y.min(bar - 1))), None);
+                let all = rows(&mut a, size);
+                assert!(all[(bar - 1) / 2].contains(tab), "{tab} at {size:?}");
+                let (x, _) = place_of(&all, tab);
+                let light = all[bar - 1].chars().nth(x);
+                assert!(bar == 1 || light == Some('▀'), "{tab} at {size:?}");
+            }
+        }
+    }
+    // The keys that it names can be pressed there too.
+    for (key, opens) in [("shift+tab", "Settings"), ("tab next", "Chat")] {
+        let all = rows(&mut a, (160, 44));
+        click_at(&mut a, place_of(&all, key));
+        let all = rows(&mut a, (160, 44));
+        let (x, _) = place_of(&all, opens);
+        assert_eq!(all[2].chars().nth(x), Some('▀'), "{key}");
+    }
+    // A sign for what goes on, and none where nothing does.
+    let bar = |name| rows(&mut scene(name), (160, 44))[1].clone();
+    assert!(bar("work-many").contains("Workers  2 ") && bar("work-many").contains("Accounts  ! "));
+    assert!(!bar("given").contains("Workers  0") && !bar("given").contains('!'));
+    // A session ended at the limit before the number of the account says so.
+    assert!(bar("used-up").contains("Accounts  ! "));
+    // Nothing is written over the light, and there is air between it and the accounts.
+    let mut a = scene("work-many");
+    press(&mut a, &[KeyCode::Tab; 3]);
+    let quiet = rows(&mut a, (160, 44));
+    assert!(quiet[3].trim().is_empty(), "{quiet:#?}");
+    a.show_looking(true);
+    for h in [12, 19, 20, 25, 30, 31, 38, 44, 45, 60] {
+        let bar = if h > 30 { 3 } else { 1 + usize::from(h > 19) };
+        let all = rows(&mut a, (160, h));
+        for row in &all[..bar] {
+            assert!(!row.contains("Looking"), "{h}: {all:#?}");
+        }
+    }
+    assert!(rows(&mut a, (160, 44))[3].contains("Looking for accounts"));
+    // While a question is open these keys do nothing, and nothing names them.
+    assert!(quiet[1].contains("tab next"));
+    press(&mut a, &[KeyCode::Char('x')]);
+    let asks = rows(&mut a, (160, 44));
+    assert!(asks.join(" ").contains("Keep it") && !asks[1].contains("tab next"));
+}
+
+/// The owner: "a bigger placeholder in a dashed square maybe that would be at the top of the
+/// sidebar".
+#[test]
+fn the_dashboard_has_a_square_above_the_sidebar() {
+    let (large, asks) = ((160, 44), "Ask the keeper for it");
+    let square = |name: &str, size| {
+        let all = rows(&mut scene(name), size);
+        let side = |r: &String| r.chars().skip(usize::from(size.0) - 39).collect::<String>();
+        all.iter().map(side).collect::<Vec<_>>()
+    };
+    let (free, up) = (square("work-many", large), square("page", large));
+    assert!(
+        free[0].starts_with("╭╴╶─╴") && free[9].starts_with("╰╴╶─╴"),
+        "{free:#?}"
+    );
+    assert!(
+        up[0].starts_with("▗▄▄▄") && up[9].starts_with("▝▀▀▀"),
+        "{up:#?}"
+    );
+    // Nothing moves when it is there.
+    let dots = |row: &String| row.chars().map(|c| c == '●').collect::<Vec<_>>();
+    for (free, up) in free[..10].iter().zip(&up) {
+        assert_eq!(dots(free), dots(up));
+    }
+    for (all, words) in [
+        (
+            &free,
+            ["+ Dashboard", "A web page to follow this goal.", "", asks],
+        ),
+        (
+            &up,
+            [
+                "Dashboard",
+                "http://localhost:4711",
+                "",
+                "Open in the browser",
+            ],
+        ),
+        (
+            &square("page-trouble", large),
+            [
+                "Dashboard is down",
+                "It cannot be opened now.",
+                "",
+                "See why",
+            ],
+        ),
+    ] {
+        for (row, words) in all[5..].iter().zip(words) {
+            assert!(row.contains(words), "{words}: {all:#?}");
+        }
+        assert!(
+            all[1..4].iter().all(|r| r.contains("● ● ● ● ●")),
+            "{all:#?}"
+        );
+        assert!(all[11].contains("Keeper"), "{all:#?}");
+    }
+
+    // The whole of it takes the press.
+    for y in 0..10 {
+        for x in [121, 140, 157] {
+            let press = |name| {
+                let mut a = scene(name);
+                rows(&mut a, large);
+                let done = click_at(&mut a, (x, y));
+                (done, words(&mut a))
+            };
+            assert!(press("work-many").1.contains("Build me a dashboard"));
+            assert_eq!(press("page").0, Some(Do::OpenPage(4711)));
+            let (done, said) = press("page-trouble");
+            assert!(
+                done.is_none() && said.contains("Another program uses"),
+                "{said}"
+            );
+        }
+    }
+
+    // In less room it gets smaller, and nothing of the workers and of the accounts is cut for it.
+    for (h, is_whole, says) in [
+        (44, true, asks),
+        (36, true, asks),
+        (32, true, "Ask for it"),
+        (30, true, "Ask for it"),
+        // Here the accounts have one line each in any case, and that leaves room.
+        (26, false, asks),
+    ] {
+        let all = square("work-many", (110, h));
+        let text = all.join("\n");
+        assert!(text.contains(says), "{h}: {text}");
+        let left = text.matches(" % left").count();
+        assert_eq!(left == 8, is_whole, "{h}: {text}");
+        assert!(
+            text.contains("Look at the old") && text.contains("Last result"),
+            "{h}: {text}"
+        );
+        let high = all
+            .iter()
+            .position(|r| r.starts_with('╰'))
+            .map_or(1, |y| y + 1);
+        let expected = match h {
+            44 => 10,
+            36 | 26 => 5,
+            32 => 3,
+            _ => 1,
+        };
+        assert_eq!(high, expected, "{h}: {text}");
+    }
+    // On one line in its edge it still has air under it.
+    let low = square("work-many", (110, 32));
+    assert_eq!(low[3].trim_end(), "│", "{low:#?}");
+    assert!(low[4].contains("Keeper  Claude 1"), "{low:#?}");
+    // Where not all of the workers fit, it takes no more than its line from them.
+    let mut a = scene("work-many");
+    let mut v = {
+        let mut h = at_rest();
+        for n in 1..=14 {
+            h.task(&format!("t{n}"), "open", &format!("Part {n}"));
+        }
+        h.view()
+    };
+    v.accounts = example::eight();
+    v.accounts.truncate(5);
+    a.show(v);
+    let all = rows(&mut a, (110, 34));
+    let text = all.join("\n");
+    assert!(text.contains("more") && !text.contains("Part 14"), "{text}");
+    assert!(
+        all[0].contains("+ Dashboard") && !all[0].contains('╮'),
+        "{text}"
+    );
+    // The port that a service gets has five digits.
+    let mut a = scene("page");
+    let mut h = at_rest();
+    h.page("o1");
+    let mut v = h.view();
+    v.port = Some(58231);
+    v.accounts = example::eight();
+    a.show(v);
+    let all = rows(&mut a, (110, 34)).join("\n");
+    assert!(all.contains("Dashboard localhost:58231 Open "), "{all}");
+}
+
+/// The part in front, the dashboard and the signs can be told apart without colours.
+#[test]
+fn the_top_can_be_read_without_colours() {
+    for depth in [Depth::None, Depth::Basic] {
+        for (name, says) in [
+            ("work-many", "+ Dashboard"),
+            ("page", "Dashboard"),
+            ("page-trouble", "Dashboard is down"),
+        ] {
+            let mut a = scene(name);
+            a.depth = depth;
+            for size in [(160, 44), (110, 32), (80, 24), (60, 20), (40, 12)] {
+                for tab in ["Chat", "Workers", "Instruments", "Accounts", "Settings"] {
+                    let mut term = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
+                    term.draw(|f| a.draw(f)).unwrap();
+                    let buf = term.backend().buffer();
+                    let bar = if size.1 > 30 {
+                        3
+                    } else {
+                        1 + u16::from(size.1 > 19)
+                    };
+                    let row = |y| (0..size.0).map(move |x| &buf[(x, y)]);
+                    let lit = row(bar - 1).filter(|c| match bar {
+                        1 => c.modifier.contains(Modifier::REVERSED),
+                        _ => c.symbol() == "▀",
+                    });
+                    let at_least = tab.len();
+                    let lit = lit.count();
+                    assert!(
+                        (at_least..at_least + 9).contains(&lit),
+                        "{tab} at {size:?}: {lit}"
+                    );
+                    let words: String = row((bar - 1) / 2).map(|c| c.symbol()).collect();
+                    assert!(words.contains(tab), "{words}");
+                    assert!(
+                        size.0 < 80 || tab == "Chat" || words.contains("Dashboard"),
+                        "{words}"
+                    );
+                    press(&mut a, &[KeyCode::Tab]);
+                }
+            }
+            let all = rows(&mut a, (160, 44));
+            assert!(all[5].contains(says), "{all:#?}");
+            // Dashes are a free place, and a whole edge is a thing that is there.
+            let edge = if name == "work-many" {
+                "╭╴╶─╴"
+            } else {
+                "╭─────"
+            };
+            assert!(all[0].contains(edge), "{all:#?}");
+            let unlit = all[3].contains("○ ○ ○");
+            assert_eq!(unlit, name != "page", "{all:#?}");
+        }
+    }
 }
 
 #[test]

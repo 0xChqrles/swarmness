@@ -545,8 +545,11 @@ fn ends_it(place: &Place, mut w: Window) {
     assert_eq!(place.login_file().exists(), place.root == USUAL);
 }
 
-/// The port of the page on this screen.
-fn port_on(screen: &str) -> String {
+/// The port of the page. In a small window only the settings have room for its address.
+fn port_of(w: &mut Window) -> String {
+    w.clicks("Settings");
+    let screen = w.sees(&["Open the dashboard http://localhost:"]);
+    w.types("\x1b");
     let after = screen.split("localhost:").nth(1).unwrap();
     after.chars().take_while(char::is_ascii_digit).collect()
 }
@@ -779,7 +782,7 @@ fn a_call_and_a_queue_wake_the_keeper_and_a_page_shows_it() {
     assert_eq!(used(), "bench page queue");
     assert!(place.is_kept_awake());
     fs::write(place.top().join("home/machine-is-on"), "").unwrap();
-    let screen = w.sees(&[
+    w.sees(&[
         "It is in the folder",
         "Last result, t1.1: 42 steps in 12.5 s",
     ]);
@@ -788,7 +791,7 @@ fn a_call_and_a_queue_wake_the_keeper_and_a_page_shows_it() {
     assert_eq!(place.results("t1.1"), [("o1".into(), result.into())]);
     // Nothing but the page is left: the Mac may go to sleep.
     place.until("the Mac may sleep", || !place.is_kept_awake());
-    let port = port_on(&screen);
+    let port = port_of(&mut w);
     let page = || place.page(&port);
     assert_eq!(page(), "Results: t1.1\n");
     // It goes with Stop, after its own last words, and is back at the same address.
@@ -804,7 +807,8 @@ fn a_call_and_a_queue_wake_the_keeper_and_a_page_shows_it() {
     let closed = || fs::read_to_string(&closed).unwrap();
     assert_eq!(closed(), "the page is closed\n");
     w.chooses("Go on");
-    w.sees(&[&format!("http://localhost:{port}")]);
+    w.sees(&["Settings Dashboard"]);
+    assert_eq!(port_of(&mut w), port);
     place.until("the page is back", || page() == "Results: t1.1\n");
     ends_it(&place, w);
     assert_eq!(page(), "");
@@ -816,8 +820,9 @@ fn a_call_and_a_queue_wake_the_keeper_and_a_page_shows_it() {
 fn a_goal_goes_on_after_a_restart_of_the_mac() {
     let mut place = Place::new("scarce");
     place.root = USUAL;
-    let w = walk(&place, "scarce", &["ChatGPT"]);
-    let port = port_on(&w.sees(&["An instrument is at work.", "http://localhost:"]));
+    let mut w = walk(&place, "scarce", &["ChatGPT"]);
+    w.sees(&["An instrument is at work.", "Settings Dashboard"]);
+    let port = port_of(&mut w);
     w.leaves();
     place.restart();
     assert_eq!(place.page(&port), "");
@@ -840,7 +845,8 @@ fn a_goal_goes_on_after_a_restart_of_the_mac() {
     fs::write(place.login_file(), "of another hx").unwrap();
     fs::write(place.top().join("home/machine-is-on"), "").unwrap();
     let mut w = Window::open(&place);
-    w.sees(&["It is in the folder", &format!("localhost:{port}")]);
+    w.sees(&["It is in the folder", "Settings Dashboard"]);
+    assert_eq!(port_of(&mut w), port);
     assert_eq!(fs::read(place.login_file()).unwrap(), file);
 
     // What is stopped or over stays so.
