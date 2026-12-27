@@ -11,7 +11,7 @@ use ratatui::style::Color;
 //   STOP      stopped, frozen, refused, over a limit
 //   SURPRISE  a result nobody expected
 // In the window of `hx` each vendor also has one, on its accounts where they work. How much of a
-// limit is left has a scale of its own, HEAT, from blue to red, on its dots and on its number. The
+// limit is left has a scale of its own, HEAT, from blue to red, on its bar and on its number. The
 // lines of a change and the code in a text have those that they have everywhere.
 // The part in front has a light under its name.
 // What is normal has no colour. Every colour also has a sign or a word, so nothing depends on
@@ -63,7 +63,7 @@ pub const SOFT: Color = Color::Rgb(188, 188, 196);
 pub const QUIET: Color = Color::Rgb(152, 152, 162);
 /// An account that is off.
 pub const GREY: Color = Color::Rgb(136, 136, 144);
-/// A dot that is not lit, and the edge of the free tile.
+/// The part of a bar that is gone.
 pub const UNLIT: Color = Color::Rgb(60, 60, 68);
 pub const EDGE: Color = Color::Rgb(74, 74, 82);
 /// The edge of a place that is free: the dashboard while there is none, and one more account.
@@ -107,7 +107,7 @@ pub fn mix(a: Color, b: Color, t: f64) -> Color {
     Color::Rgb(f(ar, br), f(ag, bg), f(ab, bb))
 }
 
-/// The colour of a used part, for its dots.
+/// The colour of a used part, for its bar.
 pub fn heat(used: f64) -> Color {
     let used = used.clamp(0.0, 1.0);
     let after = HEAT.iter().position(|(at, _)| used <= *at).unwrap_or(0);
@@ -115,7 +115,8 @@ pub fn heat(used: f64) -> Color {
     mix(low, high, (used - from) / (to - from))
 }
 
-/// The light under the tab in front, from 0 to 1: blue, violet and pink. It never gets red, which is for what is used up.
+/// The light under the tab in front, from 0 to 1: blue, violet and pink. It never gets red, which is
+/// for what is used up.
 pub fn beam(place: f64) -> Color {
     heat(0.10 + 0.62 * place)
 }

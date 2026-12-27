@@ -66,10 +66,10 @@ fn words(app: &mut App) -> String {
     words.collect::<Vec<_>>().join(" ")
 }
 
-/// The words of a page without its signs: the dots, the switches, the edges and the bars.
+/// The words of a page without its signs: the marks, the switches, the edges and the bars.
 fn page(app: &mut App, size: (u16, u16)) -> String {
     let all = rows(app, size).join(" ");
-    let all = all.replace(['·', '●', '•', '█', '┃', '▀'], " ");
+    let all = all.replace(['·', '●', '•', '█', '┃', '▀', '▄'], " ");
     let is_edge = |c| ('─'..='╿').contains(&c);
     let all = all.replace(is_edge, " ");
     all.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -1683,7 +1683,7 @@ fn how_much_is_left_of_every_account_is_in_sight_at_once() {
         let small = all.iter().map(|r| r.matches(" % left").count());
         assert_eq!(small.sum::<usize>(), accounts, "the week of each: {all:#?}");
     }
-    // A week that is nearly used up weighs as much as the 5 hours: it has their dots.
+    // A week that is nearly used up weighs as much as the 5 hours: it has their bar.
     let mut a = scene("accounts-eight");
     for size in [(160, 44), (80, 24)] {
         let all = rows(&mut a, size);
@@ -1693,8 +1693,13 @@ fn how_much_is_left_of_every_account_is_in_sight_at_once() {
             let end = all[y + 1].chars().take(end + 1).last();
             end.unwrap()
         };
-        assert_eq!(under(" 8 % left"), '●', "{size:?}: {all:#?}");
-        assert_eq!(under(" 80 % left"), '•', "{size:?}: {all:#?}");
+        let (heavy, light) = if size.1 == 44 {
+            ('▄', '━')
+        } else {
+            ('━', '─')
+        };
+        assert_eq!(under(" 8 % left"), heavy, "{size:?}: {all:#?}");
+        assert_eq!(under(" 80 % left"), light, "{size:?}: {all:#?}");
     }
 }
 
@@ -1738,7 +1743,12 @@ fn a_plan_without_5_hours_says_so_and_its_week_stands_as_any_other() {
             assert_eq!(all.matches("5 hours").count(), 1, "{size:?}: {all}");
             assert_eq!(all.matches("no limit").count(), 1, "{size:?}: {all}");
             assert!(all.contains(says), "{size:?}: {all}");
-            assert!(!all.contains('●'), "no dots for no limit, {size:?}: {all}");
+            let bars = rows(&mut a, size)
+                .iter()
+                .filter(|r| r.contains("━━━━━━━━") || r.contains("────────"))
+                .count();
+            let expected = usize::from(says == "47 % left");
+            assert_eq!(bars, expected, "a bar only for a number, {size:?}: {all}");
             assert_eq!(large_ones(&rows(&mut a, size)), 0, "{size:?}: {all}");
         }
     }
@@ -1927,7 +1937,7 @@ fn the_accounts_can_be_used_with_the_mouse_alone() {
 /// Beside the talk each account has its limits under its name, each number in the colour of how much
 /// is left.
 #[test]
-fn the_sidebar_has_a_line_of_dots_for_each_limit() {
+fn the_sidebar_has_a_bar_for_each_limit() {
     let side = |name: &str, (w, h): (u16, u16)| {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         let mut a = scene(name);
@@ -1935,8 +1945,8 @@ fn the_sidebar_has_a_line_of_dots_for_each_limit() {
         let buf = term.backend().buffer().clone();
         let row = |y| (w - 36..w).map(|x| buf[(x, y)].symbol()).collect();
         let side: Vec<String> = (0..h).map(row).collect();
-        // Which of the dots are lit is only a colour.
-        let text = side.join(" ").replace(['●', '•'], " ");
+        // How much of a bar is left is only a colour.
+        let text = side.join(" ").replace(['●', '━', '─'], " ");
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         (buf, side, text)
     };
@@ -1945,10 +1955,10 @@ fn the_sidebar_has_a_line_of_dots_for_each_limit() {
                 5 hours 100 % left Week 91 % left ChatGPT 2 off 5 hours 18 % left Week 24 % left \
                 Antigravity 1 5 hours Used up until ";
     assert!(text.contains(left), "{text}");
-    // A week has the small dots, also where the plan has no 5 hours.
-    for (words, dot) in [("39 % left", '●'), ("80 % left", '•'), ("47 % left", '•')] {
+    // A week has the light bar, also where the plan has no 5 hours.
+    for (words, bar) in [("39 % left", '━'), ("80 % left", '─'), ("47 % left", '─')] {
         let row = all.iter().find(|r| r.contains(words)).unwrap();
-        assert!(row.contains(dot), "{row}");
+        assert!(row.contains(bar), "{row}");
     }
     let tone = |words: &str| {
         let y = all.iter().position(|r| r.contains(words)).unwrap();

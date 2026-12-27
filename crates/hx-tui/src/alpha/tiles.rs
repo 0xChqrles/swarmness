@@ -43,6 +43,11 @@ const PLUS: [&str; 5] = [
 ];
 /// With so many percent left a week is nearly used up (PROPOSED).
 const NEAR: u32 = 15;
+/// The bars, the heavier for the 5 hours and the lighter for a week: the first two in a large tile, and
+/// the last two elsewhere.
+const BLOCK: &str = "▄";
+const THICK: &str = "━";
+const THIN: &str = "─";
 const NO_LIMIT: &str = "no limit";
 /// The large sign for that, as high as the numbers.
 const ENDLESS: [&str; 3] = [" ▄▄▄   ▄▄▄ ", "█   ▀▄▀   █", "▀▄▄▄▀ ▀▄▄▄▀"];
@@ -325,59 +330,49 @@ fn large(words: &str) -> [String; 3] {
     rows
 }
 
-/// The dots of a limit are its credits: all are lit when nothing is used, and they go out from the
+/// The bar of a limit is its credits: it is full when nothing is used, and gets shorter from the
 /// right.
-struct Dots {
-    /// `None`: it is not known.
-    used: Option<f64>,
+struct Meter {
+    used: f64,
     is_on: bool,
-    is_week: bool,
-    columns: u16,
-    rows: u16,
-    /// The cells from one column to the next.
-    step: u16,
-    /// Lit and unlit are the same sign in another colour, or two signs.
-    has_colours: bool,
+    /// The sign of what is left, and of what is gone.
+    signs: (&'static str, &'static str),
+    wide: u16,
 }
 
-impl Dots {
-    fn new(limit: Option<&Limit>, is_on: bool, is_week: bool, depth: Depth) -> Self {
+impl Meter {
+    fn new(limit: &Limit, is_on: bool, sign: &'static str, wide: u16, depth: Depth) -> Self {
         Self {
-            used: limit.map(|l| l.used),
+            used: limit.used,
             is_on,
-            is_week,
-            columns: 0,
-            rows: 1,
-            step: 1,
-            has_colours: !is_flat(depth),
+            // One sign in two colours, or two signs.
+            signs: match is_flat(depth) {
+                true => (THICK, THIN),
+                false => (sign, sign),
+            },
+            wide,
         }
     }
 
-    fn fill(mut self, wide: u16, rows: u16) -> Self {
-        self.step = if wide >= 40 && !self.is_week { 2 } else { 1 };
-        (self.columns, self.rows) = (wide.div_ceil(self.step), rows);
-        self
-    }
-
-    /// How many are lit. A little used is one that is out, and a little left is one that is lit.
-    fn lit(&self) -> u16 {
-        let all = self.columns * self.rows;
+    /// The cells of what is left. A little used is one that is gone, and a little left is one.
+    fn left(&self) -> u16 {
         match self.used {
-            None => 0,
-            Some(used) if used <= 0.0 => all,
-            Some(used) if used >= 1.0 => 0,
-            Some(used) => (((1.0 - used) * f64::from(all)).round() as u16).clamp(1, all - 1),
+            used if used <= 0.0 => self.wide,
+            used if used >= 1.0 => 0,
+            used => {
+                let left = ((1.0 - used) * f64::from(self.wide)).round() as u16;
+                left.clamp(1, self.wide - 1)
+            }
         }
     }
 
-    /// All that are lit have the colour of how much is left, never that of their place: a full row is
-    /// blue to its end. The ones at the left are a little bluer, the more so the more are lit.
-    fn tone(&self, column: u16) -> Color {
-        let used = self.used.unwrap_or(0.0).min(1.0);
+    /// All of what is left has the colour of how much that is, never that of its place: a full bar is
+    /// blue to its end. It is a little bluer at the left, the more so the longer it is.
+    fn tone(&self, x: u16) -> Color {
+        let used = self.used.min(1.0);
         let from = (used - 0.6 * (1.0 - used)).max(0.0);
         let to = used.max(0.16);
-        let lit = self.lit().div_ceil(self.rows).max(1);
-        let place = (f64::from(column) + 0.5) / f64::from(lit);
+        let place = (f64::from(x) + 0.5) / f64::from(self.left().max(1));
         let tone = heat(from + (to - from) * place);
         if self.is_on {
             return tone;
@@ -387,69 +382,13 @@ impl Dots {
         Color::Rgb(grey, grey, grey + 6)
     }
 
-    fn row(&self, y: u16) -> Vec<Span<'static>> {
-        let (lit, unlit) = match (self.is_week, self.has_colours) {
-            (true, true) => ("•", "•"),
-            (true, false) => ("•", "·"),
-            (false, true) => ("●", "●"),
-            (false, false) => ("●", "○"),
+    fn cells(&self) -> Vec<Span<'static>> {
+        let left = self.left();
+        let cell = |x| match x < left {
+            true => Span::styled(self.signs.0, ink(self.tone(x))),
+            false => Span::styled(self.signs.1, ink(theme::UNLIT)),
         };
-        // Dots that are out would say that all is used.
-        let unlit = if self.used.is_none() { "·" } else { unlit };
-        let lit_ones = self.lit();
-        let dot = |column: u16| {
-            if column * self.rows + y >= lit_ones {
-                return Span::styled(unlit, ink(theme::UNLIT));
-            }
-            Span::styled(lit, ink(self.tone(column)))
-        };
-        let gap = (self.step > 1).then(|| Span::raw(" "));
-        let columns = 0..self.columns;
-        columns
-            .flat_map(|x| [Some(dot(x)), gap.clone()])
-            .flatten()
-            .collect()
-    }
-
-    /// A soft light behind those that are lit, on the ground of the tile.
-    fn glow(&self, buf: &mut Buffer, (left, top): (u16, u16), inside: Rect) {
-        let lit = self.lit();
-        let lights: Vec<Light> = (0..lit)
-            .step_by(if self.step > 1 { 1 } else { 2 })
-            .map(|i| {
-                let x = left + self.step * (i / self.rows);
-                let y = top + i % self.rows;
-                (x.into(), y.into(), rgb(self.tone(i / self.rows)))
-            })
-            .collect();
-        glow(buf, &lights, inside, 0.17);
-    }
-}
-
-/// A light: where it is, and its colour.
-pub(super) type Light = (f64, f64, (u8, u8, u8));
-
-/// What `lights` throw on the ground behind them.
-pub(super) fn glow(buf: &mut Buffer, lights: &[Light], inside: Rect, strength: f64) {
-    for (x, y) in cells(inside.intersection(buf.area)) {
-        let (mut sum, mut light) = (0.0, [0.0; 3]);
-        for (lx, ly, (r, g, b)) in lights {
-            let far = ((f64::from(x) - lx) / 2.0).powi(2) + (f64::from(y) - ly).powi(2);
-            if far > 12.0 {
-                continue;
-            }
-            let near = (-far / 1.9).exp();
-            sum += near;
-            for (all, one) in light.iter_mut().zip([r, g, b]) {
-                *all += f64::from(*one) * near;
-            }
-        }
-        if sum > 0.02 {
-            let [r, g, b] = light.map(|all| (all / sum) as u8);
-            let cell = &mut buf[(x, y)];
-            let strength = strength * (sum / 5.2).min(1.0).powf(1.3);
-            cell.bg = mix(cell.bg, Color::Rgb(r, g, b), strength);
-        }
+        (0..self.wide).map(cell).collect()
     }
 }
 
@@ -520,9 +459,7 @@ struct Form {
     has_times: bool,
     name: u16,
     label: u16,
-    dots: u16,
-    /// The lines of dots.
-    rows: u16,
+    bar: u16,
     week: u16,
     /// Where it says how to remove it. 0: nowhere.
     foot: u16,
@@ -540,8 +477,7 @@ impl Form {
                 has_times,
                 name: 0,
                 label: if has_times { 3 } else { 1 },
-                dots: if has_times { 4 } else { 2 },
-                rows: 1,
+                bar: if has_times { 4 } else { 2 },
                 week: if has_times { 6 + gap } else { 3 },
                 foot: 0,
                 high: if has_times { 9 + gap } else { 5 },
@@ -551,22 +487,20 @@ impl Form {
         // Eleven rows are needed, and one of air under it. What is left over is given out in this
         // order.
         let mut free = high - 12;
-        let [top, week_gap, name_gap, dots_gap, end, row, foot] =
-            [1, 1, 1, 1, 1, 1, 2].map(|most| {
-                let taken = if free >= most { most } else { 0 };
-                free -= taken;
-                taken
-            });
+        let [week_gap, top, end, name_gap, foot] = [1, 1, 1, 1, 2].map(|most| {
+            let taken = if free >= most { most } else { 0 };
+            free -= taken;
+            taken
+        });
         let label = top + 3 + name_gap;
-        let dots = label + 4 + dots_gap;
-        let week = dots + 2 + row + week_gap;
+        let bar = label + 5;
+        let week = bar + 1 + week_gap;
         Self {
             is_large: true,
             has_times: true,
             name: top,
             label,
-            dots,
-            rows: 2 + row,
+            bar,
             week,
             foot: if foot > 0 { week + 3 } else { 0 },
             high: week + 2 + foot + end,
@@ -582,12 +516,7 @@ impl Form {
             height: self.high.min(place.height),
             ..place
         };
-        let mut inside = inset(whole, self.pad);
-        // The last column of dots stands at the edge.
-        if inside.width >= 40 && inside.width.is_multiple_of(2) {
-            inside.width -= 1;
-        }
-        (whole, inside)
+        (whole, inset(whole, self.pad))
     }
 }
 
@@ -612,10 +541,10 @@ impl Layout {
         let rows = all.div_ceil(across);
         let room = area.height - 4;
         let seen = rows.min(usize::from(room / LEAST)).max(1);
-        // A tile has a use for 20 lines or for 18, and what is over is air above all of them.
+        // A tile has a use for 18 lines or for 16, and what is over is air above all of them.
         let high = match room / seen as u16 {
-            20.. if room > 20 * seen as u16 => 20,
-            18.. => 18,
+            18.. if room > 18 * seen as u16 => 18,
+            16.. => 16,
             high => high,
         };
         let has_air = room > seen as u16 * high;
@@ -811,7 +740,7 @@ impl Tile<'_> {
         if !form.is_large {
             self.number(form.label, limit, is_on, asks);
             if form.has_times && !is_used_up {
-                self.right(form.dots + 1, &when, ink(theme::QUIET));
+                self.right(form.bar + 1, &when, ink(theme::QUIET));
             }
         } else if let Some(limit) = limit.filter(|_| is_used_up) {
             return self.empty(limit, is_on);
@@ -829,23 +758,26 @@ impl Tile<'_> {
             self.left(form.label + 2, asks, ink(theme::QUIET));
         }
         if let Some(limit) = limit.filter(|_| is_used_up) {
-            return self.used_up(form.dots, limit, is_on);
+            return self.used_up(form.bar, limit, is_on);
         }
-        let dots = Dots::new(limit, is_on, false, self.app.depth);
-        let dots = dots.fill(self.inside.width, form.rows);
-        let glows = is_on && self.app.depth == Depth::True;
-        if glows {
-            let air = u16::from(form.rows > 2);
-            let around = level(self.whole, form.dots - air, form.rows + 2 * air);
-            dots.glow(self.buf, (self.inside.x, self.whole.y + form.dots), around);
-        }
-        for y in 0..form.rows {
-            let at = self.row(form.dots + y);
-            draw_lines(self.buf, at, &[Line::from(dots.row(y))]);
+        self.meter(form.bar, limit, is_on, true);
+    }
+
+    /// Nothing where nothing is known: an empty bar would say that all is used.
+    fn meter(&mut self, y: u16, limit: Option<&Limit>, is_on: bool, is_heavy: bool) {
+        let sign = match (self.form.is_large, is_heavy) {
+            (true, true) => BLOCK,
+            (false, false) => THIN,
+            _ => THICK,
+        };
+        if let Some(limit) = limit {
+            let meter = Meter::new(limit, is_on, sign, self.inside.width, self.app.depth);
+            let at = self.row(y);
+            draw_lines(self.buf, at, &[Line::from(meter.cells())]);
         }
     }
 
-    /// A limit that the plan does not have, in the place of the first one: nothing to count, no dots.
+    /// A limit that the plan does not have, in the place of the first one: nothing to count, no bar.
     fn no_limit(&mut self, name: &str, is_on: bool) {
         let form = self.form;
         let (label, tone) = match is_on {
@@ -865,7 +797,7 @@ impl Tile<'_> {
         line(self.buf, after, 0, NO_LIMIT, bold(soft));
     }
 
-    /// The week: one quiet line, and its dots under it. When little of it is left it weighs as much
+    /// The week: one quiet line, and its bar under it. When little of it is left it weighs as much
     /// as the 5 hours: it stops the account for longer.
     fn week(&mut self, limit: Option<&Limit>, is_on: bool, asks: &str) {
         let form = self.form;
@@ -895,10 +827,7 @@ impl Tile<'_> {
         if let Some(limit) = limit.filter(|_| is_used_up) {
             return self.used_up(form.week + 1, limit, is_on);
         }
-        let dots = Dots::new(limit, is_on, !is_near, self.app.depth);
-        let dots = dots.fill(self.inside.width, 1);
-        let at = self.row(form.week + 1);
-        draw_lines(self.buf, at, &[Line::from(dots.row(0))]);
+        self.meter(form.week + 1, limit, is_on, is_near);
     }
 
     fn number(&mut self, y: u16, limit: Option<&Limit>, is_on: bool, asks: &str) {
@@ -932,18 +861,13 @@ impl Tile<'_> {
         }
     }
 
-    /// Used up: one red field and no dots.
+    /// Used up: one red field down to the week, and no bar.
     fn empty(&mut self, limit: &Limit, is_on: bool) {
         let form = self.form;
-        let field = level(
-            self.inside,
-            form.label + 1,
-            form.dots + form.rows - form.label - 1,
-        );
+        let field = level(self.inside, form.label + 1, form.week - form.label - 1);
         self.reds(field, is_on);
-        let air = field.height.saturating_sub(5) / 2;
-        let at = inset(field, 1 + air);
-        self.large(at, air, limit.used, (WHITE, WHITE));
+        let at = inset(field, 2);
+        self.large(at, 0, limit.used, (WHITE, WHITE));
         let mut words = limit.used_up();
         if let Some((_, left)) = &limit.again {
             let left = format!(", resets in {left}");
@@ -951,7 +875,7 @@ impl Tile<'_> {
                 words += &left;
             }
         }
-        line(self.buf, at, air + 4, &words, bold(WHITE));
+        line(self.buf, at, 4, &words, bold(WHITE));
     }
 
     /// The same where there is little room.
@@ -1195,7 +1119,7 @@ pub(super) fn accounts(app: &mut App, buf: &mut Buffer, area: Rect) {
         flow(&spaced.collect::<Vec<_>>(), wide.into())
     };
     // They take no room from the tiles that would cost these what they hold.
-    let holds = |form: &Form| (form.is_large, form.has_times, form.rows, form.foot > 0);
+    let holds = |form: &Form| (form.is_large, form.has_times, form.foot > 0);
     let (layout, form) = of(area.height);
     let longest = (0..=all.len()).map(|i| says(i, &layout, &form).len()).max();
     let most = (area.height - 4 - LEAST).clamp(1, area.height / 5);
@@ -1736,11 +1660,11 @@ fn with_limits(app: &App, a: &Account, wide: usize, has_limits: bool) -> Vec<Lin
             }
             Some(limit) => {
                 let is_small = name == "Week";
-                let dots = Dots::new(Some(&limit), is_on, is_small, app.depth);
-                let dots = dots.fill((wide - first - 11) as u16, 1);
+                let sign = if is_small { THIN } else { THICK };
+                let meter = Meter::new(&limit, is_on, sign, (wide - first - 11) as u16, app.depth);
                 let tone = limit.tone(is_on);
                 let style = if is_small { ink(tone) } else { bold(tone) };
-                let left = [label].into_iter().chain(dots.row(0)).collect();
+                let left = [label].into_iter().chain(meter.cells()).collect();
                 two_ends(left, Span::styled(written(limit.used), style), wide)
             }
         });
@@ -1804,9 +1728,15 @@ pub(super) const OPENS: At = At::Tab(Tab::Accounts);
 mod tests {
     use super::*;
 
+    fn meter(used: f64, wide: u16) -> Meter {
+        let resets_at = None;
+        let limit = Limit::new(&Window { used, resets_at }, Utc::now());
+        Meter::new(&limit, true, BLOCK, wide, Depth::True)
+    }
+
     #[test]
-    fn number_and_dots_say_what_is_left() {
-        for (used, words, lit) in [
+    fn number_and_bar_say_what_is_left() {
+        for (used, words, left) in [
             (0.0, "100 % left", 60),
             (0.001, "99 % left", 59),
             (0.2, "80 % left", 48),
@@ -1816,27 +1746,19 @@ mod tests {
             (3.0, "0 % left", 0),
         ] {
             assert_eq!(written(used), words);
-            let dots = Dots {
-                used: Some(used),
-                ..Dots::new(None, true, false, Depth::True).fill(20, 3)
-            };
-            assert_eq!(dots.lit(), lit, "{used}");
+            assert_eq!(meter(used, 60).left(), left, "{used}");
         }
     }
 
     /// Like a battery: what is left stands at the left, in a colour that says how much that is. A
-    /// full row is blue to its end, and the last ones are red.
+    /// full bar is blue to its end, and the last of it is red.
     #[test]
-    fn the_dots_are_credits() {
+    fn the_bar_is_credits() {
         let lit = |used: f64| {
-            let used = Some(used);
-            let dots = Dots {
-                used,
-                ..Dots::new(None, true, false, Depth::True).fill(20, 1)
-            };
-            let tones = dots.row(0).into_iter().map(|dot| dot.style.fg);
+            let meter = meter(used, 20);
+            let tones = meter.cells().into_iter().map(|cell| cell.style.fg);
             let tones: Vec<Color> = tones.flatten().collect();
-            let (lit, out) = tones.split_at(dots.lit().into());
+            let (lit, out) = tones.split_at(meter.left().into());
             assert!(!lit.contains(&theme::UNLIT) && out.iter().all(|t| *t == theme::UNLIT));
             lit.iter().map(|t| rgb(*t)).collect::<Vec<_>>()
         };
@@ -1846,9 +1768,6 @@ mod tests {
         for used in [0.9, 0.97, 0.999] {
             assert!(lit(used).iter().all(|(r, _, b)| r > &(b + 50)), "{used}");
         }
-        let none = Dots::new(None, true, false, Depth::True).fill(20, 1);
-        let words: String = none.row(0).iter().map(|s| s.content.clone()).collect();
-        assert_eq!(words, "·".repeat(20), "not known is not used up");
     }
 
     #[test]
@@ -1926,8 +1845,8 @@ mod tests {
                 let (all, turned) = draw(&mut app, size);
                 assert_eq!(turned, "Claude 1", "the chosen one");
                 assert!(all.contains("[on  █]") && all.contains("[█ off]"), "{all}");
-                let dots = |sign| all.matches(sign).count();
-                assert!(dots('●') > 8 && dots('○') > 8, "{all}");
+                let cells = |sign| all.matches(sign).count();
+                assert!(cells(THICK) > 8 && cells(THIN) > 8, "{all}");
                 app.choose_tile(Some("claude-2".to_string()));
                 assert_eq!(draw(&mut app, size).1, "Claude 2");
                 app.choose_tile(Some(ADD.to_string()));
