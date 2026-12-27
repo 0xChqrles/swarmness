@@ -13,22 +13,19 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier};
 
 use super::screens::{SIDE, WITH_SIDE};
-use super::tiles::{self, frame, glow, ground, ground_of, is_flat, solid, WHITE};
+use super::tiles::{self, frame, ground, ground_of, is_flat, solid, WHITE};
 use super::{App, At, Front, Tab, TABS};
 use crate::fx::Depth;
 use crate::kit::{bold, column, hint, ink, inset, level, line, right, row};
 use crate::text::width;
-use crate::theme::{self, beam, heat, mix, rgb};
+use crate::theme::{self, beam, heat, mix};
 
 /// From this height on a tab is a tile with half a line of air above and below its name. One line
 /// less, and the accounts would lose their large numbers to it.
 const TALL: u16 = 31;
-/// The heights of the square: with the chart and air above the button, with the chart, with all its
-/// words, on one line in its edge. What is lower still is that line alone.
-pub(super) const SQUARE: [u16; 4] = [10, 9, 5, 3];
-/// The lines of the chart, and its columns of dots.
-const CHART: u16 = 3;
-const COLUMNS: u16 = 16;
+/// The heights of the square: with all its words, and on one line in its edge. What is lower still is
+/// that line alone.
+pub(super) const SQUARE: [u16; 2] = [4, 3];
 /// The keys that change the part, with the gap between them.
 const KEYS: [(&str, &str, KeyCode); 2] = [
     ("tab", "next", KeyCode::Tab),
@@ -324,82 +321,46 @@ fn corner(app: &mut App, buf: &mut Buffer, top: Rect, end: u16) -> u16 {
 /// The top of the sidebar, as high as `at`.
 pub(super) fn square(app: &mut App, buf: &mut Buffer, at: Rect, page: Page) {
     app.places.push((at, page.opens()));
-    let has_edge = at.height >= SQUARE[3];
+    let has_edge = at.height >= SQUARE[1];
     if has_edge {
         page.edge(buf, at, app.depth);
     }
     let inside = inset(at, 3);
-    let mut inside = level(inside, has_edge.into(), at.height);
-    if at.height >= SQUARE[1] {
-        chart(app, buf, at, inside, page);
-        inside = level(inside, CHART + 1, inside.height);
-    }
+    let inside = level(inside, has_edge.into(), at.height);
     let (name, tone) = page.name();
-    let (words, does, short_does, key) = match page {
+    let (words, does, key) = match page {
         Page::Free => (
             "A web page to follow this goal.".to_string(),
-            "Ask the keeper for it",
             "Ask for it",
             theme::KEY,
         ),
-        Page::Up(port) => (address(port), "Open in the browser", "Open", theme::ON),
+        Page::Up(port) => (address(port), "Open", theme::ON),
         Page::Down => (
             "It cannot be opened now.".to_string(),
-            "See why",
             "See why",
             theme::KEY,
         ),
     };
     let used = line(buf, inside, 0, name, bold(tone));
-    let link = ink(theme::LINK).add_modifier(Modifier::UNDERLINED);
-    let is_up = matches!(page, Page::Up(_));
-    if at.height >= SQUARE[2] {
-        line(
-            buf,
-            inside,
-            1,
-            &words,
-            if is_up { link } else { ink(theme::SOFT) },
-        );
-        let air = u16::from(at.height >= SQUARE[0]);
-        button(buf, level(inside, 2 + air, 1), does, key);
-        return;
-    }
-    let long = width(short_does) as u16 + 2;
+    let long = width(does) as u16 + 2;
     let end = inside.width - long;
-    button(buf, column(inside, end, long), short_does, key);
-    if let Page::Up(port) = page {
-        let between = column(inside, used + 1, end - used - 1);
-        let room = usize::from(between.width);
-        let words = short(port);
-        if width(&words) <= room {
-            right(buf, between, 0, &words, link);
+    button(buf, column(inside, end, long), does, key);
+    let link = ink(theme::LINK).add_modifier(Modifier::UNDERLINED);
+    let is_whole = at.height >= SQUARE[0];
+    match page {
+        Page::Up(_) if is_whole => {
+            line(buf, inside, 1, &words, link);
         }
-    }
-}
-
-/// A small picture of a dashboard: a rise of dots, a sketch until there is one, and then lit. It is
-/// no number of the goal.
-fn chart(app: &App, buf: &mut Buffer, whole: Rect, at: Rect, page: Page) {
-    let is_lit = matches!(page, Page::Up(_));
-    let sign = if !is_lit && is_flat(app.depth) {
-        "○"
-    } else {
-        "●"
-    };
-    let mut lights = Vec::new();
-    for x in 0..COLUMNS {
-        let tone = match is_lit {
-            true => beam((f64::from(x) + 0.5) / f64::from(COLUMNS)),
-            false => theme::SKETCH,
-        };
-        for up in 0..=x * CHART / COLUMNS {
-            let (x, y) = (2 * x, CHART - 1 - up);
-            line(buf, column(at, x, 1), y, sign, ink(tone));
-            lights.push(((at.x + x).into(), (at.y + y).into(), rgb(tone)));
+        Page::Up(port) => {
+            let between = column(inside, used + 1, end - used - 1);
+            let words = short(port);
+            if width(&words) <= usize::from(between.width) {
+                right(buf, between, 0, &words, link);
+            }
         }
-    }
-    if is_lit && app.depth == Depth::True {
-        glow(buf, &lights, inset(level(whole, 1, CHART + 1), 1), 0.2);
+        _ if is_whole => {
+            line(buf, inside, 1, &words, ink(theme::SOFT));
+        }
+        _ => {}
     }
 }

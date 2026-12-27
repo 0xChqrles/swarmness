@@ -890,7 +890,7 @@ fn sidebar(app: &mut App, buf: &mut Buffer, whole: Rect) {
     let accounts = tiles::beside(app, wide, most, false).len();
     // Under the lowest square the keeper has one line, and what that saves is the air above it.
     let is_short = lines[0].0.width() + 2 + lines[1].0.width() <= wide;
-    let saves = |high: u16| u16::from(is_short && high == bar::SQUARE[3]);
+    let saves = |high: u16| u16::from(is_short && high == bar::SQUARE[1]);
     let fits = |lines: u16, tasks| usize::from(lines) + others + tasks + accounts <= room;
     let fits_whole = |high: &u16| fits(high + 1 - saves(*high), with_tasks);
     let (high, after) = match bar::SQUARE.into_iter().find(fits_whole) {

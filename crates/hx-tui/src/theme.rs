@@ -13,7 +13,7 @@ use ratatui::style::Color;
 // In the window of `hx` each vendor also has one, on its accounts where they work. How much of a
 // limit is left has a scale of its own, HEAT, from blue to red, on its dots and on its number. The
 // lines of a change and the code in a text have those that they have everywhere.
-// The part in front has a light under its name, and the dashboard one in its chart while it runs.
+// The part in front has a light under its name.
 // What is normal has no colour. Every colour also has a sign or a word, so nothing depends on
 // seeing it.
 // ---------------------------------------------------------------------------
@@ -66,10 +66,8 @@ pub const GREY: Color = Color::Rgb(136, 136, 144);
 /// A dot that is not lit, and the edge of the free tile.
 pub const UNLIT: Color = Color::Rgb(60, 60, 68);
 pub const EDGE: Color = Color::Rgb(74, 74, 82);
-/// The place of the dashboard while there is none: its edge, and the dots of its chart, fainter than
-/// those of a limit.
+/// The edge of a place that is free: the dashboard while there is none, and one more account.
 pub const DASH: Color = Color::Rgb(98, 98, 110);
-pub const SKETCH: Color = Color::Rgb(44, 44, 51);
 /// On a tab: how many are at work, and that a limit is used up.
 pub const AT_WORK: Color = Color::Rgb(38, 56, 132);
 pub const OVER: Color = Color::Rgb(190, 38, 66);
@@ -117,8 +115,7 @@ pub fn heat(used: f64) -> Color {
     mix(low, high, (used - from) / (to - from))
 }
 
-/// The light under the tab in front and in the chart of the dashboard, from 0 to 1: blue, violet and
-/// pink. It never gets red, which is for what is used up.
+/// The light under the tab in front, from 0 to 1: blue, violet and pink. It never gets red, which is for what is used up.
 pub fn beam(place: f64) -> Color {
     heat(0.10 + 0.62 * place)
 }
