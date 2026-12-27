@@ -12,6 +12,8 @@ pub mod codex;
 pub mod env;
 pub mod error;
 mod folders;
+#[cfg(target_os = "linux")]
+pub mod proc;
 pub mod types;
 
 pub use adapter::{is_process_group_alive, spawn_in_process_group, stop_process_group, Adapter};

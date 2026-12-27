@@ -1,6 +1,6 @@
 //! Taking the terminal, and giving it back as it was found, whatever happens.
 
-use std::io::{self, IsTerminal, Stdout};
+use std::io::{self, IsTerminal, Stdout, Write};
 use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once, OnceLock};
@@ -129,6 +129,30 @@ fn is_closed(terminal: &impl AsFd) -> bool {
     poll(&mut asked, 0).is_ok_and(|n| n > 0) && asked[0].revents().contains(PollFlags::HUP)
 }
 
+/// Asks the terminal to put words to where the owner pastes from (OSC 52). Not every terminal does,
+/// and none says so.
+pub(crate) fn copy_by_terminal(words: &str) -> io::Result<()> {
+    let mut out = io::stdout();
+    write!(out, "\x1b]52;c;{}\x07", base64(words.as_bytes()))?;
+    out.flush()
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const SIGNS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::new();
+    for part in bytes.chunks(3) {
+        let byte = |n: usize| u32::from(part.get(n).copied().unwrap_or(0));
+        let all = byte(0) << 16 | byte(1) << 8 | byte(2);
+        for n in 0..4 {
+            text.push(match n <= part.len() {
+                true => char::from(SIGNS[(all >> (18 - 6 * n)) as usize & 63]),
+                false => '=',
+            });
+        }
+    }
+    text
+}
+
 pub(crate) struct Guard {
     pub(crate) screen: Screen,
 }
@@ -177,6 +201,12 @@ impl Drop for Guard {
 mod tests {
     use rustix::fs::{open, Mode, OFlags};
     use rustix::pty::{grantpt, openpt, ptsname, unlockpt, OpenptFlags};
+
+    #[test]
+    fn words_go_to_the_terminal_as_base64() {
+        let given = ["", "a", "ab", "abc", "été\n"].map(|w| super::base64(w.as_bytes()));
+        assert_eq!(given, ["", "YQ==", "YWI=", "YWJj", "w6l0w6kK"]);
+    }
 
     #[test]
     fn a_terminal_whose_window_is_gone_is_noticed() {

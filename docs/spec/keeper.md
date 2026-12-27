@@ -92,6 +92,6 @@ The owner's decisions are written to the ledger, with or without an engine, and 
 The owner wanted a page about the goal that the keeper builds and keeps, at a link that never changes. It is the service of the instrument named `page`, and hx says nothing about what a page is or who makes it. Two things differ by that name, and no more:
 
 - the owner's window shows its address, or what is wrong with it ([window](window.md));
-- it alone does not keep the Mac awake.
+- it alone does not keep the computer awake.
 
 Its port is the one of every service: picked once and kept in `goal.json`. If another program has it later, hx says so in the place of the link and does not move. The page can read the state of the goal with `ask look`. After a stop it is offline, and when the owner goes on it is back at the same link.

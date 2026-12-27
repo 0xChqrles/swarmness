@@ -1,20 +1,32 @@
 # Processes
 
-`hx` runs as the owner, with no second user and no service of the system. macOS only starts it again after a login.
+`hx` runs as the owner, with no second user and no service of the system. The system only starts it again after a login. It runs on a Mac and on Linux.
 
 | Process | What it does | Ends |
 |---|---|---|
 | `hx` | the window. It starts the parent when a goal is open and no engine runs | when the owner leaves |
 | `hx _goal <home>` | the parent, in a session of its own: closing the terminal does not end it. It starts the engine again 10 s after one that broke | when the engine ends well |
-| `hx _engine <home>` | the engine: the only writer of the goal's ledger. It passes about once a second and looks after the owner's requests, the keeper, the workers, the calls and the services ([keeper](keeper.md)). It keeps the Mac awake (`caffeinate -i -w`) while an agent, a call or a service runs, a task is open that an account can take now or later, or the keeper waits for a time or an account; the service `page` alone does not | when the goal is stopped or closed and nothing of it runs |
+| `hx _engine <home>` | the engine: the only writer of the goal's ledger. It passes about once a second and looks after the owner's requests, the keeper, the workers, the calls and the services ([keeper](keeper.md)). It keeps the computer [awake](#awake) while an agent, a call or a service runs, a task is open that an account can take now or later, or the keeper waits for a time or an account; the service `page` alone does not | when the goal is stopped or closed and nothing of it runs |
 | `hx _login` | starts the parent of every goal that is open and not stopped. Where one runs already, the second ends by itself | at once |
 
-- **The folder of hx** is `$HX_ROOT`, or `~/.hx`; only the owner can read it. `goals/<project>/<n>/` is the home of one goal (its ledger, `log/`, `STOP`), `work/<project>/<n>/` holds the folders of its agents, `accounts/` the sign-ins, `tmp/` is the temporary folder of these processes. Nothing is made there when `hx` cannot open: not on a Mac, no terminal, a program missing beside it.
-- **After a login** the work goes on by itself. When the window opens on an open goal, or starts the parent of one, it writes `~/Library/LaunchAgents/dev.swarmness.hx.plist`, if that is missing or differs. macOS then starts `hx _login` at each login, with the `PATH` and `LANG` that the window had: there are none at login, and the vendors' tools are found by them. `AbandonProcessGroup` is set, else macOS would end the parents together with `_login`, and `ProcessType` is `Interactive`, else it would limit the CPU and the disk of what they start: an instrument that measures a time would measure that. hx does not call `launchctl`, so the file counts from the next login. A file that cannot be written stops nothing. With `$HX_ROOT` set there is no such file.
+- **The folder of hx** is `$HX_ROOT`, or `~/.hx`; only the owner can read it. `goals/<project>/<n>/` is the home of one goal (its ledger, `log/`, `STOP`), `work/<project>/<n>/` holds the folders of its agents, `accounts/` the sign-ins, `tmp/` is the temporary folder of these processes. Nothing is made there when `hx` cannot open: on another system, no terminal, a program missing beside it.
+- **After a login** the work goes on by itself. When the window opens on an open goal, or starts the parent of one, it writes a file, if that is missing or differs. The system then starts `hx _login` at each login, with the `PATH` and `LANG` that the window had: there are none at login, and the vendors' tools are found by them. A file that cannot be written stops nothing. With `$HX_ROOT` set there is no such file. hx calls neither `launchctl` nor `systemctl`, so the file counts from the next login.
+  - **On a Mac** it is `~/Library/LaunchAgents/dev.swarmness.hx.plist`. `AbandonProcessGroup` is set, else macOS would end the parents together with `_login`, and `ProcessType` is `Interactive`, else it would limit the CPU and the disk of what they start: an instrument that measures a time would measure that.
+  - **On Linux** it is `~/.config/systemd/user/dev.swarmness.hx.service`, and a link to it in `default.target.wants/` beside it. `KillMode=process` is set, else systemd would end the parents together with `_login`, and `TasksMax=infinity`, because all agents of all goals count as one service there. The program is started through `sh`: systemd takes none with a quote in its path. systemd starts it with the first login of the owner and ends all of it with the last logout, or, after `loginctl enable-linger`, with the computer. The same holds for what a window in a terminal of the desktop has started. Only what was started over SSH or on a text console stays after a logout, unless `KillUserProcesses` is set for the system. Without systemd nothing reads the file.
+- **An update** can replace `hx` while it runs. What is started from then on is the new one. Linux names the running program `hx (deleted)` then, and hx looks for it without that.
 - **`hx-ask-goal`** must stand in the same folder as `hx`.
 - **No API key** goes to these processes: the window drops every such variable from their environment ([decisions](../decisions.md)).
 - **One parent for each goal** (PROPOSED): it holds `log/parent.lock`. The window asks for one every 30 s while no engine runs, and an engine that fails at its start would otherwise gather parents.
 - **Trouble.** When an engine breaks, the parent writes one sentence in `log/trouble`, which the window shows until an engine runs again. It is "Something broke: ... It is written in .../log/engine.log. I try again." The file goes when an engine has run for a minute or has ended well.
+
+## Awake
+
+The computer does not go to sleep by itself while there is work. A program holds the lock, and ends with the engine, however that ends. The lock is taken anew every 5 minutes (PROPOSED), before the old one goes: the desktop that gives it can come later than hx, or go and come back. The owner can still send the computer to sleep, but not in GNOME before 50 with systemd 257 or later: there its lock also stands in their way, until the goal is stopped or with `systemctl suspend -i`.
+
+| System | Program |
+|---|---|
+| Mac | `caffeinate -i -w` |
+| Linux | `systemd-inhibit --what=idle`, which systemd and KDE keep to, and `gnome-session-inhibit --inhibit suspend`, because GNOME looks only at its own. Another desktop may keep to neither. The lock `sleep` of systemd would hold for more of them, but it stands in the way of the owner everywhere, and over SSH it asks for a password |
 
 ## How the window reaches the engine
 

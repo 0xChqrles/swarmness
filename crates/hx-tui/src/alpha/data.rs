@@ -8,6 +8,7 @@ use std::process::Command;
 use chrono::{DateTime, Utc};
 use hx_adapters::accounts::{self, can_start, Account, Want};
 use hx_bench::ask::clock;
+use hx_bench::common::usual;
 use hx_bench::engine::{Disk, RealDisk};
 use hx_bench::goal::find_goal;
 use hx_bench::keeper_loop::{who_is_next, DISK_LEFT};
@@ -127,7 +128,7 @@ pub fn papers(home: &Path, all: &[Instrument], id: &str) -> io::Result<String> {
     }
     let folder = home.join("instruments");
     if let Some(before) = before {
-        let mut diff = Command::new("/usr/bin/diff");
+        let mut diff = Command::new(usual("/usr/bin/diff"));
         // A link may lead anywhere, so it is shown and not followed.
         diff.current_dir(&folder)
             .args(["-ru", "--no-dereference", &before.id, id]);

@@ -13,7 +13,7 @@ esac
 
 case "$*" in
   --version) echo "9.9.9 (stub)"; exit ;;
-  login | "auth login") echo "This is where $tool asks you to sign in."; sleep 1; touch "$own/signed-in"; exit ;;
+  login | "login --device-auth" | "auth login") echo "This is where $tool asks you to sign in."; sleep 1; touch "$own/signed-in"; exit ;;
   logout | "auth logout") rm "$own/signed-in"; exit ;;
   "login status" | "login --status" | "auth status --json") test -f "$own/signed-in"; exit ;;
   "-p /usage "*)

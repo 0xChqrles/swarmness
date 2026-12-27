@@ -183,6 +183,7 @@ pub(crate) fn program(
         .env("PATH", format!("{}:{}", desk.display(), env.path))
         .env("USER", env.user)
         .env("LANG", env.lang)
+        .envs(env.session)
         .env("HX_DATA", &data)
         .current_dir(&data)
         .stdin(Stdio::null())
@@ -239,9 +240,15 @@ fn free_start(file: &File, length: u64) {
     }
 }
 
-/// `hx` only runs on a Mac.
-#[cfg(not(target_os = "macos"))]
-fn free_start(_file: &File, _length: u64) {}
+#[cfg(target_os = "linux")]
+fn free_start(file: &File, length: u64) {
+    let how = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+    // SAFETY: the descriptor is open. A file system without holes refuses, and the file stays as it
+    // is.
+    unsafe {
+        libc::fallocate(file.as_raw_fd(), how, 0, length as libc::off_t);
+    }
+}
 
 /// The end of what a program printed, as much as a record holds.
 pub(crate) fn last_bytes(path: &Path) -> String {
@@ -285,7 +292,7 @@ pub(crate) fn copy_folder(from: &Path, to: &Path, left_out: &Path) -> Result<()>
     Ok(())
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use std::io::Write;
 

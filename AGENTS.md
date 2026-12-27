@@ -1,6 +1,6 @@
 # Guide for the agents that build this repository
 
-`hx` is a harness for one person on a Mac. The owner says what they want in the folder of a project; one agent, the keeper, gives the work to others, builds the instruments it needs and hands over the result. It runs on flat-rate accounts, through the vendors' official programs. The agents that `hx` starts read their own prompts, in `crates/hx-bench/src/keeper_prompt.rs`, and not this file.
+`hx` is a harness for one person, on a Mac or on Linux. The owner says what they want in the folder of a project; one agent, the keeper, gives the work to others, builds the instruments it needs and hands over the result. It runs on flat-rate accounts, through the vendors' official programs. The agents that `hx` starts read their own prompts, in `crates/hx-bench/src/keeper_prompt.rs`, and not this file.
 
 ## The spirit
 
@@ -32,6 +32,7 @@ In the owner's words: "we build a machine you can anything you want with, it pro
 - Test: `./test.sh` runs every test, several at once, in about a minute. `cargo test --workspace` runs the same ones, one binary after the other.
 - Lint: `cargo clippy --workspace --all-targets -- -D warnings`
 - Format: `cargo fmt --all --check`
+- Both systems: what differs is small and stands where it is used, behind `cfg`. A change that touches it is checked on both. From Linux, `cargo clippy --target aarch64-apple-darwin` at least reads the side of the Mac; it wants a C compiler for that target, and an empty stand-in is enough.
 - See the screens as text: `cargo run -p hx-tui --example alpha -- 140x42`
 
 ## Rules

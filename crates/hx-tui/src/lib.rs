@@ -6,6 +6,7 @@
 
 pub mod alpha;
 mod composer;
+mod desktop;
 mod fx;
 mod kit;
 mod terminal;

@@ -11,10 +11,10 @@ Every goal has a home with one ledger. This file says how the ledger works and w
 | `view.sqlite` | tables made from the events. It may be deleted at any time |
 
 ```json
-{"v":1,"seq":42,"ts":"2027-01-10T21:14:03.120Z","type":"task.changed","by":"runner","data":{"id":"t3","state":"open","text":"Write the export.","from":"t0"}}
+{"v":1,"seq":42,"ts":"2027-01-10T21:14:03.120417Z","type":"task.changed","by":"runner","data":{"id":"t3","state":"open","text":"Write the export.","from":"t0"}}
 ```
 
-`seq` counts 1, 2, 3 without gaps. `ts` is stamped by the ledger, and an agent's own word for a time is never stored as one. `by` is `supervisor`, `runner` or `owner`: the engine, its keeper loop, and the owner.
+`seq` counts 1, 2, 3 without gaps. `ts` is stamped by the ledger, to the microsecond since 2026-12-27 and to the millisecond before: the window puts what was said and done in order by it, and an agent's own word for a time is never stored as one. `by` is `supervisor`, `runner` or `owner`: the engine, its keeper loop, and the owner.
 
 **First the event, then the view.** An event that the view cannot take is refused before it is written. When the ledger is opened:
 

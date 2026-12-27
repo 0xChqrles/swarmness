@@ -1063,13 +1063,13 @@ fn tools() -> &'static Path {
                     "Signed in as a@agy.example (Google OAuth).",
                 ),
             ] {
-                // Without an account variable it is the sign-in of this Mac, kept beside the tool.
+                // Without an account variable it is the sign-in of this computer, kept beside the tool.
                 let body = format!(
                     r#"own="{own}"
 if test -z "$own" || test "$own" = "$OWNER_HOME"; then own="${{0%/*}}/{tool}-here"; fi
 case "$*" in
   *--version*) echo "1.2.3 (stub)" ;;
-  login|"auth login") env > "$own/login"; echo yes > "$own/signed-in" ;;
+  login|"login --device-auth"|"auth login") env > "$own/login"; echo "$*" > "$own/login-args"; echo yes > "$own/signed-in" ;;
   logout|"auth logout") env > "$own/../../logout"; pwd >> "$own/../../logout"
      test -f "$own/stuck" && exit 1; rm -f "$own/signed-in" ;;
   "{status}") echo '{answer}'; test -f "$own/signed-in" ;;
@@ -1127,6 +1127,15 @@ fn an_account_is_connected_by_the_tools_own_login() {
 
     let config = fs::read_to_string(root.join("accounts/codex-1/config.toml")).unwrap();
     assert_eq!(config, "cli_auth_credentials_store = \"file\"\n");
+    // The usual sign-in waits for a browser of this computer.
+    let is_set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    let screen = ["DISPLAY", "WAYLAND_DISPLAY", "BROWSER"].map(is_set);
+    let asked = match cfg!(target_os = "macos") || screen.contains(&true) {
+        true => "login\n",
+        false => "login --device-auth\n",
+    };
+    let login = fs::read_to_string(root.join("accounts/codex-1/login-args"));
+    assert_eq!(login.unwrap(), asked);
     // Signed out by a session, then signed in again by the owner; a limit stays a limit.
     let tools = RealTools { root: root.into() };
     let sign_out = &mut |a: &mut Account| {
@@ -1190,7 +1199,7 @@ fn the_sign_in_of_this_mac_is_taken_as_it_is() {
     let said = remove(root, "claude-1", || false).unwrap_err().to_string();
     assert_eq!(
         said,
-        "The sign-in of this Mac can be turned off, not removed."
+        "The sign-in of this computer can be turned off, not removed."
     );
     assert_eq!(load(root).unwrap(), before);
     assert!(here.join("signed-in").exists() && !here.join("../../logout").exists());
@@ -1425,7 +1434,6 @@ fn a_tool_says_whose_account_it_is() {
     }
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn a_session_of_each_tool_has_full_access() {
     use hx_adapters::LegStartSpec;

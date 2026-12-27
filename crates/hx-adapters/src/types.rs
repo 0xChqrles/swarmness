@@ -181,10 +181,23 @@ pub struct LegStartSpec {
 }
 
 impl LegStartSpec {
+    /// What the tool is started with. One that is too long to be an argument is named instead.
     pub(crate) fn prompt(&self) -> Result<String> {
-        Ok(fs::read_to_string(self.clone.join(&self.brief))?)
+        let file = self.clone.join(&self.brief);
+        let prompt = fs::read_to_string(&file)?;
+        if cfg!(target_os = "macos") || prompt.len() <= ARGUMENT_MAX_BYTES {
+            return Ok(prompt);
+        }
+        Ok(format!(
+            "Your instructions are too long to stand here. They are in the file {}. Read all of it \
+             first, in several parts if you have to, and then do what it says.",
+            file.display()
+        ))
     }
 }
+
+/// Linux starts no program with a longer argument, however few there are.
+const ARGUMENT_MAX_BYTES: usize = 128 * 1024 - 1;
 
 /// A session that was started.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -408,5 +421,33 @@ impl ParsedStream {
             .iter()
             .filter(|ev| matches!(ev.kind, NormalEventKind::Limit { .. }))
             .collect()
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_prompt_that_no_program_can_be_started_with_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = LegStartSpec {
+            leg: "w1".to_string(),
+            model: String::new(),
+            clone: dir.path().to_path_buf(),
+            brief: "prompt.md".into(),
+            raw_dir: dir.path().join("raw"),
+        };
+        let given = |length: usize| {
+            fs::write(dir.path().join("prompt.md"), "x".repeat(length)).unwrap();
+            let prompt = spec.prompt().unwrap();
+            let mut program = std::process::Command::new("/bin/true");
+            assert!(program.arg(&prompt).status().unwrap().success());
+            prompt
+        };
+        assert_eq!(given(ARGUMENT_MAX_BYTES).len(), ARGUMENT_MAX_BYTES);
+        let named = given(ARGUMENT_MAX_BYTES + 1);
+        let file = dir.path().join("prompt.md").display().to_string();
+        assert!(named.contains(&file), "{named}");
     }
 }

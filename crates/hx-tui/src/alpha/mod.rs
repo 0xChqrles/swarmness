@@ -11,10 +11,9 @@ pub mod screens;
 mod tiles;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Write};
+use std::io;
 use std::mem::take;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -42,9 +41,10 @@ use self::chat::{Shown, Streams};
 use self::data::View;
 use self::screens::{account_name, is_live, screen_of, standing, who_with, Offers, Screen};
 use crate::composer::Composer;
+use crate::desktop;
 use crate::fx::Depth;
 use crate::kit::{Cursor, Scroll};
-use crate::terminal::{install_panic_hook, tells_keys_apart, Ending, Guard};
+use crate::terminal::{copy_by_terminal, install_panic_hook, tells_keys_apart, Ending, Guard};
 
 /// How often the records are read.
 const LOOK: Duration = Duration::from_secs(1);
@@ -362,7 +362,7 @@ pub struct App {
     front: Front,
     /// The accounts stay in front until the owner goes on: there may be more than one to add.
     at_accounts: Option<By>,
-    /// The sign-ins of this Mac are being looked for.
+    /// The sign-ins of this computer are being looked for.
     looks: bool,
     /// The tile that is chosen, and the vendor in the free one.
     chosen: Cursor,
@@ -514,7 +514,7 @@ impl App {
         }
     }
 
-    /// While `looks`, the sign-ins of this Mac are being looked for.
+    /// While `looks`, the sign-ins of this computer are being looked for.
     pub fn show_looking(&mut self, looks: bool) {
         self.looks = looks;
     }
@@ -1508,7 +1508,7 @@ impl App {
             KeyCode::Char('x') if account.already_here => {
                 let name = account_name(&id);
                 let words =
-                    format!("{name} is this Mac's own sign-in. It can be turned off, not removed.");
+                    format!("{name} is signed in without hx. It can be turned off, not removed.");
                 self.say(words, false);
             }
             KeyCode::Char('x') if self.removing.contains(&id) => {}
@@ -1716,7 +1716,7 @@ fn whole_line(error: &dyn std::fmt::Display) -> String {
 enum News {
     View(io::Result<View>),
     Start(String),
-    /// The sign-ins of this Mac are found, with the records as they are then.
+    /// The sign-ins of this computer are found, with the records as they are then.
     Looked(io::Result<View>),
     Models(ProviderKind, Option<Vec<Model>>),
     /// What the tool of an account said about it. What is used of it is on record then.
@@ -1725,6 +1725,10 @@ enum News {
     Did(Result<Outcome, String>, io::Result<View>),
     /// The same for an account that was to be removed.
     Removed(String, Result<(), String>, io::Result<View>),
+    /// No program here took these words for the owner to paste.
+    NotCopied(String),
+    /// Nothing here could open the page at this port.
+    NoBrowser(u16),
 }
 
 /// What to show after a decision was carried out.
@@ -1818,12 +1822,20 @@ pub fn run_window(w: Window) -> io::Result<()> {
                 let _ = outside.look.send(());
             }
             Some(Do::Copy(words)) => {
-                std::thread::spawn(move || copy(&words));
+                let tell = outside.tell.clone();
+                std::thread::spawn(move || {
+                    if !desktop::copy(&words) {
+                        let _ = tell.send(News::NotCopied(words));
+                    }
+                });
             }
             // Beside what is on its way: it changes nothing here.
             Some(Do::OpenPage(port)) => {
+                let tell = outside.tell.clone();
                 std::thread::spawn(move || {
-                    Command::new("/usr/bin/open").arg(address(port)).output()
+                    if !desktop::open(&address(port)) {
+                        let _ = tell.send(News::NoBrowser(port));
+                    }
                 });
             }
             Some(Do::AskModels) => outside.ask_models(&mut app),
@@ -1840,16 +1852,6 @@ pub fn run_window(w: Window) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-/// To where every other program of the Mac pastes from.
-fn copy(words: &str) -> io::Result<()> {
-    let mut program = Command::new("/usr/bin/pbcopy");
-    let mut child = program.stdin(Stdio::piped()).spawn()?;
-    if let Some(mut to) = child.stdin.take() {
-        to.write_all(words.as_bytes())?;
-    }
-    child.wait().map(|_| ())
 }
 
 type Kept<'a> = (
@@ -1951,6 +1953,17 @@ impl Outside {
                     app.removed(&id, outcome.err());
                     self.take_in(app, view);
                 }
+                // The terminal may be on another computer, and that is where the owner pastes.
+                News::NotCopied(words) => {
+                    let _ = copy_by_terminal(&words);
+                    let said = "I asked your terminal to copy it. If it did not, mark it with \
+                                Shift held.";
+                    app.say(said.to_string(), true);
+                }
+                News::NoBrowser(port) => {
+                    let page = address(port);
+                    app.say(format!("No browser opens here. It is at {page}."), false);
+                }
             }
         }
     }
@@ -2050,7 +2063,7 @@ fn keep_looking(w: &Window, tell: Sender<News>) -> Sender<()> {
     ask
 }
 
-/// Looks for the sign-ins that the tools have on this Mac.
+/// Looks for the sign-ins that the tools have on this computer.
 fn look_here(w: &Window, tell: &Sender<News>) {
     let (root, project, tell) = (w.root.clone(), w.project.clone(), tell.clone());
     std::thread::spawn(move || {
@@ -2080,9 +2093,12 @@ fn sign_in(
     };
     let done = guard.lend(|| {
         println!(
-            "The sign-in of {} opens now. hx does not see your password. If a window about \
-             a keychain appears, press Cancel.\n",
-            shown(vendor)
+            "The sign-in of {} opens now. hx does not see your password.{}\n",
+            shown(vendor),
+            match cfg!(target_os = "macos") {
+                true => " If a window about a keychain appears, press Cancel.",
+                false => "",
+            }
         );
         // Whether it worked is asked of the tool, not read from how the login ended.
         let _ = connecting.login.status();
