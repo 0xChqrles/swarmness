@@ -32,7 +32,7 @@ In the owner's words: "we build a machine you can anything you want with, it pro
 - Test: `./test.sh` runs every test, several at once, in about a minute. `cargo test --workspace` runs the same ones, one binary after the other.
 - Lint: `cargo clippy --workspace --all-targets -- -D warnings`
 - Format: `cargo fmt --all --check`
-- Both systems: what differs is small and stands where it is used, behind `cfg`. A change that touches it is checked on both: `.github/workflows/checks.yml` runs the three commands above on each for every pull request that changes more than documents. From Linux, `cargo clippy --target aarch64-apple-darwin` at least reads the side of the Mac; it wants a C compiler for that target, and an empty stand-in is enough.
+- Both systems: what differs is small and stands where it is used, behind `cfg`. A change that touches it is checked on both: `.github/workflows/checks.yml` runs the three commands above on each for every pull request to `main` that changes more than documents. Before that, on `develop`, run them where you are. From Linux, `cargo clippy --target aarch64-apple-darwin` at least reads the side of the Mac; it wants a C compiler for that target, and an empty stand-in is enough.
 - See the screens as text: `cargo run -p hx-tui --example alpha -- 140x42`
 
 ## Rules
@@ -57,7 +57,7 @@ In the owner's words: "we build a machine you can anything you want with, it pro
 - No secret, sign-in file or API key, and nothing of a real goal: its words, results or ledger. No account, host or person names, and no local paths. This holds for commits, pull requests and logs too.
 - Read `git diff --staged` before every commit.
 
-**Changes** reach `main` through a pull request. The owner decides when it is merged.
+**Changes** reach `develop` through a pull request. `develop` goes to `main`, through a pull request too, once a big feature is ready and the checks pass on both systems. The owner decides when.
 
 ## How to report
 
