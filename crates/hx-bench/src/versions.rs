@@ -169,7 +169,10 @@ impl Versions {
                 .args(["fetch", "-q", "--no-tags", "--no-write-fetch-head"])
                 .arg("--no-recurse-submodules")
                 .arg(self.files())
-                .arg(format!("{}:{place}", tag(id))))?;
+                .arg(tag(id)))?;
+            // Not by `fetch`: a newer git no longer says there which branch stands in the way. The empty
+            // word at the end means that there must be none of this name.
+            run(in_project(&project).args(["update-ref", &place, &commit, ""]))?;
             return Ok(HandedOver::Branch(branch));
         }
         unreachable!("there is always a next number")
