@@ -1,8 +1,10 @@
-# The same checks as in AGENTS.md, on both systems. No test calls a model or a real account.
+# The same checks as in AGENTS.md, on both systems, before anything reaches `main`. No test calls a
+# model or a real account.
 name: Checks
 
 on:
   pull_request:
+    branches: [main]
     paths-ignore: ["docs/**", "*.md"]
   workflow_dispatch:
 
