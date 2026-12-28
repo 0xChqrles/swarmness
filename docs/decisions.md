@@ -44,6 +44,7 @@ What the owner decided, and what follows from it, the newest last. Add a row whe
 | 2026-12-27 | On Linux too | what hx does on a Mac it does on Linux, in one program with small parts for each system. After a login systemd starts it, as a service of the user. "This computer" stands in the place of "this Mac" on every screen, and "signed in without hx" in the place of "this Mac's own sign-in", which had no room any more. Agents on Linux are also given what leads to the owner's screen and services: on a Mac they reach both without it. The names, and that systemd is what starts it, are a builder's choice | the owner: "Please port the project to linux" |
 | 2026-12-28 | Work on `develop` | changes go to `develop`, and `develop` to `main` once a big feature is ready. The checks on Linux and on a Mac run for what goes to `main` only | the owner: "let's have mac and linux CI running when mergin on main only, we'll then start working on a develop branch and only merge on main once we have a big feature ready to reduce costs" |
 | 2026-12-28 | The repository is public | with its whole history, its issues and its pull requests | the owner: "let's move to public then" |
+| 2026-12-28 | License | MIT, for everything in the repository | the owner: "go for MIT" |
 
 ## The first version
 
