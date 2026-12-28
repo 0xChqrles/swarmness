@@ -32,7 +32,7 @@ In the owner's words: "we build a machine you can anything you want with, it pro
 - Test: `./test.sh` runs every test, several at once, in about a minute. `cargo test --workspace` runs the same ones, one binary after the other.
 - Lint: `cargo clippy --workspace --all-targets -- -D warnings`
 - Format: `cargo fmt --all --check`
-- Both systems: what differs is small and stands where it is used, behind `cfg`. A change that touches it is checked on both. From Linux, `cargo clippy --target aarch64-apple-darwin` at least reads the side of the Mac; it wants a C compiler for that target, and an empty stand-in is enough.
+- Both systems: what differs is small and stands where it is used, behind `cfg`. A change that touches it is checked on both: `.github/workflows/checks.yml` runs the three commands above on each for every pull request that changes more than documents. From Linux, `cargo clippy --target aarch64-apple-darwin` at least reads the side of the Mac; it wants a C compiler for that target, and an empty stand-in is enough.
 - See the screens as text: `cargo run -p hx-tui --example alpha -- 140x42`
 
 ## Rules
