@@ -44,3 +44,5 @@ What the vendors' terms say about such use, and what they leave open, is in [doc
 | [docs/decisions.md](docs/decisions.md) | what was decided, and why |
 | [AGENTS.md](AGENTS.md) | for whoever works on the code |
 | [docs/FOUNDING_ISSUE.md](docs/FOUNDING_ISSUE.md), [docs/EVIDENCE.md](docs/EVIDENCE.md) | a record of the first design, a measuring service, which was dropped |
+
+The code is under the [MIT license](LICENSE).
