@@ -621,6 +621,36 @@ fn what_a_version_changed_can_be_read() {
     }
 }
 
+/// Two files with another name now, for which git writes the same first line.
+#[test]
+fn the_lines_of_a_change_stand_under_their_own_file() {
+    let thirty = |word: &str| -> String { (1..=30).map(|n| format!("{word} {n}\n")).collect() };
+    let (one, two) = (thirty("one"), thirty("two"));
+    let place = Place::with_commit(&[("p b/q", &one), ("p", &two), ("z", "z\n")]);
+    let (_, v) = place.start();
+    let work = place.path("w");
+    v.copy("t0", &work).unwrap();
+    fs::remove_file(work.join("p")).unwrap();
+    fs::remove_dir_all(work.join("p b")).unwrap();
+    let (one, two) = (one + "ONE\n", two + "TWO\n");
+    write(&work, &[("r", &one), ("q b/r", &two), ("z", "new z\n")]);
+    keep(&v, &work, None, "t1.1");
+    let all = v.changes("t0", "t1.1").unwrap();
+    let changed = all.files.iter().map(|f| {
+        let lines = f.lines.iter().filter(|l| !matches!(l, Changed::Same(_)));
+        (f.name.as_str(), f.was.as_deref(), lines.cloned().collect())
+    });
+    let changed: Vec<(&str, Option<&str>, Vec<Changed>)> = changed.collect();
+    assert_eq!(
+        changed,
+        [
+            ("q b/r", Some("p"), vec![come("TWO")]),
+            ("r", Some("p b/q"), vec![come("ONE")]),
+            ("z", None, vec![out("z"), come("new z")]),
+        ]
+    );
+}
+
 #[test]
 fn reading_what_changed_starts_no_program() {
     let place = Place::with_commit(&[("a", "a\n")]);

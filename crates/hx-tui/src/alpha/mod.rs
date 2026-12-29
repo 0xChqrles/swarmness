@@ -581,17 +581,16 @@ impl App {
 
     /// Whether the files of the project have to be read now: the owner begins to name one.
     pub fn wants_files(&mut self) -> bool {
-        self.at_word().is_some() && self.names.wants(self.now)
+        let is_typed = self.is_field_in_front() && self.composer.at_word().is_some();
+        is_typed && self.names.wants(self.now)
     }
 
     pub fn show_files(&mut self, files: Vec<String>) {
         self.names.take_in(files, self.now);
     }
 
-    /// What is typed after an `@`, while the field is in front.
-    fn at_word(&self) -> Option<(usize, String)> {
-        let is_in_front = self.front == Front::Nothing && self.has_field();
-        self.composer.at_word().filter(|_| is_in_front)
+    fn is_field_in_front(&self) -> bool {
+        self.front == Front::Nothing && self.has_field()
     }
 
     /// The keys of the list of files, while there is one.
@@ -616,7 +615,7 @@ impl App {
 
     fn take_name(&mut self, name: &str) {
         self.composer.fill_at_word(name);
-        self.names.follow(None);
+        self.names.follow(None, false);
     }
 
     /// The accounts in sight whose tools have to be asked now. They count as asked then.
@@ -717,26 +716,35 @@ impl App {
             }
             return;
         };
-        match (&mut self.rewording, rewording) {
-            // Meanwhile the field holds other words, meant for another place.
-            (Some(open), None) if !sent.is_empty() => {
-                let all = format!("{sent}\n{}", open.before);
-                open.before = all.trim_end().to_string();
-                return self.say(why, false);
-            }
-            (open, Some(failed)) => *open = Some(failed),
-            _ => {}
-        }
         self.put_before(&sent);
+        match rewording {
+            // It is still meant for the same place, unless the owner went to another one meanwhile.
+            Some(failed) if self.rewording.is_none() => self.rewording = Some(failed),
+            Some(failed) => self.put_before(&failed.before),
+            None => {}
+        }
         self.say(why, false);
     }
 
-    /// Puts words into the field, before what was typed since.
+    /// Puts words into the field, before what was typed since. While the field holds other words,
+    /// meant for another place, they wait behind those.
     fn put_before(&mut self, words: &str) {
-        if !words.is_empty() {
-            let all = format!("{words}\n{}", self.composer.text());
-            self.fill(all.trim_end());
+        if words.is_empty() {
+            return;
         }
+        let all = |since: &str| format!("{words}\n{since}").trim_end().to_string();
+        if let Some(open) = &mut self.rewording {
+            open.before = all(&open.before);
+            return;
+        }
+        // What Up has brought back is not what they typed.
+        let recalled = self.recalled.take();
+        let recalled = recalled.filter(|r| r.text == self.composer.text());
+        let all = match recalled {
+            Some(recalled) => all(&recalled.draft),
+            None => all(self.composer.text()),
+        };
+        self.fill(&all);
     }
 
     /// Puts a whole text into the field. A name at its end is not being typed.
@@ -1074,7 +1082,8 @@ impl App {
         if self.note_ends.is_some_and(|t| t <= self.now) {
             (self.note, self.note_ends) = (None, None);
         }
-        self.names.follow(self.at_word());
+        let is_hidden = !self.is_field_in_front();
+        self.names.follow(self.composer.at_word(), is_hidden);
         let does = self.offered().filter(|_| self.front == Front::Nothing);
         if does != self.in_sight.0 {
             self.in_sight = (does, self.now);
@@ -1287,13 +1296,19 @@ impl App {
     /// was copied: some terminals say so in this way.
     pub fn paste(&mut self, text: &str) -> Option<Do> {
         self.go_to_field();
-        if self.front != Front::Nothing || !self.has_field() {
+        if !self.is_field_in_front() {
             return None;
         }
         if text.is_empty() {
             self.pastes += 1;
             return Some(Do::Paste);
         }
+        self.put(text);
+        None
+    }
+
+    /// Into the field, also while something else is in front of it.
+    fn put(&mut self, text: &str) {
         match dropped(text) {
             None => self.insert(text),
             Some(Ok(image)) => self.add_image(image),
@@ -1303,19 +1318,20 @@ impl App {
                 self.say(format!("I took only the path of this image: {why}."), false);
             }
         }
-        None
     }
 
-    /// What the owner has copied was read.
+    /// What the owner has copied was read. It was meant for the field, whatever is in front by now.
     pub fn pasted(&mut self, copied: io::Result<Copied>) {
         self.pastes = self.pastes.saturating_sub(1);
         match copied {
-            Ok(Copied::Image(image)) if self.has_field() => {
+            Ok(Copied::Image(image)) => {
                 self.go_to_field();
                 self.add_image(image);
             }
-            Ok(Copied::Text(text)) => drop(self.paste(&text)),
-            Ok(Copied::Image(_)) => {}
+            Ok(Copied::Text(text)) => {
+                self.go_to_field();
+                self.put(&text);
+            }
             Ok(Copied::Nothing) => self.say(
                 "There is no image and no text on the clipboard of this computer.".to_string(),
                 false,

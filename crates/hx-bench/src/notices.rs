@@ -93,7 +93,7 @@ pub(crate) struct Notices {
     /// For how long that has been so while the computer was awake.
     lacked: Duration,
     /// The owner has heard of it.
-    is_told: bool,
+    pub(crate) is_told: bool,
 }
 
 impl Notices {
@@ -104,6 +104,11 @@ impl Notices {
     /// There is a reason for a keeper, and nobody can be it now.
     pub(crate) fn lacks_keeper(&mut self) {
         self.lacks = true;
+    }
+
+    /// There is one, and it has got no answer for this long.
+    pub(crate) fn has_lacked(&mut self, time: Duration) {
+        self.lacked = self.lacked.max(time);
     }
 
     /// There is one, or no reason for one: the next time that nobody can be it is another one.

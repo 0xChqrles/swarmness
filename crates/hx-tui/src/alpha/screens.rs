@@ -625,6 +625,9 @@ fn names(app: &mut App, buf: &mut Buffer, room: Rect, is_above: bool) {
     };
     let at = level(room, from, whole);
     clear(buf, at, theme::BG);
+    // What they cover cannot be pressed. The talk is larger, and stays below them.
+    let is_covered = |place: Rect, what: &At| *what != At::Text && place.intersects(at);
+    app.places.retain(|(place, what)| !is_covered(*place, what));
     for (y, name) in (first..).zip(&app.names.fit) {
         let at = row(at, y);
         let style = if app.names.chosen.id() == Some(name) {
@@ -641,7 +644,7 @@ fn names(app: &mut App, buf: &mut Buffer, room: Rect, is_above: bool) {
             &cut_start(name, usize::from(text.width)),
             style,
         );
-        // Before what they cover.
+        // Before the talk that they cover.
         app.places.insert(0, (at, At::Name(name.clone())));
     }
 }
@@ -1393,13 +1396,24 @@ fn settings(app: &mut App, buf: &mut Buffer, page: Rect, chosen: Item) {
     line(buf, room, 0, "Settings", bold(theme::INK));
     let list = level(room, 1 + air(room), room.height);
     let items = app.settings();
+    let mut trouble = Text::new(page);
+    if let Some(why) = &app.view.page_trouble {
+        trouble.say(why, ink(theme::STOP));
+    }
+    // It stands nowhere else, so the rows scroll before it goes. They keep half of the room.
+    let gap = air(room).max(1);
+    let under = match trouble.height() {
+        0 => 0,
+        high => (high + gap).min(list.height / 2),
+    };
+    let high = (items.len() as u16).min(list.height - under);
+    trouble.draw(buf, level(list, high + gap, list.height), 0);
+    let list = level(list, 0, high);
     let at = place_of(chosen, &items);
-    for (y, item) in (0..).zip(&items) {
+    let skip = (at + 1).saturating_sub(usize::from(high));
+    for (y, item) in (0..high).zip(&items[skip..]) {
         let place = beside(row(list, y));
-        if place.is_empty() {
-            break;
-        }
-        let is_chosen = usize::from(y) == at;
+        let is_chosen = usize::from(y) + skip == at;
         if is_chosen {
             lift(buf, place);
         }
@@ -1431,12 +1445,6 @@ fn settings(app: &mut App, buf: &mut Buffer, page: Rect, chosen: Item) {
             ink(theme::FAINT),
         );
         app.places.push((place, At::Item(*item)));
-    }
-    if let Some(trouble) = &app.view.page_trouble {
-        let mut text = Text::new(page);
-        text.say(trouble, ink(theme::STOP));
-        let under = items.len() as u16 + air(room).max(1);
-        text.draw(buf, level(list, under, list.height), 0);
     }
 }
 

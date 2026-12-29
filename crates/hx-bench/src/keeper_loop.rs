@@ -61,7 +61,8 @@ const RETRYING: StdDuration = StdDuration::from_secs(15 * 60);
 const TOO_LONG: StdDuration = StdDuration::from_secs(2 * 3600);
 /// A longer time between two passes means that the computer slept: nobody was silent then.
 pub(crate) const SLEPT: StdDuration = StdDuration::from_secs(120);
-/// A keeper that has run this long serves. One that fails at once, again and again, does not.
+/// A keeper that has run this long serves, unless its tool only tries again. One that fails at once,
+/// again and again, does not.
 /// PROPOSED.
 const SERVES: StdDuration = StdDuration::from_secs(60);
 /// Below this many free bytes nothing starts. PROPOSED.
@@ -199,7 +200,7 @@ impl Engine {
             is_wanted = keeper.start_keeper(&mut self.records, now, now_mono)?;
             keeper.start_workers(&mut self.records, now, now_mono)?;
         }
-        let is_needed = is_wanted || keeper.has_work(self.records.ledger())?;
+        let is_needed = is_wanted || keeper.has_work(self.records.ledger(), now)?;
         match is_needed {
             true => keeper.awake.hold(now_mono),
             false => keeper.awake.let_go(),
@@ -241,6 +242,11 @@ impl Engine {
             Some(keeper) => keeper.stop_all(&mut self.records, why, now),
             None => true,
         }
+    }
+
+    /// Whether it keeps the computer awake.
+    pub fn keeps_awake(&self) -> bool {
+        self.keeper.as_ref().is_some_and(|k| k.awake.is_held())
     }
 
     /// Whether the goal is stopped or closed, and no session, call or service is left.
@@ -469,7 +475,6 @@ impl KeeperLoop {
             session.seen = was_told.into_iter().collect();
             self.notices.lacks_nobody();
         }
-        forget_who_failed(&mut session);
         record(records, "session.changed", &session)?;
         match &session.task {
             Some(id) => {
@@ -568,10 +573,11 @@ impl KeeperLoop {
     }
 
     /// Whether something goes on or comes, even when nobody writes. A page alone does not count.
-    fn has_work(&self, l: &Ledger) -> Result<bool> {
+    fn has_work(&self, l: &Ledger, now: DateTime<Utc>) -> Result<bool> {
         let serves = |(name, service): (&String, &Service)| name != PAGE && service.is_kept_up();
         let is_at_work = !self.live.is_empty() || self.services.iter().any(serves);
-        let waits = |last: Session| last.wake_at.is_some();
+        // Once that time has come it is a reason for a keeper.
+        let waits = |last: Session| last.wake_at.is_some_and(|at| at > now);
         let all = self.config.tools.accounts()?;
         let is_waited_for =
             last_whole_wake(l)?.is_some_and(waits) && !is_held(l, last_keeper(l)?.as_ref())?;
@@ -629,7 +635,8 @@ impl KeeperLoop {
         Ok(())
     }
 
-    /// `true` when there is a reason for a keeper, even if none could be started.
+    /// `true` when there is a reason for a keeper, even if none could be started: the computer stays
+    /// awake for it.
     fn start_keeper(
         &mut self,
         records: &mut Records,
@@ -638,8 +645,12 @@ impl KeeperLoop {
     ) -> Result<bool> {
         let mut live = self.live.values();
         if let Some(keeper) = live.find(|l| l.session.role == Role::Keeper) {
-            if mono.saturating_sub(keeper.began_at) >= SERVES {
-                self.notices.lacks_nobody();
+            let has_run = mono.saturating_sub(keeper.began_at);
+            match (keeper.retried, &keeper.retry) {
+                // Nobody serves while its tool gets no answer. After the last try it may think.
+                (Some((since, last)), _) => self.notices.has_lacked(last - since),
+                (None, None) if has_run >= SERVES => self.notices.lacks_nobody(),
+                _ => {}
             }
             return Ok(false);
         }
@@ -658,10 +669,12 @@ impl KeeperLoop {
         let (named, named_at) = before.map_or((None, None), |s| (s.next_keeper, s.named_at));
         let want = who.as_deref().and_then(Want::read);
         // Nobody answers in the place of the one that was picked: the window says that it is out. When
-        // only the owner can change that, nothing comes by itself.
+        // only the owner can change that, they are told first: a computer that sleeps tells nobody, and
+        // asks no tool whether it is signed in after all.
         let Some(account) = self.take_account(want.as_ref(), now)? else {
             self.notices.lacks_keeper();
-            return Ok(want.is_none_or(|want| want.can_be_met(&all)));
+            let comes = want.is_none_or(|want| want.can_be_met(&all));
+            return Ok(comes || !self.notices.is_told);
         };
         let session = Session {
             why: Some(why),
@@ -792,7 +805,6 @@ impl KeeperLoop {
             let closes = what_it_closes(&session, SessionEnd::Failed);
             after(account, &closes, now, SessionEnd::Failed, None, &[], now);
         })?;
-        forget_who_failed(&mut session);
         record(records, "session.changed", &session)
     }
 
@@ -1080,20 +1092,6 @@ pub fn note_who_answered(session: &mut Session, models: &Models) {
     let named = asked.filter(|m| !is_same_model(m, first)).or(Some(first));
     session.in_place_of = named.filter(|_| is_other).cloned();
     session.answered = Some(last.clone());
-}
-
-/// When a keeper failed as the one that it was asked to be, that is not asked for again: the owner
-/// would wait for one more failure each time.
-fn forget_who_failed(session: &mut Session) {
-    let named = session.next_keeper.as_deref().and_then(Want::read);
-    let was_it = |w: Want| {
-        w.fits(&session.account)
-            && w.model == session.model
-            && w.effort.as_deref() == session.asked_effort()
-    };
-    if session.end == Some(SessionEnd::Failed) && named.is_some_and(was_it) {
-        (session.next_keeper, session.named_at) = (None, None);
-    }
 }
 
 /// Why the keeper has to be woken, in one line: what has happened since the start of its last

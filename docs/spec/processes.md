@@ -6,7 +6,7 @@
 |---|---|---|
 | `hx` | the window. It starts the parent when a goal is open and no engine runs | when the owner leaves |
 | `hx _goal <home>` | the parent, in a session of its own: closing the terminal does not end it. It starts the engine again 10 s after one that broke | when the engine ends well |
-| `hx _engine <home>` | the engine: the only writer of the goal's ledger. It passes about once a second and looks after the owner's requests, the keeper, the workers, the calls and the services ([keeper](keeper.md)). It keeps the computer [awake](#awake) while an agent, a call or a service runs, a task is open that an account can take now or later, or the keeper waits for a time or an account; the service `page` alone does not | when the goal is stopped or closed and nothing of it runs |
+| `hx _engine <home>` | the engine: the only writer of the goal's ledger. It passes about once a second and looks after the owner's requests, the keeper, the workers, the calls and the services ([keeper](keeper.md)). It keeps the computer [awake](#awake) while an agent, a call or a service runs, a task is open that an account can take now or later, or the keeper waits for a time or an account. When only the owner can bring the keeper back, that is until they [have been told](#notifications). The service `page` alone does not count | when the goal is stopped or closed and nothing of it runs |
 | `hx _login` | starts the parent of every goal that is open and not stopped. Where one runs already, the second ends by itself | at once |
 
 - **The folder of hx** is `$HX_ROOT`, or `~/.hx`; only the owner can read it. `goals/<project>/<n>/` is the home of one goal (its ledger, `log/`, `STOP`, `looked-at`), `work/<project>/<n>/` holds the folders of its agents, of which that of the keeper [stays for later goals](keeper.md#what-an-earlier-goal-left), `accounts/` the sign-ins, `tmp/` is the temporary folder of these processes. Nothing is made there when `hx` cannot open: on another system, no terminal, a program missing beside it.
@@ -34,7 +34,7 @@ The engine calls the owner with a notification of the system, with or without a 
 
 | When | Text |
 |---|---|
-| there is a reason to start a keeper, and for 15 minutes (PROPOSED) in which the computer was awake nobody could be it. It is said once, and again only after there was a keeper, one that ended by itself or was at work for a minute (PROPOSED), or no reason to start one. Then the 15 minutes begin again too. So one failure and its rest of 10 minutes say nothing, and a keeper that fails at once each time is told of | "The keeper cannot go on. Open hx to see why." |
+| there is a reason to start a keeper, and for 15 minutes (PROPOSED) in which the computer was awake nobody could be it. One whose tool [only says that it tries again](tools.md#a-tool-that-gets-no-answer) counts as nobody. It is said once, and again only after there was a keeper, one that ended by itself or was at work for a minute (PROPOSED), or no reason to start one. Then the 15 minutes begin again too. So one failure and its rest of 10 minutes say nothing, and a keeper that fails at once each time is told of | "The keeper cannot go on. Open hx to see why." |
 | the keeper said something with [`--needs-answer`](keeper.md#requests) | "The keeper needs an answer." |
 | a version was given | "There is a result." |
 
@@ -61,4 +61,4 @@ With an engine it writes a request, `control/outbox/<id>.json`, with `v`, `id`, 
 
 **A read** never writes in the home of the goal. It opens the view read-only when that fits the events. While an engine runs the view may be behind for an instant, so the read tries again for 0.3 s. Else it makes a view of its own from the events, in a folder that is removed afterwards.
 
-**Windows and engines of two versions** meet after an update: the engine that runs is the old one until the goal is stopped and goes on. So a request keeps its shape, and a field that is gone is still accepted.
+**Windows and engines of two versions** meet after an update: the engine that runs is the old one until the goal is stopped and goes on. So a request keeps its shape, and a field that is gone is still accepted. What only the new one knows waits for that: an engine from before images gives the keeper `[image 1]` without the folder.

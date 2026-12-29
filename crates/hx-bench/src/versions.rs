@@ -367,16 +367,18 @@ impl Changes {
     fn read_lines(&mut self, patch: &[u8]) {
         let mut files = self.files.iter_mut();
         let mut file = None;
-        let (mut head, mut is_head) = (&b""[..], true);
+        let (mut head, mut is_head, mut is_gone) = (&b""[..], true, false);
         for line in patch.split(|b| *b == b'\n') {
             if line.starts_with(b"diff --git ") {
-                // A file that became a link stands there twice: it goes, and then it comes.
-                if line != head {
+                // A file that became a link stands there twice: it goes, and then it comes. The same
+                // line alone says nothing: `p` to `q b/r` and `p b/q` to `r` have it too.
+                if line != head || !is_gone {
                     file = files.next();
                 }
-                (head, is_head) = (line, true);
+                (head, is_head, is_gone) = (line, true, false);
                 continue;
             }
+            is_gone |= is_head && line.starts_with(b"deleted file mode ");
             let Some(file) = &mut file else { return };
             let Some((sign, rest)) = line.split_first() else {
                 continue;
@@ -551,19 +553,26 @@ fn tag(id: &str) -> String {
     format!("refs/tags/hx/{id}")
 }
 
-/// The one way in which hx starts git: without the owner's settings, which could leave files out
-/// (`work/` in an ignore file for all projects) or start programs, and without hooks.
-fn git() -> Command {
+/// git for a repository that somebody else made. The terminal of the owner may name another one in its
+/// variables, and for an object that is missing git would start a program that the settings name.
+pub fn git_here() -> Command {
     let mut git = Command::new(usual("/usr/bin/git"));
     for (name, _) in std::env::vars_os() {
         if name.as_bytes().starts_with(b"GIT_") {
             git.env_remove(name);
         }
     }
+    git.env("GIT_NO_LAZY_FETCH", "1").stdin(Stdio::null());
+    git
+}
+
+/// The one way in which hx starts git for its own work: without the owner's settings, which could
+/// leave files out (`work/` in an ignore file for all projects) or start programs, and without hooks.
+fn git() -> Command {
+    let mut git = git_here();
     git.env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null());
+        .env("LC_ALL", "C");
     for setting in [
         // Both have a default place that is read without any setting.
         "core.excludesFile=/dev/null",

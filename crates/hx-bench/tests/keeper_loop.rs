@@ -1544,14 +1544,15 @@ fn a_failure_with_the_usual_effort_is_one_without_an_effort() {
     );
     assert_eq!(named.next_keeper.as_deref(), Some("codex/big"));
     r.end_as(&named, broken());
-    // It was the one that was asked for, so it is not asked for again.
-    let failed = r.sessions().into_iter().find(|s| s.id == named.id).unwrap();
-    assert_eq!(failed.next_keeper, None);
     assert_eq!(closed(&r, "codex-1"), "big");
 
     // With an effort that was named, only the two together.
+    r.pass(11);
     let keeper = r.keeper().unwrap();
-    assert_eq!(keeper.account, "claude-1");
+    assert_eq!(
+        keeper.account, "codex-1",
+        "it is still the one that was named"
+    );
     r.asks(&keeper, &["keeper", "claude/big@high"]);
     r.owner_says("Go on.");
     r.end_keeper();
@@ -2019,8 +2020,9 @@ fn nothing_starts_on_an_account_that_is_taken_away_meanwhile() {
     assert_eq!(all, ["codex-1"], "and that is no failure");
 }
 
+/// As for one that the owner chose: nobody else answers, also when there is no such model.
 #[test]
-fn a_keeper_that_failed_as_the_one_it_named_is_not_tried_again() {
+fn a_keeper_that_failed_as_the_one_it_named_is_tried_again_after_its_rest() {
     for at_the_start in [true, false] {
         let mut r = Rig::new(&["claude-1", "claude-2"]);
         r.tick();
@@ -2029,23 +2031,34 @@ fn a_keeper_that_failed_as_the_one_it_named_is_not_tried_again() {
         let who = format!("claude-2/{name}");
         r.asks(&keeper, &["keeper", &who]);
         r.end(&keeper, "");
-        if at_the_start {
-            r.tick();
-        } else {
+        if !at_the_start {
             let keeper = r.keeper().unwrap();
             assert_eq!(keeper.model.as_deref(), Some("big"));
             r.end_as(&keeper, broken());
         }
-        let next = r.keeper().unwrap();
-        assert_eq!((next.model, next.next_keeper), (None, None));
-        let why = next.why.unwrap();
+        r.owner_says("Hello.");
+        r.pass(9);
+        assert_eq!((r.keeper(), r.sessions().len()), (None, 2));
+        r.pass(2);
+        let again = r.sessions().pop().unwrap();
+        assert_eq!(
+            (r.sessions().len(), again.model.as_deref()),
+            (3, Some(name))
+        );
+        let why = again.why.unwrap();
         let failed = format!("your last session, as {who}, failed: ");
         assert!(why.contains(&failed), "{why}");
-        // Not again when its rest is over either.
-        r.pass(30);
-        r.owner_says("Hello.");
-        r.end_keeper();
-        assert_eq!(r.keeper().unwrap().model, None);
+        // The owner picks another one.
+        *r.tools.choice.lock().unwrap() = Some(KeeperChoice {
+            who: Some("claude-1".to_string()),
+            at: r.clock.now(),
+        });
+        if let Some(keeper) = r.keeper() {
+            r.end_as(&keeper, broken());
+        }
+        r.tick();
+        let next = r.keeper().unwrap();
+        assert_eq!((&*next.account, next.model), ("claude-1", None));
     }
 }
 
@@ -3809,6 +3822,13 @@ fn the_owner_is_called_for_an_answer_and_a_result_and_for_nothing_else() {
     assert_eq!(r.shown(), [RESULT]);
     r.pass(5);
     assert_eq!(r.shown(), [""; 0]);
+    // The keeper knows what each of the two does.
+    let prompt = r.home.join("sessions").join(&keeper.id).join("prompt.md");
+    let prompt = fs::read_to_string(prompt).unwrap();
+    for ask in ["`./ask say \"...\"`", "`./ask give ID \"...\"`"] {
+        let line = prompt.lines().find(|line| line.starts_with(ask)).unwrap();
+        assert!(line.contains("with a notification"), "{line}");
+    }
 }
 
 #[test]
@@ -3953,6 +3973,80 @@ fn a_keeper_that_fails_once_calls_nobody_and_one_that_fails_each_time_does() {
     assert_eq!(r.shown(), [""; 0]);
     fails(&mut r, 30);
     assert_eq!(r.shown(), [NO_KEEPER]);
+}
+
+/// Its vendor cannot be reached the whole night.
+#[test]
+fn the_owner_is_called_when_every_keeper_only_retries() {
+    for fails in [false, true] {
+        let mut r = Rig::new(&["claude-1"]);
+        r.tick();
+        let mut told = Vec::new();
+        for n in 0..300 {
+            // It fails after two minutes, or is ended as silent after two hours.
+            if let Some(keeper) = r.keeper() {
+                r.prints(&keeper, &retries(n));
+                r.pass(1);
+                r.prints(&keeper, &retries(n));
+                r.pass(1);
+                if fails {
+                    r.end_as(&keeper, broken());
+                }
+            }
+            r.pass(1);
+            told.extend(r.shown().into_iter().map(|said| (n, said)));
+        }
+        assert!(r.sessions().len() > 2);
+        let [(n, said)] = &told[..] else {
+            panic!("{told:?}");
+        };
+        assert_eq!(said, NO_KEEPER);
+        assert!(*n < 20, "{n}");
+    }
+    // One that got through after a few tries, and thinks for long, is at work.
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    for n in 0..5 {
+        r.prints(&keeper, &retries(n));
+        r.pass(1);
+    }
+    r.pass(60);
+    assert_eq!(r.shown(), [""; 0]);
+}
+
+/// Only the owner can bring this keeper back. The computer sleeps once they were told, and not before: its
+/// tool may only have been out of reach, and is asked again meanwhile.
+#[test]
+fn the_computer_stays_awake_until_the_owner_was_told_that_nobody_is_the_keeper() {
+    for asked_for_a_time in [false, true] {
+        let mut r = Rig::new(&["claude-1", "codex-1"]);
+        *r.tools.choice.lock().unwrap() = Some(KeeperChoice {
+            who: Some("claude-1".to_string()),
+            at: r.clock.now(),
+        });
+        r.tick();
+        let keeper = r.keeper().unwrap();
+        if asked_for_a_time {
+            r.asks(&keeper, &["wait", "30m"]);
+            r.end(&keeper, "");
+            r.tools.accounts.lock().unwrap()[0].signed_in = false;
+            r.pass(29);
+        } else {
+            r.end_as(&keeper, signed_out());
+        }
+        r.pass(14);
+        assert!(r.keeper().is_none() && r.sup().keeps_awake());
+        r.pass(3);
+        assert_eq!(r.shown(), [NO_KEEPER]);
+        assert!(!r.sup().keeps_awake());
+        r.pass(60);
+        assert!(!r.sup().keeps_awake());
+        // It was only out of reach.
+        r.tools.back.lock().unwrap().push("claude-1".to_string());
+        r.pass(11);
+        assert!(r.keeper().is_some() && r.sup().keeps_awake());
+    }
 }
 
 // --- the accounts ---------------------------------------------------------------------------------

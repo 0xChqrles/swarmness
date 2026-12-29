@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use chrono::{DateTime, Utc};
 use hx_adapters::accounts::{self, can_start, Account};
@@ -16,7 +16,7 @@ use hx_bench::images;
 use hx_bench::keeper_loop::{who_is_next, DISK_LEFT};
 use hx_bench::notices::are_on;
 use hx_bench::records::{is_engine_running, open_verified_ledger};
-use hx_bench::versions::what_it_starts_from;
+use hx_bench::versions::{git_here, what_it_starts_from};
 use hx_core::keeper::{
     self, Call, GoalFile, Instrument, InstrumentState, Message, Role, Session, Status, Task,
     Version, PAGE,
@@ -212,12 +212,11 @@ pub const MOST_FILES: usize = 100_000;
 /// The files of a project by their paths in it, to name them: those that git tracks and new ones,
 /// without what it ignores for the owner. Without git all of them but the hidden ones.
 pub fn files_of(project: &Path, most: usize) -> Vec<String> {
-    let mut git = Command::new(usual("/usr/bin/git"));
+    let mut git = git_here();
     // A question changes nothing in the project, and starts no program that its settings name.
     git.args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"])
         .arg(project)
-        .args(["ls-files", "-z", "-c", "-o", "--exclude-standard"])
-        .stdin(Stdio::null());
+        .args(["ls-files", "-z", "-c", "-o", "--exclude-standard"]);
     let named = git.output().map(|out| out.stdout).unwrap_or_default();
     let named = String::from_utf8_lossy(&named);
     let named = named.split('\0').filter(|name| !name.is_empty());

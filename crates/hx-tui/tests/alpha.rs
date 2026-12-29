@@ -1499,6 +1499,42 @@ fn what_was_copied_goes_with_the_words_that_it_was_pasted_into() {
     assert_eq!(a.paste(""), None);
 }
 
+/// The clipboard may take seconds to answer, and the owner goes on meanwhile.
+#[test]
+fn what_was_copied_reaches_the_field_whatever_is_in_front_by_then() {
+    let mut blocked = at_rest().view();
+    blocked.keeper = Some("agy".to_string());
+    type GoesOn = fn(&mut App);
+    let goes_on: [(&str, View, GoesOn); 4] = [
+        ("the keeper", blocked, |a| {
+            assert_eq!(enter(a), Some(Do::AskModels));
+        }),
+        ("the accounts", at_rest().view(), |a| {
+            click(a, "Accounts");
+        }),
+        ("the list", at_rest().view(), |a| {
+            press(a, &[KeyCode::Esc; 2]);
+        }),
+        ("the panel", no_goal(&["claude-1"]), |a| {
+            press(a, &[KeyCode::Tab]);
+        }),
+    ];
+    for (front, view, goes_on) in goes_on {
+        let copied = [
+            (Copied::Text("commas".to_string()), "As here: commas"),
+            (image("one"), "As here: [image 1]"),
+        ];
+        for (copied, typed) in copied {
+            let mut a = app(view.clone());
+            a.paste("As here: ");
+            assert_eq!(a.paste(""), Some(Do::Paste));
+            goes_on(&mut a);
+            a.pasted(Ok(copied));
+            assert_eq!(a.composer.text(), typed, "{front}");
+        }
+    }
+}
+
 #[test]
 fn an_image_that_is_dropped_on_the_window_is_taken() {
     let dir = tempfile::tempdir().unwrap();
@@ -1572,6 +1608,35 @@ fn esc_closes_the_list_of_files_and_nothing_else() {
     assert_eq!(esc(&mut a), Some(Do::Interrupt));
 }
 
+/// Whatever was in front meanwhile, the next Enter sends the words as they are.
+#[test]
+fn a_list_of_files_that_was_closed_stays_closed_behind_another_page() {
+    let look = || Some(Do::Say("Look at @ord".to_string()));
+    let mut a = app(at_rest().view());
+    names(&mut a, "Look at @ord");
+    esc(&mut a);
+    for code in [KeyCode::Tab, KeyCode::BackTab] {
+        press(&mut a, &[code]);
+        words(&mut a);
+    }
+    assert_eq!(enter(&mut a), look());
+    // What did not arrive comes back while the owner looks at the workers.
+    press(&mut a, &[KeyCode::Tab]);
+    words(&mut a);
+    a.end(Some("No answer yet.".to_string()));
+    words(&mut a);
+    press(&mut a, &[KeyCode::BackTab]);
+    assert_eq!(enter(&mut a), look());
+    // One that is open is there again.
+    a.end(None);
+    a.composer.insert("@ord");
+    assert!(words(&mut a).contains("old/order.py"));
+    click(&mut a, "Workers");
+    assert!(!words(&mut a).contains("old/order.py"));
+    click(&mut a, "Chat");
+    assert!(words(&mut a).contains("old/order.py"));
+}
+
 #[test]
 fn without_a_file_that_fits_the_keys_do_what_they_do_else() {
     for typed in ["me@order", "@", "@nothing", "@old/order.py", "@order "] {
@@ -1638,11 +1703,39 @@ fn a_name_that_nobody_is_typing_opens_no_list() {
 }
 
 #[test]
+fn while_files_are_offered_tab_is_named_nowhere_as_the_key_of_the_next_part() {
+    let mut a = app(at_rest().view());
+    let is_named = |a: &mut App| rows(a, (140, 42)).join(" ").contains("tab next");
+    assert!(is_named(&mut a));
+    names(&mut a, "See @ord");
+    assert!(!is_named(&mut a));
+    esc(&mut a);
+    assert!(is_named(&mut a));
+}
+
+#[test]
 fn a_file_is_taken_with_the_mouse() {
     let mut a = app(at_rest().view());
     names(&mut a, "See @ord");
     assert_eq!(click(&mut a, "app/orders.py"), None);
     assert_eq!(a.composer.text(), "See @app/orders.py ");
+}
+
+/// The line of air above them had the last result under it.
+#[test]
+fn what_the_offered_files_cover_cannot_be_pressed() {
+    let mut h = at_rest();
+    h.call("c1", Some("t1.1"), Some("ended"), "41 of 44");
+    for typed in ["@dates", "@ord"] {
+        let mut a = app(h.view());
+        assert!(words(&mut a).contains("Last result, t1.1"));
+        names(&mut a, typed);
+        let all = rows(&mut a, (80, 24));
+        let blank = (0..all.len()).filter(|y| all[*y].trim().is_empty());
+        for y in blank {
+            assert_eq!(click_at(&mut a, (10, y)), None, "{typed} {y} {all:#?}");
+        }
+    }
 }
 
 #[test]
@@ -1665,8 +1758,30 @@ fn the_files_are_read_when_a_name_begins_and_again_after_a_while() {
 
 #[test]
 fn the_files_are_those_that_git_names_and_else_those_that_are_not_hidden() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = dir.path();
+    // It runs in a process of its own: what the owner ignores everywhere counts, and what their
+    // terminal says of another repository does not.
+    let Some(project) = std::env::var_os("PROJECT") else {
+        let dir = tempfile::tempdir().unwrap();
+        let place = |name: &str| {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+            dir.path().join(name)
+        };
+        std::fs::write(place("home/.config/git").join("ignore"), "*.own\n").unwrap();
+        git(&place("other"), &["init", "-q"]);
+        let name = "the_files_are_those_that_git_names_and_else_those_that_are_not_hidden";
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env("HOME", place("home"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env("GIT_DIR", place("other/.git"))
+            .env("PROJECT", place("project"))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains("1 passed"), "{said}");
+        return;
+    };
+    let project = Path::new(&project);
     for file in ["b.txt", "in/é a.txt", "in/.hidden", "out/big.bin", ".rules"] {
         let file = project.join(file);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -1677,6 +1792,7 @@ fn the_files_are_those_that_git_names_and_else_those_that_are_not_hidden() {
     assert_eq!(files_of(project, MOST_FILES), all);
     git(project, &["init", "-q"]);
     std::fs::write(project.join(".gitignore"), "out/\n").unwrap();
+    std::fs::write(project.join("a.own"), "x").unwrap();
     git(project, &["add", "b.txt", ".gitignore"]);
     let named = [
         ".gitignore",
@@ -1695,6 +1811,43 @@ fn the_files_are_those_that_git_names_and_else_those_that_are_not_hidden() {
     let near = [".gitignore", ".rules", "b.txt", "link"];
     assert_eq!(files_of(project, 4), near);
     assert!(files_of(&project.join("nowhere"), MOST_FILES).is_empty());
+}
+
+/// The settings of a project can name one that brings what is missing.
+#[test]
+fn looking_at_a_project_starts_no_program_that_fetches() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("shop");
+    std::fs::create_dir(&project).unwrap();
+    git(&project, &["init", "-q"]);
+    std::fs::write(project.join(".gitignore"), "out/\n").unwrap();
+    git(&project, &["add", ".gitignore"]);
+    git(&project, &["commit", "-qm", "One"]);
+    git(&project, &["update-index", "--skip-worktree", ".gitignore"]);
+    std::fs::remove_file(project.join(".gitignore")).unwrap();
+    std::fs::write(project.join("new.txt"), "x").unwrap();
+    // `printf 'out/\n' | git hash-object --stdin`
+    let missing = "89/f9ac04aac6c8ee66e158853e7d0439b3ec782d";
+    std::fs::remove_file(project.join(".git/objects").join(missing)).unwrap();
+    let (program, ran) = (dir.path().join("program"), dir.path().join("ran"));
+    std::fs::write(&program, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (name, value) in [
+        ("core.repositoryformatversion", "1"),
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.url", "/nowhere"),
+        ("remote.origin.uploadpack", program.to_str().unwrap()),
+    ] {
+        git(&project, &["config", name, value]);
+    }
+    assert_eq!(files_of(&project, MOST_FILES), [".gitignore", "new.txt"]);
+    assert!(start_line(&project).contains("from the last commit"));
+    assert!(!ran.exists());
+    // The program is one that git would start.
+    git(&project, &["status"]);
+    assert!(ran.exists());
 }
 
 #[test]
@@ -1766,6 +1919,20 @@ fn up_brings_back_what_the_owner_said() {
     words(&mut a);
     press(&mut a, &[up]);
     assert_eq!(a.composer.text(), "A goal");
+}
+
+#[test]
+fn a_draft_is_not_lost_when_a_message_fails_while_an_earlier_one_is_looked_at() {
+    let mut a = app(at_rest().view());
+    a.paste("Send this");
+    let act = enter(&mut a).unwrap();
+    a.begin(&act);
+    a.paste("my long draft");
+    words(&mut a);
+    press(&mut a, &[KeyCode::Up]);
+    assert_eq!(a.composer.text(), "Do it");
+    a.end(Some("No answer yet.".to_string()));
+    assert_eq!(a.composer.text(), "Send this\nmy long draft");
 }
 
 #[test]
@@ -2878,6 +3045,36 @@ fn going_back_does_not_get_in_the_way_of_a_message() {
     assert_eq!(a.composer.text(), "Third.");
 }
 
+/// Two places at once: what stood in the field before each of them comes back at the end.
+#[test]
+fn going_back_twice_loses_nothing_that_was_typed() {
+    let mut h = at_rest();
+    h.message("n1", "owner", "First.", None);
+    h.message("n2", "owner", "Second.", None);
+    let failed = || Some("No answer yet. Try once more.".to_string());
+    for (failed, before) in [
+        (None, "Old draft.\nNew draft."),
+        (failed(), "Old draft.\nSecond.\nNew draft."),
+    ] {
+        let mut a = app(h.view());
+        let back = |a: &mut App, typed: &str, ups: usize| {
+            a.paste(typed);
+            press(a, &[KeyCode::Esc; 2]);
+            press(a, &vec![KeyCode::Up; ups]);
+            press(a, &[KeyCode::Enter; 2]);
+        };
+        back(&mut a, "Old draft.", 1);
+        let act = enter(&mut a).unwrap();
+        assert_eq!(act, Do::SayInstead("n2".into(), "Second.".into()));
+        a.begin(&act);
+        back(&mut a, "New draft.", 2);
+        a.end(failed);
+        assert_eq!(a.composer.text(), "First.");
+        esc(&mut a);
+        assert_eq!(a.composer.text(), before);
+    }
+}
+
 #[test]
 fn a_long_list_to_go_back_to_keeps_the_chosen_one_in_sight() {
     let mut h = at_rest();
@@ -3012,7 +3209,8 @@ fn git(repo: &Path, args: &[&str]) {
     git.arg("-C")
         .arg(repo)
         .args(["-c", "user.name=t", "-c", "user.email=t@t"]);
-    git.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    git.env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("GIT_DIR");
     let out = git.args(args).output().unwrap();
     assert!(out.status.success(), "{out:?}");
 }
@@ -3903,6 +4101,31 @@ fn a_task_that_never_began_and_a_dashboard_that_is_down_say_why() {
     assert!(words(&mut a).contains(trouble));
     let narrow = rows(&mut a, (72, 24));
     assert!(narrow[0].contains("Dashboard"), "{}", narrow[0]);
+}
+
+/// In the narrowest windows it stands nowhere else.
+#[test]
+fn the_settings_say_why_the_dashboard_is_down_in_every_window() {
+    let mut h = at_rest();
+    h.page("o1");
+    h.message("n1", "keeper", "Take it.", Some("t1.1"));
+    let mut v = h.view();
+    let trouble = "Another program uses the address of the page, http://localhost:4711.";
+    v.page_trouble = Some(trouble.to_string());
+    for size in [(40, 12), (45, 12), (60, 13), (60, 14), (80, 12), (60, 20)] {
+        let mut a = app(v.clone());
+        press(&mut a, &[KeyCode::BackTab]);
+        assert!(page(&mut a, size).contains(trouble), "{size:?}");
+        // The chosen row stays in sight, also above a long message, and a press takes the one it is on.
+        press(&mut a, &[KeyCode::Down; 7]);
+        a.say(
+            "No browser opens here. It is at http://localhost:4711.".to_string(),
+            false,
+        );
+        let all = rows(&mut a, size);
+        let last = place_of(&all, "Leave, work goes on");
+        assert_eq!(click_at(&mut a, last), Some(Do::Leave), "{size:?}");
+    }
 }
 
 /// Nobody answers in the place of the keeper that was picked: the prompt is blocked, says why, and leads to
