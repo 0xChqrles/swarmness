@@ -716,26 +716,35 @@ impl App {
             }
             return;
         };
-        match (&mut self.rewording, rewording) {
-            // Meanwhile the field holds other words, meant for another place.
-            (Some(open), None) if !sent.is_empty() => {
-                let all = format!("{sent}\n{}", open.before);
-                open.before = all.trim_end().to_string();
-                return self.say(why, false);
-            }
-            (open, Some(failed)) => *open = Some(failed),
-            _ => {}
-        }
         self.put_before(&sent);
+        match rewording {
+            // It is still meant for the same place, unless the owner went to another one meanwhile.
+            Some(failed) if self.rewording.is_none() => self.rewording = Some(failed),
+            Some(failed) => self.put_before(&failed.before),
+            None => {}
+        }
         self.say(why, false);
     }
 
-    /// Puts words into the field, before what was typed since.
+    /// Puts words into the field, before what was typed since. While the field holds other words,
+    /// meant for another place, they wait behind those.
     fn put_before(&mut self, words: &str) {
-        if !words.is_empty() {
-            let all = format!("{words}\n{}", self.composer.text());
-            self.fill(all.trim_end());
+        if words.is_empty() {
+            return;
         }
+        let all = |since: &str| format!("{words}\n{since}").trim_end().to_string();
+        if let Some(open) = &mut self.rewording {
+            open.before = all(&open.before);
+            return;
+        }
+        // What Up has brought back is not what they typed.
+        let recalled = self.recalled.take();
+        let recalled = recalled.filter(|r| r.text == self.composer.text());
+        let all = match recalled {
+            Some(recalled) => all(&recalled.draft),
+            None => all(self.composer.text()),
+        };
+        self.fill(&all);
     }
 
     /// Puts a whole text into the field. A name at its end is not being typed.

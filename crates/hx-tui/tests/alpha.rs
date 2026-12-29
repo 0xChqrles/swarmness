@@ -1862,6 +1862,20 @@ fn up_brings_back_what_the_owner_said() {
 }
 
 #[test]
+fn a_draft_is_not_lost_when_a_message_fails_while_an_earlier_one_is_looked_at() {
+    let mut a = app(at_rest().view());
+    a.paste("Send this");
+    let act = enter(&mut a).unwrap();
+    a.begin(&act);
+    a.paste("my long draft");
+    words(&mut a);
+    press(&mut a, &[KeyCode::Up]);
+    assert_eq!(a.composer.text(), "Do it");
+    a.end(Some("No answer yet.".to_string()));
+    assert_eq!(a.composer.text(), "Send this\nmy long draft");
+}
+
+#[test]
 fn the_settings_have_what_can_be_done_now() {
     let shown = |view: View| {
         let mut a = app(view);
@@ -2969,6 +2983,36 @@ fn going_back_does_not_get_in_the_way_of_a_message() {
     assert_eq!(a.waiting(), None);
     esc(&mut a);
     assert_eq!(a.composer.text(), "Third.");
+}
+
+/// Two places at once: what stood in the field before each of them comes back at the end.
+#[test]
+fn going_back_twice_loses_nothing_that_was_typed() {
+    let mut h = at_rest();
+    h.message("n1", "owner", "First.", None);
+    h.message("n2", "owner", "Second.", None);
+    let failed = || Some("No answer yet. Try once more.".to_string());
+    for (failed, before) in [
+        (None, "Old draft.\nNew draft."),
+        (failed(), "Old draft.\nSecond.\nNew draft."),
+    ] {
+        let mut a = app(h.view());
+        let back = |a: &mut App, typed: &str, ups: usize| {
+            a.paste(typed);
+            press(a, &[KeyCode::Esc; 2]);
+            press(a, &vec![KeyCode::Up; ups]);
+            press(a, &[KeyCode::Enter; 2]);
+        };
+        back(&mut a, "Old draft.", 1);
+        let act = enter(&mut a).unwrap();
+        assert_eq!(act, Do::SayInstead("n2".into(), "Second.".into()));
+        a.begin(&act);
+        back(&mut a, "New draft.", 2);
+        a.end(failed);
+        assert_eq!(a.composer.text(), "First.");
+        esc(&mut a);
+        assert_eq!(a.composer.text(), before);
+    }
 }
 
 #[test]
