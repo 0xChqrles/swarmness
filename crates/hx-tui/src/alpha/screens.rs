@@ -1583,8 +1583,10 @@ fn history(app: &App, buf: &mut Buffer, page: Rect, chosen: usize) {
     for trouble in watched(&app.view).iter().filter_map(|s| s.trouble.as_ref()) {
         now.say(trouble, ink(theme::STOP));
     }
-    now.draw(buf, level(room, 1, room.height), 0);
-    let list = level(room, 1 + now.height() + air(room), room.height);
+    // The sets keep half of the room, however many services are down.
+    let high = now.height().min(room.height / 2);
+    now.draw(buf, level(room, 1, high), 0);
+    let list = level(room, 1 + high + air(room), room.height);
     let skip = (chosen as u16 + 1).saturating_sub(list.height);
     for (i, o) in app.view.instruments.iter().rev().enumerate() {
         let Some(at) = (i as u16).checked_sub(skip).map(|y| row(list, y)) else {

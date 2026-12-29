@@ -835,6 +835,25 @@ fn what_is_watched_is_said_beside_the_talk() {
         assert!(said.contains("Settings Keeper"), "{said}");
     }
 
+    // However many are down, the sets under them can be chosen in sight.
+    let mut other = at_rest();
+    for n in 1..=5 {
+        other.service(&format!("o{n}"), &format!("feed-{n}"));
+    }
+    let mut all_down = other.view();
+    for s in &mut all_down.services {
+        s.trouble = Some(format!(
+            "The {} failed, exit code 1. I start it again.",
+            s.name
+        ));
+    }
+    let mut a = app(all_down);
+    choose(&mut a, "Instruments");
+    let said = page(&mut a, (40, 12));
+    assert!(said.contains("The feed-1 failed"), "{said}");
+    let first = clock(other.view().instruments[4].at, Utc::now());
+    assert!(said.contains(&format!("feed-5 {first}")), "{said}");
+
     // What does not fit is counted, and the name of one that is down is cut before what it says.
     let mut many = two.clone();
     for name in ["mail", "prices", "weather-at-sea", "tides"] {
