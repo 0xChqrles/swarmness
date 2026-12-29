@@ -1773,9 +1773,9 @@ fn a_long_talk_is_short_in_the_prompt_and_whole_in_a_file() {
     // 300 characters, of more than one byte each, and what comes after them.
     let long = |n: usize| format!("{n:03}\nowner: {}END{n}", "é".repeat(289));
     let shown = |n: usize| long(n).replace('\n', "\n  ");
-    let says = |r: &mut Rig, n: usize| {
+    let says = |r: &mut Rig, text: String| {
         let id = next_id(r.l(), "n").unwrap();
-        let said = json!({"id": id, "who": "keeper", "text": long(n)});
+        let said = json!({"id": id, "who": "keeper", "text": text});
         let ledger = r.sup().ledger_mut();
         ledger.append("message.said", "runner", said).unwrap();
     };
@@ -1789,14 +1789,14 @@ fn a_long_talk_is_short_in_the_prompt_and_whole_in_a_file() {
     r.tick();
     let of_owner = format!("Mind this: {}LAST", "word ".repeat(200));
     r.owner_says(&of_owner);
-    (1..=10).for_each(|n| says(&mut r, n));
+    (1..=10).for_each(|n| says(&mut r, long(n)));
     fs::write(&file, "from before").unwrap();
     let prompt = next_prompt(&mut r);
     assert!((1..=10).all(|n| prompt.contains(&format!("you: {}\n", shown(n)))));
     assert!(!prompt.contains("talk.md") && !file.exists(), "{prompt}");
 
     // One more, and the first is cut. Its second line is still no message of the owner.
-    says(&mut r, 11);
+    says(&mut r, long(11));
     let prompt = next_prompt(&mut r);
     let cut = |n: usize| format!("you: {}…\n", shown(n).split("END").next().unwrap());
     assert!(prompt.contains(&cut(1)), "{prompt}");
@@ -1809,7 +1809,7 @@ fn a_long_talk_is_short_in_the_prompt_and_whole_in_a_file() {
     // The owner goes back to here later.
     r.owner_says("Which one?");
     let here = messages(r.l()).unwrap().pop().unwrap().id;
-    (12..=63).for_each(|n| says(&mut r, n));
+    (12..=63).for_each(|n| says(&mut r, long(n)));
     let prompt = next_prompt(&mut r);
     assert!(
         prompt.contains("with 3 from the start left out"),
@@ -1836,6 +1836,15 @@ fn a_long_talk_is_short_in_the_prompt_and_whole_in_a_file() {
     r.tick();
     let prompt = r.prompt(&r.keeper().unwrap());
     assert!(!prompt.contains("talk.md") && !file.exists(), "{prompt}");
+
+    // A few huge ones are cut too: a prompt of a megabyte starts no program on a Mac.
+    let huge = "é".repeat(120_000);
+    (1..=10).for_each(|n| says(&mut r, format!("{n} {huge}")));
+    let prompt = next_prompt(&mut r);
+    assert!(prompt.len() < 500_000, "{}", prompt.len());
+    assert!(prompt.contains("you: 1 é") && prompt.contains("`talk.md`"));
+    let whole = fs::read_to_string(&file).unwrap();
+    assert!((1..=10).all(|n| whole.contains(&format!("you: {n} {huge}\n"))));
 }
 
 /// Also before the start: the goal gets other words, and it is the same goal with the same work.

@@ -12,6 +12,8 @@ const WORKER_HONESTY: &str = "Do not fake numbers or make anything look better t
 
 /// So many of the keeper's own messages, the last ones, are whole in its prompt. PROPOSED.
 const WHOLE: usize = 10;
+/// Unless one has more characters than this: a Mac starts no program with a megabyte. PROPOSED.
+const LONGEST: usize = 10_000;
 /// Of so many before those the beginning is there, and older ones are left out. PROPOSED.
 const CUT: usize = 50;
 /// How many characters such a beginning has. PROPOSED.
@@ -32,8 +34,8 @@ pub fn talk_to_read(goal: &str, messages: &[Message]) -> (String, Option<String>
             if later >= WHOLE + CUT {
                 continue;
             }
-            let end = m.text.char_indices().nth(BEGINNING);
-            if let Some((end, _)) = end.filter(|_| later >= WHOLE) {
+            let room = if later < WHOLE { LONGEST } else { BEGINNING };
+            if let Some((end, _)) = m.text.char_indices().nth(room) {
                 is_cut = true;
                 said += &line_of(m.who, &format!("{}…", &m.text[..end]));
                 continue;
@@ -52,7 +54,7 @@ pub fn talk_to_read(goal: &str, messages: &[Message]) -> (String, Option<String>
         n => format!(", with {n} from the start left out"),
     };
     let note = format!(
-        "Older messages of yours are cut at `…`{left_out}: the whole talk is in `talk.md`, in this folder.\n"
+        "Older and very long messages of yours are cut at `…`{left_out}: the whole talk is in `talk.md`, in this folder.\n"
     );
     (note + &said, Some(whole))
 }
