@@ -3,7 +3,7 @@
 //! hx never sees a sign-in. It gives every account its own folder, starts the tool's own login
 //! command there, and asks the tool afterwards whether it worked.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read};
@@ -999,7 +999,11 @@ pub fn rename(root: &Path, id: &str, name: &str) -> Result<()> {
             name: Some(name.to_string()),
             ..present_account(root, id)?
         };
-        write_account(root, &account)
+        write_account(root, &account)?;
+        // Its tool may not say whose it is before it is removed. A name is given all the same when it
+        // cannot be remembered.
+        let _ = change_remembered(root, id, |one| one.name = name.to_string());
+        Ok(())
     })
 }
 
@@ -1071,7 +1075,12 @@ pub fn remove(root: &Path, id: &str, is_at_work: impl Fn() -> bool) -> Result<()
         limits: Limits::default(),
         ..account
     };
-    locked(root, || write_account(root, &left))
+    locked(root, || {
+        write_account(root, &left)?;
+        // Another account can have the number from now on.
+        let _ = change_remembered(root, id, |one| one.id.clear());
+        Ok(())
+    })
 }
 
 /// `true` when the tool is signed out: it says so afterwards, and either its logout went well or its
@@ -1415,15 +1424,52 @@ pub fn whose(root: &Path, account: &Account) -> Result<Option<Whose>> {
 struct Names {
     /// Made once for this computer.
     salt: String,
-    /// By the fingerprint of who is signed in.
-    names: BTreeMap<String, Remembered>,
+    names: BTreeSet<Remembered>,
 }
 
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct Remembered {
-    name: String,
-    /// The account that has or had it.
+    /// The fingerprint of who is signed in. Two accounts can have the same one.
+    print: String,
+    /// The account that has the name. Empty: it was removed.
     id: String,
+    name: String,
+}
+
+/// Under the lock of [`locked`]. A file that cannot be understood is begun anew: the accounts that are
+/// there write their names again.
+fn change_names(root: &Path, change: impl FnOnce(&mut Names) -> Result<()>) -> Result<()> {
+    let file = root.join("names.json");
+    let mut known: Names = match fs::read(&file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Names::default(),
+        read => serde_json::from_slice(&read?).unwrap_or_default(),
+    };
+    if known.salt.is_empty() {
+        let mut random = [0; 32];
+        File::open("/dev/urandom")?.read_exact(&mut random)?;
+        known.salt = sha256_hex(&random);
+    }
+    let before = known.names.clone();
+    change(&mut known)?;
+    match known.names == before {
+        true => Ok(()),
+        false => write_json(&file, &known),
+    }
+}
+
+/// Changes what is remembered of the account `id`, if something is.
+fn change_remembered(root: &Path, id: &str, how: impl Fn(&mut Remembered)) -> Result<()> {
+    change_names(root, |known| {
+        let all = std::mem::take(&mut known.names).into_iter();
+        let all = all.map(|mut one| {
+            if one.id == id {
+                how(&mut one);
+            }
+            one
+        });
+        known.names = all.filter(|one| !one.name.is_empty()).collect();
+        Ok(())
+    })
 }
 
 /// Remembers the name of an account, or forgets the one that was taken away, now that its tool has
@@ -1440,45 +1486,31 @@ pub fn remember_name(root: &Path, of: &Account, whose: &Whose, is_new: bool) -> 
         if account.signed_in_at != of.signed_in_at {
             return Ok(());
         }
-        let file = root.join("names.json");
-        let mut known: Names = match fs::read(&file) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Names::default(),
-            read => serde_json::from_slice(&read?)?,
-        };
-        if known.salt.is_empty() {
-            let mut random = [0; 32];
-            File::open("/dev/urandom")?.read_exact(&mut random)?;
-            known.salt = sha256_hex(&random);
-        }
-        let vendor = of.vendor.as_str();
-        let who = json!([known.salt, vendor, whose.address, whose.organization]);
-        let print = sha256_hex(who.to_string().as_bytes());
-        let before = known.names.get(&print).cloned();
-        let id = of.id.clone();
-        match (account.name.clone(), before) {
-            (None, Some(before)) if is_new || before.id == id => {
-                account.name = Some(before.name.clone());
+        change_names(root, |known| {
+            let vendor = of.vendor.as_str();
+            let who = json!([known.salt, vendor, whose.address, whose.organization]);
+            let print = sha256_hex(who.to_string().as_bytes());
+            let is_its = |one: &&Remembered| {
+                one.print == print && (one.id == of.id || is_new && one.id.is_empty())
+            };
+            // Its own stands behind one of an account that is gone.
+            let before = known.names.iter().rfind(is_its).cloned();
+            known.names.retain(|one| one.id != of.id);
+            if let Some(before) = &before {
+                known.names.remove(before);
+            }
+            let name = account.name.clone().or(before.map(|before| before.name));
+            let name = name.filter(|name| !name.is_empty());
+            if account.name != name {
+                account.name = name.clone();
                 write_account(root, &account)?;
-                known.names.insert(print, Remembered { id, ..before });
-                write_json(&file, &known)
             }
-            (Some(name), _) if name.is_empty() => {
-                if known.names.remove(&print).is_some() {
-                    write_json(&file, &known)?;
-                }
-                account.name = None;
-                write_account(root, &account)
-            }
-            (Some(name), before) => {
-                let now = Remembered { name, id };
-                if before.as_ref() == Some(&now) {
-                    return Ok(());
-                }
-                known.names.insert(print, now);
-                write_json(&file, &known)
-            }
-            _ => Ok(()),
-        }
+            let id = of.id.clone();
+            known
+                .names
+                .extend(name.map(|name| Remembered { print, id, name }));
+            Ok(())
+        })
     })
 }
 

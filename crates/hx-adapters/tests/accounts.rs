@@ -1791,6 +1791,84 @@ fn a_name_comes_back_with_the_account() {
     }
 }
 
+/// The tool of `codex` names no organization: here all its accounts look the same.
+fn names_its_owner(root: &Path, id: &str, is_new: bool) -> Option<String> {
+    let find = || load(root).unwrap().into_iter().find(|a| a.id == id);
+    let account = find().unwrap();
+    let who = whose(root, &account).unwrap().unwrap();
+    remember_name(root, &account, &who, is_new).unwrap();
+    find().unwrap().name
+}
+
+/// The number and the name that the next account gets.
+fn connects(root: &Path) -> (String, Option<String>) {
+    let id = sign_in(root, ProviderKind::Codex, None).id;
+    let name = names_its_owner(root, &id, true);
+    (id, name)
+}
+
+#[test]
+fn two_accounts_that_look_the_same_keep_their_own_names() {
+    tools();
+    let _there = ALL_THERE.read();
+    let root = TempDir::new().unwrap();
+    let root = root.path();
+    assert_eq!(connects(root), ("codex-1".to_string(), None));
+    rename(root, "codex-1", "home").unwrap();
+    names_its_owner(root, "codex-1", false);
+    // The name of one that is there is not given to another one.
+    assert_eq!(connects(root), ("codex-2".to_string(), None));
+    rename(root, "codex-2", "work").unwrap();
+    for id in ["codex-2", "codex-1"] {
+        names_its_owner(root, id, false);
+    }
+    remove(root, "codex-2", || false).unwrap();
+    names_its_owner(root, "codex-1", false);
+    let work = Some("work".to_string());
+    assert_eq!(connects(root), ("codex-2".to_string(), work));
+}
+
+/// The tool may not say whose it is any more before the account is removed.
+#[test]
+fn a_name_that_was_changed_or_taken_away_does_not_come_back() {
+    tools();
+    let _there = ALL_THERE.read();
+    let root = TempDir::new().unwrap();
+    let root = root.path();
+    connects(root);
+    rename(root, "codex-1", "work").unwrap();
+    names_its_owner(root, "codex-1", false);
+    for (name, back) in [("home", Some("home".to_string())), ("", None)] {
+        rename(root, "codex-1", name).unwrap();
+        remove(root, "codex-1", || false).unwrap();
+        assert_eq!(connects(root), ("codex-1".to_string(), back));
+    }
+    // What is remembered of the one that had the number before stays as it is.
+    rename(root, "codex-1", "work").unwrap();
+    names_its_owner(root, "codex-1", false);
+    remove(root, "codex-1", || false).unwrap();
+    sign_in(root, ProviderKind::Codex, None);
+    rename(root, "codex-1", "other").unwrap();
+    let names = fs::read_to_string(root.join("names.json")).unwrap();
+    assert!(names.contains("work") && !names.contains("other"));
+}
+
+#[test]
+fn names_that_cannot_be_read_are_begun_anew() {
+    tools();
+    let _there = ALL_THERE.read();
+    let root = TempDir::new().unwrap();
+    let root = root.path();
+    connects(root);
+    rename(root, "codex-1", "work").unwrap();
+    for broken in ["", r#"{"names":[]}"#] {
+        fs::write(root.join("names.json"), broken).unwrap();
+        names_its_owner(root, "codex-1", false);
+        let names = fs::read_to_string(root.join("names.json")).unwrap();
+        assert!(names.contains("work"));
+    }
+}
+
 /// One address can have a plan of its own and one of a company.
 #[test]
 fn an_account_of_a_company_has_a_name_of_its_own() {
