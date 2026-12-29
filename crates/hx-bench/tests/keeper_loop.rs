@@ -27,7 +27,8 @@ use hx_adapters::types::{
     ProviderKind, QuotaProbeRow, SessionHandle, PAID_USAGE,
 };
 use hx_adapters::{
-    is_process_group_alive, spawn_in_process_group, stop_process_group, AdapterError,
+    is_process_group_alive, parse_claude_stream, spawn_in_process_group, stop_process_group,
+    AdapterError,
 };
 use hx_bench::ask::{parse, Reply, Request};
 use hx_bench::common::Result as BenchResult;
@@ -102,7 +103,14 @@ impl Adapter for Player {
         let raw_stderr = spec.raw_dir.join("stderr.txt");
         fs::write(&raw_stdout, "")?;
         fs::write(&raw_stderr, "")?;
-        let child = spawn_in_process_group(Command::new("/bin/sleep").arg("300"))?;
+        let child = match spec.model.as_str() {
+            // It takes its time to end.
+            "slow" => {
+                let sleeps = "exec 2>&-; trap 'sleep 0.7; exit' TERM; while :; do sleep 0.05; done";
+                spawn_in_process_group(Command::new("/bin/sh").args(["-c", sleeps]))?
+            }
+            _ => spawn_in_process_group(Command::new("/bin/sleep").arg("300"))?,
+        };
         Ok(SessionHandle {
             tool_version: "1.2.3".to_string(),
             pid: child.id(),
@@ -116,8 +124,18 @@ impl Adapter for Player {
     }
 
     fn events(&self, handle: &SessionHandle) -> Result<ParsedStream, AdapterError> {
+        let stream = fs::read_to_string(&handle.raw_stdout)?;
+        let quota_samples = match self.vendor {
+            ProviderKind::Claude => {
+                parse_claude_stream(&stream, "", None, None, &*self.clock).quota_samples
+            }
+            _ => Vec::new(),
+        };
         let Ok(raw) = fs::read(end_file(handle)) else {
-            return Ok(ParsedStream::default());
+            return Ok(ParsedStream {
+                quota_samples,
+                ..ParsedStream::default()
+            });
         };
         let played: Played = serde_json::from_slice(&raw)?;
         let at = self.clock.now();
@@ -128,6 +146,7 @@ impl Adapter for Player {
                 .collect(),
             auth_error: played.auth_error,
             models: played.models,
+            quota_samples,
             ..ParsedStream::default()
         })
     }
@@ -4108,8 +4127,10 @@ fn an_account_with_paid_usage_works_inside_its_plan() {
     assert_eq!(r.live().len(), 2);
     drop(slow);
     r.until("both have ended", |r| r.worker("t1").is_none());
-    // One reading in all that time, and one before the next keeper started elsewhere.
-    assert_eq!(reads.count.load(Ordering::SeqCst), before + 2);
+    // Two readings in all that time, and one before the next keeper started elsewhere.
+    r.until("both are answered", |r| {
+        r.tools.reads.count.load(Ordering::SeqCst) == before + 3
+    });
 
     // The work is kept, and another account goes on.
     let ended = r.sessions();
@@ -4182,9 +4203,10 @@ fn without_a_reading_for_ten_minutes_nothing_runs_on_paid_usage() {
     assert_eq!(first.words.as_deref(), Some(NO_NUMBER));
     r.until("another one is the keeper", |r| r.keeper().is_some());
     assert_eq!(r.keeper().unwrap().account, "claude-2");
-    // An account without paid usage is not asked again and again.
+    // An account without paid usage is not asked again and again: its start had no answer either.
+    r.reads();
     let count = r.tools.reads.count.load(Ordering::SeqCst);
-    r.pass(9);
+    r.pass(8);
     assert_eq!(r.tools.reads.count.load(Ordering::SeqCst), count);
 }
 
@@ -4208,20 +4230,209 @@ fn what_one_goal_reads_of_paid_usage_counts_for_every_goal() {
     assert_eq!(other.sessions()[0].end, Some(SessionEnd::Limit));
 }
 
+/// What Claude says in its stream when paid usage is on and 9 % are left, with other fields.
+fn limit_line(changes: Value) -> String {
+    let mut info = json!({"status": "allowed_warning", "rateLimitType": "five_hour",
+        "utilization": 0.91, "overageStatus": "allowed", "isUsingOverage": false,
+        "overageEnabled": true});
+    let fields = info.as_object_mut().unwrap();
+    fields.extend(changes.as_object().unwrap().clone());
+    let line = json!({"type": "rate_limit_event", "rate_limit_info": info});
+    format!("{line}\n")
+}
+
+/// `paid_rig`, where nobody else can go on. Its keeper runs.
+fn alone_on_paid_usage(used: f64) -> Rig {
+    let mut r = paid_rig(used);
+    r.tools.accounts.lock().unwrap()[1].signed_in = false;
+    r.tick();
+    assert_eq!(r.keeper().unwrap().account, "claude-1");
+    r
+}
+
+/// The whole stream is read again when a session ends, and what it said an hour ago is no news.
+#[test]
+fn an_old_line_does_not_take_the_place_of_a_newer_reading() {
+    for fails in [false, true] {
+        let mut r = alone_on_paid_usage(0.5);
+        let keeper = r.keeper().unwrap();
+        let resets_at = (r.clock.now() + Duration::hours(4)).timestamp();
+        let said = json!({"utilization": 0.76, "resetsAt": resets_at});
+        r.prints(&keeper, &limit_line(said));
+        r.tick();
+        assert_eq!(r.limits().windows[FIVE_HOURS].used, 0.76);
+        r.uses(0.93);
+        r.tools.reads.fail.store(fails, Ordering::SeqCst);
+        r.pass(if fails { 11 } else { 2 });
+        r.until("it has ended", |r| r.keeper().is_none());
+        r.pass(3);
+        assert_eq!(r.live(), []);
+        let used = r.limits().windows.get(FIVE_HOURS).map(|w| w.used);
+        assert_eq!(used, (!fails).then_some(0.93));
+    }
+}
+
+#[test]
+fn a_reading_that_began_before_a_line_does_not_open_the_account_again() {
+    let mut r = alone_on_paid_usage(0.5);
+    let keeper = r.keeper().unwrap();
+    let reads = r.tools.reads.clone();
+    let before = reads.count.load(Ordering::SeqCst);
+    let slow = reads.is_slow.lock().unwrap();
+    r.uses(0.89);
+    r.clock.advance_mins(2);
+    r.tick();
+    r.clock.advance_secs(5);
+    r.prints(&keeper, &limit_line(json!({})));
+    r.tick();
+    assert_eq!(r.live(), []);
+    drop(slow);
+    r.until("it is read", |r| {
+        r.tools.reads.count.load(Ordering::SeqCst) > before
+    });
+    for _ in 0..20 {
+        std::thread::sleep(StdDuration::from_millis(10));
+        r.tick();
+    }
+    assert_eq!(r.live(), []);
+    assert_eq!(r.limits().windows[FIVE_HOURS].used, 0.91);
+}
+
+/// A number gets old whatever its next reading does, and whatever happens to the date.
+#[test]
+fn a_reading_that_hangs_or_a_wrong_clock_lets_nothing_run_on() {
+    let mut r = alone_on_paid_usage(0.5);
+    let reads = r.tools.reads.clone();
+    let slow = reads.is_slow.lock().unwrap();
+    r.pass(9);
+    assert_eq!(r.live().len(), 1, "the last number is still new");
+    r.pass(2);
+    assert_eq!(r.sessions()[0].words.as_deref(), Some(NO_NUMBER));
+    drop(slow);
+    drop(r);
+
+    let mut r = alone_on_paid_usage(0.5);
+    r.clock.set_back(Duration::hours(3));
+    r.uses(1.0);
+    r.pass(3);
+    r.until("it is read", |r| r.keeper().is_none());
+    assert_eq!(r.sessions()[0].words.as_deref(), Some(STOPPED_EARLY));
+}
+
+/// The network needs a moment, and one question without an answer means nothing then.
+#[test]
+fn after_a_sleep_a_second_reading_is_waited_for() {
+    for comes_back in [true, false] {
+        let mut r = alone_on_paid_usage(0.5);
+        r.tools.reads.fail.store(true, Ordering::SeqCst);
+        r.clock.advance_mins(60);
+        r.reads();
+        r.pass(1);
+        assert_eq!(r.live().len(), 1);
+        r.tools.reads.fail.store(!comes_back, Ordering::SeqCst);
+        r.clock.advance_mins(1);
+        r.reads();
+        r.until("it is noted", |r| {
+            !comes_back || r.limits().read_at == Some(r.clock.now())
+        });
+        r.pass(1);
+        assert_eq!(r.live().len(), usize::from(comes_back));
+    }
+}
+
+/// Somebody can add credits while a session runs, and Codex says nothing about it in its stream.
+#[test]
+fn paid_usage_that_is_switched_on_meanwhile_is_seen() {
+    let mut r = Rig::new(&["codex-1"]);
+    let uses = |r: &Rig, used| {
+        let mut all = r.tools.used.lock().unwrap();
+        all.insert("codex-1".to_string(), used);
+    };
+    uses(&r, 0.5);
+    r.tick();
+    assert!(r.keeper().is_some());
+    r.tools.paid.lock().unwrap().push("codex-1".to_string());
+    uses(&r, 1.0);
+    r.pass(10);
+    r.until("it has ended", |r| r.keeper().is_none());
+    assert_eq!(r.sessions()[0].words.as_deref(), Some(STOPPED_EARLY));
+}
+
+/// One of them says it first, and the others are billed as well: also those of another goal.
+#[test]
+fn one_that_is_billed_ends_the_others_with_its_model() {
+    let mut r = alone_on_paid_usage(0.5);
+    let keeper = r.keeper().unwrap();
+    for model in ["claude/big", "claude/big", "claude/old"] {
+        r.asks(&keeper, &["task", "It.", "--from", "t0", "--model", model]);
+        r.tick();
+    }
+    let [first, second, third] = ["t1", "t2", "t3"].map(|t| r.worker(t).unwrap());
+    let mut other = r.beside("garden");
+    other.tick();
+    let theirs = other.keeper().unwrap();
+    other.asks(&theirs, &["task", "It.", "--model", "claude/big"]);
+    assert!(other.worker("t1").is_some());
+
+    // The plan is used up, which nobody has read.
+    r.uses(1.0);
+    let billed = json!({"isUsingOverage": true, "status": "allowed", "utilization": null});
+    r.prints(&first, &limit_line(billed));
+    r.tick();
+    for ended in [&first, &second] {
+        let all = r.sessions();
+        let ended = all.iter().find(|s| s.id == ended.id).unwrap();
+        assert_eq!(ended.words.as_deref(), Some(BILLED));
+    }
+    other.tick();
+    assert!(other.worker("t1").is_none());
+    // The tool is asked at once, and not only two minutes after the last time.
+    r.until("the rest ends", |r| r.live().is_empty());
+    let all = r.sessions();
+    let third = all.iter().find(|s| s.id == third.id).unwrap();
+    assert_eq!(third.words.as_deref(), Some(STOPPED_EARLY));
+    assert_eq!(all.len(), 4, "nothing started meanwhile");
+}
+
+#[test]
+fn the_sessions_of_an_account_stop_at_the_same_time() {
+    let mut r = alone_on_paid_usage(0.5);
+    let keeper = r.keeper().unwrap();
+    for _ in 0..4 {
+        let line = ["task", "It.", "--from", "t0", "--model", "claude/slow"];
+        r.asks(&keeper, &line);
+        r.tick();
+    }
+    assert_eq!(r.live().len(), 5);
+    let mut all = r.tools.accounts.lock().unwrap();
+    let limits = &mut all[0].limits;
+    limits.windows.get_mut(FIVE_HOURS).unwrap().used = 0.95;
+    drop(all);
+    std::thread::sleep(StdDuration::from_millis(200));
+    let start = Instant::now();
+    r.tick();
+    assert_eq!(r.live(), []);
+    // Each takes 0.7 seconds and more.
+    assert!(start.elapsed() < StdDuration::from_millis(2500));
+}
+
+/// A tool may never give a number: the keeper hears of the task then, and chooses another account.
+#[test]
+fn the_keeper_hears_of_a_task_whose_account_says_no_number() {
+    let mut r = paid_rig(0.5);
+    r.tools.used.lock().unwrap().clear();
+    // The first start finds it out.
+    r.tick();
+    r.open(&[&["First.", "--model", "claude-1"]]);
+    r.pass(1);
+    assert_eq!(r.task("t1").state, TaskState::Open);
+    assert_eq!(r.keeper().unwrap().why.as_deref(), Some(NOTHING));
+}
+
 /// The stream of a session is faster than a question to its tool.
 #[test]
 fn a_session_that_says_that_it_is_billed_ends_at_once() {
-    let line = |changes: Value| {
-        let mut info = json!({"status": "allowed_warning", "rateLimitType": "five_hour",
-            "utilization": 0.91, "overageStatus": "allowed", "isUsingOverage": false,
-            "overageEnabled": true});
-        let fields = info.as_object_mut().unwrap();
-        fields.extend(changes.as_object().unwrap().clone());
-        format!(
-            "{}\n",
-            json!({"type": "rate_limit_event", "rate_limit_info": info})
-        )
-    };
+    let line = limit_line;
     let start = || {
         let mut r = Rig::new(&["claude-1"]);
         r.open(&[
