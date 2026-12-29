@@ -80,7 +80,7 @@ A session has a program `./ask`. It writes `outbox/<id>.json` and waits for `inb
 | `give ID "..."` | keeper | puts a version in the owner's project as a new branch, or as a folder beside it without git, and shows the words. A [notification](processes.md#notifications) calls the owner. It ends nothing, and can be asked again |
 | `status "..."` | keeper | one line for the [owner's window](window.md#where-it-stands): where the goal stands, what comes next, and when, if that can be said. Line breaks become spaces. It has at most 200 characters (PROPOSED), and a longer one is refused. An empty text takes it away. hx keeps the last one and does not read it. It is no message and no part of the talk |
 | `wait 12h` | keeper | the time of its next start, if nothing happens before |
-| `keeper WHO[/NAME][@EFFORT]` | keeper | who the keeper is from its next session on: a vendor or an account, a model and an effort. It holds until something else is said, here or by the owner in the window ([accounts](accounts.md)). While it cannot be used [there is no keeper](accounts.md#which-account-serves). When a session failed as that one, it is forgotten |
+| `keeper WHO[/NAME][@EFFORT]` | keeper | who the keeper is from its next session on: a vendor or an account, a model and an effort. It holds until something else is said, here or by the owner in the window ([accounts](accounts.md)). While it cannot be used [there is no keeper](accounts.md#which-account-serves). When a session failed as that one, it is tried again after its rest |
 
 An ID may be written as the tag of the version too: `hx/t3.1`.
 

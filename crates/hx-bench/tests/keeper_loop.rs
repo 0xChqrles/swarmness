@@ -1544,14 +1544,15 @@ fn a_failure_with_the_usual_effort_is_one_without_an_effort() {
     );
     assert_eq!(named.next_keeper.as_deref(), Some("codex/big"));
     r.end_as(&named, broken());
-    // It was the one that was asked for, so it is not asked for again.
-    let failed = r.sessions().into_iter().find(|s| s.id == named.id).unwrap();
-    assert_eq!(failed.next_keeper, None);
     assert_eq!(closed(&r, "codex-1"), "big");
 
     // With an effort that was named, only the two together.
+    r.pass(11);
     let keeper = r.keeper().unwrap();
-    assert_eq!(keeper.account, "claude-1");
+    assert_eq!(
+        keeper.account, "codex-1",
+        "it is still the one that was named"
+    );
     r.asks(&keeper, &["keeper", "claude/big@high"]);
     r.owner_says("Go on.");
     r.end_keeper();
@@ -2019,8 +2020,9 @@ fn nothing_starts_on_an_account_that_is_taken_away_meanwhile() {
     assert_eq!(all, ["codex-1"], "and that is no failure");
 }
 
+/// As for one that the owner chose: nobody else answers, also when there is no such model.
 #[test]
-fn a_keeper_that_failed_as_the_one_it_named_is_not_tried_again() {
+fn a_keeper_that_failed_as_the_one_it_named_is_tried_again_after_its_rest() {
     for at_the_start in [true, false] {
         let mut r = Rig::new(&["claude-1", "claude-2"]);
         r.tick();
@@ -2029,23 +2031,34 @@ fn a_keeper_that_failed_as_the_one_it_named_is_not_tried_again() {
         let who = format!("claude-2/{name}");
         r.asks(&keeper, &["keeper", &who]);
         r.end(&keeper, "");
-        if at_the_start {
-            r.tick();
-        } else {
+        if !at_the_start {
             let keeper = r.keeper().unwrap();
             assert_eq!(keeper.model.as_deref(), Some("big"));
             r.end_as(&keeper, broken());
         }
-        let next = r.keeper().unwrap();
-        assert_eq!((next.model, next.next_keeper), (None, None));
-        let why = next.why.unwrap();
+        r.owner_says("Hello.");
+        r.pass(9);
+        assert_eq!((r.keeper(), r.sessions().len()), (None, 2));
+        r.pass(2);
+        let again = r.sessions().pop().unwrap();
+        assert_eq!(
+            (r.sessions().len(), again.model.as_deref()),
+            (3, Some(name))
+        );
+        let why = again.why.unwrap();
         let failed = format!("your last session, as {who}, failed: ");
         assert!(why.contains(&failed), "{why}");
-        // Not again when its rest is over either.
-        r.pass(30);
-        r.owner_says("Hello.");
-        r.end_keeper();
-        assert_eq!(r.keeper().unwrap().model, None);
+        // The owner picks another one.
+        *r.tools.choice.lock().unwrap() = Some(KeeperChoice {
+            who: Some("claude-1".to_string()),
+            at: r.clock.now(),
+        });
+        if let Some(keeper) = r.keeper() {
+            r.end_as(&keeper, broken());
+        }
+        r.tick();
+        let next = r.keeper().unwrap();
+        assert_eq!((&*next.account, next.model), ("claude-1", None));
     }
 }
 

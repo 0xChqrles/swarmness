@@ -475,7 +475,6 @@ impl KeeperLoop {
             session.seen = was_told.into_iter().collect();
             self.notices.lacks_nobody();
         }
-        forget_who_failed(&mut session);
         record(records, "session.changed", &session)?;
         match &session.task {
             Some(id) => {
@@ -806,7 +805,6 @@ impl KeeperLoop {
             let closes = what_it_closes(&session, SessionEnd::Failed);
             after(account, &closes, now, SessionEnd::Failed, None, &[], now);
         })?;
-        forget_who_failed(&mut session);
         record(records, "session.changed", &session)
     }
 
@@ -1094,20 +1092,6 @@ pub fn note_who_answered(session: &mut Session, models: &Models) {
     let named = asked.filter(|m| !is_same_model(m, first)).or(Some(first));
     session.in_place_of = named.filter(|_| is_other).cloned();
     session.answered = Some(last.clone());
-}
-
-/// When a keeper failed as the one that it was asked to be, that is not asked for again: the owner
-/// would wait for one more failure each time.
-fn forget_who_failed(session: &mut Session) {
-    let named = session.next_keeper.as_deref().and_then(Want::read);
-    let was_it = |w: Want| {
-        w.fits(&session.account)
-            && w.model == session.model
-            && w.effort.as_deref() == session.asked_effort()
-    };
-    if session.end == Some(SessionEnd::Failed) && named.is_some_and(was_it) {
-        (session.next_keeper, session.named_at) = (None, None);
-    }
 }
 
 /// Why the keeper has to be woken, in one line: what has happened since the start of its last
