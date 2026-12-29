@@ -22,6 +22,14 @@ use hx_core::Ledger;
 /// The most that is shown of the files of an instrument, and of what changed in them.
 const PAPERS_MAX_BYTES: u64 = 256 * 1024;
 
+/// What hx keeps running for an instrument in use.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Service {
+    pub name: String,
+    /// Why it is down.
+    pub trouble: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct View {
     /// Those that hx may use.
@@ -48,6 +56,8 @@ pub struct View {
     pub port: Option<u16>,
     /// Why it does not answer there.
     pub page_trouble: Option<String>,
+    /// The services beside the page, also while the goal is stopped.
+    pub services: Vec<Service>,
     pub stopped: bool,
     pub running: bool,
     pub trouble: Option<String>,
@@ -74,11 +84,11 @@ pub fn read_goal(home: &Path) -> io::Result<View> {
     let file: GoalFile = serde_json::from_slice(&fs::read(home.join("goal.json"))?)?;
     view.stopped = home.join("STOP").exists();
     let serves = |o: &&Instrument| can_start(&home.join("instruments").join(&o.id).join("serve"));
-    let in_use = keeper::in_use(&view.instruments);
-    let page = in_use.into_iter().find(|o| o.name == PAGE).filter(serves);
-    view.has_page = page.is_some();
+    let in_use = keeper::in_use(&view.instruments).into_iter();
+    let (page, others): (Vec<_>, Vec<_>) = in_use.filter(serves).partition(|o| o.name == PAGE);
+    view.has_page = !page.is_empty();
     let port = file.ports.get(PAGE).copied();
-    view.port = port.filter(|_| page.is_some() && !view.stopped);
+    view.port = port.filter(|_| view.has_page && !view.stopped);
     view.running = is_engine_running(home);
     let trouble = |file: &str| {
         let said = fs::read_to_string(home.join(file)).unwrap_or_default();
@@ -90,7 +100,13 @@ pub fn read_goal(home: &Path) -> io::Result<View> {
     view.trouble = trouble("log/trouble")
         .filter(|_| !view.running)
         .or(is_full.then_some(full));
-    view.page_trouble = trouble("services/page/trouble");
+    let of = |name: &str| trouble(&format!("services/{name}/trouble"));
+    view.page_trouble = of(PAGE);
+    let services = others.into_iter().map(|o| Service {
+        name: o.name.clone(),
+        trouble: of(&o.name),
+    });
+    view.services = services.collect();
     view.home = Some(home.to_path_buf());
     Ok(view)
 }

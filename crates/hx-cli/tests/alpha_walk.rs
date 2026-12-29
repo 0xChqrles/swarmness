@@ -750,8 +750,9 @@ fn a_text_needs_no_instrument() {
     w.types("She wants a cat in it.\r");
     let screen = w.sees(&["It is in the folder shop-write-a-short-story-about-2."]);
     assert!(!screen.contains("Last result"), "{screen}");
-    w.clicks("Instruments");
-    w.sees(&["The keeper decides by itself, without one."]);
+    w.clicks("Settings");
+    let screen = w.sees(&["enter do it"]);
+    assert!(!screen.contains("Instruments"), "{screen}");
     let story = |folder: &str| fs::read_to_string(place.top().join(folder).join("story.txt"));
     assert!(!story("shop-write-a-short-story-about")
         .unwrap()
@@ -822,6 +823,7 @@ fn a_call_and_a_queue_wake_the_keeper_and_a_page_shows_it() {
     };
     w.sees(&["An instrument is at work."]);
     assert_eq!(used(), "bench page queue");
+    w.sees(&["Watching queue"]);
     assert!(place.is_kept_awake());
     fs::write(place.top().join("home/machine-is-on"), "").unwrap();
     w.sees(&[
@@ -829,6 +831,7 @@ fn a_call_and_a_queue_wake_the_keeper_and_a_page_shows_it() {
         "Last result, t1.1: 42 steps in 12.5 s",
     ]);
     assert_eq!(used(), "bench page");
+    w.sees_no_more("Watching");
     let result = "42 steps in 12.5 s";
     assert_eq!(place.results("t1.1"), [("o1".into(), result.into())]);
     // Nothing but the page is left: the computer may go to sleep.
@@ -939,12 +942,14 @@ fn what_goes_wrong_costs_no_work() {
         [("o2".into(), "5 of 6".into())]
     );
 
-    w.clicks("Instruments");
+    w.chooses("Instruments");
     w.sees(&["The number in n, out of 6."]);
     w.types("\r");
     w.sees(&["What changed since ", "+echo \"$n of 6\""]);
     w.types("\x1b");
     w.sees(&["look", "back"]);
+    w.types("\x1b");
+    w.sees(&["enter do it"]);
     w.types("\x1b");
     w.sees(&["tab next page"]);
     ends_it(&place, w);

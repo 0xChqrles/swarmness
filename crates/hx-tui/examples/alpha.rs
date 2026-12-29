@@ -111,6 +111,12 @@ impl Home {
         }
     }
 
+    /// Puts an instrument in use that hx keeps running.
+    pub fn service(&mut self, id: &str, name: &str) {
+        self.files(id, &[("serve", "#!/bin/sh\n")]);
+        self.instrument(id, name, "in_use", "Looks for what is new.");
+    }
+
     /// Puts a page in use, at port 4711.
     pub fn page(&mut self, id: &str) {
         let file = json!({"project": "shop", "ports": {"page": 4711}});
@@ -494,7 +500,7 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     press(&mut a, &[KeyCode::Tab]);
     all.push(("retrying-worker", a));
     let mut a = app(h.view());
-    press(&mut a, &[KeyCode::Tab; 3]);
+    press(&mut a, &[KeyCode::Tab; 2]);
     press(&mut a, &[KeyCode::Char(' ')]);
     all.push(("leaving", a));
     // Every state that an account can be in, during work.
@@ -516,7 +522,7 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     let addresses = ["me@home.example", "me@work.example"].into_iter().cycle();
     let of = |view: &View, keys: &[KeyCode]| {
         let mut a = app(view.clone());
-        press(&mut a, &[KeyCode::Tab; 3]);
+        press(&mut a, &[KeyCode::Tab; 2]);
         press(&mut a, keys);
         for (account, address) in a.to_ask().iter().zip(addresses.clone()) {
             a.show_address(&account.id, Some(address.to_string()));
@@ -542,7 +548,7 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     odd.accounts = vec![unnamed(account("claude-1", Some(0.78))), out_on];
     odd.others = vec![off(paid(account("codex-1", None))), here("agy-1")];
     let mut a = app(odd);
-    press(&mut a, &[KeyCode::Tab; 3]);
+    press(&mut a, &[KeyCode::Tab; 2]);
     let asked = a.to_ask();
     let said = asked.iter().zip(addresses.clone());
     for (account, address) in said.filter(|(a, _)| a.id != "agy-1") {
@@ -647,18 +653,32 @@ pub fn scenes() -> Vec<(&'static str, App)> {
         "Counts the checks that pass, the empty list once.",
     );
     all.push(("two", app(h.view())));
+    // In the settings, after the keeper, Stop and the dashboard.
+    let history = [
+        KeyCode::BackTab,
+        KeyCode::Down,
+        KeyCode::Down,
+        KeyCode::Down,
+        KeyCode::Enter,
+    ];
     let mut a = app(h.view());
-    press(&mut a, &[KeyCode::Tab; 2]);
+    press(&mut a, &history);
     all.push(("history", a));
     h.files("o1", &[("run", "#!/bin/sh\nfor c in checks/*; do\n")]);
     h.files("o4", &[("run", "#!/bin/sh\nfor c in checks/[a-z]*; do\n")]);
     let view = h.view();
     let words = papers(h.dir.path(), &view.instruments, "o4").expect("papers");
     let mut a = app(view);
-    press(&mut a, &[KeyCode::Tab; 2]);
+    press(&mut a, &history);
     press(&mut a, &[KeyCode::Enter]);
     a.show_papers(words);
     all.push(("papers", a));
+    h.service("o5", "queue");
+    h.service("o6", "feed");
+    all.push(("watching", app(h.view())));
+    let mut view = h.view();
+    view.services[1].trouble = Some("The queue failed, exit code 1. I start it again.".to_string());
+    all.push(("watching-down", app(view)));
     let mut view = cut_off(h.view());
     (view.stopped, view.port) = (true, None);
     all.push(("stopped", app(view)));

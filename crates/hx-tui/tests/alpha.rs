@@ -23,7 +23,7 @@ use hx_core::keeper::SessionState;
 use hx_tui::alpha::data::{papers, read_goal, start_line, View};
 use hx_tui::alpha::screens::{screen_of, sentence, Screen};
 use hx_tui::alpha::{App, Do};
-use hx_tui::theme::{heat_ink, RAISED};
+use hx_tui::theme::{heat_ink, RAISED, STOP};
 use hx_tui::{is_clean, Depth};
 use ratatui::backend::TestBackend;
 use ratatui::style::Modifier;
@@ -137,7 +137,7 @@ fn choose(app: &mut App, item: &str) -> Option<Do> {
         press(app, &[KeyCode::Tab]);
         panel_rows(app)
     } else {
-        if ["Accounts", "Instruments"].contains(&item) {
+        if item == "Accounts" {
             return click(app, item);
         }
         click(app, "Settings");
@@ -550,7 +550,7 @@ fn each_screen_says_what_the_specification_says() {
         ),
         (
             "talk-thinking",
-            "Chat Workers Instruments Accounts Settings + Dashboard › Show that every even number",
+            "Chat Workers Accounts Settings + Dashboard › Show that every even number",
         ),
         ("talk-thinking", "The keeper is thinking. "),
         ("talk", "● Before I build anything:"),
@@ -575,11 +575,13 @@ fn each_screen_says_what_the_specification_says() {
         ("workers", "● Running python -m pytest checks/empty.py"),
         (
             "settings",
-            "Keeper any account, with its usual model Stop Ask for a dashboard a web page that the keeper builds for you End this",
+            "Keeper any account, with its usual model Stop Ask for a dashboard a web page that the keeper builds for you Instruments what the keeper built, and what changed End this",
         ),
         ("dropped", "Not in use any more: It counted one list twice."),
-        ("page", "Settings Dashboard › The day first"),
+        ("page", "Settings Dashboard localhost:4711 › The day first"),
         ("page-trouble", "Settings Dashboard is down"),
+        ("watching", "with the new button on them. Watching feed, queue Last result"),
+        ("watching-down", "Watching queue is down, feed Last result"),
         ("history", "Instruments bench "),
         (
             "history",
@@ -759,6 +761,161 @@ fn the_records_are_read_as_they_are() {
     // One that is only a text has no address.
     h.instrument("o4", "page", "in_use", "Later.");
     assert_eq!(read_goal(&dir).unwrap().port, None);
+
+    // The other services, each with its own trouble: a set without a `serve`, and one that is not in
+    // use any more, are none.
+    assert_eq!(v.services, []);
+    h.service("o5", "queue");
+    h.service("o6", "feed");
+    h.service("o7", "old");
+    h.instrument("o8", "old", "dropped", "Enough.");
+    h.instrument("o9", "bench", "in_use", "Seven.");
+    h.files("o9", &[("run", "#!/bin/sh\n")]);
+    std::fs::create_dir_all(dir.join("services/queue")).unwrap();
+    std::fs::write(dir.join("services/queue/trouble"), "It failed.").unwrap();
+    let services = read_goal(&dir).unwrap().services;
+    let services = services
+        .iter()
+        .map(|s| (s.name.as_str(), s.trouble.as_deref()));
+    let all: Vec<_> = services.collect();
+    assert_eq!(all, [("feed", None), ("queue", Some("It failed."))]);
+}
+
+/// A service that breaks is seen from the chat, and one that runs is said quietly.
+#[test]
+fn what_is_watched_is_said_beside_the_talk() {
+    let mut h = at_rest();
+    h.task("t1", "open", "Begin.");
+    h.page("o1");
+    assert!(!page(&mut app(h.view()), (120, 40)).contains("Watching"));
+    let without = rows(&mut app(h.view()), (120, 40));
+    for (id, name) in [("o2", "feed"), ("o3", "queue")] {
+        h.service(id, name);
+    }
+    let two = h.view();
+    let all = rows(&mut app(two.clone()), (120, 40));
+    let (x, y) = place_of(&all, "Watching  feed, queue");
+    // Between the workers and the accounts, with air on both sides. The page has its own place.
+    let side = |y: usize| all[y].chars().skip(x).collect::<String>();
+    assert!(side(y - 2).starts_with("○ Begin.") && side(y - 1).trim().is_empty());
+    assert!(side(y + 1).trim().is_empty() && side(y + 2).starts_with("Claude 1"));
+    // Without one there is not even air.
+    assert_eq!(
+        place_of(&without, "39 % left").1 + 2,
+        place_of(&all, "39 % left").1
+    );
+
+    // Nothing is watched while the goal is stopped or no engine runs.
+    for size in [(120, 40), (80, 24)] {
+        let (mut stopped, mut down) = (two.clone(), two.clone());
+        stopped.stopped = true;
+        down.running = false;
+        assert!(page(&mut app(two.clone()), size).contains("Watching feed, queue"));
+        assert!(!page(&mut app(stopped), size).contains("Watching"));
+        assert!(!page(&mut app(down), size).contains("Watching"));
+    }
+
+    // One that is down stands first, in red, and a press leads to why.
+    let trouble = "The queue failed, exit code 1. I start it again.";
+    let mut v = two.clone();
+    v.services[1].trouble = Some(trouble.to_string());
+    for size in [(120, 40), (80, 24), (60, 20), (40, 12)] {
+        let mut a = app(v.clone());
+        let mut term = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        let all = rows(&mut a, size);
+        let (x, y) = place_of(&all, "queue is down, feed");
+        let tone = |x: usize| term.backend().buffer()[(x as u16, y as u16)].fg;
+        assert!(tone(x) == STOP && tone(x + 15) != STOP, "{size:?}");
+        assert_eq!(click_at(&mut a, (x, y)), None);
+        let said = page(&mut a, size);
+        assert!(said.contains("Instruments The queue failed"), "{said}");
+        press(&mut a, &[KeyCode::Esc]);
+        let said = page(&mut a, size);
+        assert!(said.contains("Settings Keeper"), "{said}");
+    }
+
+    // However many are down, the sets under them can be chosen in sight.
+    let mut other = at_rest();
+    for n in 1..=5 {
+        other.service(&format!("o{n}"), &format!("feed-{n}"));
+    }
+    let mut all_down = other.view();
+    for s in &mut all_down.services {
+        s.trouble = Some(format!(
+            "The {} failed, exit code 1. I start it again.",
+            s.name
+        ));
+    }
+    let mut a = app(all_down);
+    choose(&mut a, "Instruments");
+    let said = page(&mut a, (40, 12));
+    assert!(said.contains("The feed-1 failed"), "{said}");
+    let first = clock(other.view().instruments[4].at, Utc::now());
+    assert!(said.contains(&format!("feed-5 {first}")), "{said}");
+
+    // What does not fit is counted, and the name of one that is down is cut before what it says.
+    let mut many = two.clone();
+    for name in ["mail", "prices", "weather-at-sea", "tides"] {
+        let mut more = many.services[0].clone();
+        more.name = name.to_string();
+        many.services.push(more);
+    }
+    let said = page(&mut app(many.clone()), (120, 44));
+    assert!(said.contains("Watching feed, queue and 4 more"), "{said}");
+    many.services[4].name = "a-long-name".repeat(6);
+    many.services[4].trouble = Some(trouble.to_string());
+    let said = page(&mut app(many), (120, 44));
+    assert!(said.contains("… is down and 5 more"), "{said}");
+
+    // Whatever the height, it takes no line of a worker, an account or the last result.
+    let mut a = scene("work-many");
+    let mut b = scene("work-many");
+    let mut v = {
+        let mut h = at_rest();
+        for n in 1..=5 {
+            h.task(&format!("t{n}"), "open", &format!("Part {n}."));
+        }
+        h.view()
+    };
+    v.accounts = example::eight();
+    v.accounts.truncate(3);
+    a.show(v.clone());
+    v.services = two.services.clone();
+    b.show(v);
+    let mut seen = 0;
+    for high in 12..=50 {
+        let side = |a: &mut App| {
+            let all = rows(a, (120, high)).into_iter();
+            let all = all.map(|r| r.chars().skip(82).collect::<String>());
+            let from = all.skip_while(|r| !r.contains("Keeper"));
+            from.filter(|r| !r.trim().is_empty()).collect::<Vec<_>>()
+        };
+        let (without, mut with) = (side(&mut a), side(&mut b));
+        with.retain(|r| !r.contains("Watching"));
+        seen += usize::from(side(&mut b).len() > with.len());
+        // Under the lowest square the keeper has one line in place of two.
+        let words = |all: Vec<String>| {
+            let all = all.join(" ");
+            all.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(words(with), words(without), "{high}");
+    }
+    assert!((15..35).contains(&seen), "{seen}");
+
+    // In little room it goes before a worker or an account does, but not while one is down.
+    for n in 2..=12 {
+        h.task(&format!("t{n}"), "open", &format!("Part {n}."));
+    }
+    let mut full = h.view();
+    for size in [(120, 26), (80, 24)] {
+        assert!(!page(&mut app(full.clone()), size).contains("Watching"));
+    }
+    full.services[1].trouble = Some(trouble.to_string());
+    for size in [(120, 26), (120, 16), (80, 24)] {
+        let said = page(&mut app(full.clone()), size);
+        assert!(said.contains("Watching queue is down, feed"), "{said}");
+    }
 }
 
 /// An account that was removed is nowhere, and a keeper that was chosen on it is still the one.
@@ -850,7 +1007,32 @@ fn the_history_shows_the_files_and_what_changed() {
     assert!(words(&mut a).contains("Settings + Dashboard It was wrong."));
     press(&mut a, &[KeyCode::Esc]);
     assert_eq!(enter(&mut a), Some(Do::Read("o2".into())));
+    // What is chosen stays chosen when a new set comes, also behind the files.
+    let mut b = app(h.view());
+    choose(&mut b, "Instruments");
+    press(&mut b, &[KeyCode::Down; 2]);
+    let mut more = h.view();
+    more.instruments.push(more.instruments[4].clone());
+    b.show(more.clone());
+    assert_eq!(enter(&mut b), Some(Do::Read("o3".into())));
+    b.show_papers("Its files.".to_string());
+    more.instruments.push(more.instruments[4].clone());
+    b.show(more);
+    press(&mut b, &[KeyCode::Esc]);
+    assert_eq!(enter(&mut b), Some(Do::Read("o3".into())));
+    // Once none is in use, it says so, and why.
+    let mut none = h.view();
+    none.instruments.truncate(2);
+    let mut b = app(none);
+    choose(&mut b, "Instruments");
+    let says = "The keeper decides by itself, without one. It was wrong.";
+    assert!(words(&mut b).contains(says));
+    // From there to the settings, where the entry is still chosen, and then to the chat.
     press(&mut a, &[KeyCode::Esc]);
+    assert!(words(&mut a).contains("Leave, work goes on"));
+    assert_eq!(enter(&mut a), None);
+    assert_eq!(enter(&mut a), Some(Do::Read("o5".into())));
+    press(&mut a, &[KeyCode::Esc; 2]);
     assert!(words(&mut a).contains("› Do it"));
 }
 
@@ -1029,7 +1211,9 @@ fn the_settings_have_what_can_be_done_now() {
     assert_eq!(shown(h.view()), format!("{first} {none} {last}"));
     let quiet = h.view();
     h.page("o3");
-    let page = "Open the dashboard http://localhost:4711";
+    // The history of the instruments is there once there is one.
+    let page = "Open the dashboard http://localhost:4711 Instruments what the keeper built, and \
+        what changed";
     assert_eq!(shown(h.view()), format!("{first} {page} {last}"));
     let open = Some(Do::OpenPage(4711));
     assert_eq!(choose(&mut app(h.view()), "Open the dashboard"), open);
@@ -2851,7 +3035,7 @@ fn where_the_dashboard_will_be_the_owner_can_ask_for_one() {
 /// name and a light under it, and the dashboard has one place and not two.
 #[test]
 fn the_tabs_stand_in_every_window() {
-    let names = ["Chat", "Workers", "Instruments", "Accounts", "Settings"];
+    let names = ["Chat", "Workers", "Accounts", "Settings"];
     for name in ["work-many", "work-eight", "page", "page-trouble", "stopped"] {
         let mut a = scene(name);
         for w in (40..=200).step_by(9).chain([80, 103, 104, 120]) {
@@ -2888,7 +3072,7 @@ fn the_tabs_stand_in_every_window() {
     let mut a = scene("work-many");
     for size in [(160, 44), (80, 24), (60, 20), (40, 12)] {
         for y in 0..3 {
-            for tab in ["Settings", "Accounts", "Instruments", "Workers", "Chat"] {
+            for tab in ["Settings", "Accounts", "Workers", "Chat"] {
                 let all = rows(&mut a, size);
                 let bar = if size.1 > 30 {
                     3
@@ -2923,7 +3107,7 @@ fn the_tabs_stand_in_every_window() {
     assert!(bar("used-up").contains("Accounts  ! "));
     // Nothing is written over the light, and there is air between it and the accounts.
     let mut a = scene("work-many");
-    press(&mut a, &[KeyCode::Tab; 3]);
+    press(&mut a, &[KeyCode::Tab; 2]);
     let quiet = rows(&mut a, (160, 44));
     assert!(quiet[3].trim().is_empty(), "{quiet:#?}");
     a.show_looking(true);
@@ -3073,7 +3257,7 @@ fn the_top_can_be_read_without_colours() {
             let mut a = scene(name);
             a.depth = depth;
             for size in [(160, 44), (110, 32), (80, 24), (60, 20), (40, 12)] {
-                for tab in ["Chat", "Workers", "Instruments", "Accounts", "Settings"] {
+                for tab in ["Chat", "Workers", "Accounts", "Settings"] {
                     let mut term = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
                     term.draw(|f| a.draw(f)).unwrap();
                     let buf = term.backend().buffer();
