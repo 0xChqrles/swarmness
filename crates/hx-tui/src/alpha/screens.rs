@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::slice::from_ref;
 
 use chrono::{DateTime, Utc};
-use hx_adapters::accounts::{percent_left, pick, shown, usual_effort, Account, Pick, Want};
+use hx_adapters::accounts::{percent_left, pick, place, shown, usual_effort, Account, Pick, Want};
 use hx_adapters::accounts::{
     BILLED, FAILED_LAST, LIMIT_REACHED, NO_NUMBER, PLAN_ENDS, STOPPED_EARLY, VENDORS,
 };
@@ -1017,7 +1017,7 @@ fn standing_lines(
         });
         let first = under.len();
         for a in &v.accounts {
-            let Some(mut one) = tiles::in_short(app, a) else {
+            let Some(mut one) = tiles::in_short(app, a, wide) else {
                 continue;
             };
             match under[first..].last_mut() {
@@ -1536,8 +1536,15 @@ fn keeper_words(v: &View) -> String {
     }
 }
 
+/// Of accounts with the same name the number says which one it is.
 fn who_words(v: &View, want: &Want) -> String {
-    v.name_of(want.account.as_deref().unwrap_or(want.vendor.as_str()))
+    let id = want.account.as_deref().unwrap_or(want.vendor.as_str());
+    let name = v.name_of(id);
+    let mut others = v.accounts.iter().chain(&v.others).filter(|a| a.id != id);
+    match place(id) {
+        Some((_, number)) if others.any(|a| name_of(a) == name) => format!("{name} ({number})"),
+        _ => name,
+    }
 }
 
 fn keeper(app: &App, buf: &mut Buffer, page: Rect, chosen: KeeperRow, want: Option<&Want>) {

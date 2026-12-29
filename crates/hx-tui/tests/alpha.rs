@@ -2461,6 +2461,92 @@ fn an_account_gets_a_name() {
     assert!(!page(&mut a, (80, 24)).contains('▏'));
 }
 
+/// The records go on being read while a name is typed.
+#[test]
+fn the_field_of_a_name_stays_with_its_account() {
+    const R: KeyCode = KeyCode::Char('r');
+    let both = no_goal(&["claude-1", "claude-2"]);
+    let mut a = app(no_goal(&["claude-1"]));
+    choose(&mut a, "Accounts");
+    // The view with the new account comes after the field was opened.
+    a.connected(&both.accounts[1]);
+    key(&mut a, R);
+    a.show(both.clone());
+    let said = page(&mut a, (80, 24));
+    assert!(said.contains("Claude ▏ Claude 2"), "{said}");
+    esc(&mut a);
+    a.show(both.clone());
+    assert_eq!(lifted(&mut a, (80, 24)), "Claude 2");
+}
+
+/// The name that it had before comes back while the field is open.
+#[test]
+fn enter_on_a_field_that_nobody_touched_takes_no_name_away() {
+    let both = no_goal(&["claude-1", "claude-2"]);
+    let mut a = app(both.clone());
+    choose(&mut a, "Accounts");
+    key(&mut a, KeyCode::Char('r'));
+    let mut v = both;
+    v.accounts[0] = example::named(v.accounts[0].clone(), "work");
+    a.show(v);
+    assert_eq!(enter(&mut a), None);
+    assert!(page(&mut a, (80, 24)).contains("Claude work on"));
+}
+
+fn named(id: &str, name: &str) -> Account {
+    example::named(example::account(id, Some(0.4)), name)
+}
+
+/// The page of the keeper shows no address.
+#[test]
+fn the_number_tells_two_keepers_with_one_name_apart() {
+    let mut v = no_goal(&["codex-1"]);
+    v.accounts
+        .extend(["claude-1", "claude-2"].map(|id| named(id, "work")));
+    v.keeper = Some("claude-2/big".to_string());
+    let mut a = app(v.clone());
+    let said = words(&mut a);
+    assert!(said.contains("Keeper: Claude work (2), big."), "{said}");
+    choose(&mut a, "Keeper");
+    assert!(words(&mut a).contains("Account ‹ Claude work (2) ›"));
+    press(&mut a, &[KeyCode::Left]);
+    assert!(words(&mut a).contains("Account ‹ Claude work (1) ›"));
+    v.accounts[1].name = None;
+    a.show(v);
+    assert!(words(&mut a).contains("Account ‹ Claude 1 ›"));
+}
+
+/// Long names can differ only at their end. The answers stay in sight.
+#[test]
+fn a_question_says_the_whole_name() {
+    for id in ["claude-1", "codex-1", "agy-1"] {
+        for size in [(160, 44), (104, 24), (80, 24), (60, 20), (40, 12)] {
+            let mut v = no_goal(&["claude-9", "codex-9"]);
+            v.accounts.insert(1, named(id, "work mail 12"));
+            let mut a = app(v);
+            choose(&mut a, "Accounts");
+            click(&mut a, "work ");
+            key(&mut a, KeyCode::Char('x'));
+            let all = rows(&mut a, size);
+            let (x, y) = place_of(&all, "Remove ");
+            let beside = |row: &String| row.chars().skip(x).take(34).collect::<String>();
+            let title: String = all[y..y + 2].iter().map(beside).collect();
+            assert!(title.contains("12?"), "{id} {size:?} {all:#?}");
+            assert!(all.join(" ").contains("Remove it"), "{size:?} {all:#?}");
+        }
+    }
+}
+
+#[test]
+fn a_long_name_does_not_cut_how_much_is_left() {
+    let mut h = at_rest();
+    h.task("t1", "running", "One.");
+    let mut v = h.view();
+    v.accounts = vec![named("agy-1", "0123456789ab")];
+    let said = page(&mut app(v), (40, 12));
+    assert!(said.contains("0123456789ab 5h 60 % left"), "{said}");
+}
+
 /// Wherever the window names an account. One that is gone has its number, and so has every other.
 #[test]
 fn the_name_of_an_account_stands_everywhere() {

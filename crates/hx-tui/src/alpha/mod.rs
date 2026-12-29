@@ -149,8 +149,8 @@ enum Front {
     Menu(Item),
     /// Something about an account that is not done without an answer.
     Asking(Question),
-    /// The account that gets a name, and what is typed of it.
-    Naming(String, String),
+    /// The account that gets a name, what is typed of it, and what it was when the field was opened.
+    Naming(String, String, String),
     /// Who the keeper is: the chosen row, and what is set so far.
     Keeper(KeeperRow, Option<Want>),
     /// What the owner has said, and the id of the chosen entry: they can go back there. `None`: they
@@ -567,13 +567,15 @@ impl App {
                 self.front = Front::Nothing;
             }
         }
-        if let Front::Naming(of, _) = &self.front {
+        if let Front::Naming(of, ..) = &self.front {
             if self.account(of).is_none_or(|a| a.removal.is_some()) {
                 self.front = Front::Nothing;
             }
         }
         let is_new = |a: &&Account| Some(&a.id) == self.go_to.as_ref();
-        if self.all_accounts().any(|a| is_new(&a)) {
+        // Not while a name is typed or something is asked: that stands in the chosen tile.
+        let is_open = matches!(self.front, Front::Naming(..) | Front::Asking(_));
+        if !is_open && self.all_accounts().any(|a| is_new(&a)) {
             self.chosen.select(self.go_to.take().unwrap_or_default());
         }
         if self.front == Front::Nothing && in_front(self) != before {
@@ -1349,7 +1351,7 @@ impl App {
     /// Puts text into the field, or the image that it is the path of. Without text it is no text that
     /// was copied: some terminals say so in this way.
     pub fn paste(&mut self, text: &str) -> Option<Do> {
-        if let Front::Naming(_, name) = &mut self.front {
+        if let Front::Naming(_, name, _) = &mut self.front {
             add_to_name(name, text);
             return None;
         }
@@ -1469,8 +1471,8 @@ impl App {
             return Some(Do::Leave);
         }
         self.mark = None;
-        if let Front::Naming(of, name) = self.front.clone() {
-            return self.name_key(key, of, name);
+        if let Front::Naming(of, name, before) = self.front.clone() {
+            return self.name_key(key, of, name, before);
         }
         if self.names_key(key) {
             return None;
@@ -1539,7 +1541,7 @@ impl App {
             Front::Menu(chosen) => self.menu_key(key.code, chosen),
             Front::Asking(question) => self.question_key(key.code, question),
             // It has its keys before all others.
-            Front::Naming(of, name) => self.name_key(key, of, name),
+            Front::Naming(of, name, before) => self.name_key(key, of, name, before),
             Front::Keeper(row, want) => self.keeper_key(key.code, row, want),
             Front::Back(chosen) => self.back_key(key.code, chosen),
             Front::Sure(of, goes) => self.sure_key(key.code, of, goes),
@@ -1858,7 +1860,8 @@ impl App {
             KeyCode::Char('x') if is_leaving => return Some(Do::Remove(id)),
             KeyCode::Char('x') => self.ask(Asks::Remove, id),
             KeyCode::Char('r') if !is_leaving => {
-                self.front = Front::Naming(id, account.name.unwrap_or_default());
+                let name = account.name.unwrap_or_default();
+                self.front = Front::Naming(id, name.clone(), name);
             }
             KeyCode::Char(' ') if !is_leaving => {
                 if account.selected && who_with(&self.view, &id).is_some() {
@@ -1933,7 +1936,13 @@ impl App {
     }
 
     /// While a name is typed every key is for it.
-    fn name_key(&mut self, key: KeyEvent, of: String, mut name: String) -> Option<Do> {
+    fn name_key(
+        &mut self,
+        key: KeyEvent,
+        of: String,
+        mut name: String,
+        before: String,
+    ) -> Option<Do> {
         let [is_ctrl, is_alt] =
             [KeyModifiers::CONTROL, KeyModifiers::ALT].map(|m| key.modifiers.contains(m));
         (self.note, self.note_ends) = (None, None);
@@ -1942,7 +1951,7 @@ impl App {
             KeyCode::Esc => return None,
             KeyCode::Enter => {
                 let name = name.trim_end().to_string();
-                let before = self.account(&of)?.name.clone().unwrap_or_default();
+                // Not that of the record: the one of before can have come back meanwhile.
                 return (name != before).then_some(Do::Rename { account: of, name });
             }
             KeyCode::Backspace => _ = name.pop(),
@@ -1952,7 +1961,7 @@ impl App {
             }
             _ => {}
         }
-        self.front = Front::Naming(of, name);
+        self.front = Front::Naming(of, name, before);
         None
     }
 

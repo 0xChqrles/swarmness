@@ -1235,7 +1235,7 @@ pub(super) fn accounts(app: &mut App, buf: &mut Buffer, area: Rect) {
             inside: level(inside, 0, form.high),
             is_chosen,
             typed: match &app.front {
-                Front::Naming(_, typed) if is_chosen => Some(typed.clone()),
+                Front::Naming(_, typed, _) if is_chosen => Some(typed.clone()),
                 _ => None,
             },
             presses: Vec::new(),
@@ -1555,6 +1555,8 @@ fn ask(
     // How it stands in a field of this width: its lines, whether the answers share one, its height.
     let fit = |says: &[String], wide: u16, has_air: bool| {
         let inside = wide - 2 * pad;
+        // The end of a name can be what tells it apart.
+        let title = wrap(&title, inside.into());
         let says: Vec<String> = says.iter().flat_map(|w| wrap(w, inside.into())).collect();
         let row: u16 = answers.iter().map(|a| width(a) as u16 + 6).sum();
         let is_row = row - 2 <= inside;
@@ -1563,21 +1565,21 @@ fn ask(
             all if has_air => 2 * all - 1,
             all => all,
         };
-        let high = 2 + says.len() as u16 + rows + 3 * u16::from(has_air);
-        (says, is_row, high)
+        let high = 1 + (title.len() + says.len()) as u16 + rows + 3 * u16::from(has_air);
+        (title, says, is_row, high)
     };
     let most = room.height - 3;
-    let has_air = tile.height >= 12 && fit(&says, tile.width, true).2 <= most;
+    let has_air = tile.height >= 12 && fit(&says, tile.width, true).3 <= most;
     // In a low window it takes more of the width.
-    let wide = match fit(&says, tile.width, has_air).2 <= most {
+    let wide = match fit(&says, tile.width, has_air).3 <= most {
         true => tile.width,
         false => (room.width - 4).min(60),
     };
     // The answers are always in sight.
-    while says.len() > 1 && fit(&says, wide, has_air).2 > most {
+    while says.len() > 1 && fit(&says, wide, has_air).3 > most {
         says.pop();
     }
-    let (says, is_row, high) = fit(&says, wide, has_air);
+    let (title, says, is_row, high) = fit(&says, wide, has_air);
     let high = high.max(tile.height).min(most);
     let at = Rect {
         x: tile.x.min(room.right() - 2 - wide),
@@ -1592,8 +1594,12 @@ fn ask(
     }
     let inside = inset(at, pad);
     let air = u16::from(has_air);
-    line(buf, inside, air, &title, bold(theme::INK));
-    let mut y = 1 + 2 * air;
+    let mut y = air;
+    for words in &title {
+        line(buf, inside, y, words, bold(theme::INK));
+        y += 1;
+    }
+    y += air;
     for words in &says {
         line(buf, inside, y, words, ink(theme::SOFT));
         y += 1;
@@ -1804,16 +1810,21 @@ fn in_one_line(app: &App, a: &Account, wide: usize) -> Line<'static> {
 }
 
 /// `Claude 1 5h 39 % left`, for a window without room beside the talk. `None`: nothing is known.
-pub(super) fn in_short(app: &App, a: &Account) -> Option<Line<'static>> {
+pub(super) fn in_short(app: &App, a: &Account, wide: usize) -> Option<Line<'static>> {
     let (name, window) = a.limits.fullest(app.now)?;
     let of = match name {
         FIVE_HOURS => " 5h",
         WEEK => " week",
         _ => "",
     };
+    let left = written(window.used);
+    let name = fitting(
+        &name_of(a),
+        wide.saturating_sub(width(of) + 1 + width(&left)),
+    );
     Some(Line::from(vec![
-        Span::styled(format!("{}{of} ", name_of(a)), ink(theme::FAINT)),
-        Span::styled(written(window.used), ink(heat_ink(window.used))),
+        Span::styled(format!("{name}{of} "), ink(theme::FAINT)),
+        Span::styled(left, ink(heat_ink(window.used))),
     ]))
 }
 
