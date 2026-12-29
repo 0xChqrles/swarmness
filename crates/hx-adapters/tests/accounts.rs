@@ -1443,6 +1443,17 @@ fn every_account_has_the_owners_instructions_and_skills_and_no_more() {
         let skills = skill.parent().unwrap();
         write(&theirs.join(first), "new words");
         assert_eq!(reads(first).as_deref(), Some("new words"));
+        // Many keep these things in a repository, and have only links in the usual folder.
+        let kept = home.join(format!("kept-{vendor}"));
+        fs::create_dir(&kept).unwrap();
+        for (path, name) in [(Path::new(first), "words"), (skills, "skills")] {
+            fs::rename(theirs.join(path), kept.join(name)).unwrap();
+            std::os::unix::fs::symlink(kept.join(name), theirs.join(path)).unwrap();
+        }
+        write(&kept.join("skills/hum/SKILL.md"), "hm");
+        start();
+        assert_eq!(reads(first).as_deref(), Some("new words"));
+        assert!(own.join(skills).join("hum/SKILL.md").exists());
         fs::remove_file(theirs.join(first)).unwrap();
         fs::remove_dir_all(theirs.join(skill)).unwrap();
         write(&theirs.join(skills).join("sing/SKILL.md"), "la");
