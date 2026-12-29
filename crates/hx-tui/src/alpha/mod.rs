@@ -360,6 +360,8 @@ pub struct App {
     /// The key for a new line, as this terminal has it.
     pub new_line: &'static str,
     front: Front,
+    /// The page of the keeper was opened from the chat, and leads back there.
+    picks_from_chat: bool,
     /// The accounts stay in front until the owner goes on: there may be more than one to add.
     at_accounts: Option<By>,
     /// The sign-ins of this computer are being looked for.
@@ -426,6 +428,7 @@ impl App {
             stops_next: false,
             new_line: "ctrl+j",
             front: Front::Nothing,
+            picks_from_chat: false,
             at_accounts: None,
             looks: false,
             chosen: Cursor::default(),
@@ -955,9 +958,24 @@ impl App {
                     vendor: self.view.accounts.iter().find(|a| a.id == id)?.vendor,
                     account: Some(id),
                 }),
+                // That is a page of the window.
+                Offers::PickKeeper => None,
             },
             Screen::Accounts | Screen::Goal => None,
         }
+    }
+
+    /// The keeper that was picked cannot serve, and nobody else answers.
+    fn has_no_keeper(&self) -> bool {
+        let has_talk = matches!(self.screen(), Some(Screen::Talk | Screen::Work));
+        has_talk && standing(&self.view, self.now).offers == Some(Offers::PickKeeper)
+    }
+
+    fn pick_keeper(&mut self, from_chat: bool) -> Option<Do> {
+        self.picks_from_chat = from_chat;
+        let set = self.view.keeper.as_deref().and_then(Want::read);
+        self.front = Front::Keeper(KeeperRow::Account, set);
+        Some(Do::AskModels)
     }
 
     /// What the settings hold.
@@ -1407,11 +1425,7 @@ impl App {
                 self.choose_tile(None);
                 None
             }
-            Item::Keeper => {
-                let set = self.view.keeper.as_deref().and_then(Want::read);
-                self.front = Front::Keeper(KeeperRow::Account, set);
-                Some(Do::AskModels)
-            }
+            Item::Keeper => self.pick_keeper(false),
             Item::SomethingNew => {
                 self.front = Front::Nothing;
                 Some(Do::End)
@@ -1474,6 +1488,10 @@ impl App {
     }
 
     fn enter(&mut self, screen: Screen) -> Option<Do> {
+        // What is typed stays in the field.
+        if self.has_no_keeper() {
+            return self.pick_keeper(true);
+        }
         let typed = self.composer.text().trim().to_string();
         if !typed.is_empty() {
             self.composer = Composer::default();
@@ -1631,7 +1649,7 @@ impl App {
 
     fn keeper_key(&mut self, code: KeyCode, row: KeeperRow, want: Option<Want>) -> Option<Do> {
         let at = row as usize;
-        let back = match self.has_parts() {
+        let back = match self.has_parts() && !self.picks_from_chat {
             true => Front::Settings(Item::Keeper),
             false => Front::Nothing,
         };

@@ -462,6 +462,16 @@ pub fn scenes() -> Vec<(&'static str, App)> {
         checker can confirm one by one.";
     h.message("n1", "keeper", words, None);
     all.push(("talk", app(h.view())));
+    // The keeper that was picked cannot serve, and something is typed already.
+    let mut view = h.view();
+    view.sessions[0].state = SessionState::Ended;
+    view.sessions[0].end = Some(SessionEnd::SignedOut);
+    view.sessions[0].ended_at = Some(Utc::now());
+    view.keeper = Some("codex/big-6".to_string());
+    view.accounts[1].signed_in = false;
+    let mut a = app(view);
+    a.composer.insert("The whole one.");
+    all.push(("keeper-out", a));
 
     let mut h = at_work();
     all.push(("work", app(h.view())));

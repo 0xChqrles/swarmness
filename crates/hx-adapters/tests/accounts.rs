@@ -1282,10 +1282,11 @@ fn an_account_is_signed_out_and_forgotten() {
         assert!(!env.contains("OWNER_HOME"), "{env}");
         assert!(!own.exists() && outside.join("kept").exists());
 
-        // It is nowhere, and the keeper is anybody again. The other one is as it was.
+        // It is nowhere, and the keeper is on any other of the vendor. The other one is as it was.
         let left = load(root).unwrap();
         assert!(left.len() == 1 && left[0].id == other && left[0].selected);
-        assert_eq!(keeper_choice(root).unwrap().unwrap().who, None);
+        let keeper = keeper_choice(root).unwrap().unwrap().who;
+        assert_eq!(keeper, Some(format!("{vendor}/big")));
         for refused in [
             select(root, &id, true, false).is_err(),
             connect(root, vendor, Some(&id)).is_err(),

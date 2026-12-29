@@ -1281,8 +1281,8 @@ fn a_session_from_before_the_sign_in_does_not_sign_the_account_out_again() {
     assert!(!r.tools.accounts().unwrap()[0].signed_in);
 }
 
-/// The tool of a computer that slept, or was offline, said that it is signed out. Another keeper stands
-/// in and says for whom, and the chosen one comes back without the owner.
+/// The tool of a computer that slept, or was offline, said that it is signed out. Nobody answers in the
+/// place of the chosen keeper, and it comes back without the owner.
 #[test]
 fn a_keeper_whose_sign_in_was_only_out_of_reach_comes_back() {
     let mut r = Rig::new(&["agy-1", "codex-1"]);
@@ -1291,31 +1291,24 @@ fn a_keeper_whose_sign_in_was_only_out_of_reach_comes_back() {
         at: r.clock.now(),
     });
     r.tick();
-    let chosen = r.keeper().unwrap();
-    assert_eq!((&*chosen.account, chosen.stands_in_for), ("agy-1", None));
     r.end_as(&r.keeper().unwrap(), signed_out());
-
-    let other = r.keeper().unwrap();
-    assert_eq!((&*other.account, &other.model), ("codex-1", &None));
-    assert_eq!(other.stands_in_for.as_deref(), Some("agy/big"));
-    assert_eq!(other.stands_in_why.as_deref(), Some("agy-1 is signed out"));
+    r.owner_says("Who are you?");
+    r.tick();
+    assert_eq!(r.live(), []);
     // Its tool is asked after a rest, and again after another one.
     r.pass(11);
     assert!(!r.tools.accounts().unwrap()[0].signed_in);
     r.tools.back.lock().unwrap().push("agy-1".to_string());
     r.pass(5);
-    assert!(!r.tools.accounts().unwrap()[0].signed_in);
+    assert_eq!(r.live(), []);
     r.pass(6);
-    assert!(r.tools.accounts().unwrap()[0].signed_in);
-
-    r.owner_says("Who are you?");
-    r.end_keeper();
     let back = r.keeper().unwrap();
     assert_eq!(
         (&*back.account, back.model.as_deref()),
         ("agy-1", Some("big"))
     );
-    assert_eq!((back.stands_in_for, back.stands_in_why), (None, None));
+    let why = back.why.unwrap();
+    assert!(why.contains("the owner wrote"), "{why}");
 }
 
 #[test]
@@ -1380,7 +1373,7 @@ fn two_goals_share_an_account() {
 }
 
 #[test]
-fn the_keeper_says_who_it_is_and_another_serves_while_that_one_is_used_up() {
+fn the_keeper_says_who_it_is_and_nobody_else_serves_while_that_one_is_used_up() {
     let mut r = Rig::new(&["claude-1", "claude-2", "codex-1"]);
     r.tick();
     let keeper = r.keeper().unwrap();
@@ -1406,14 +1399,15 @@ fn the_keeper_says_who_it_is_and_another_serves_while_that_one_is_used_up() {
     r.end_keeper();
     assert_eq!(who(&r), big());
 
-    // While it is used up, the owner is heard all the same.
+    // While it is used up, no other one takes its place.
     let until = r.clock.now() + Duration::hours(3);
     let keeper = r.keeper().unwrap();
     r.end_as(&keeper, limit(until));
-    assert_eq!(who(&r), ("codex-1".to_string(), None));
-    r.clock.set(until + Duration::minutes(1));
     r.owner_says("And now?");
-    r.end_keeper();
+    r.tick();
+    assert_eq!(r.live(), []);
+    r.clock.set(until + Duration::minutes(1));
+    r.tick();
     assert_eq!(who(&r), big());
 }
 
@@ -1458,11 +1452,11 @@ fn the_owner_chooses_the_keeper() {
     choose(&r, Some("codex@max"));
     assert_eq!(next(&mut r), as_who("codex-1", None, Some("max")));
 
-    // After a failure another one serves, and when the rest is over it is the chosen one again.
+    // After a failure nobody serves, and when the rest is over it is the chosen one again.
     let keeper = r.keeper().unwrap();
     r.end_as(&keeper, broken());
-    assert_eq!(r.keeper().unwrap().account, "claude-1");
-    r.pass(30);
+    assert_eq!(r.keeper(), None);
+    r.pass(11);
     assert_eq!(next(&mut r), as_who("codex-1", None, Some("max")));
     r.clock.set(r.clock.now() + Duration::seconds(5));
     choose(&r, None);
