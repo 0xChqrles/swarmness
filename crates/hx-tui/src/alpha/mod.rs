@@ -30,6 +30,7 @@ use hx_adapters::ProviderKind;
 use hx_bench::common::{plain, BenchError};
 use hx_bench::control::{send_owner_command, OwnerCommand, OwnerDecision};
 use hx_bench::goal::{is_at_work, start_goal};
+use hx_bench::notices::{self, end_look, note_look};
 use hx_bench::services::address;
 use hx_core::keeper::{Role, TaskState, Who, GOAL};
 use ratatui::layout::{Position, Rect};
@@ -107,6 +108,8 @@ pub enum Do {
     /// Reads the files of an instrument.
     Read(String),
     OpenPage(u16),
+    /// Whether a notification may call the owner, in every project.
+    Notify(bool),
     /// Ends this goal.
     End,
     /// Puts words where the owner can paste them from.
@@ -232,6 +235,7 @@ enum Item {
     Page,
     NoPage,
     Instruments,
+    Notifications,
     Accounts,
     Keeper,
     SomethingNew,
@@ -248,6 +252,7 @@ impl Item {
             Self::Page => "Open the dashboard",
             Self::NoPage => "Ask for a dashboard",
             Self::Instruments => "Instruments",
+            Self::Notifications => "Notifications",
             Self::Accounts => "Accounts",
             Self::Keeper => "Keeper",
             Self::SomethingNew => "End this, start something new",
@@ -598,6 +603,11 @@ impl App {
             to.push(account);
             to.sort_by_key(|a| accounts::place(&a.id));
         }
+    }
+
+    /// The same for the notifications.
+    pub fn turn_notifications(&mut self, on: bool) {
+        self.view.is_quiet = !on;
     }
 
     /// An account is gone, or it is not and this is why.
@@ -1001,6 +1011,7 @@ impl App {
         if !self.view.instruments.is_empty() {
             items.push(Item::Instruments);
         }
+        items.push(Item::Notifications);
         items.push(Item::SomethingNew);
         items.push(if self.view.stopped {
             Item::Leave
@@ -1434,6 +1445,7 @@ impl App {
                 self.open_history();
                 None
             }
+            Item::Notifications => Some(Do::Notify(self.view.is_quiet)),
             Item::Accounts => {
                 self.at_accounts = Some(By::Owner);
                 self.choose_tile(None);
@@ -1799,6 +1811,7 @@ pub fn run_window(w: Window) -> io::Result<()> {
         news,
         started: None,
     };
+    let mut focus = Focus::default();
     while !ending.asked.load(Ordering::Relaxed) {
         outside.hear(&mut app);
         app.now = Utc::now();
@@ -1807,6 +1820,7 @@ pub fn run_window(w: Window) -> io::Result<()> {
             outside.start(&mut app, act);
         }
         app.look();
+        focus.show(app.view.home.as_deref());
         guard.screen.draw(|f| app.draw(f))?;
         if !event::poll(Duration::from_millis(100))? {
             continue;
@@ -1817,10 +1831,12 @@ pub fn run_window(w: Window) -> io::Result<()> {
         while is_moved(&event) && event::poll(Duration::ZERO)? {
             event = event::read()?;
         }
+        focus.hear(&event);
         let act = match event {
             Event::Key(key) if key.modifiers.contains(KeyModifiers::CONTROL) => match key.code {
                 KeyCode::Char('z') => {
                     guard.suspend()?;
+                    focus.is_here = false;
                     None
                 }
                 KeyCode::Char('l') => {
@@ -1844,8 +1860,9 @@ pub fn run_window(w: Window) -> io::Result<()> {
                 let done = sign_in(&mut guard, &outside.w.root, vendor, account.as_deref())?;
                 // The owner was away for a while, and what they typed was for the tool.
                 app.now = Utc::now();
+                focus.is_here = false;
                 while event::poll(Duration::ZERO)? {
-                    event::read()?;
+                    focus.hear(&event::read()?);
                 }
                 match done {
                     Ok(account) => app.connected(&account),
@@ -1880,10 +1897,54 @@ pub fn run_window(w: Window) -> io::Result<()> {
                 Ok(()) => app.turn(&account, is_on),
                 Err(e) => app.say(whole_line(&e), false),
             },
+            Some(Do::Notify(on)) => match notices::turn(&outside.w.root, on) {
+                Ok(()) => app.turn_notifications(on),
+                Err(e) => app.say(whole_line(&plain(e)), false),
+            },
             Some(act) => outside.start(&mut app, act),
         }
     }
     Ok(())
+}
+
+/// Whether the owner looks at this window, as far as its terminal says it. The engine is shown it, and
+/// calls them only when they do not. While another program has the terminal nothing is known.
+#[derive(Default)]
+struct Focus {
+    is_here: bool,
+    /// The goal that has the sign, and since when.
+    shown: Option<(PathBuf, Instant)>,
+}
+
+impl Focus {
+    fn hear(&mut self, event: &Event) {
+        match event {
+            Event::FocusGained => self.is_here = true,
+            Event::FocusLost => self.is_here = false,
+            _ => {}
+        }
+    }
+
+    fn show(&mut self, home: Option<&Path>) {
+        let home = home.filter(|_| self.is_here);
+        if let Some((of, at)) = &self.shown {
+            if home != Some(of) {
+                end_look(of);
+            } else if at.elapsed() < notices::RENEWED {
+                return;
+            }
+        }
+        self.shown = home.map(|home| {
+            note_look(home);
+            (home.to_path_buf(), Instant::now())
+        });
+    }
+}
+
+impl Drop for Focus {
+    fn drop(&mut self) {
+        self.show(None);
+    }
 }
 
 type Kept<'a> = (
@@ -2198,6 +2259,7 @@ fn carry_out(root: &Path, project: &Path, view: &View, act: Do) -> Result<Outcom
         | Do::AskModels
         | Do::Copy(_)
         | Do::OpenPage(_)
+        | Do::Notify(_)
         | Do::Keeper(_)
         | Do::Start(_) => Ok(Outcome::Seen),
     }
@@ -2229,6 +2291,27 @@ mod tests {
             "The disk is full"
         );
         assert_eq!(last_line(&""), "");
+    }
+
+    #[test]
+    fn the_goal_has_the_sign_only_while_its_window_has_the_focus() {
+        let [one, two] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let has = |home: &tempfile::TempDir| home.path().join("looked-at").exists();
+        let mut focus = Focus::default();
+        focus.show(Some(one.path()));
+        assert!(!has(&one), "a terminal that says nothing");
+        focus.hear(&Event::FocusGained);
+        focus.show(Some(one.path()));
+        assert!(has(&one));
+        focus.hear(&Event::FocusLost);
+        focus.show(Some(one.path()));
+        assert!(!has(&one));
+        focus.hear(&Event::FocusGained);
+        focus.show(Some(one.path()));
+        focus.show(Some(two.path()));
+        assert!(!has(&one) && has(&two), "the next goal");
+        drop(focus);
+        assert!(!has(&two), "the window has closed");
     }
 
     /// Also without a supervisor: then the window writes under its lock.

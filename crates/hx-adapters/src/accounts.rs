@@ -1117,12 +1117,16 @@ fn says_signed_in(answer: &Output) -> bool {
     answer.status.success() && json.is_none_or(|j| j["loggedIn"] != false)
 }
 
-/// `HX_TOOL_DIR` replaces the search, for the tests.
 pub fn tool_path(vendor: ProviderKind) -> Option<PathBuf> {
+    find_program(vendor.as_str())
+}
+
+/// `HX_TOOL_DIR` replaces the search, for the tests.
+pub fn find_program(name: &str) -> Option<PathBuf> {
     let folders = env::var_os("HX_TOOL_DIR").unwrap_or_else(|| search_path().into());
     env::split_paths(&folders)
         .filter(|folder| folder.is_absolute())
-        .map(|folder| folder.join(vendor.as_str()))
+        .map(|folder| folder.join(name))
         .find(|tool| can_start(tool))
 }
 

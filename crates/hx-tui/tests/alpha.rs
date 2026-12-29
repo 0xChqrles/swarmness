@@ -19,6 +19,7 @@ use example::{
 use hx_adapters::accounts::{Account, Closed, Removal, Window, FAILED_LAST, FIVE_HOURS, WEEK};
 use hx_adapters::ProviderKind;
 use hx_bench::ask::clock;
+use hx_bench::notices;
 use hx_core::keeper::{SessionState, Status};
 use hx_tui::alpha::data::{papers, read_goal, start_line, View};
 use hx_tui::alpha::screens::{screen_of, sentence, Screen};
@@ -575,7 +576,7 @@ fn each_screen_says_what_the_specification_says() {
         ("workers", "● Running python -m pytest checks/empty.py"),
         (
             "settings",
-            "Keeper any account, with its usual model Stop Ask for a dashboard a web page that the keeper builds for you Instruments what the keeper built, and what changed End this",
+            "Keeper any account, with its usual model Stop Ask for a dashboard a web page that the keeper builds for you Instruments what the keeper built, and what changed Notifications on End this",
         ),
         ("dropped", "Not in use any more: It counted one list twice."),
         ("page", "Settings Dashboard localhost:4711 › The day first"),
@@ -1091,6 +1092,12 @@ fn a_removed_account_is_not_shown() {
     assert_eq!(v.keeper.as_deref(), Some("claude-1/big"));
     let ids: Vec<&str> = v.accounts.iter().map(|a| a.id.as_str()).collect();
     assert_eq!((ids, v.others.len()), (vec!["codex-1"], 0));
+    // Without a file, or with one that nobody can read, the notifications are on.
+    assert!(!v.is_quiet);
+    notices::turn(root.path(), false).unwrap();
+    assert!(read().is_quiet);
+    std::fs::write(root.path().join("notifications.json"), "").unwrap();
+    assert!(!read().is_quiet);
 }
 
 #[test]
@@ -1354,7 +1361,7 @@ fn the_settings_have_what_can_be_done_now() {
     };
     let mut h = at_rest();
     let first = "Keeper any account, with its usual model Stop";
-    let last = "End this, start something new Leave, work goes on";
+    let last = "Notifications on End this, start something new Leave, work goes on";
     let none = "Ask for a dashboard a web page that the keeper builds for you";
     assert_eq!(shown(h.view()), format!("{first} {none} {last}"));
     let quiet = h.view();
@@ -1374,6 +1381,13 @@ fn the_settings_have_what_can_be_done_now() {
     press(&mut none, &[KeyCode::Tab]);
     let none = panel_rows(&mut none);
     assert_eq!(none, ["Go back", "Accounts", "Keeper", "Leave"]);
+
+    // One switch for every project. The settings stay in front.
+    let mut a = app(quiet.clone());
+    assert_eq!(choose(&mut a, "Notifications"), Some(Do::Notify(false)));
+    a.turn_notifications(false);
+    assert!(words(&mut a).contains("Notifications off"));
+    assert_eq!(enter(&mut a), Some(Do::Notify(true)));
 
     let mut a = app(quiet.clone());
     assert_eq!(choose(&mut a, "Stop"), Some(Do::Stop));

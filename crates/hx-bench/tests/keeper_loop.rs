@@ -34,6 +34,7 @@ use hx_bench::control::{apply_owner_decision, send_owner_command, OwnerCommand, 
 use hx_bench::engine::{self, Engine};
 use hx_bench::goal::{is_at_work, start_goal};
 use hx_bench::keeper_loop::{run_goal, wake_reason, KeeperConfig, DISK_LEFT};
+use hx_bench::notices::{end_look, note_look, turn, Notify};
 use hx_core::keeper::*;
 use hx_core::{load_charter, record_charter, CharterState, Ledger};
 use serde::{Deserialize, Serialize};
@@ -229,6 +230,16 @@ impl engine::Disk for Disk {
     }
 }
 
+/// What the owner would have been shown.
+#[derive(Default, Clone)]
+struct Shown(Arc<Mutex<Vec<String>>>);
+
+impl Notify for Shown {
+    fn show(&self, title: &str, text: &str) {
+        self.0.lock().unwrap().push(format!("{title}: {text}"));
+    }
+}
+
 // --- the rig -------------------------------------------------------------------------------------
 
 /// One test after the other: here many engines share one process, and what one of them starts can
@@ -244,6 +255,7 @@ struct Rig {
     clock: Arc<TestClock>,
     tools: Arc<FakeTools>,
     disk: Arc<Disk>,
+    shown: Shown,
     sup: Option<Engine>,
 }
 
@@ -331,6 +343,7 @@ impl Rig {
             clock,
             tools,
             disk: Arc::default(),
+            shown: Shown::default(),
             sup: None,
         };
         rig.start();
@@ -341,15 +354,27 @@ impl Rig {
         fs::canonicalize(self.tmp.path()).unwrap()
     }
 
+    /// The folder of hx.
+    fn root(&self) -> PathBuf {
+        self.top().join("root")
+    }
+
+    /// What was shown since the last time.
+    fn shown(&self) -> Vec<String> {
+        std::mem::take(&mut *self.shown.0.lock().unwrap())
+    }
+
     /// Starts an engine. One that was there is gone without a word, as after a crash.
     fn start(&mut self) {
         self.sup = None;
         let sup = Engine::start(&self.home, self.clock.clone(), self.disk.clone()).unwrap();
         let config = KeeperConfig {
+            root: self.root(),
             work: self.work.clone(),
             project: self.project.clone(),
             tools: self.tools.clone(),
             ask_program: PathBuf::from(env!("CARGO_BIN_EXE_hx-ask-goal")),
+            notify: Box::new(self.shown.clone()),
         };
         self.sup = Some(sup.with_keeper(config).unwrap());
     }
@@ -3719,6 +3744,150 @@ fn the_owners_decisions_wait_for_no_supervisor() {
         (said.len(), said[0].who, said[0].text.as_str()),
         (1, Who::Owner, "Hello.")
     );
+}
+
+// --- the notifications ---------------------------------------------------------------------------
+
+const RESULT: &str = "hx: shop: There is a result.";
+const ANSWER: &str = "hx: shop: The keeper needs an answer.";
+const NO_KEEPER: &str = "hx: shop: The keeper cannot go on. Open hx to see why.";
+
+#[test]
+fn the_owner_is_called_for_an_answer_and_a_result_and_for_nothing_else() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.asks(&keeper, &["say", "I begin."]);
+    r.asks(&keeper, &["task", "First."]);
+    let worker = r.worker("t1").unwrap();
+    r.end(&worker, "Done.");
+    r.is_refused(&keeper, &["give", "t9", "It works."]);
+    assert_eq!(r.shown(), [""; 0]);
+    // Nobody's words are in it.
+    r.asks(&keeper, &["say", "--needs-answer", "Red or blue?"]);
+    assert_eq!(r.shown(), [ANSWER]);
+    let said = messages(r.l()).unwrap().pop().unwrap();
+    assert_eq!(said.text, "Red or blue?");
+    r.pass(1);
+    r.asks(&keeper, &["give", "t1", "It works."]);
+    assert_eq!(r.shown(), [RESULT]);
+    r.pass(5);
+    assert_eq!(r.shown(), [""; 0]);
+}
+
+#[test]
+fn several_calls_for_the_owner_become_one() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.asks(&keeper, &["give", "t0", "One."]);
+    r.asks(&keeper, &["say", "--needs-answer", "Red or blue?"]);
+    r.asks(&keeper, &["give", "t0", "Two."]);
+    r.clock.advance_secs(59);
+    r.tick();
+    assert_eq!(r.shown(), [RESULT]);
+    r.clock.advance_secs(1);
+    r.tick();
+    assert_eq!(r.shown(), [ANSWER]);
+    // What waited is not said when the owner has looked, or has stopped the goal, meanwhile.
+    r.asks(&keeper, &["give", "t0", "Three."]);
+    note_look(&r.home);
+    r.tick();
+    end_look(&r.home);
+    r.pass(3);
+    r.asks(&keeper, &["give", "t0", "Four."]);
+    r.asks(&keeper, &["give", "t0", "Five."]);
+    r.stop();
+    r.goes_on();
+    r.pass(3);
+    assert_eq!(r.shown(), [RESULT]);
+}
+
+#[test]
+fn an_owner_who_looks_at_the_window_is_not_called() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    note_look(&r.home);
+    r.asks(&keeper, &["give", "t0", "One."]);
+    r.pass(2);
+    assert_eq!(r.shown(), [""; 0]);
+    // A window that broke leaves its sign, and that is soon too old.
+    note_look(&r.home);
+    let sign = fs::OpenOptions::new()
+        .write(true)
+        .open(r.home.join("looked-at"));
+    let before = std::time::SystemTime::now() - StdDuration::from_secs(10);
+    sign.unwrap().set_modified(before).unwrap();
+    r.asks(&keeper, &["give", "t0", "Two."]);
+    assert_eq!(r.shown(), [RESULT]);
+}
+
+#[test]
+fn the_switch_of_the_notifications_counts_at_once() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    turn(&r.root(), false).unwrap();
+    r.asks(&keeper, &["give", "t0", "One."]);
+    turn(&r.root(), true).unwrap();
+    r.pass(2);
+    assert_eq!(r.shown(), [""; 0], "not later either");
+    r.asks(&keeper, &["give", "t0", "Two."]);
+    assert_eq!(r.shown(), [RESULT]);
+}
+
+#[test]
+fn the_owner_is_called_once_when_nobody_can_be_the_keeper() {
+    let mut r = Rig::new(&["claude-1"]);
+    let use_up = |r: &mut Rig| {
+        let until = r.clock.now() + Duration::hours(9);
+        r.end_as(&r.keeper().unwrap(), limit(until));
+        until
+    };
+    r.tick();
+    let mut until = use_up(&mut r);
+    for _ in 0..2 {
+        // The computer sleeps: nobody was missed then.
+        for _ in 0..3 {
+            r.clock.advance_hours(1);
+            r.tick();
+        }
+        r.pass(14);
+        assert_eq!(r.shown(), [""; 0]);
+        r.pass(1);
+        assert_eq!(r.shown(), [NO_KEEPER]);
+        r.pass(60);
+        assert_eq!(r.shown(), [""; 0]);
+        // Once there was a keeper it is said again.
+        r.clock.set(until);
+        r.tick();
+        r.pass(1);
+        until = use_up(&mut r);
+    }
+}
+
+#[test]
+fn a_keeper_that_fails_once_calls_nobody_and_one_that_fails_each_time_does() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    r.end_as(&r.keeper().unwrap(), broken());
+    // After its rest it is there again, and at work.
+    r.pass(20);
+    assert!(r.keeper().is_some());
+    // Now it starts each time, and fails at once.
+    let fails = |r: &mut Rig, minutes| {
+        for _ in 0..minutes {
+            if let Some(keeper) = r.keeper() {
+                r.end_as(&keeper, broken());
+            }
+            r.pass(1);
+        }
+    };
+    fails(&mut r, 14);
+    assert_eq!(r.shown(), [""; 0]);
+    fails(&mut r, 30);
+    assert_eq!(r.shown(), [NO_KEEPER]);
 }
 
 // --- the accounts ---------------------------------------------------------------------------------

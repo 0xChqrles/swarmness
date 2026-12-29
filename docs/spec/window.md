@@ -6,7 +6,7 @@
 
 ## Rules
 
-- **Looking never writes.** Moving, scrolling and changing parts add nothing to the ledger.
+- **Looking never writes.** Moving, scrolling and changing parts add nothing to the ledger. While the window has the focus it only leaves [a sign](processes.md#notifications) that the owner looks.
 - **Paste is text.** It goes into the field. It is never a command and never sends anything.
 - **Text from the ledger or a tool** loses its control characters before it reaches the terminal.
 - **Typing always talks to the keeper.** No letter is a command. In Workers and Settings a letter or a paste opens the chat and goes into the field. Two places are no part of the talk: on the page of the accounts `a` and `x` do what they say, and on the page of the keeper letters do nothing.
@@ -109,7 +109,7 @@ Under the talk stand the [sentence](#the-sentence), with the time and the tokens
 
 **Workers.** Every task: those at work, those that wait, and those that are over, the newest first. Beside the list, or under it in a narrow window: who is on the chosen one, with the model that was named and the effort it was given, for how long and with how many tokens, and under it, only when it happened, that another model answered; what it was asked, and what it does, in the same words as the opened talk; Ctrl+O shows all of what was printed, and less again.
 
-**Settings.** The keeper, `Stop` or `Go on`, `Open the dashboard` or `Ask for a dashboard`, `Instruments` once there is a set, `End this, start something new` (it cannot be undone, so its words say it), `Leave, work goes on`. What is chosen stays chosen when a row appears; when it is gone, Enter does nothing.
+**Settings.** The keeper, `Stop` or `Go on`, `Open the dashboard` or `Ask for a dashboard`, `Instruments` once there is a set, `Notifications`, which is `on` or `off` for every project and which Enter turns ([what they say](processes.md#notifications)), `End this, start something new` (it cannot be undone, so its words say it), `Leave, work goes on`. What is chosen stays chosen when a row appears; when it is gone, Enter does nothing.
 
 **Instruments**, a page of the settings, where Esc leads back to. Under its name stands why a service is down, in at most half of the room. Then every set, the newest first, each with its name, its time and the text that came with it, those of dropped ones too. What is chosen stays chosen when a new one comes. Enter on one shows what changed since the set before of the same name, as `diff -ru` says it, and then its files as text. A link is shown as `-> ` and where it leads, and is not followed: it may lead out of the instrument. It only reads. The owner: "I just have to be aware of that, but I'm not accepting or refusing at harness level, but at the agent level".
 

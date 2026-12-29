@@ -48,6 +48,7 @@ use crate::engine::Engine;
 use crate::instrument::{copy_folder, instrument_dir};
 use crate::keeper_prompt::{keeper_prompt, talk_to_read, worker_prompt};
 use crate::leftovers::end_leftovers;
+use crate::notices::{Notices, Notify};
 use crate::records::Records;
 use crate::services::Service;
 use crate::versions::Versions;
@@ -59,7 +60,10 @@ const RETRYING: StdDuration = StdDuration::from_secs(15 * 60);
 /// How long a keeper may be silent. PROPOSED.
 const TOO_LONG: StdDuration = StdDuration::from_secs(2 * 3600);
 /// A longer time between two passes means that the computer slept: nobody was silent then.
-const SLEPT: StdDuration = StdDuration::from_secs(120);
+pub(crate) const SLEPT: StdDuration = StdDuration::from_secs(120);
+/// A keeper that has run this long serves. One that fails at once, again and again, does not.
+/// PROPOSED.
+const SERVES: StdDuration = StdDuration::from_secs(60);
 /// Below this many free bytes nothing starts. PROPOSED.
 pub const DISK_LEFT: u64 = 1_000_000_000;
 pub(crate) const STOP_GRACE: StdDuration = StdDuration::from_secs(1);
@@ -78,11 +82,14 @@ pub(crate) const BROKE_OFF: &str = "hx broke off";
 const NAMED: usize = 10;
 
 pub struct KeeperConfig {
+    /// The folder of hx.
+    pub root: PathBuf,
     pub work: PathBuf,
     pub project: PathBuf,
     pub tools: Arc<dyn Tools>,
     /// `hx-ask-goal`.
     pub ask_program: PathBuf,
+    pub notify: Box<dyn Notify>,
 }
 
 pub(crate) struct KeeperLoop {
@@ -102,6 +109,7 @@ pub(crate) struct KeeperLoop {
     /// To where the keeper was taken back, until the next one starts.
     back_at: Option<WentBack>,
     awake: Awake,
+    pub(crate) notices: Notices,
     last_pass: Option<StdDuration>,
     /// The goal is closed, and what it no longer needs is gone.
     is_cleared: bool,
@@ -114,6 +122,7 @@ pub(crate) struct Live {
     /// Its own work folder, which holds `ask`, `outbox/` and `inbox/`.
     pub(crate) folder: PathBuf,
     lines: Lines,
+    began_at: StdDuration,
     /// When it last wrote more than that it tries again.
     spoke_at: StdDuration,
     /// Its last line, if that only said that it tries again.
@@ -156,6 +165,7 @@ impl Engine {
             told: None,
             back_at: None,
             awake: Awake::default(),
+            notices: Notices::default(),
             last_pass: None,
             is_cleared: false,
         };
@@ -194,6 +204,8 @@ impl Engine {
             true => keeper.awake.hold(now_mono),
             false => keeper.awake.let_go(),
         }
+        let home = self.records.home_dir();
+        keeper.notices.pass(&keeper.config, home, now_mono);
         Ok(())
     }
 
@@ -455,6 +467,7 @@ impl KeeperLoop {
         session.words = (!words.is_empty()).then(|| words.join("; "));
         if session.role == Role::Keeper && end == SessionEnd::Ended {
             session.seen = was_told.into_iter().collect();
+            self.notices.has_keeper();
         }
         forget_who_failed(&mut session);
         record(records, "session.changed", &session)?;
@@ -623,7 +636,11 @@ impl KeeperLoop {
         now: DateTime<Utc>,
         mono: StdDuration,
     ) -> Result<bool> {
-        if self.keeper_runs() {
+        let mut live = self.live.values();
+        if let Some(keeper) = live.find(|l| l.session.role == Role::Keeper) {
+            if mono.saturating_sub(keeper.began_at) >= SERVES {
+                self.notices.has_keeper();
+            }
             return Ok(false);
         }
         let silent = self.live.values().filter(|l| !l.silence_said);
@@ -642,6 +659,7 @@ impl KeeperLoop {
         // Nobody answers in the place of the one that was picked: the window says that it is out. When
         // only the owner can change that, nothing comes by itself.
         let Some(account) = self.take_account(want.as_ref(), now)? else {
+            self.notices.lacks_keeper();
             return Ok(want.is_none_or(|want| want.can_be_met(&all)));
         };
         let session = Session {
@@ -654,6 +672,8 @@ impl KeeperLoop {
             for live in self.live.values_mut() {
                 live.silence_said |= live.silence(mono).is_some();
             }
+        } else {
+            self.notices.lacks_keeper();
         }
         Ok(true)
     }
@@ -682,10 +702,6 @@ impl KeeperLoop {
             }
         }
         Ok(())
-    }
-
-    fn keeper_runs(&self) -> bool {
-        self.live.values().any(|l| l.session.role == Role::Keeper)
     }
 
     /// An account for the next session. `None`: it waits.
@@ -750,6 +766,7 @@ impl KeeperLoop {
             handle,
             folder,
             lines: Lines::default(),
+            began_at: mono,
             spoke_at: mono,
             retry: None,
             retried: None,
@@ -926,6 +943,7 @@ impl KeeperLoop {
         }
         self.end_rest(&self.config.work);
         self.awake.let_go();
+        self.notices = Notices::default();
         gone
     }
 

@@ -12,6 +12,7 @@ mod instrument;
 pub mod keeper_loop;
 pub mod keeper_prompt;
 mod leftovers;
+pub mod notices;
 pub mod records;
 pub mod services;
 pub mod versions;
