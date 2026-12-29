@@ -42,6 +42,24 @@ For the sign-in that a tool has on this computer anyway, the variable for the ac
 
 **Models.** hx knows no names. In `agy` every model that `agy models` lists can be named, those of other vendors too. They have a separate limit [V]. hx reads it, keeps it apart and shows it to the agents, not yet to the owner. When it is used up, only the model that met it is closed. Some advanced ones need telemetry on [V]: hx never switches it on. `agy` rejected very long sessions with a bare 429 while the plan had room [R].
 
+## The owner's instructions and skills
+
+An account with a folder of its own does not see what the owner has set up in the usual folder of the tool. So `hx-adapters/src/setup.rs` links it there ([when, and what stays](accounts.md)): the files by themselves, and of the folders each entry, because the tools keep things of their own in them. The usual folder is the one in the owner's home. A `CLAUDE_CONFIG_DIR` or `CODEX_HOME` of the owner's shell does not count, as for the sign-in of this computer, which is started without them.
+
+| | From | Files | Entries of the folders |
+|---|---|---|---|
+| `claude` | `~/.claude` | `CLAUDE.md` | `skills`, `agents`, `commands`, `rules`, `output-styles` ([V](https://code.claude.com/docs/en/claude-directory)) |
+| `codex` | `~/.codex` | `AGENTS.md`, `AGENTS.override.md` ([V](https://learn.chatgpt.com/docs/agent-configuration/agents-md)) | `skills`, an old place that is [still read](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/ext/skills/src/host_roots.rs), and `prompts`, which is [deprecated](https://developers.openai.com/codex/custom-prompts). Its newer place, `~/.agents/skills`, needs no link: `HOME` is the owner's |
+| `agy` | `~` | `AGENTS.md` and `GEMINI.md`, in `.gemini` and in `.gemini/config` | `skills`, `rules` and `agents` in `.gemini/config`; `skills` in `.gemini`, `.gemini/antigravity-cli` and `.agents` ([V](https://antigravity.google/docs/customization-discovery)) |
+
+- **Left alone:** hidden entries, such as `.trash` of Claude and `.system` of Codex, and `skills/synced` of Claude: these are the skills that come with the account.
+- **Never linked:** `settings.json`, `config.toml`, `.claude.json`, `mcp_config.json`, `hooks.json`, sign-ins, plugins, history and sessions. They can hold sign-ins, keys, hooks and permissions. So a skill that comes in a plugin is missing, and so are the lists of further folders of `agy`, such as `skills.json`.
+- **Links are followed**, by the documentation: folders of skills in [Claude](https://code.claude.com/docs/en/skills) and [Codex](https://developers.openai.com/codex/skills), a whole `rules` folder in [Claude](https://code.claude.com/docs/en/memory#user-level-rules), and global instructions, skills and rules in the [changelog of `agy`](https://github.com/google-antigravity/antigravity-cli/blob/main/CHANGELOG.md) (1.2.15, 1.6.1). For the other files and folders it says nothing. Codex reads `AGENTS.md` as any file, by its source.
+- **Paths inside the instructions.** `@~/...` in `CLAUDE.md` leads to the same file on every account. A relative import counts from the file that contains it [V]; whether that is the link or the owner's file is not said. If it is the link, `@more.md` finds nothing on an account that was added, and `@~/.claude/more.md` does. In `agy`, `~` is the folder of the account, so there only a whole path is safe.
+- **Writing.** An agent that changes one of these files changes the owner's own. Claude's tools for files refuse to write through a link and name the real file [V].
+
+None of this was tried with a real account: not that each tool reads the links, nor how it reads a relative import. Read on 2026-12-29.
+
 ## Reading the stream
 
 All three become the same five events: `text`, `tool`, `usage`, `limit` and `end`. A line that no rule knows is counted and stops nothing.

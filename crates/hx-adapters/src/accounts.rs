@@ -28,6 +28,7 @@ use crate::env::{
 };
 use crate::error::{AdapterError, Result};
 use crate::folders::remove_tree_force;
+use crate::setup::share_setup;
 use crate::types::{
     LimitWhat, NormalEventKind, ParsedStream, ProviderKind, QuotaProbeRow, OF_OTHERS, PAID_USAGE,
 };
@@ -1313,7 +1314,11 @@ impl Tools for RealTools {
         let signed_in = a.signed_in;
         let effort = effort.map(str::to_string);
         let env_config = owner_env()?;
-        let extra_env = account_env(a, &folder, Path::new(&env_config.home));
+        let home = Path::new(&env_config.home);
+        if !a.already_here {
+            share_setup(a.vendor, home, &folder);
+        }
+        let extra_env = account_env(a, &folder, home);
         Ok(match a.vendor {
             ProviderKind::Claude => Box::new(ClaudeAdapter::new(ClaudeAdapterConfig {
                 binary_path,

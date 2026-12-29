@@ -73,7 +73,7 @@ While hx holds a request, it stays in `outbox/` under its new name, `<id>.json.t
 
 ### Requests that take long
 
-`wait c7` is answered when the call has ended. `look ACCOUNT` asks the tool of that account twice, without a model call: how much is left, which is noted for the account, and which models it has. Each may take 30 seconds. A thread of its own does that, so the engine and every other request go on. A tool that does not answer, or answers without a number for the account, is said not to: "its tool did not say how much is left now: a number here is the last reading", "its tool did not say which models it has: ...". One who has ended meanwhile gets no answer. The engine does not wait for the tool when it ends: the tool sees its input closed and ends by itself. One that hangs for good would stay.
+`wait c7` is answered when the call has ended. `look ACCOUNT` asks the tool of that account twice, without a model call: how much is left, which is noted for the account, and which models it has. Each may take 30 seconds. The answer also says whether the account has the [owner's connectors](accounts.md). A thread of its own does that, so the engine and every other request go on. A tool that does not answer, or answers without a number for the account, is said not to: "its tool did not say how much is left now: a number here is the last reading", "its tool did not say which models it has: ...". One who has ended meanwhile gets no answer. The engine does not wait for the tool when it ends: the tool sees its input closed and ends by itself. One that hangs for good would stay.
 
 ### What the owner wrote meanwhile
 

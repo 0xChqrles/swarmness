@@ -1106,7 +1106,11 @@ esac"#,
                 script(&folder.path().join(tool), &body);
             }
             std::env::set_var("HX_TOOL_DIR", folder.path());
-            std::env::set_var("OWNER_HOME", std::env::var_os("HOME").unwrap());
+            // Accounts get links to what is in the home, so that is none of a real person.
+            let home = folder.path().join("home");
+            fs::create_dir(&home).unwrap();
+            std::env::set_var("HOME", &home);
+            std::env::set_var("OWNER_HOME", &home);
             folder
         })
         .path()
@@ -1319,6 +1323,186 @@ fn an_account_is_signed_out_and_forgotten() {
         assert!(remove(root, "../outside", || false).is_err());
         assert!(outside.join("kept").exists());
     }
+}
+
+/// The usual folders of a tool and of an account, below the home and below the folder of the account;
+/// then what is shared, and what never is.
+type Setup = (
+    ProviderKind,
+    &'static str,
+    &'static [&'static str],
+    &'static [&'static str],
+);
+
+const SETUPS: [Setup; 3] = [
+    (
+        ProviderKind::Claude,
+        ".claude",
+        &[
+            "CLAUDE.md",
+            "skills/paint/SKILL.md",
+            "agents/reader.md",
+            "commands/tidy.md",
+            "rules/words.md",
+            "output-styles/short.md",
+        ],
+        &[
+            "settings.json",
+            ".claude.json",
+            ".credentials.json",
+            "history.jsonl",
+            "plugins/one/plugin.json",
+            "projects/p/s.jsonl",
+            "skills/synced/theirs/SKILL.md",
+            "skills/.trash/old/SKILL.md",
+        ],
+    ),
+    (
+        ProviderKind::Codex,
+        ".codex",
+        &[
+            "AGENTS.md",
+            "AGENTS.override.md",
+            "skills/paint/SKILL.md",
+            "prompts/tidy.md",
+        ],
+        &[
+            "auth.json",
+            "history.jsonl",
+            "sessions/s.jsonl",
+            "skills/.system/one/SKILL.md",
+        ],
+    ),
+    (
+        ProviderKind::Agy,
+        "",
+        &[
+            ".gemini/AGENTS.md",
+            ".gemini/GEMINI.md",
+            ".gemini/config/AGENTS.md",
+            ".gemini/config/GEMINI.md",
+            ".agents/skills/paint/SKILL.md",
+            ".gemini/skills/draw/SKILL.md",
+            ".gemini/antigravity-cli/skills/cut/SKILL.md",
+            ".gemini/config/skills/fold/SKILL.md",
+            ".gemini/config/rules/words.md",
+            ".gemini/config/agents/reader.md",
+        ],
+        &[
+            ".gemini/settings.json",
+            ".gemini/oauth_creds.json",
+            ".gemini/config/mcp_config.json",
+            ".gemini/config/hooks.json",
+            ".gemini/config/plugins/one/plugin.json",
+            ".gemini/antigravity-cli/settings.json",
+        ],
+    ),
+];
+
+fn write(file: &Path, text: &str) {
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, text).unwrap();
+}
+
+fn is_there(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
+}
+
+#[test]
+fn every_account_has_the_owners_instructions_and_skills_and_no_more() {
+    tools();
+    let _there = ALL_THERE.read();
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let root = TempDir::new().unwrap();
+    let root = &root.path().canonicalize().unwrap();
+    let real = RealTools { root: root.into() };
+    for (vendor, usual, shared, never) in SETUPS {
+        let theirs = home.join(usual);
+        for file in shared.iter().chain(never) {
+            write(&theirs.join(file), "the owner's");
+        }
+        let account = sign_in(root, vendor, None);
+        let own = root.join("accounts").join(&account.id);
+        let reads = |file: &str| fs::read_to_string(own.join(file)).ok();
+        // Two goals start a session at the same time.
+        let start = || real.adapter(&account, None).map(|_| ()).unwrap();
+        std::thread::scope(|both| {
+            both.spawn(start);
+            both.spawn(start);
+        });
+        for file in shared {
+            assert_eq!(reads(file).as_deref(), Some("the owner's"), "{file}");
+        }
+        for file in never {
+            assert!(!is_there(&own.join(file)), "{file}");
+        }
+
+        // A link follows each change. What the owner deletes goes, and what they add comes.
+        let (first, skill) = (shared[0], shared.iter().find(|f| f.contains("skills/")));
+        let skill = Path::new(skill.unwrap()).parent().unwrap();
+        let skills = skill.parent().unwrap();
+        write(&theirs.join(first), "new words");
+        assert_eq!(reads(first).as_deref(), Some("new words"));
+        fs::remove_file(theirs.join(first)).unwrap();
+        fs::remove_dir_all(theirs.join(skill)).unwrap();
+        write(&theirs.join(skills).join("sing/SKILL.md"), "la");
+        start();
+        assert!(!is_there(&own.join(first)) && !is_there(&own.join(skill)));
+        assert!(own.join(skills).join("sing/SKILL.md").exists());
+
+        // What is there and was not made here stays, whatever it is.
+        write(&own.join(first), "the account's");
+        write(&own.join(skill).join("SKILL.md"), "the account's");
+        let elsewhere = own.join(skills).join("elsewhere");
+        std::os::unix::fs::symlink("/nowhere", &elsewhere).unwrap();
+        write(&theirs.join(first), "the owner's");
+        write(&theirs.join(skill).join("SKILL.md"), "the owner's");
+        write(&theirs.join(skills).join("elsewhere/SKILL.md"), "");
+        start();
+        assert_eq!(reads(first).as_deref(), Some("the account's"));
+        let kept = fs::read_to_string(own.join(skill).join("SKILL.md"));
+        assert_eq!(kept.unwrap(), "the account's");
+        assert_eq!(fs::read_link(&elsewhere).unwrap(), Path::new("/nowhere"));
+
+        // Removing the account deletes its links, and nothing of the owner's.
+        remove(root, &account.id, || false).unwrap();
+        assert!(!own.exists());
+        assert!(theirs.join(skills).join("sing/SKILL.md").exists());
+        for file in shared.iter().chain(never) {
+            assert!(theirs.join(file).exists(), "{file}");
+        }
+    }
+}
+
+#[test]
+fn a_session_starts_also_when_nothing_can_be_linked() {
+    tools();
+    let _there = ALL_THERE.read();
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    write(&home.join(".codex/prompts/one.md"), "the owner's");
+    let root = TempDir::new().unwrap();
+    let root = &root.path().canonicalize().unwrap();
+    let real = RealTools { root: root.into() };
+    let account = sign_in(root, ProviderKind::Codex, None);
+    let own = root.join("accounts").join(&account.id);
+    // A file stands where a folder would be, and another folder leads out of the account.
+    fs::write(own.join("prompts"), "").unwrap();
+    let outside = root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, own.join("skills")).unwrap();
+    write(&home.join(".codex/skills/hum/SKILL.md"), "la");
+    assert!(real.adapter(&account, None).is_ok());
+    assert!(own.join("prompts").is_file());
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+
+    // The sign-in of this computer has it all already.
+    let present = Account {
+        already_here: true,
+        ..account
+    };
+    fs::remove_file(own.join("prompts")).unwrap();
+    assert!(real.adapter(&present, None).is_ok());
+    assert!(!is_there(&own.join("prompts")));
 }
 
 #[test]
