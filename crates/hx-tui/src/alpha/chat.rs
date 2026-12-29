@@ -303,7 +303,9 @@ pub(super) fn entries<'a>(v: &'a View, streams: &'a Streams) -> Vec<Entry<'a>> {
                 };
                 all.push((at, other));
             }
-            all.extend(retrying(session, activity).map(|e| (at, e)));
+            // It goes on now, so it stands after everything, also after what the owner wrote since.
+            let now = DateTime::<Utc>::MAX_UTC;
+            all.extend(retrying(session, activity).map(|e| (now, e)));
             if is_over {
                 let over = Entry {
                     id: format!("{} over", session.id),

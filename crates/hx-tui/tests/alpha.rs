@@ -2332,6 +2332,26 @@ fn a_session_that_gets_no_answer_says_so_in_the_place_of_what_it_does() {
     assert!(said.contains(line), "{said}");
 }
 
+/// They write because nothing comes, and still see why.
+#[test]
+fn a_keeper_that_gets_no_answer_says_so_under_what_the_owner_wrote_last() {
+    let mut h = at_rest();
+    h.session("w2", None, "claude-1");
+    let retry = json!({"type": "system", "subtype": "api_retry", "attempt": 54});
+    h.stream("w2", &[says("a", "I look.", 10, 0), retry]);
+    h.message("n1", "owner", "Are you there?", None);
+    let mut a = app(h.view());
+    let said = words(&mut a);
+    let after = "› Are you there? ● At work ⎿ Retrying, try 54";
+    assert!(said.contains(after), "{said}");
+    more(&mut a);
+    let said = words(&mut a);
+    assert!(
+        said.contains("› Are you there? ● Retrying, try 54"),
+        "{said}"
+    );
+}
+
 #[test]
 fn what_the_keeper_does_stands_in_the_talk() {
     let mut h = at_rest();
