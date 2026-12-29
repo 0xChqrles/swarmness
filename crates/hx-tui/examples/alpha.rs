@@ -481,6 +481,18 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     let mut a = app(h.view());
     press(&mut a, &[KeyCode::BackTab, KeyCode::Down]);
     all.push(("settings", a));
+    // The tools of the keeper and of a worker get no answer.
+    let mut lost = at_work();
+    let retry =
+        json!({"type": "system", "subtype": "api_retry", "attempt": 54, "error": "unknown"});
+    lost.session("w4", None, "claude-1");
+    let begun = says("a", "I look at both.", 2_000, 0);
+    lost.stream("w4", &[begun, retry.clone()]);
+    lost.stream("w2", &[retry]);
+    all.push(("retrying", app(lost.view())));
+    let mut a = app(lost.view());
+    press(&mut a, &[KeyCode::Tab]);
+    all.push(("retrying-worker", a));
     let mut a = app(h.view());
     press(&mut a, &[KeyCode::Tab; 3]);
     press(&mut a, &[KeyCode::Char(' ')]);

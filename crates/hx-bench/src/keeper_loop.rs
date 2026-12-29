@@ -22,6 +22,7 @@ use hx_adapters::accounts::{
 use hx_adapters::activity::Activity;
 #[cfg(target_os = "linux")]
 use hx_adapters::proc::started_at;
+use hx_adapters::stream::{Lines, Retry};
 use hx_adapters::types::{
     is_same_model, LegStartSpec, Models, NormalEventKind, ParsedStream, SessionHandle,
 };
@@ -52,6 +53,8 @@ use crate::versions::Versions;
 
 /// Without new output for this long, a worker is a reason to wake the keeper. PROPOSED.
 const SILENT: StdDuration = StdDuration::from_secs(45 * 60);
+/// The same for one whose tool only says that it tries again. PROPOSED.
+const RETRYING: StdDuration = StdDuration::from_secs(15 * 60);
 /// How long a keeper may be silent. PROPOSED.
 const TOO_LONG: StdDuration = StdDuration::from_secs(2 * 3600);
 /// A longer time between two passes means that the computer slept: nobody was silent then.
@@ -109,9 +112,14 @@ pub(crate) struct Live {
     handle: SessionHandle,
     /// Its own work folder, which holds `ask`, `outbox/` and `inbox/`.
     pub(crate) folder: PathBuf,
-    /// How much it had written at the last look, and when that grew.
-    written: u64,
-    grew_at: StdDuration,
+    lines: Lines,
+    /// When it last wrote more than that it tries again.
+    spoke_at: StdDuration,
+    /// Its last line, if that only said that it tries again.
+    pub(crate) retry: Option<Retry>,
+    /// The first and the last time that it said so since it spoke.
+    retried: Option<(StdDuration, StdDuration)>,
+    /// The keeper has heard that nothing comes from it.
     silence_said: bool,
     /// The requests whose answers told something to its end, and the ids of that.
     pub(crate) shown: Vec<(String, Vec<String>)>,
@@ -577,14 +585,25 @@ impl KeeperLoop {
         let last = self.last_pass.replace(mono);
         let slept = last.is_some_and(|last| mono.saturating_sub(last) > SLEPT);
         for live in self.live.values_mut() {
-            let written = fs::metadata(&live.handle.raw_stdout).map_or(0, |m| m.len());
-            if written != live.written {
+            let (mut spoke, mut retries) = (false, false);
+            let vendor = place(&live.session.account).map(|(vendor, _)| VENDORS[vendor]);
+            live.lines.read(&live.handle.raw_stdout, |line| {
+                let line = serde_json::from_str(line).unwrap_or_default();
+                live.retry = vendor.and_then(|vendor| Retry::of(vendor, &line));
+                retries = live.retry.is_some();
+                spoke |= !retries;
+            });
+            if spoke {
                 live.silence_said = false;
             }
             let waits = self.waits.iter().any(|w| w.session == live.session.id);
-            if slept || waits || written != live.written {
-                live.written = written;
-                live.grew_at = mono;
+            if slept || waits || spoke {
+                live.spoke_at = mono;
+                live.retried = None;
+            }
+            if retries {
+                let since = live.retried.map_or(mono, |(since, _)| since);
+                live.retried = Some((since, mono));
             }
         }
         // A silent worker holds up nobody, and the keeper is told of it.
@@ -606,11 +625,9 @@ impl KeeperLoop {
         if self.keeper_runs() {
             return Ok(false);
         }
-        let is_new = |l: &&Live| !l.silence_said && l.is_silent(mono, SILENT);
-        let silent = self.live.values().filter(is_new);
+        let silent = self.live.values().filter(|l| !l.silence_said);
         let silent: Vec<String> = silent
-            .filter_map(|l| l.session.task.as_ref())
-            .map(|task| format!("{task} has said nothing for a long time"))
+            .filter_map(|l| Some(format!("{} {}", l.session.task.as_ref()?, l.silence(mono)?)))
             .collect();
         let all = self.config.tools.accounts()?;
         let Some(why) = wake_reason(records.ledger(), &all, &silent, now)? else {
@@ -634,7 +651,7 @@ impl KeeperLoop {
         };
         if self.start(records, session, None, now, mono)? {
             for live in self.live.values_mut() {
-                live.silence_said |= live.is_silent(mono, SILENT);
+                live.silence_said |= live.silence(mono).is_some();
             }
         }
         Ok(true)
@@ -731,8 +748,10 @@ impl KeeperLoop {
             adapter,
             handle,
             folder,
-            written: 0,
-            grew_at: mono,
+            lines: Lines::default(),
+            spoke_at: mono,
+            retry: None,
+            retried: None,
             silence_said: false,
             shown: Vec::new(),
         };
@@ -941,7 +960,19 @@ impl Live {
     }
 
     fn is_silent(&self, mono: StdDuration, how_long: StdDuration) -> bool {
-        mono.saturating_sub(self.grew_at) >= how_long
+        mono.saturating_sub(self.spoke_at) >= how_long
+    }
+
+    /// What the keeper hears of a worker from which nothing comes. One that tried again and then says
+    /// nothing may have got through, and think: it has to go on trying for that long.
+    fn silence(&self, mono: StdDuration) -> Option<&'static str> {
+        let retries = |(since, last): (StdDuration, StdDuration)| last - since >= RETRYING;
+        if self.retried.is_some_and(retries) {
+            Some("has only been retrying for a long time: its tool gets no answer")
+        } else {
+            self.is_silent(mono, SILENT)
+                .then_some("has said nothing for a long time")
+        }
     }
 }
 
@@ -1004,8 +1035,8 @@ fn forget_who_failed(session: &mut Session) {
 }
 
 /// Why the keeper has to be woken, in one line: what has happened since the start of its last
-/// session that ended by itself. `all` are the accounts, and `silent` the sentences on workers that
-/// have said nothing for a long time.
+/// session that ended by itself. `all` are the accounts, and `silent` the sentences on workers from
+/// which nothing has come for a long time.
 pub fn wake_reason(
     l: &Ledger,
     all: &[Account],

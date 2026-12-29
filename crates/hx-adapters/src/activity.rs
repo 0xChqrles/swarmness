@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::agy::{agy_result, agy_step_state};
+use crate::stream::Retry;
 use crate::types::{Models, ProviderKind};
 
 /// The most that one step keeps of a text, an output or a change, in bytes.
@@ -16,6 +17,8 @@ pub struct Activity {
     pub steps: Vec<Step>,
     pub tokens: Tokens,
     pub models: Models,
+    /// The last line only said that the tool tries again.
+    pub retry: Option<Retry>,
     vendor: ProviderKind,
     /// Where the step with this id of the vendor stands in `steps`.
     places: HashMap<String, usize>,
@@ -88,6 +91,7 @@ impl Activity {
             steps: Vec::new(),
             tokens: Tokens::default(),
             models: Models::default(),
+            retry: None,
             vendor,
             places: HashMap::new(),
             counted: HashMap::new(),
@@ -101,6 +105,7 @@ impl Activity {
             return;
         };
         self.models.take(self.vendor, &line);
+        self.retry = Retry::of(self.vendor, &line);
         match self.vendor {
             ProviderKind::Claude => self.take_claude(&line),
             ProviderKind::Codex => self.take_codex(&line),

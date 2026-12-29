@@ -3,14 +3,13 @@
 //! What a session does is read from the raw stream of its tool, which hx keeps for each of them.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use hx_adapters::accounts::VENDORS;
 use hx_adapters::activity::{Activity, Changed, Step, StepState, Tokens, What};
+use hx_adapters::stream::{Lines, Retry};
 use hx_adapters::ProviderKind;
 use hx_bench::ask::clock;
 use hx_bench::keeper_loop::note_who_answered;
@@ -49,9 +48,7 @@ pub struct Streams {
 }
 
 struct Stream {
-    file: Option<File>,
-    /// The start of a line that is not whole yet.
-    rest: Vec<u8>,
+    lines: Lines,
     activity: Activity,
     /// When each step was first seen. `None`: it was there before we looked.
     seen: Vec<Option<DateTime<Utc>>>,
@@ -82,8 +79,7 @@ impl Streams {
                 .open
                 .entry(session.id.clone())
                 .or_insert_with(|| Stream {
-                    file: None,
-                    rest: Vec::new(),
+                    lines: Lines::default(),
                     activity: Activity::new(vendor_of(&session.account)),
                     seen: Vec::new(),
                     since: None,
@@ -91,7 +87,10 @@ impl Streams {
                 });
             if !stream.is_whole {
                 let folder = home.join("sessions").join(&session.id);
-                stream.read(&folder.join("raw/stdout.jsonl"));
+                let Stream {
+                    lines, activity, ..
+                } = stream;
+                lines.read(&folder.join("raw/stdout.jsonl"), |line| activity.take(line));
                 let at = stream.since.map(|_| now);
                 stream.seen.resize(stream.activity.steps.len(), at);
                 stream.since.get_or_insert(now);
@@ -110,24 +109,6 @@ impl Streams {
 
     fn seen(&self, session: &Session, step: usize) -> Option<DateTime<Utc>> {
         *self.open.get(&session.id)?.seen.get(step)?
-    }
-}
-
-impl Stream {
-    fn read(&mut self, path: &Path) {
-        if self.file.is_none() {
-            self.file = File::open(path).ok();
-        }
-        // What cannot be read now is read the next time.
-        let Some(file) = &mut self.file else { return };
-        let _ = file.read_to_end(&mut self.rest);
-        let Some(end) = self.rest.iter().rposition(|b| *b == b'\n') else {
-            return;
-        };
-        for line in self.rest[..end].split(|b| *b == b'\n') {
-            self.activity.take(&String::from_utf8_lossy(line));
-        }
-        self.rest.drain(..=end);
     }
 }
 
@@ -194,6 +175,8 @@ enum Thing<'a> {
     Woken(String),
     /// Another model answered than the one that should have.
     OtherModel(String),
+    /// Its tool gets no answer, and tries again.
+    Retrying(Retry, &'a str),
     Step(&'a Step, &'a str),
     /// Several files that were read one after the other.
     Read(Vec<&'a str>, bool),
@@ -320,6 +303,9 @@ pub(super) fn entries<'a>(v: &'a View, streams: &'a Streams) -> Vec<Entry<'a>> {
                 };
                 all.push((at, other));
             }
+            // It goes on now, so it stands after everything, also after what the owner wrote since.
+            let now = DateTime::<Utc>::MAX_UTC;
+            all.extend(retrying(session, activity).map(|e| (now, e)));
             if is_over {
                 let over = Entry {
                     id: format!("{} over", session.id),
@@ -454,6 +440,7 @@ fn done(work: &[Entry]) -> (Option<(TimeDelta, u64)>, Vec<String>) {
             | Thing::Said(_)
             | Thing::Woken(_)
             | Thing::OtherModel(_)
+            | Thing::Retrying(..)
             | Thing::Work(..) => {}
         }
     }
@@ -485,6 +472,7 @@ pub(super) fn entries_of<'a>(v: &'a View, streams: &'a Streams, task: &'a Task) 
         let steps = activity.map_or(&[][..], |a| &a.steps);
         let did = steps_of(session, steps, is_over).into_iter();
         all.extend(did.filter_map(|did| did.entry));
+        all.extend(activity.and_then(|a| retrying(session, a)));
         if is_over {
             let tokens = activity.map(|a| a.tokens).unwrap_or_default();
             all.push(Entry {
@@ -508,9 +496,24 @@ pub(super) fn other_model(streams: &Streams, session: &Session) -> Option<String
     Some(clean(&format!("{model} answered in place of {of}.")))
 }
 
+/// What stands after the last step of a session that gets no answer.
+fn retrying<'a>(session: &'a Session, activity: &Activity) -> Option<Entry<'a>> {
+    let is_over = session.state == SessionState::Ended;
+    let retry = activity.retry.filter(|_| !is_over)?;
+    Some(Entry {
+        id: format!("{} {retry}", session.id),
+        is_now: true,
+        what: Thing::Retrying(retry, &session.account),
+    })
+}
+
 /// What a session does right now, in a few words.
 pub(super) fn doing(v: &View, streams: &Streams, session: &Session) -> Option<String> {
-    let step = streams.of(session)?.steps.last()?;
+    let activity = streams.of(session)?;
+    if let Some(retry) = activity.retry {
+        return Some(retry.to_string());
+    }
+    let step = activity.steps.last()?;
     let page = Page {
         width: 200,
         is_whole: false,
@@ -693,6 +696,10 @@ impl Page<'_> {
             }
             Thing::Woken(why) => lines.extend(self.note(&format!("Woken: {why}"), faint)),
             Thing::OtherModel(words) => lines.extend(self.note(words, faint)),
+            Thing::Retrying(retry, account) => {
+                let words = vec![Line::from(retry.to_string())];
+                lines.extend(marked("● ", ink(tone_of_id(account)), words));
+            }
             Thing::Step(step, account) => lines.extend(self.step(step, account, is_running)),
             Thing::Read(paths, failed) => lines.extend(self.read(paths, *failed, is_running)),
             Thing::Over(session, tokens) => lines.extend(self.over(session, *tokens)),
@@ -725,8 +732,12 @@ impl Page<'_> {
         let rows = wrap(&words, self.width - 2);
         let rows = rows.into_iter().map(|r| Line::styled(r, faint)).collect();
         let mut lines = marked("● ", faint, rows);
-        let is_own =
-            |e: &&Entry| matches!(e.what, Thing::Step(..) | Thing::Read(..) | Thing::Over(..));
+        let is_own = |e: &&Entry| {
+            matches!(
+                e.what,
+                Thing::Step(..) | Thing::Read(..) | Thing::Retrying(..) | Thing::Over(..)
+            )
+        };
         let under = match work.iter().rev().find(is_own) {
             Some(Entry { what, is_now, .. }) if is_live => {
                 let words = match what {
@@ -741,6 +752,7 @@ impl Page<'_> {
                         words.map_or(String::new(), |l| l.to_string())
                     }
                     Thing::Step(step, _) => self.head(step, *is_now).0,
+                    Thing::Retrying(retry, _) => retry.to_string(),
                     Thing::Read(paths, _) => {
                         let verb = if *is_now { "Reading" } else { "Read" };
                         let path = paths.last().map_or(String::new(), |p| self.short(p));

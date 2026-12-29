@@ -61,6 +61,18 @@ All three become the same five events: `text`, `tool`, `usage`, `limit` and `end
 | | a notice on standard error that a tool call was refused | a refused `tool` |
 | | `result`, with `status` and `usage` | `usage` for the whole session, then `end` |
 
+### A tool that gets no answer
+
+When a tool cannot reach its server it tries again, and says so each time. Such a line is no sign of life: the model and its tools did nothing. `Retry` in `hx-adapters/src/stream.rs` tells it from every other line, for the [silence of a session](keeper.md#one-pass) and for the window.
+
+| Tool | The line | Which try |
+|---|---|---|
+| `claude` | `{"type":"system","subtype":"api_retry","attempt":54,"max_retries":299,"error":"unknown"}` | `attempt` |
+| `codex` | `{"type":"error","message":"Reconnecting... 4/5 (REASON)"}` | the number before the `/` |
+| `agy` | not known: none was seen, and every line of it counts as a sign of life | |
+
+**Observed** on real streams of the first two. A line of `claude` with the `error` `rate_limit` and a `usage_limit` is another thing: it waits for the limit of a plan, at most 5 minutes ([above](#how-each-is-started)), and counts as a sign of life.
+
 ### Which model answered
 
 A vendor can let another model answer than the one that was named. hx reads what the tool says about it (`Models` in `hx-adapters/src/types.rs`), puts it on record and shows it. It repeats and forbids nothing. It sees no change that the tool does not admit.
@@ -130,6 +142,7 @@ A plan without a 5-hour limit is told by what is missing: no `session` from Clau
 - `steps`: the model's words, commands with their output, files read, changed and written, and any other tool with its name and the one argument that says most. A step is `Running`, `Done` or `Failed`. Steps are only appended; one that is there keeps its place and changes its content and state. Thinking is no step.
 - What a tool does not say stays open: Codex and Antigravity do not say how a file was changed. A file that Codex deleted is the tool `Deleted` with its path. For Claude the change is that of the request, until the tool answers with the lines around it.
 - `tokens`: `new` is input that did not come from the cache, what was written to the cache, and output; `cached` is what was read from it. Claude repeats the usage of a message on each of its lines: it counts once. The total in the last line of Claude or Antigravity takes the place of the sum, unless it is zero.
+- `retry`: the last line only said that the tool [tries again](#a-tool-that-gets-no-answer). The next line that says something else ends it. The tool does not say when it got through, so it can stand while the model already thinks.
 - `models`: which model answered ([above](#which-model-answered)), so that the window can say a change while the session is at work.
 - The lines of a helper that Claude started (`parent_tool_use_id`) are left out.
 - A text, an output or a change is cut to its first 64 KiB, so that a window that is open for days stays small.

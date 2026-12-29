@@ -2297,6 +2297,62 @@ fn the_start_is_named_with_what_is_not_in_it() {
 }
 
 #[test]
+fn a_session_that_gets_no_answer_says_so_in_the_place_of_what_it_does() {
+    let mut h = at_rest();
+    h.task("t2", "running", "Paint it.");
+    h.session("w2", None, "claude-1");
+    h.session("w3", Some("t2"), "codex-1");
+    let does_it = does("1", "Bash", json!({"command": "make all"}));
+    let mut keeper = vec![
+        does_it,
+        did("1", "", false, json!(null)),
+        json!({"type": "system", "subtype": "api_retry", "attempt": 54, "error": "unknown"}),
+    ];
+    // Nothing came before it.
+    let worker = json!({"type": "error", "message": "Reconnecting... 4/5 (timeout)"});
+    h.stream("w2", &keeper);
+    h.stream("w3", &[worker]);
+    let mut a = app(h.view());
+    let said = words(&mut a);
+    let line = "● At work: 1 command ⎿ Retrying, try 54";
+    assert!(said.contains(line), "{said}");
+    let beside = rows(&mut a, (120, 30)).join("\n");
+    assert!(beside.contains("ChatGPT 1 · Retrying, try 4"), "{beside}");
+    more(&mut a);
+    assert!(words(&mut a).contains("● Retrying, try 54"));
+    click(&mut a, "Workers");
+    let said = words(&mut a);
+    assert!(said.contains("● Retrying, try 4"), "{said}");
+
+    // The next thing that comes takes its place.
+    keeper.push(says("a", "It is built.", 10, 0));
+    h.stream("w2", &keeper);
+    let said = words(&mut app(h.view()));
+    let line = "● At work: 1 command ⎿ It is built.";
+    assert!(said.contains(line), "{said}");
+}
+
+/// They write because nothing comes, and still see why.
+#[test]
+fn a_keeper_that_gets_no_answer_says_so_under_what_the_owner_wrote_last() {
+    let mut h = at_rest();
+    h.session("w2", None, "claude-1");
+    let retry = json!({"type": "system", "subtype": "api_retry", "attempt": 54});
+    h.stream("w2", &[says("a", "I look.", 10, 0), retry]);
+    h.message("n1", "owner", "Are you there?", None);
+    let mut a = app(h.view());
+    let said = words(&mut a);
+    let after = "› Are you there? ● At work ⎿ Retrying, try 54";
+    assert!(said.contains(after), "{said}");
+    more(&mut a);
+    let said = words(&mut a);
+    assert!(
+        said.contains("› Are you there? ● Retrying, try 54"),
+        "{said}"
+    );
+}
+
+#[test]
 fn what_the_keeper_does_stands_in_the_talk() {
     let mut h = at_rest();
     h.session("w2", None, "claude-1");
