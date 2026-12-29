@@ -894,10 +894,19 @@ impl KeeperLoop {
         if let Some(whole) = whole {
             fs::write(folder.join("talk.md"), whole)?;
         }
+        // Later its own notes know of it. They are empty again when the owner went back to the start.
+        let is_new = last_whole_wake(ledger)?.is_none() || !has_text(&folder.join("notes.md"));
+        let earlier = left_before(&self.config.work).filter(|_| is_new);
         let since = session.why.as_deref().unwrap_or_default();
-        let project = &self.config.project;
         let accounts = self.how_they_stand(&self.config.tools.accounts()?, now);
-        Ok(keeper_prompt(&talk.goal, project, &said, since, &accounts))
+        Ok(keeper_prompt(
+            &talk.goal,
+            &self.config.project,
+            earlier.as_deref(),
+            &said,
+            since,
+            &accounts,
+        ))
     }
 
     /// Ends every call and every session, with what the sessions left running, and puts the tasks
@@ -945,6 +954,25 @@ impl KeeperLoop {
     pub(crate) fn keeper_dir(&self) -> PathBuf {
         self.config.work.join("keeper")
     }
+}
+
+/// The folder of the keeper of an earlier goal of the same project: `work/<project>/<n>/keeper`. The
+/// newest one in which a keeper left something; what cannot be read is passed over.
+fn left_before(work: &Path) -> Option<PathBuf> {
+    let number = |goal: &Path| goal.file_name()?.to_str()?.parse::<u64>().ok();
+    let own = number(work)?;
+    let goals = entries(work.parent()?).into_iter();
+    let mut earlier: Vec<_> = goals
+        .filter_map(|goal| Some((number(&goal).filter(|n| *n < own)?, goal.join("keeper"))))
+        .collect();
+    earlier.retain(|(_, keeper)| {
+        has_text(&keeper.join("notes.md")) || !entries(&keeper.join("instruments")).is_empty()
+    });
+    earlier.into_iter().max().map(|(_, keeper)| keeper)
+}
+
+fn has_text(file: &Path) -> bool {
+    fs::metadata(file).is_ok_and(|found| found.len() > 0)
 }
 
 /// A session that runs, and its work folder.

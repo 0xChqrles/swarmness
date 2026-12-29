@@ -31,6 +31,12 @@ A keeper starts fresh each time, so its prompt has the goal and the talk. **The 
 
 When something is cut or left out, the whole talk is in `talk.md` in the keeper's folder, and the prompt says so. hx writes that file anew from the ledger at each start of a keeper, so what the owner [took back](#the-owner) is in neither place. When nothing is cut there is no such file.
 
+## What an earlier goal left
+
+The notes and the instruments of a keeper stay when its goal is closed. The keeper of a later goal of the same project is told where they are, `work/<project>/<n>/keeper`: that `notes.md` and `instruments/` are in it, that all of it may be out of date, also the `data/` of an instrument, that no service of it runs, and that it copies what is still useful and changes nothing there. **hx copies and starts nothing of it by itself.** The owner needs no setting: "start fresh" in the goal is enough, because the keeper reads the goal.
+
+It is the newest earlier goal whose keeper left a note or an instrument. When there is none, nothing is said. It is said until a keeper of this goal has ended by itself and `notes.md` has something in it: from then on the notes know it. When the owner [goes back](#the-owner) to the start the notes are empty again, and it is said again.
+
 ## What wakes the keeper
 
 There is one keeper at a time. It is woken for what has happened since the start of its last session that ended by itself, and all reasons are in one line:

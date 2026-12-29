@@ -3538,6 +3538,82 @@ fn only_the_owner_ends_a_goal() {
     assert!(r.owner(OwnerDecision::End).is_err());
 }
 
+/// The notes and the instruments of one goal are there for the next one, and hx touches neither.
+#[test]
+fn the_keeper_of_a_new_goal_hears_what_an_earlier_one_left() {
+    let mut first = Rig::new(&["claude-1", "claude-2"]);
+    first.tick();
+    let keeper = first.keeper().unwrap();
+    let programs = [("run", NUMBER), ("serve", SERVE)];
+    first.instrument(&keeper, "bench", &programs);
+    let left = first.work.join("keeper");
+    write(&left, "notes.md", "bench prints the number");
+    first.owner(OwnerDecision::End).unwrap();
+    first.run(false);
+
+    let mut r = first.beside("shop");
+    assert_eq!(r.work, first.work.with_file_name("2"));
+    let told = format!("An earlier goal of this project left `{}`", left.display());
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    assert!(r.prompt(&keeper).contains(&told), "{}", r.prompt(&keeper));
+    // Nothing is there, and nothing runs, before the keeper wants it.
+    assert!(!r.draft("bench").exists() && !r.home.join("services").exists());
+    assert_eq!(instruments(r.l()).unwrap(), []);
+    fs::create_dir_all(r.draft("bench")).unwrap();
+    fs::copy(left.join("instruments/bench/run"), r.draft("bench/run")).unwrap();
+    r.asks(&keeper, &["instrument", "bench", "It prints the number."]);
+    let call = r.runs(&keeper, &["--version", "t0", "bench"]);
+    assert_eq!(r.ended(&call), ("ended".to_string(), "4".to_string()));
+    assert_eq!(
+        fs::read_to_string(left.join("notes.md")).unwrap(),
+        "bench prints the number"
+    );
+
+    // One that is cut off may have noted nothing of it.
+    write(&r.work, "keeper/notes.md", "I begin");
+    r.end_as(&keeper, limit(r.clock.now() + Duration::hours(3)));
+    let next = r.keeper().unwrap();
+    assert!(r.prompt(&next).contains(&told));
+    r.end(&next, "");
+    let next = r.keeper().unwrap();
+    assert!(!r.prompt(&next).contains("An earlier goal"));
+    // At the start again the notes know nothing.
+    r.owner_goes_back(GOAL, "Make it smaller.").unwrap();
+    r.tick();
+    assert!(r.prompt(&r.keeper().unwrap()).contains(&told));
+}
+
+#[test]
+fn an_earlier_goal_that_left_nothing_is_not_named() {
+    let mut first = Rig::new(&["claude-1"]);
+    let says = |r: &mut Rig| {
+        r.tick();
+        let prompt = r.prompt(&r.keeper().unwrap());
+        r.owner(OwnerDecision::End).unwrap();
+        r.run(false);
+        let told = prompt.split_once("An earlier goal of this project left `");
+        told.map(|(_, rest)| PathBuf::from(rest.split('`').next().unwrap()))
+    };
+    assert_eq!(says(&mut first), None);
+    let mut second = first.beside("shop");
+    let empty = first.work.join("keeper");
+    assert!(empty.join("notes.md").exists() && empty.join("instruments").exists());
+    assert_eq!(says(&mut second), None);
+    // The newest one with something in it, also when that is a text without notes.
+    write(&empty, "instruments/how/README.md", "Look twice.");
+    let mut third = first.beside("shop");
+    // What is no folder of an earlier goal, or not one of this version.
+    let beside = |name: &str| first.work.with_file_name(name);
+    write(&beside("old"), "keeper/notes.md", "no number");
+    write(&beside("9"), "keeper/notes.md", "a later one");
+    fs::remove_dir_all(&second.work).unwrap();
+    write(&second.work, "clone/n", "4");
+    assert_eq!(says(&mut third), Some(empty));
+    fs::remove_dir_all(&first.work).unwrap();
+    assert_eq!(says(&mut first.beside("shop")), None);
+}
+
 #[test]
 fn the_owners_decisions_wait_for_no_supervisor() {
     let mut r = Rig::new(&["claude-1"]);

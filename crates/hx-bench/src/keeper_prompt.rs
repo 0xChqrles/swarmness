@@ -67,21 +67,30 @@ fn line_of(who: Who, text: &str) -> String {
 }
 
 /// `said` is the talk of [`talk_to_read`], `since` is what has happened since the last session, and
-/// `accounts` is how each of them stands.
+/// `accounts` is how each of them stands. `earlier` is the folder of the keeper of an earlier goal,
+/// while this one may not know of it.
 pub fn keeper_prompt(
     goal: &str,
     project: &Path,
+    earlier: Option<&Path>,
     said: &str,
     since: &str,
     accounts: &str,
 ) -> String {
     let project = project.display();
+    let earlier = earlier.map(|folder| {
+        format!(
+            "An earlier goal of this project left `{}`, with the `notes.md` and the `instruments/` of its keeper; a lower number in that path is an older goal. All of it, also what is in a `data/`, may be out of date, and no service of it runs: copy what is still useful into this folder, and change nothing there.\n\n",
+            folder.display()
+        )
+    });
+    let earlier = earlier.unwrap_or_default();
     format!(
         r#"You are the keeper of one goal. You act for the owner, and they trust you with it: you decide, unless they ask to decide something themselves. Their words come first, and what they say later counts just as much.
 
 The goal: {goal}
 
-{said}Since last time: {since}
+{said}{earlier}Since last time: {since}
 
 The accounts, at their last reading:
 {accounts}
