@@ -1721,6 +1721,23 @@ fn a_file_is_taken_with_the_mouse() {
     assert_eq!(a.composer.text(), "See @app/orders.py ");
 }
 
+/// The line of air above them had the last result under it.
+#[test]
+fn what_the_offered_files_cover_cannot_be_pressed() {
+    let mut h = at_rest();
+    h.call("c1", Some("t1.1"), Some("ended"), "41 of 44");
+    for typed in ["@dates", "@ord"] {
+        let mut a = app(h.view());
+        assert!(words(&mut a).contains("Last result, t1.1"));
+        names(&mut a, typed);
+        let all = rows(&mut a, (80, 24));
+        let blank = (0..all.len()).filter(|y| all[*y].trim().is_empty());
+        for y in blank {
+            assert_eq!(click_at(&mut a, (10, y)), None, "{typed} {y} {all:#?}");
+        }
+    }
+}
+
 #[test]
 fn the_files_are_read_when_a_name_begins_and_again_after_a_while() {
     let mut a = app(at_rest().view());

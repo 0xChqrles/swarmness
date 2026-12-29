@@ -625,6 +625,9 @@ fn names(app: &mut App, buf: &mut Buffer, room: Rect, is_above: bool) {
     };
     let at = level(room, from, whole);
     clear(buf, at, theme::BG);
+    // What they cover cannot be pressed. The talk is larger, and stays below them.
+    let is_covered = |place: Rect, what: &At| *what != At::Text && place.intersects(at);
+    app.places.retain(|(place, what)| !is_covered(*place, what));
     for (y, name) in (first..).zip(&app.names.fit) {
         let at = row(at, y);
         let style = if app.names.chosen.id() == Some(name) {
@@ -641,7 +644,7 @@ fn names(app: &mut App, buf: &mut Buffer, room: Rect, is_above: bool) {
             &cut_start(name, usize::from(text.width)),
             style,
         );
-        // Before what they cover.
+        // Before the talk that they cover.
         app.places.insert(0, (at, At::Name(name.clone())));
     }
 }
