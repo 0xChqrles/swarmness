@@ -582,7 +582,8 @@ fn each_screen_says_what_the_specification_says() {
         ("accounts-full", "me@work.example."),
         ("accounts-unnamed", "It is not known which limit that is. "),
         ("accounts-out", "Signed out 5 hours"),
-        ("accounts-paid", "1 worker at work Stopped until "),
+        // With the time where it has room: after ten in the evening it is that of tomorrow.
+        ("accounts-paid", "1 worker at work Stopped"),
         ("accounts-paid", "Claude 1: Paid usage is on. I stop at 10 % left."),
         ("accounts-stopped", "Claude 2: Stopped at 10 % left until "),
         (

@@ -733,10 +733,16 @@ impl Tile<'_> {
                 let whole = who_is_on(app, a).filter(|who| width(who) + 2 <= room);
                 whole.or_else(|| who_with(&app.view, &a.id))
             };
-            let [_, far] = how_far(app, a).unwrap_or_default();
+            let [_, mut far] = how_far(app, a).unwrap_or_default();
             let (y, wide) = (name_y + 2, usize::from(wide));
-            let room = wide.saturating_sub(width(&far) + 2);
-            let is_beside = who(room).is_some_and(|who| width(&who) + 2 <= room);
+            let room = |far: &str| wide.saturating_sub(width(far) + 2);
+            let fits = |far: &str| who(room(far)).is_some_and(|who| width(&who) + 2 <= room(far));
+            // A time that is tomorrow has its day, and is longer.
+            let is_long = !fits(&far) && (who(wide).is_some() || width(&far) > wide);
+            if let Some((word, _)) = far.split_once(" until ").filter(|_| is_long) {
+                far = word.to_string();
+            }
+            let (room, is_beside) = (room(&far), fits(&far));
             if let Some(who) = who(if is_beside { room } else { wide }) {
                 self.left(y, &format!("● {who}"), ink(theme::QUIET));
                 if is_beside {
