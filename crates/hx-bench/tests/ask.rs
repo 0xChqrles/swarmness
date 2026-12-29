@@ -32,7 +32,8 @@ fn every_verb_is_read() {
         text: text.into(),
         drop,
     };
-    let cases: [(&[&str], Ask); 22] = [
+    let status = |text: &str| Ask::Status { text: text.into() };
+    let cases: [(&[&str], Ask); 24] = [
         (&["look"], Ask::Look { id: None }),
         (&["look", "t5.1"], Ask::Look { id: some("t5.1") }),
         (&["task", "Write it."], task(None, None)),
@@ -83,6 +84,8 @@ fn every_verb_is_read() {
         ),
         (&["say", "It works."], say("It works.")),
         (&["say", "-- and more\nlines"], say("-- and more\nlines")),
+        (&["status", "Half is done."], status("Half is done.")),
+        (&["status", ""], status("")),
         (&["wait", "30m"], Ask::Wait { minutes: 30 }),
         (&["wait", "12h"], Ask::Wait { minutes: 720 }),
         (&["wait", "3d"], Ask::Wait { minutes: 4320 }),
@@ -148,7 +151,7 @@ fn what_stands_after_the_name_belongs_to_the_program() {
 
 #[test]
 fn a_wrong_line_is_answered_with_the_usage_of_its_verb() {
-    let cases: [(&[&str], &str); 25] = [
+    let cases: [(&[&str], &str); 28] = [
         (&["task"], "ask task "),
         (&["task", "  "], "ask task "),
         (&["task", "a", "b"], "ask task "),
@@ -171,6 +174,9 @@ fn a_wrong_line_is_answered_with_the_usage_of_its_verb() {
         (&["give", "t5"], "ask give "),
         (&["say", "a", "--result", "t5"], "ask say "),
         (&["say"], "ask say "),
+        (&["say", ""], "ask say "),
+        (&["status"], "ask status "),
+        (&["status", "Half", "is done."], "ask status "),
         (&["keeper"], "ask keeper "),
         (&["wait"], "ask wait c7, or ask wait 30m, 12h or 3d"),
         (
@@ -190,7 +196,7 @@ fn a_wrong_line_is_answered_with_the_usage_of_its_verb() {
         assert_eq!(said.lines().count(), 1, "{line:?}: {said}");
     }
     for line in [&[][..], &["finish"][..]] {
-        assert_eq!(parse(&words(line)).unwrap_err().lines().count(), 10);
+        assert_eq!(parse(&words(line)).unwrap_err().lines().count(), 11);
     }
 }
 

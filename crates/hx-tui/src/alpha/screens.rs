@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use hx_adapters::accounts::{pick, shown, usual_effort, Account, Pick, Want};
 use hx_adapters::accounts::{FAILED_LAST, LIMIT_REACHED, VENDORS};
 use hx_adapters::ProviderKind;
-use hx_bench::ask::clock;
+use hx_bench::ask::{ago, clock};
 use hx_bench::services::address;
 use hx_core::keeper::{
     in_use, Call, Instrument, InstrumentState, Message, Role, Session, SessionEnd, SessionState,
@@ -659,16 +659,26 @@ fn parts(app: &mut App, buf: &mut Buffer, area: Rect) {
             // The talk begins with a line of air of its own.
             let body = level(above, bar::end(area).min(3), above.height);
             let main = column(body, 0, area.width - side);
-            if has_side {
-                sidebar(app, buf, column(above, area.width - side, side));
-            }
-            talk(app, buf, inset(main, 3), has_side, names_tab);
+            let has_status = has_side && sidebar(app, buf, column(above, area.width - side, side));
+            let beside = Beside {
+                has_side,
+                has_status,
+            };
+            talk(app, buf, inset(main, 3), beside, names_tab);
         }
     }
 }
 
+/// What stands beside the talk, and so not under it.
+#[derive(Clone, Copy)]
+struct Beside {
+    has_side: bool,
+    /// The status had room there.
+    has_status: bool,
+}
+
 /// The talk, how the goal stands, and the field.
-fn talk(app: &mut App, buf: &mut Buffer, area: Rect, has_side: bool, names_tab: bool) {
+fn talk(app: &mut App, buf: &mut Buffer, area: Rect, beside: Beside, names_tab: bool) {
     if let Front::Back(chosen) = app.front.clone() {
         let keys = [("↑ ↓", "choose"), ("enter", "select"), ("esc", "cancel")];
         let room = footer(app, buf, area, &keys);
@@ -699,7 +709,7 @@ fn talk(app: &mut App, buf: &mut Buffer, area: Rect, has_side: bool, names_tab: 
         room = level(room, 0, room.height.saturating_sub(high));
     }
     let most = usize::from(room.height / 2).max(1);
-    let (lines, watching) = standing_lines(app, usize::from(room.width), most, has_side);
+    let (lines, watching) = standing_lines(app, usize::from(room.width), most, beside);
     let gap = air(room);
     let high = lines.len() as u16;
     let at = level(room, room.height.saturating_sub(high + gap), high);
@@ -770,13 +780,53 @@ fn mark(buf: &mut Buffer, area: Rect, skip: usize, from: (usize, u16), to: (usiz
     }
 }
 
+/// What the keeper said about where the goal stands, in at most `most` lines with its age at the end.
+/// Nothing when it said nothing.
+fn status_above(app: &App, wide: usize, most: usize) -> Vec<Line<'static>> {
+    let Some(status) = &app.view.status else {
+        return Vec::new();
+    };
+    let age = ago(status.at, app.now);
+    let mut rows = at_most(&status.text, wide, most);
+    let left = wide.saturating_sub(width(&age) + 2);
+    if rows.last().is_some_and(|last| width(last) > left) {
+        if rows.len() < most {
+            rows.push(String::new());
+        } else if let Some(last) = rows.last_mut() {
+            *last = cut(last, left);
+        }
+    }
+    let mut lines: Vec<Line> = rows
+        .into_iter()
+        .map(|r| Line::styled(r, ink(theme::INK)))
+        .collect();
+    if let Some(last) = lines.last_mut() {
+        let gap = if last.width() == 0 { "" } else { "  " };
+        last.push_span(Span::styled(format!("{gap}{age}"), ink(theme::FAINT)));
+    }
+    lines
+}
+
+/// The same for the sidebar, with the age and a line of air under it.
+fn status_beside(app: &App, wide: usize, most: usize) -> Vec<Line<'static>> {
+    let Some(status) = &app.view.status else {
+        return Vec::new();
+    };
+    let rows = at_most(&status.text, wide, most).into_iter();
+    let mut lines: Vec<Line> = rows.map(|r| Line::styled(r, ink(theme::INK))).collect();
+    lines.push(Line::styled(ago(status.at, app.now), ink(theme::FAINT)));
+    lines.push(Line::default());
+    lines
+}
+
 /// How the goal stands, in at most `most` lines: the sentence is the last to go. Without a sidebar
-/// the tasks, what is watched and the last result stand here. Also which line says what is watched.
+/// the tasks, what is watched and the last result stand here, and the status above all of it, also
+/// when the sidebar had no room for it. Also which line says what is watched.
 fn standing_lines(
     app: &App,
     wide: usize,
     most: usize,
-    has_side: bool,
+    beside: Beside,
 ) -> (Vec<Line<'static>>, Option<usize>) {
     let v = &app.view;
     let standing = standing(v, app.now);
@@ -796,7 +846,17 @@ fn standing_lines(
         None => flow(&words, wide),
     };
     let mut watched_at = None;
-    if !has_side {
+    let above = |tasks: usize, left: usize| {
+        let mut forms = [2, 1].map(|n| status_above(app, wide, n)).into_iter();
+        let form = forms.find(|rows| tasks + rows.len() <= left);
+        // Of many tasks the list says how many more there are. The status has no other place.
+        let form = form.or_else(|| (left > 1).then(|| status_above(app, wide, 1)));
+        form.filter(|_| !beside.has_status).unwrap_or_default()
+    };
+    let mut status;
+    if beside.has_side {
+        status = above(0, most.saturating_sub(lines.len()));
+    } else {
         let faint = ink(theme::FAINT);
         let mut under: Vec<Line> = Vec::new();
         if let Some(result) = last_result(v) {
@@ -818,17 +878,24 @@ fn standing_lines(
         let left = most.saturating_sub(lines.len() + under.len());
         // It is the first to go, but not while one is down.
         let watching = watching(v, wide, theme::FAINT);
-        let watching = watching.filter(|(_, is_down)| *is_down || open_tasks(v).len() < left);
-        let left = left.saturating_sub(watching.iter().count());
+        let is_down = watching.as_ref().is_some_and(|(_, is_down)| *is_down);
+        let left = left.saturating_sub(is_down.into());
+        // The status is the second, but for one line.
+        let tasks = open_tasks(v).len();
+        status = above(tasks, left);
+        let left = left - status.len();
+        let watching = watching.filter(|_| is_down || tasks < left);
+        let left = left - usize::from(watching.is_some() && !is_down);
         lines.extend(task_lines(app, wide, left));
         if let Some((watching, _)) = watching {
-            watched_at = Some(lines.len()).filter(|at| *at < most);
+            watched_at = Some(status.len() + lines.len()).filter(|at| *at < most);
             lines.push(watching);
         }
         lines.extend(under);
     }
-    lines.truncate(most);
-    (lines, watched_at)
+    status.append(&mut lines);
+    status.truncate(most);
+    (status, watched_at)
 }
 
 /// Since when the keeper is at it, and what that has cost so far.
@@ -929,9 +996,9 @@ fn task_lines(app: &App, wide: usize, most: usize) -> Vec<Line<'static>> {
     lines
 }
 
-/// Beside the talk: the dashboard, who is at work and on what, what is watched, how much of the
-/// accounts is left, the last result.
-fn sidebar(app: &mut App, buf: &mut Buffer, whole: Rect) {
+/// Beside the talk: the dashboard, where the goal stands, who is at work and on what, what is
+/// watched, how much of the accounts is left, the last result. Returns whether the status is there.
+fn sidebar(app: &mut App, buf: &mut Buffer, whole: Rect) -> bool {
     let area = column(whole, 3, whole.width - 5);
     let wide = usize::from(area.width);
     let v = &app.view;
@@ -987,10 +1054,16 @@ fn sidebar(app: &mut App, buf: &mut Buffer, whole: Rect) {
     let page = Page::of(app);
     let most = room.saturating_sub(1 + others + least);
     let accounts = tiles::beside(app, wide, most, false).len();
-    // What is watched is the second, but not while one is down.
+    // What is watched is the second, but not while one is down, and the status is the third: it is
+    // cut before it goes.
     let above = if page.is_some() { 2 } else { 1 };
-    let has_room = above + others + with_tasks + accounts + 2 <= room;
-    let watching = watching.filter(|_| is_down || has_room);
+    let has_room = |more: usize| above + others + with_tasks + accounts + more <= room;
+    let mut forms = [3, 2, 1].map(|n| status_beside(app, wide, n)).into_iter();
+    let status = forms.find(|rows| has_room(rows.len()));
+    let has_both = status.as_ref().is_some_and(|rows| has_room(rows.len() + 2));
+    let status = status.unwrap_or_default();
+    let watching = watching.filter(|_| is_down || has_both);
+    others += status.len();
     others += if watching.is_some() && !is_down { 2 } else { 0 };
     // Under the lowest square the keeper has one line, and what that saves is the air above it.
     let is_short = lines[0].0.width() + 2 + lines[1].0.width() <= wide;
@@ -1008,6 +1081,8 @@ fn sidebar(app: &mut App, buf: &mut Buffer, whole: Rect) {
         lines[0].0.spans.push("  ".into());
         lines[0].0.spans.extend(who);
     }
+    let has_status = !status.is_empty();
+    lines.splice(0..0, status.into_iter().map(|line| (line, None)));
     let area = level(area, high + after, area.height);
     for y in whole.y + if high > 1 { high } else { 0 }..whole.bottom() {
         buf[(whole.x, y)].set_symbol("│").set_fg(theme::HAIR);
@@ -1080,6 +1155,7 @@ fn sidebar(app: &mut App, buf: &mut Buffer, whole: Rect) {
         let at = level(column(whole, 0, whole.width - 2), 0, high);
         bar::square(app, buf, at, page);
     }
+    has_status
 }
 
 /// The fewest lines that the workers keep before the accounts take less room.

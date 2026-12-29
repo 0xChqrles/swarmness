@@ -19,11 +19,11 @@ use example::{
 use hx_adapters::accounts::{Account, Closed, Removal, Window, FAILED_LAST, FIVE_HOURS, WEEK};
 use hx_adapters::ProviderKind;
 use hx_bench::ask::clock;
-use hx_core::keeper::SessionState;
+use hx_core::keeper::{SessionState, Status};
 use hx_tui::alpha::data::{papers, read_goal, start_line, View};
 use hx_tui::alpha::screens::{screen_of, sentence, Screen};
 use hx_tui::alpha::{App, Do};
-use hx_tui::theme::{heat_ink, RAISED, STOP};
+use hx_tui::theme::{heat_ink, FAINT, INK, RAISED, STOP};
 use hx_tui::{is_clean, Depth};
 use ratatui::backend::TestBackend;
 use ratatui::style::Modifier;
@@ -628,6 +628,7 @@ fn the_long_and_the_odd_stay_on_the_screen() {
     let mut h = Home::new(&"goal ".repeat(500));
     h.session("w1", None, "claude-1");
     h.message("n1", "keeper", &odd, None);
+    h.status(&odd.chars().take(200).collect::<String>());
     let mut odd_talk = app(h.view());
     h.instrument("o1", "bench", "in_use", &odd);
     h.page("o2");
@@ -916,6 +917,153 @@ fn what_is_watched_is_said_beside_the_talk() {
         let said = page(&mut app(full.clone()), size);
         assert!(said.contains("Watching queue is down, feed"), "{said}");
     }
+}
+
+/// What the keeper said about where the goal stands is in sight wherever there is room, with its age.
+#[test]
+fn the_status_is_in_sight_with_its_age() {
+    let text = "Half of it is done. The rest comes next, by about 18:00.";
+    let with = |mut v: View, text: &str| {
+        let at = Utc::now() - TimeDelta::minutes(12);
+        let text = text.to_string();
+        v.status = Some(Status { text, at });
+        v
+    };
+    let mut h = at_rest();
+    h.page("o1");
+    let none = h.view();
+    assert_eq!(none.status, None);
+
+    // From the ledger, and there again when the window was closed.
+    h.status(text);
+    assert_eq!(h.view().status.unwrap().text, text);
+    let said = page(&mut app(h.view()), (120, 40));
+    assert!(said.contains("just now"), "{said}");
+
+    // Right under the dashboard and above the keeper, in at most three lines. It is plain.
+    let mut a = app(with(none.clone(), text));
+    let all = rows(&mut a, (120, 40));
+    let (x, y) = place_of(&all, "Half of it is done.");
+    let side = |all: &[String], y: usize| all[y].chars().skip(x).collect::<String>();
+    assert!(
+        all[y - 2].contains('▄') || all[y - 2].contains('▀'),
+        "{}",
+        all[y - 2]
+    );
+    assert!(side(&all, y - 1).trim().is_empty());
+    assert_eq!(side(&all, y + 1).trim(), "next, by about 18:00.");
+    assert_eq!(side(&all, y + 2).trim(), "12 min ago");
+    assert!(side(&all, y + 3).trim().is_empty());
+    assert!(side(&all, y + 4).starts_with("Keeper"));
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    term.draw(|f| a.draw(f)).unwrap();
+    let tone = |y: usize| term.backend().buffer()[(x as u16, y as u16)].fg;
+    assert_eq!((tone(y), tone(y + 2)), (INK, FAINT));
+    let long = "word ".repeat(40);
+    let all = rows(&mut app(with(none.clone(), long.trim())), (120, 40));
+    let (_, y) = place_of(&all, "word");
+    assert!(side(&all, y + 2).trim().ends_with('…'));
+    assert_eq!(side(&all, y + 3).trim(), "12 min ago");
+
+    // The keeper is told that about 90 characters are in sight: the time at the end is one of them.
+    let usual = "41 of 44 checks pass. The dates are next, then the empty list, and all of it by about 18:00";
+    assert_eq!(usual.len(), 91);
+    for size in [(120, 40), (104, 40), (100, 30), (60, 20)] {
+        let said = page(&mut app(with(none.clone(), usual)), size);
+        assert!(said.contains("18:00"), "{size:?} {said}");
+    }
+
+    // Without one there is nothing in its place.
+    let all = rows(&mut app(none.clone()), (120, 40));
+    let (_, keeper) = place_of(&all, "Keeper");
+    assert_eq!(keeper, y);
+
+    // Without a sidebar it stands right above the sentence, in one or two lines.
+    let sentence = "No agent is at work.";
+    for size in [(100, 30), (80, 24), (60, 20), (40, 12)] {
+        let without = rows(&mut app(none.clone()), size);
+        assert!(!without.join(" ").contains(" ago"));
+        for text in [text, long.trim()] {
+            let all = rows(&mut app(with(none.clone(), text)), size);
+            let (_, y) = place_of(&all, sentence);
+            assert!(
+                all[y - 1].trim().ends_with("12 min ago"),
+                "{size:?} {all:?}"
+            );
+            assert_eq!(y, place_of(&without, sentence).1, "{size:?}");
+        }
+    }
+}
+
+/// A press finds the line of what is watched also under a status.
+#[test]
+fn the_status_moves_no_press_to_another_line() {
+    let mut h = at_rest();
+    h.service("o1", "feed");
+    h.status("Half of it is done.");
+    let mut a = app(h.view());
+    let (x, y) = place_of(&rows(&mut a, (80, 24)), "Watching  feed");
+    assert_eq!(click_at(&mut a, (x, y)), None);
+    let said = page(&mut a, (80, 24));
+    assert!(said.contains("Instrument feed"), "{said}");
+}
+
+/// In little room the dashboard goes first, then what is watched, then the status, which is cut
+/// before that and then stands under the talk. A worker and an account go last.
+#[test]
+fn the_status_goes_before_a_worker_or_an_account_does() {
+    let mut h = at_rest();
+    for n in 1..=4 {
+        h.task(&format!("t{n}"), "open", &format!("Part {n}."));
+    }
+    h.service("o1", "feed");
+    let without = h.view();
+    h.status(&"word ".repeat(40));
+    let v = h.view();
+    let (mut seen, mut under) = ([0; 4], 0);
+    for high in 12..=45 {
+        let halves = |v: &View| {
+            let all = rows(&mut app(v.clone()), (120, high));
+            let part = |from: usize, most: usize| {
+                let of = |r: &String| r.chars().skip(from).take(most).collect::<String>();
+                all.iter().map(of).collect::<Vec<_>>()
+            };
+            (part(0, 81), part(82, 38))
+        };
+        let ((left, side), (_, plain)) = (halves(&v), halves(&without));
+        let count = |all: &[String], what: &str| all.iter().filter(|r| r.contains(what)).count();
+        for what in ["Part ", "more", "Claude 1", "ChatGPT 1", "left"] {
+            assert_eq!(count(&side, what), count(&plain, what), "{high} {what}");
+        }
+        let lines = count(&side, "word");
+        seen[lines] += 1;
+        assert_eq!(count(&side, "just now"), usize::from(lines > 0));
+        // It is in one place or in the other.
+        let below = count(&left, "just now");
+        assert!(below + usize::from(lines > 0) <= 1, "{high}");
+        under += below;
+        // What is watched is gone before the status loses a line.
+        assert!(lines == 3 || count(&side, "Watching") == 0, "{high}");
+        // And the dashboard is small before that.
+        let is_large = count(&side, "A web page") == 1;
+        assert!(!is_large || count(&side, "Watching") == 1, "{high}");
+    }
+    assert!(seen.iter().all(|n| *n > 0) && under > 0, "{seen:?} {under}");
+
+    // Under the talk it keeps one line, also where the tasks have no room for all of them.
+    let said = page(&mut app(v), (80, 24));
+    assert!(
+        said.contains("just now") && said.contains("Part 4."),
+        "{said}"
+    );
+    for n in 5..=12 {
+        h.task(&format!("t{n}"), "open", &format!("Part {n}."));
+    }
+    let said = page(&mut app(h.view()), (80, 24));
+    assert!(
+        said.contains("just now") && said.contains("Part 4. and 8 more"),
+        "{said}"
+    );
 }
 
 /// An account that was removed is nowhere, and a keeper that was chosen on it is still the one.

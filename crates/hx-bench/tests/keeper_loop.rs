@@ -1765,6 +1765,41 @@ fn the_owner_can_go_back_in_the_talk() {
     assert!(r.prompt(&r.keeper().unwrap()).contains("owner: Green."));
 }
 
+/// The next keeper reads it with its age, and the talk has nothing of it.
+#[test]
+fn the_keeper_says_where_the_goal_stands() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    assert!(!r.prompt(&keeper).contains("Your status, said"));
+    let kept = |r: &Rig| status(r.l()).unwrap().map(|s| s.text);
+    assert_eq!(
+        r.asks(&keeper, &["status", "Half is done.\n\nThe rest  by 18:00."]),
+        "said"
+    );
+    let line = "Half is done. The rest by 18:00.";
+    assert_eq!(kept(&r).as_deref(), Some(line));
+    // One that is too long changes nothing.
+    assert_eq!(
+        r.is_refused(&keeper, &["status", &"é".repeat(201)]),
+        "that is too long: a status has at most 200 characters, and this has 201"
+    );
+    assert_eq!(kept(&r).as_deref(), Some(line));
+    assert_eq!(messages(r.l()).unwrap(), []);
+
+    r.end_keeper();
+    r.owner_says("Go on.");
+    r.owner_goes_back("n1", "Stop there.").unwrap();
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let prompt = r.prompt(&keeper);
+    let it = prompt.lines().find(|l| l.starts_with("Your status, said "));
+    let it = it.unwrap_or_else(|| panic!("no status in {prompt}"));
+    assert!(it.ends_with(&format!(": {line}")), "{it}");
+    assert_eq!(r.asks(&keeper, &["status", ""]), "taken away");
+    assert_eq!(kept(&r), None);
+}
+
 /// What the owner said is always there. Of the keeper's own words the older ones are in a file.
 #[test]
 fn a_long_talk_is_short_in_the_prompt_and_whole_in_a_file() {
@@ -2418,6 +2453,7 @@ fn a_worker_has_the_instruments_and_nothing_else_of_the_keeper() {
         &["stop", "t1", "why"],
         &["give", "t0", "Done."],
         &["say", "Hello."],
+        &["status", "Half is done."],
         &["wait", "3d"],
         &["keeper", "claude-1"],
         &["instrument", "bench", "--drop", "Not needed."],

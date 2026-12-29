@@ -28,15 +28,16 @@ use hx_adapters::types::{
 };
 use hx_adapters::{is_process_group_alive, stop_process_group, Adapter};
 use hx_core::keeper::{
-    calls, instruments, instruments_in_use, messages, next_id, sessions, talk, tasks, versions,
-    wakes, went_back, Call, Instrument, Message, Role, Session, SessionEnd, SessionState, Task,
-    TaskState, Version, Wake, WentBack, Who, CUT_OFF, ENDED, GOAL, PAGE, SAID_MAX_BYTES, START,
+    calls, instruments, instruments_in_use, messages, next_id, sessions, status, talk, tasks,
+    versions, wakes, went_back, Call, Instrument, Message, Role, Session, SessionEnd, SessionState,
+    Task, TaskState, Version, Wake, WentBack, Who, CUT_OFF, ENDED, GOAL, PAGE, SAID_MAX_BYTES,
+    START,
 };
 use hx_core::{is_open, Ledger};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ask;
+use crate::ask::{self, ago};
 use crate::awake::Awake;
 use crate::calls::{by_end, Running, Waiting};
 use crate::common::{
@@ -899,6 +900,7 @@ impl KeeperLoop {
             Some(last) => went_back(ledger, last.started_at)?.is_none(),
             None => false,
         };
+        let status = status(ledger)?.map(|s| (ago(s.at, now), s.text));
         let is_new = !knows || !has_text(&folder.join("notes.md"));
         let earlier = left_before(&self.config.work).filter(|_| is_new);
         let since = session.why.as_deref().unwrap_or_default();
@@ -908,6 +910,7 @@ impl KeeperLoop {
             &self.config.project,
             earlier.as_deref(),
             &said,
+            status,
             since,
             &accounts,
         ))

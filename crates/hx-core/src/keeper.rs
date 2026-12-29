@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
+use rusqlite::OptionalExtension;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -29,8 +30,12 @@ pub const PAGE: &str = "page";
 
 /// The most that a record holds of a worker's last words.
 pub const SAID_MAX_BYTES: usize = 4096;
-/// The most that a record holds of what a program printed or was given, and of the words of a wake.
-const LINE_MAX_CHARS: usize = 200;
+/// The most that a record holds of what a program printed or was given, of the words of a wake, and
+/// of the keeper's line on where the goal stands (PROPOSED).
+pub const LINE_MAX_CHARS: usize = 200;
+
+/// The key of the last `status.said` in the `state` table.
+pub(crate) const STATUS_ROW: &str = "status";
 
 /// `goal.json` in the home of a goal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +112,15 @@ pub struct Message {
     /// ([`GOAL`]), and what was said after that one is no longer part of the talk.
     #[serde(default)]
     pub instead_of: Option<String>,
+    #[serde(skip_serializing)]
+    pub at: DateTime<Utc>,
+}
+
+/// Where the goal stands, in one line of the keeper. hx shows it and does not read it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    /// Empty when the keeper took it away.
+    pub text: String,
     #[serde(skip_serializing)]
     pub at: DateTime<Utc>,
 }
@@ -320,6 +334,11 @@ pub fn validate_keeper_event(event: &str, by: &str, data: &Value) -> Result<()> 
             is_id(event, "instead_of", m.instead_of.iter().all(is_there))?;
             written_by(event, by, m.who == Who::Owner)
         }
+        "status.said" => {
+            let s: Status = read(event, row)?;
+            is_short(event, "text", &s.text)?;
+            written_by(event, by, false)
+        }
         "task.changed" => {
             let t: Task = read(event, row)?;
             is_id(event, "id", is_plain("t", &t.id))?;
@@ -438,6 +457,20 @@ pub fn messages(l: &Ledger) -> Result<Vec<Message>> {
     )
     .0
     .messages)
+}
+
+/// What the keeper said last about where the goal stands. It is no part of the talk, so it stays when
+/// the owner goes back.
+pub fn status(l: &Ledger) -> Result<Option<Status>> {
+    let ask = "SELECT value FROM state WHERE key = ?1";
+    let row = l
+        .connection()
+        .query_row(ask, [STATUS_ROW], |r| r.get::<_, String>(0));
+    let last: Option<Status> = match row.optional()? {
+        Some(raw) => serde_json::from_str(&raw)?,
+        None => None,
+    };
+    Ok(last.filter(|s| !s.text.is_empty()))
 }
 
 /// The words that the owner went back to.

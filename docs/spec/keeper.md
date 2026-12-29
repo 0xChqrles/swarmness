@@ -31,6 +31,8 @@ A keeper starts fresh each time, so its prompt has the goal and the talk. **The 
 
 When something is cut or left out, the whole talk is in `talk.md` in the keeper's folder, and the prompt says so. hx writes that file anew from the ledger at each start of a keeper, so what the owner [took back](#the-owner) is in neither place. When nothing is cut there is no such file.
 
+After the talk stands its last [status](#requests), if there is one, with how long ago it said that. It is asked to keep it true whenever something important changes, and told that often only the first 90 characters or so are in sight.
+
 ## What an earlier goal left
 
 The notes and the instruments of a keeper stay when its goal is closed. The keeper of a later goal of the same project is told where they are, `work/<project>/<n>/keeper`: that `notes.md` and `instruments/` are in it, that all of it may be out of date, also the `data/` of an instrument, that no service of it runs, and that it copies what is still useful and changes nothing there. **hx copies and starts nothing of it by itself.** The owner needs no setting: "start fresh" in the goal is enough, because the keeper reads the goal.
@@ -73,6 +75,7 @@ A session has a program `./ask`. It writes `outbox/<id>.json` and waits for `inb
 | `wait c7` | keeper, worker | answers when that call has ended, with what `look c7` says. hx sets no time limit, but the tool around the command has one: `claude` ends or moves away a command after at most 10 minutes [V]. The agents are told to start the wait again then: the call goes on |
 | `wake "..."` | a program of an instrument | wakes the keeper ([below](#what-wakes-the-keeper)). It prints nothing |
 | `say "..."` | keeper | a message to the owner |
+| `status "..."` | keeper | one line for the [owner's window](window.md#where-it-stands): where the goal stands, what comes next, and when, if that can be said. Line breaks become spaces. It has at most 200 characters (PROPOSED), and a longer one is refused. An empty text takes it away. hx keeps the last one and does not read it. It is no message and no part of the talk |
 | `give ID "..."` | keeper | puts a version in the owner's project as a new branch, or as a folder beside it without git, and shows the words. It ends nothing, and can be asked again |
 | `wait 12h` | keeper | the time of its next start, if nothing happens before |
 | `keeper WHO[/NAME][@EFFORT]` | keeper | who the keeper is from its next session on: a vendor or an account, a model and an effort. It holds until something else is said, here or by the owner in the window ([accounts](accounts.md)). While it cannot be used [there is no keeper](accounts.md#which-account-serves). When a session failed as that one, it is forgotten |
@@ -97,7 +100,7 @@ The owner's decisions are written to the ledger, with or without an engine, and 
 
 **Stopping it.** The owner can end the keeper's session and nothing else (`interrupt` of the control requests; it ends as `interrupted`). Then no reason of [What wakes the keeper](#what-wakes-the-keeper) starts a keeper before the owner has written. The workers, the calls and the open tasks go on.
 
-**Going back.** The owner can put something they said in other words, or the goal. That is one `message.said` with `instead_of` ([records](records.md)): the talk goes on from there, and the next prompt has nothing of what was said after it. The keeper at work is ended, and `notes.md` and `notes/` are as they were at the start of the first keeper that heard those words: hx copies them to `sessions/<id>/notes/` at each start of a keeper. Nothing else goes back: the workers and calls go on, and versions, instruments and what was given stay. The keeper hears of it in its reasons, and can stop what no longer fits.
+**Going back.** The owner can put something they said in other words, or the goal. That is one `message.said` with `instead_of` ([records](records.md)): the talk goes on from there, and the next prompt has nothing of what was said after it. The keeper at work is ended, and `notes.md` and `notes/` are as they were at the start of the first keeper that heard those words: hx copies them to `sessions/<id>/notes/` at each start of a keeper. Nothing else goes back: the workers and calls go on, and versions, instruments, the status and what was given stay. The keeper hears of it in its reasons, and can stop what no longer fits.
 
 ## A page for the owner
 

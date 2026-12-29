@@ -35,6 +35,7 @@ impl Home {
             instruments(l).unwrap(),
             calls(l).unwrap(),
             wakes(l).unwrap(),
+            status(l).unwrap(),
         )
     }
 }
@@ -140,6 +141,8 @@ fn each_event_is_accepted_from_its_writer_only() {
         ),
         ("keeper.woken", "runner", wake(json!({}))),
         ("keeper.woken", "runner", wake(json!({"call": "c12"}))),
+        ("status.said", "runner", json!({"text": "é".repeat(200)})),
+        ("status.said", "runner", json!({"text": ""})),
     ];
     for (event, writer, data) in cases {
         for by in [
@@ -179,6 +182,7 @@ fn a_field_that_is_missing_or_wrong_is_refused() {
         ),
         ("call.changed", call(json!({})), "id instrument set args"),
         ("keeper.woken", wake(json!({})), "id instrument text"),
+        ("status.said", json!({"text": "Half is done."}), "text"),
     ];
     let mut cases = Vec::new();
     for (event, data, required) in whole {
@@ -279,6 +283,9 @@ fn a_field_that_is_missing_or_wrong_is_refused() {
         ),
     ] {
         cases.extend(wrong.into_iter().map(|w| (event, make(w))));
+    }
+    for text in [json!("a".repeat(201)), json!(6)] {
+        cases.push(("status.said", json!({"text": text})));
     }
     let mut h = Home::new();
     for (event, data) in cases {
@@ -517,6 +524,7 @@ fn a_ledger_built_again_from_its_events_gives_the_same_records() {
     h.add("call.changed", "runner", call(json!({})));
     h.add("call.changed", "runner", call(json!({"end": "ended"})));
     h.add("keeper.woken", "runner", wake(json!({})));
+    h.add("status.said", "runner", json!({"text": "Half is done."}));
     let all = h.all();
 
     let view = h.l.view_path().to_path_buf();
@@ -581,6 +589,27 @@ fn the_talk_goes_on_from_where_the_owner_went_back() {
     ] {
         assert!(h.l.append("message.said", by, message(more)).is_err());
     }
+}
+
+/// Only the last one counts, whatever the owner takes back of the talk, and an empty one is none.
+#[test]
+fn the_last_status_says_where_the_goal_stands() {
+    let mut h = Home::new();
+    let text = |h: &Home| status(&h.l).unwrap().map(|s| s.text);
+    assert_eq!(text(&h), None, "a goal from before has none");
+    h.add("message.said", "owner", message(json!({"who": "owner"})));
+    for words in ["Half is done.", "Most is done."] {
+        h.add("status.said", "runner", json!({"text": words}));
+    }
+    let instead = json!({"id": "n2", "who": "owner", "instead_of": "n1"});
+    h.add("message.said", "owner", message(instead));
+    assert_eq!(text(&h).as_deref(), Some("Most is done."));
+    let said = &h.l.all_events().unwrap()[2].ts;
+    let at = status(&h.l).unwrap().unwrap().at;
+    assert_eq!(at, said.parse::<chrono::DateTime<chrono::Utc>>().unwrap());
+    assert_eq!(messages(&h.l).unwrap().len(), 1, "it is no message");
+    h.add("status.said", "runner", json!({"text": ""}));
+    assert_eq!(text(&h), None);
 }
 
 /// A session of an hx from before 2026-12-27: no effort was given, and nothing is known of its model.

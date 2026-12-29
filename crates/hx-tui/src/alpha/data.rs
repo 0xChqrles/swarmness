@@ -15,7 +15,7 @@ use hx_bench::keeper_loop::{who_is_next, DISK_LEFT};
 use hx_bench::records::{is_engine_running, open_verified_ledger};
 use hx_bench::versions::what_it_starts_from;
 use hx_core::keeper::{
-    self, Call, GoalFile, Instrument, InstrumentState, Message, Role, Session, Task, PAGE,
+    self, Call, GoalFile, Instrument, InstrumentState, Message, Role, Session, Status, Task, PAGE,
 };
 use hx_core::Ledger;
 
@@ -45,6 +45,8 @@ pub struct View {
     pub messages: Vec<Message>,
     /// From when to when the talk went a way that the owner has taken back.
     pub forgotten: Vec<(DateTime<Utc>, DateTime<Utc>)>,
+    /// Where the goal stands, as the keeper said it last.
+    pub status: Option<Status>,
     pub tasks: Vec<Task>,
     pub sessions: Vec<Session>,
     /// The history of all of them, the newest last.
@@ -118,6 +120,7 @@ fn records(l: &Ledger) -> hx_core::Result<View> {
         goal_at: talk.goal_at,
         messages: talk.messages,
         forgotten: talk.forgotten,
+        status: keeper::status(l)?,
         tasks: keeper::tasks(l)?,
         sessions: keeper::sessions(l)?,
         instruments: keeper::instruments(l)?,
