@@ -19,9 +19,11 @@ use example::{
     scenes, stopped_early, Home,
 };
 use hx_adapters::accounts::{
-    Account, Closed, Removal, Window, BILLED, FAILED_LAST, FIVE_HOURS, STOPPED_EARLY, WEEK,
+    note_billing, Account, Closed, Removal, Window, BILLED, FAILED_LAST, FIVE_HOURS, STOPPED_EARLY,
+    WEEK,
 };
 use hx_adapters::activity::Changed;
+use hx_adapters::stream::Billing;
 use hx_adapters::ProviderKind;
 use hx_bench::ask::clock;
 use hx_bench::images::{Image, IMAGE_MAX_BYTES};
@@ -208,6 +210,56 @@ fn one_screen_for_each_state() {
 /// One case for each row of the table in `docs/spec/window.md`, in its order:
 /// each view also has what the later rows ask for.
 #[test]
+fn an_account_that_was_billed_is_not_said_to_have_cost_nothing() {
+    let now = Utc::now();
+    let mut h = Home::new("Make a small thing");
+    h.task("t1", "open", "It.");
+    let mut v = h.view();
+    let mut a = stopped_early("claude-1");
+    let resets_at = now + TimeDelta::minutes(130);
+    let line = serde_json::json!({"type": "rate_limit_event", "rate_limit_info": {
+        "status": "rejected", "rateLimitType": "five_hour", "utilization": 1.0,
+        "isUsingOverage": true, "resetsAt": resets_at.timestamp()}});
+    let said = Billing::of(ProviderKind::Claude, &line, now).unwrap();
+    note_billing(&mut a, "", &said, now);
+    v.accounts = vec![a.clone()];
+    let says = sentence(&v, now);
+    assert!(says.starts_with("Claude 1 was billed beyond the plan, so I stopped it until "));
+
+    // Nor is it on the page, or where only more was used than hx wanted.
+    let mut unsaid = a.clone();
+    unsaid.limits.closed.clear();
+    for a in [a, unsaid] {
+        v.accounts = vec![a];
+        let mut app = app(v.clone());
+        choose(&mut app, "Accounts");
+        let said = words(&mut app);
+        assert!(said.contains("Claude 1: Stopped until "), "{said}");
+        assert!(said.contains(": paid usage is on."), "{said}");
+        assert!(!said.contains("nothing is billed"), "{said}");
+    }
+}
+
+/// Its time to be asked again has passed, and nobody has asked.
+#[test]
+fn an_account_without_a_number_is_not_said_to_stop_at_10_percent() {
+    let mut h = Home::new("Make a small thing");
+    h.task("t1", "open", "It.");
+    let mut v = h.view();
+    let mut a = example::paid(account("codex-1", None));
+    a.limits.read_at = Some(Utc::now() - TimeDelta::minutes(11));
+    v.accounts = vec![a];
+    let mut app = app(v);
+    choose(&mut app, "Accounts");
+    let said = words(&mut app);
+    assert!(
+        said.contains("what is left is unknown. I ask before I use it."),
+        "{said}"
+    );
+    assert!(!said.contains("top at 10 % left"), "{said}");
+}
+
+#[test]
 fn the_first_row_that_applies_is_said() {
     let now = Utc::now();
     let mut h = Home::new("Do it");
@@ -245,7 +297,10 @@ fn the_first_row_that_applies_is_said() {
     (limits.used, limits.windows) = (None, BTreeMap::new());
     let unknown =
         "Paid usage is on for ChatGPT 1, and it does not say how much is left. I ask again at ";
-    assert!(sentence(&v, now).starts_with(unknown));
+    // It may give no number then either.
+    let asks_at = v.accounts[0].limits.read_at.unwrap() + TimeDelta::minutes(10);
+    let unknown = format!("{unknown}{}.", clock(asks_at, now));
+    assert_eq!(sentence(&v, now), unknown);
     v.accounts[0].limits.is_paid = false;
     let (until, why) = (now + TimeDelta::minutes(30), BILLED.to_string());
     let shut = Closed { until, why };
@@ -465,8 +520,8 @@ fn each_screen_says_what_the_specification_says() {
         ("accounts-none", "Which accounts may I use? "),
         (
             "accounts-none",
-            "Claude ChatGPT Antigravity enter sign in Switch off paid usage first, if you can. hx stops \
-             in time, but one answer can pass the limit. Agents have full access to this computer. hx does not see your password. You \
+            "Claude ChatGPT Antigravity enter sign in Switch off paid usage at the vendor, if you can. hx \
+             stops at 10 % left, but more can be billed. Agents have full access to this computer. hx does not see your password. You \
              can add several, one for work and one of your own. arrows choose enter opens its \
              sign-in tab menu",
         ),
@@ -482,7 +537,7 @@ fn each_screen_says_what_the_specification_says() {
         ),
         (
             "accounts-first",
-            "Can be turned off, not removed. Switch off paid usage, if you can. Agents have \
+            "Can be turned off, not removed. Switch off paid usage at the vendor. Agents have \
              full access to this computer.",
         ),
         ("accounts", "Claude 1 on ChatGPT 1 paused"),
@@ -548,7 +603,7 @@ fn each_screen_says_what_the_specification_says() {
         ),
         (
             "accounts-add",
-            "Switch off paid usage, if you can. Agents have full access to this computer.",
+            "Switch off paid usage at the vendor. Agents have full access to this computer.",
         ),
         ("accounts-add", "Add an account "),
         (
@@ -2087,7 +2142,7 @@ fn an_account_is_added_and_then_enter_goes_on() {
     assert_eq!(key(&mut a, KeyCode::Char('a')), None);
     let said = words(&mut a);
     assert!(said.contains("Add an account"), "{said}");
-    assert!(said.contains("Switch off paid usage, if you can."));
+    assert!(said.contains("Switch off paid usage at the vendor."));
     assert_eq!(enter(&mut a), sign_in(ProviderKind::Claude, None));
     press(&mut a, &[KeyCode::Down]);
     assert_eq!(enter(&mut a), sign_in(vendor, None));
@@ -2750,7 +2805,7 @@ fn all_that_is_said_about_an_account_can_be_reached() {
     choose(&mut a, "Accounts");
     all.insert("one-model", a);
     let notes = [
-        "Switch off paid usage, if you can.",
+        "Switch off paid usage at the vendor.",
         "Agents have full access to this computer.",
     ];
     for (name, says) in [

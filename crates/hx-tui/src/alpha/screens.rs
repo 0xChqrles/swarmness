@@ -181,10 +181,11 @@ fn keeper_out(v: &View, now: DateTime<Utc>) -> Option<Standing> {
             LIMIT_REACHED => format!("{who} is used up until {at}."),
             why => format!("I try again at {at}: {why}."),
         };
-        (
-            why,
-            "Enter picks another keeper. Or wait, and I go on then.",
-        )
+        let asks = match is_only_asked(&picked) {
+            true => "Enter picks another keeper.",
+            false => "Enter picks another keeper. Or wait, and I go on then.",
+        };
+        (why, asks)
     };
     let name = want.model.as_deref().map_or(who, clean);
     let says = format!("{name} is not available as the keeper. {why}");
@@ -207,7 +208,12 @@ fn no_account(v: &View, now: DateTime<Utc>) -> Option<Standing> {
         return Some(blocked);
     }
     if let Some(says) = about_billing(v, None, &picked, now) {
-        return Some(blocked(says, "I go on then.", None));
+        let asks = if is_only_asked(&picked) {
+            ""
+        } else {
+            "I go on then."
+        };
+        return Some(blocked(says, asks, None));
     }
     let until = until?;
     let at = clock(until, now);
@@ -231,19 +237,36 @@ fn about_billing(
         return None;
     };
     let is_it = |a: &&Account| pick(from_ref(*a), &BTreeMap::new(), want, now) == *picked;
-    let name = account_name(&v.accounts.iter().find(is_it)?.id);
+    let account = v.accounts.iter().find(is_it)?;
+    let name = account_name(&account.id);
     let at = clock((*until)?, now);
-    let left = percent_left(PLAN_ENDS);
     Some(match why.as_str() {
-        STOPPED_EARLY => {
-            format!("{name} stopped at {left} % left until {at}, so that nothing is billed.")
-        }
+        STOPPED_EARLY => format!("{name} stopped{}", until_when(account, &at, now)),
         NO_NUMBER => format!(
             "Paid usage is on for {name}, and it does not say how much is left. I ask again at {at}."
         ),
         BILLED => format!("{name} was billed beyond the plan, so I stopped it until {at}."),
         _ => return None,
     })
+}
+
+/// Whether the tool is only asked again then, and may give no number again.
+fn is_only_asked(picked: &Pick) -> bool {
+    matches!(picked, Pick::Wait { why, .. } if why == NO_NUMBER)
+}
+
+/// What comes after "stopped" for an account that hx uses only inside its plan. That nothing is billed
+/// is not said where more was used than hx wanted.
+pub(super) fn until_when(a: &Account, at: &str, now: DateTime<Utc>) -> String {
+    let mut closed = a.limits.closed.values();
+    let was_billed = closed.any(|c| c.why == BILLED && c.until > now);
+    let is_over = a.limits.fullest(now);
+    let is_over = is_over.is_some_and(|(_, w)| percent_left(w.used) == 0);
+    if was_billed || is_over {
+        return format!(" until {at}: paid usage is on.");
+    }
+    let left = percent_left(PLAN_ENDS);
+    format!(" at {left} % left until {at}, so that nothing is billed.")
 }
 
 /// What only the owner can change about these accounts.

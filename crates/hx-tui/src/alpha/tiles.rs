@@ -4,9 +4,10 @@
 use chrono::{DateTime, TimeDelta, Utc};
 use crossterm::event::KeyCode;
 use hx_adapters::accounts::{
-    percent_left, shown, Account, Closed, Window, FIVE_HOURS, LIMIT_REACHED, NO_NUMBER, PLAN_ENDS,
-    VENDORS, WEEK,
+    percent_left, shown, Account, Window, FIVE_HOURS, LIMIT_REACHED, NO_NUMBER, PLAN_ENDS, VENDORS,
+    WEEK,
 };
+use hx_adapters::types::OF_MODEL;
 use hx_bench::ask::clock;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -14,7 +15,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
 use super::chat::lasted;
-use super::screens::{account_name, draw_lines, flow, who_with};
+use super::screens::{account_name, draw_lines, flow, until_when, who_with};
 use super::{App, Asks, At, Front, Question, Tab, ADD};
 use crate::fx::{self, Depth};
 use crate::kit::{bold, clear, column, ink, inset, level, line, right, scrollbar, spans};
@@ -30,7 +31,7 @@ const ON_CHOSEN: Color = Color::Rgb(12, 12, 14);
 const LEAST: u16 = 6;
 /// The two things to know before hx uses an account.
 const NOTES: [&str; 2] = [
-    "Switch off paid usage, if you can.",
+    "Switch off paid usage at the vendor.",
     "Agents have full access to this computer.",
 ];
 const HERE: &str = "signed in without hx";
@@ -168,29 +169,28 @@ fn trouble_of(app: &App, a: &Account) -> Option<(&'static str, String)> {
     (!a.signed_in).then(|| ("Signed out", "Sign in to use it.".to_string()))
 }
 
-/// Why hx does not use an account now whose vendor bills what comes after the plan.
-fn held_back(app: &App, a: &Account) -> Option<Closed> {
-    a.outside_plan(app.now).filter(|c| c.until > app.now)
-}
-
 /// How far hx uses such an account, whole and in few words.
 fn how_far(app: &App, a: &Account) -> Option<[String; 2]> {
     let left = percent_left(PLAN_ENDS);
     if !a.limits.is_paid || trouble_of(app, a).is_some() {
         return None;
     }
-    let Some(closed) = held_back(app, a) else {
+    let Some(closed) = a.outside_plan(app.now) else {
         let whole = format!("Paid usage is on. I stop at {left} % left.");
         return Some([whole, format!("Stops at {left} % left")]);
     };
     let until = clock(closed.until, app.now);
     Some(match closed.why.as_str() {
+        NO_NUMBER if closed.until <= app.now => [
+            "Paid usage is on and what is left is unknown. I ask before I use it.".to_string(),
+            "Asks first".to_string(),
+        ],
         NO_NUMBER => [
             format!("Paid usage is on and what is left is unknown. I ask at {until}."),
             format!("Waits until {until}"),
         ],
         _ => [
-            format!("Stopped at {left} % left until {until}, so that nothing is billed."),
+            format!("Stopped{}", until_when(a, &until, app.now)),
             format!("Stopped until {until}"),
         ],
     })
@@ -249,6 +249,7 @@ fn also(app: &App, a: &Account, form: &Form, room: u16) -> Vec<(String, Style)> 
         if closed.until <= now || !a.signed_in {
             continue;
         }
+        let model = model.trim_start_matches(OF_MODEL);
         let of: Vec<&str> = model.split('@').filter(|w| !w.is_empty()).collect();
         let with = match of[..] {
             [] => String::new(),
@@ -1311,7 +1312,7 @@ fn vendors(app: &mut App, buf: &mut Buffer, area: Rect) {
         under = level(under, 4, under.height);
     }
     let words = [
-        "Switch off paid usage first, if you can. hx stops in time, but one answer can pass the limit.",
+        "Switch off paid usage at the vendor, if you can. hx stops at 10 % left, but more can be billed.",
         NOTES[1],
         "",
         "hx does not see your password.",
@@ -1620,7 +1621,7 @@ pub(super) fn has_used_up(app: &App) -> bool {
     let is_closed = |a: &Account| {
         let closed = a.limits.closed.get("");
         closed.is_some_and(|c| c.until > app.now && c.why == LIMIT_REACHED)
-            || held_back(app, a).is_some()
+            || a.outside_plan(app.now).is_some()
     };
     let mut all = app.view.accounts.iter();
     all.any(|a| is_over(a) || is_closed(a))
@@ -1655,7 +1656,9 @@ fn with_limits(app: &App, a: &Account, wide: usize, has_limits: bool) -> Vec<Lin
     let last = match (a.selected, trouble) {
         (_, Some(trouble)) => trouble,
         (false, None) => off(),
-        (true, None) if held_back(app, a).is_some() => Span::styled("stopped", ink(theme::SOFT)),
+        (true, None) if a.outside_plan(app.now).is_some() => {
+            Span::styled("stopped", ink(theme::SOFT))
+        }
         (true, None) => Span::raw(""),
     };
     let mut lines = vec![two_ends(vec![name_beside(a)], last, wide)];
