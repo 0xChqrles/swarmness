@@ -69,17 +69,21 @@ fn line_of(who: Who, text: &str) -> String {
 }
 
 /// `said` is the talk of [`talk_to_read`], `since` is what has happened since the last session, and
-/// `accounts` is how each of them stands. `earlier` is the folder of the keeper of an earlier goal,
+/// `accounts` is how each of them stands. `status` is what the keeper said last about where the goal
+/// stands, after how long ago that was. `earlier` is the folder of the keeper of an earlier goal,
 /// while this one may not know of it.
 pub fn keeper_prompt(
     goal: &str,
     project: &Path,
     earlier: Option<&Path>,
     said: &str,
+    status: Option<(String, String)>,
     since: &str,
     accounts: &str,
 ) -> String {
     let project = project.display();
+    let status = status.map(|(age, text)| format!("Your status, said {age}: {text}\n\n"));
+    let status = status.unwrap_or_default();
     let earlier = earlier.map(|folder| {
         format!(
             "An earlier goal of this project left `{}`, with the `notes.md` and the `instruments/` of its keeper; a lower number in that path is an older goal. All of it, also what is in a `data/`, may be out of date, and no service of it runs: copy what is still useful into this folder, and change nothing there.\n\n",
@@ -92,7 +96,7 @@ pub fn keeper_prompt(
 
 The goal: {goal}
 
-{said}{earlier}Since last time: {since}
+{said}{status}{earlier}Since last time: {since}
 
 The accounts, at their last reading:
 {accounts}
@@ -120,6 +124,7 @@ In this folder:
 `./ask run [--version ID] [--stdin] NAME [ARG...]` starts a call and answers at once; you are started again when it has ended. `--stdin` passes on the text that you pipe in
 `./ask wait c7` waits here until that call has ended, and shows it. Meanwhile you hear nobody, not even the owner: for something long, end instead. If your own tool breaks the wait off, start it again.
 `./ask say "..."` talks to the owner
+`./ask status "..."` sets the one short line, at most 200 characters, that the owner always sees beside the talk; `""` takes it away. Keep it true whenever something important changes: where it stands, what comes next, and when, if that can be said
 `./ask wait 12h`: once you have ended, you are started again after that time at the latest
 `./ask give ID "..."` puts this version in the owner's project as a new branch, or beside it as a folder when it has no git, and shows them these words
 `./ask keeper WHO[/NAME][@EFFORT]` is who you are from your next session on. While that one cannot be used nobody is the keeper, and the owner has to pick another. The owner can choose that too, in the window

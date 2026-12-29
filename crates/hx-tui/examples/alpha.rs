@@ -50,6 +50,11 @@ impl Home {
         self.add("message.said", by, data);
     }
 
+    /// Where the goal stands, in the words of the keeper.
+    pub fn status(&mut self, text: &str) {
+        self.add("status.said", "runner", json!({"text": text}));
+    }
+
     pub fn task(&mut self, id: &str, state: &str, text: &str) {
         let data = json!({"id": id, "state": state, "text": text, "from": "t0"});
         self.add("task.changed", "runner", data);
@@ -351,6 +356,11 @@ const INSTRUMENT_WORDS: &str =
     file opens in a spreadsheet, and every order is in it once.\nIt cannot see whether the button \
     is easy to find.";
 
+const STATUS_WORDS: &str =
+    "The export works and holds every order. What is left are the dates, which \
+    come out the wrong way round, and the empty list. Then I look at the old pages once more and \
+    give it to you, this evening if nothing else breaks on the way.";
+
 fn at_work() -> Home {
     let mut h = Home::new(GOAL_WORDS);
     h.instrument("o1", "bench", "in_use", INSTRUMENT_WORDS);
@@ -478,6 +488,18 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     let mut a = app(view);
     a.composer.insert("The whole one.");
     all.push(("keeper-out", a));
+
+    // Where it stands, short and new, and as long and old as one can be.
+    let mut h = at_work();
+    h.status("41 of 44 checks pass. The dates are next, then the empty list, by about 18:00.");
+    let mut view = h.view();
+    view.status.as_mut().expect("a status").at = ago(0, 12);
+    all.push(("status", app(view)));
+    h.status(&STATUS_WORDS.chars().take(200).collect::<String>());
+    h.service("o2", "queue");
+    let mut view = h.view();
+    view.status.as_mut().expect("a status").at = ago(26, 0);
+    all.push(("status-long", app(view)));
 
     let mut h = at_work();
     all.push(("work", app(h.view())));

@@ -18,8 +18,8 @@ use hx_adapters::types::{QuotaProbeRow, OF_OTHERS};
 use hx_adapters::AdapterError;
 use hx_core::keeper::{
     calls, in_use, instruments, messages, next_id, sessions, talk, tasks, versions, wakes, Call,
-    Instrument, InstrumentState, Message, Role, Session, SessionState, Task, TaskState, Version,
-    Who, FAILED,
+    Instrument, InstrumentState, Message, Role, Session, SessionState, Status, Task, TaskState,
+    Version, Who, FAILED, LINE_MAX_CHARS,
 };
 use hx_core::Ledger;
 use serde::{Deserialize, Serialize};
@@ -71,6 +71,10 @@ pub enum Ask {
     },
     Run(Run),
     Say {
+        text: String,
+    },
+    /// Where the goal stands. An empty text takes it away.
+    Status {
         text: String,
     },
     Give {
@@ -132,7 +136,7 @@ impl Reply {
 
 // --- the side of the session -------------------------------------------------------------------
 
-const USAGE: [(&str, &str); 10] = [
+const USAGE: [(&str, &str); 11] = [
     ("look", "ask look [ID or NAME]"),
     (
         "task",
@@ -145,6 +149,7 @@ const USAGE: [(&str, &str); 10] = [
     ),
     ("run", "ask run [--version ID] [--stdin] NAME [ARG...]"),
     ("say", "ask say \"...\""),
+    ("status", "ask status \"...\""),
     ("give", "ask give ID \"...\""),
     ("wait", "ask wait c7, or ask wait 30m, 12h or 3d"),
     ("keeper", "ask keeper ACCOUNT[/NAME][@EFFORT]"),
@@ -213,7 +218,7 @@ fn parse_verb(verb: &str, args: &[String]) -> Option<Ask> {
         };
         *option = Some(args.next()?.clone());
     }
-    if words.iter().any(String::is_empty) {
+    if verb != "status" && words.iter().any(String::is_empty) {
         return None;
     }
     let mut words = words.into_iter();
@@ -237,6 +242,7 @@ fn parse_verb(verb: &str, args: &[String]) -> Option<Ask> {
             drop,
         },
         "say" => Ask::Say { text: first? },
+        "status" => Ask::Status { text: first? },
         "keeper" => Ask::Keeper { who: first? },
         "give" => Ask::Give {
             id: id?,
@@ -501,6 +507,7 @@ impl KeeperLoop {
             },
             Ask::Run(run) => self.run(records, task, run, now),
             Ask::Say { text } => tell_owner(records, text),
+            Ask::Status { text } => say_status(records, &text),
             Ask::Give { id, text } => self.give(records, &id, text),
             Ask::Wait { minutes } => self.wait(session, minutes, now),
             Ask::WaitFor { id } => {
@@ -1072,6 +1079,25 @@ fn tell_owner(records: &mut Records, text: String) -> Result<String> {
     Ok("said".to_string())
 }
 
+/// Keeps the keeper's line on where the goal stands, in place of the one before.
+fn say_status(records: &mut Records, text: &str) -> Result<String> {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let long = text.chars().count();
+    if long > LINE_MAX_CHARS {
+        return Err(refused(&format!(
+            "that is too long: a status has at most {LINE_MAX_CHARS} characters, and this has {long}"
+        )));
+    }
+    let done = if text.is_empty() {
+        "taken away"
+    } else {
+        "said"
+    };
+    let at = DateTime::UNIX_EPOCH;
+    record(records, "status.said", &Status { text, at })?;
+    Ok(done.to_string())
+}
+
 /// `t5.1`, or `t5` for the last version of that task.
 pub(crate) fn named_version(l: &Ledger, id: &str) -> Result<Version> {
     match last_version(l, id)? {
@@ -1281,6 +1307,16 @@ pub fn clock(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
         .to_string()
 }
 
+/// How long ago that was, in one unit: `12 min ago`.
+pub fn ago(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    match minutes_since(at, now) {
+        0 => "just now".to_string(),
+        m @ 1..=59 => format!("{m} min ago"),
+        m if m < 48 * 60 => format!("{} h ago", m / 60),
+        m => format!("{} days ago", m / (24 * 60)),
+    }
+}
+
 /// The start of a text in one line, not too long.
 fn start_of(text: &str) -> String {
     let all = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1301,6 +1337,22 @@ mod tests {
     use super::*;
 
     const SHORT: StdDuration = StdDuration::from_millis(60);
+
+    #[test]
+    fn an_age_has_one_unit() {
+        let now = Utc::now();
+        for (minutes, age) in [
+            (-1, "just now"),
+            (0, "just now"),
+            (1, "1 min ago"),
+            (59, "59 min ago"),
+            (60, "1 h ago"),
+            (47 * 60 + 59, "47 h ago"),
+            (48 * 60, "2 days ago"),
+        ] {
+            assert_eq!(ago(now - Duration::minutes(minutes), now), age);
+        }
+    }
 
     /// Without an answer the request is taken back.
     #[test]
