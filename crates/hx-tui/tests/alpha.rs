@@ -1758,8 +1758,30 @@ fn the_files_are_read_when_a_name_begins_and_again_after_a_while() {
 
 #[test]
 fn the_files_are_those_that_git_names_and_else_those_that_are_not_hidden() {
-    let dir = tempfile::tempdir().unwrap();
-    let project = dir.path();
+    // It runs in a process of its own: what the owner ignores everywhere counts, and what their
+    // terminal says of another repository does not.
+    let Some(project) = std::env::var_os("PROJECT") else {
+        let dir = tempfile::tempdir().unwrap();
+        let place = |name: &str| {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+            dir.path().join(name)
+        };
+        std::fs::write(place("home/.config/git").join("ignore"), "*.own\n").unwrap();
+        git(&place("other"), &["init", "-q"]);
+        let name = "the_files_are_those_that_git_names_and_else_those_that_are_not_hidden";
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env("HOME", place("home"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env("GIT_DIR", place("other/.git"))
+            .env("PROJECT", place("project"))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains("1 passed"), "{said}");
+        return;
+    };
+    let project = Path::new(&project);
     for file in ["b.txt", "in/é a.txt", "in/.hidden", "out/big.bin", ".rules"] {
         let file = project.join(file);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -1770,6 +1792,7 @@ fn the_files_are_those_that_git_names_and_else_those_that_are_not_hidden() {
     assert_eq!(files_of(project, MOST_FILES), all);
     git(project, &["init", "-q"]);
     std::fs::write(project.join(".gitignore"), "out/\n").unwrap();
+    std::fs::write(project.join("a.own"), "x").unwrap();
     git(project, &["add", "b.txt", ".gitignore"]);
     let named = [
         ".gitignore",
@@ -1788,6 +1811,43 @@ fn the_files_are_those_that_git_names_and_else_those_that_are_not_hidden() {
     let near = [".gitignore", ".rules", "b.txt", "link"];
     assert_eq!(files_of(project, 4), near);
     assert!(files_of(&project.join("nowhere"), MOST_FILES).is_empty());
+}
+
+/// The settings of a project can name one that brings what is missing.
+#[test]
+fn looking_at_a_project_starts_no_program_that_fetches() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("shop");
+    std::fs::create_dir(&project).unwrap();
+    git(&project, &["init", "-q"]);
+    std::fs::write(project.join(".gitignore"), "out/\n").unwrap();
+    git(&project, &["add", ".gitignore"]);
+    git(&project, &["commit", "-qm", "One"]);
+    git(&project, &["update-index", "--skip-worktree", ".gitignore"]);
+    std::fs::remove_file(project.join(".gitignore")).unwrap();
+    std::fs::write(project.join("new.txt"), "x").unwrap();
+    // `printf 'out/\n' | git hash-object --stdin`
+    let missing = "89/f9ac04aac6c8ee66e158853e7d0439b3ec782d";
+    std::fs::remove_file(project.join(".git/objects").join(missing)).unwrap();
+    let (program, ran) = (dir.path().join("program"), dir.path().join("ran"));
+    std::fs::write(&program, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (name, value) in [
+        ("core.repositoryformatversion", "1"),
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.url", "/nowhere"),
+        ("remote.origin.uploadpack", program.to_str().unwrap()),
+    ] {
+        git(&project, &["config", name, value]);
+    }
+    assert_eq!(files_of(&project, MOST_FILES), [".gitignore", "new.txt"]);
+    assert!(start_line(&project).contains("from the last commit"));
+    assert!(!ran.exists());
+    // The program is one that git would start.
+    git(&project, &["status"]);
+    assert!(ran.exists());
 }
 
 #[test]
@@ -3149,7 +3209,8 @@ fn git(repo: &Path, args: &[&str]) {
     git.arg("-C")
         .arg(repo)
         .args(["-c", "user.name=t", "-c", "user.email=t@t"]);
-    git.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    git.env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("GIT_DIR");
     let out = git.args(args).output().unwrap();
     assert!(out.status.success(), "{out:?}");
 }

@@ -553,19 +553,26 @@ fn tag(id: &str) -> String {
     format!("refs/tags/hx/{id}")
 }
 
-/// The one way in which hx starts git: without the owner's settings, which could leave files out
-/// (`work/` in an ignore file for all projects) or start programs, and without hooks.
-fn git() -> Command {
+/// git for a repository that somebody else made. The terminal of the owner may name another one in its
+/// variables, and for an object that is missing git would start a program that the settings name.
+pub fn git_here() -> Command {
     let mut git = Command::new(usual("/usr/bin/git"));
     for (name, _) in std::env::vars_os() {
         if name.as_bytes().starts_with(b"GIT_") {
             git.env_remove(name);
         }
     }
+    git.env("GIT_NO_LAZY_FETCH", "1").stdin(Stdio::null());
+    git
+}
+
+/// The one way in which hx starts git for its own work: without the owner's settings, which could
+/// leave files out (`work/` in an ignore file for all projects) or start programs, and without hooks.
+fn git() -> Command {
+    let mut git = git_here();
     git.env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null());
+        .env("LC_ALL", "C");
     for setting in [
         // Both have a default place that is read without any setting.
         "core.excludesFile=/dev/null",
