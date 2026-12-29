@@ -367,16 +367,18 @@ impl Changes {
     fn read_lines(&mut self, patch: &[u8]) {
         let mut files = self.files.iter_mut();
         let mut file = None;
-        let (mut head, mut is_head) = (&b""[..], true);
+        let (mut head, mut is_head, mut is_gone) = (&b""[..], true, false);
         for line in patch.split(|b| *b == b'\n') {
             if line.starts_with(b"diff --git ") {
-                // A file that became a link stands there twice: it goes, and then it comes.
-                if line != head {
+                // A file that became a link stands there twice: it goes, and then it comes. The same
+                // line alone says nothing: `p` to `q b/r` and `p b/q` to `r` have it too.
+                if line != head || !is_gone {
                     file = files.next();
                 }
-                (head, is_head) = (line, true);
+                (head, is_head, is_gone) = (line, true, false);
                 continue;
             }
+            is_gone |= is_head && line.starts_with(b"deleted file mode ");
             let Some(file) = &mut file else { return };
             let Some((sign, rest)) = line.split_first() else {
                 continue;
