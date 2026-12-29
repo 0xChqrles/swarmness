@@ -662,6 +662,11 @@ fn a_feature_arrives_as_a_branch() {
     place.until("a notification", || !place.shown().is_empty());
     assert_eq!(place.shown(), "hx: shop | There is a result.\n");
     place.until("its program is gone", || !place.has_zombie());
+    // What came of it can be read here.
+    w.clicks("It is on branch");
+    w.sees(&["t3.1, since the start", "+ echo name,count"]);
+    w.types("\x1b");
+    w.sees(&[done]);
 
     assert_eq!(
         place.results("t1.1"),
@@ -715,8 +720,13 @@ fn a_killed_engine_and_a_second_window_change_nothing() {
 #[test]
 fn a_proof_in_an_empty_folder_arrives_as_a_folder() {
     let place = Place::new("proof");
-    let w = walk(&place, "proof", &["ChatGPT"]);
+    let mut w = walk(&place, "proof", &["ChatGPT"]);
     w.sees(&["It is in the folder shop-prove-that-the-sum-of."]);
+    // The window stands in a folder that was made anew meanwhile.
+    fs::remove_dir(place.project()).unwrap();
+    fs::create_dir(place.project()).unwrap();
+    w.clicks("It is in the folder");
+    w.sees(&["t2.1, since the start 2 files, ", "step-2.txt +"]);
     let folder = place.top().join("shop-prove-that-the-sum-of");
     let step = |n| fs::read_to_string(folder.join(format!("step-{n}.txt"))).unwrap();
     assert!(step(1).contains("n = 2a") && step(2).contains("2(a + b)"));

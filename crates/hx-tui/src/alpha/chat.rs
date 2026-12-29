@@ -847,9 +847,8 @@ impl Page<'_> {
                     of(|c| matches!(c, Changed::Out(_))),
                 );
                 if come + gone > 0 {
-                    let words = format!("  +{come} −{gone}");
                     let last = rows.last_mut().expect("a line");
-                    last.push_span(Span::styled(words, ink(theme::FAINT)));
+                    last.push_span(numbers(come, gone));
                 }
                 self.change(change)
             }
@@ -996,17 +995,7 @@ impl Page<'_> {
         let shown = &change[..change.len() - left];
         let mut rows: Vec<Line> = Vec::new();
         for c in shown {
-            let (line, tone) = match c {
-                Changed::Same(l) => (format!("  {l}"), theme::FAINT),
-                Changed::Out(l) => (format!("- {l}"), theme::OUT),
-                Changed::In(l) => (format!("+ {l}"), theme::IN),
-                Changed::Gap => ("⋯".to_string(), theme::FAINT),
-            };
-            let its = match self.is_whole {
-                true => fold(&line, width),
-                false => vec![cut(&line, width)],
-            };
-            rows.extend(its.into_iter().map(|l| Line::styled(l, ink(tone))));
+            rows.extend(changed(c, width, self.is_whole));
         }
         if left > 0 {
             rows.push(Line::styled(more(left), ink(theme::FAINT)));
@@ -1092,6 +1081,27 @@ fn trouble(session: &Session) -> Option<String> {
         SessionEnd::SignedOut => "The account is signed out.".to_string(),
         _ => return None,
     })
+}
+
+/// `  +3 −1`, behind the name of a file.
+pub(super) fn numbers(come: usize, gone: usize) -> Span<'static> {
+    Span::styled(format!("  +{come} −{gone}"), ink(theme::FAINT))
+}
+
+/// A line of a change: whole, or as much of it as one line holds.
+pub(super) fn changed(c: &Changed, width: usize, is_whole: bool) -> Vec<Line<'static>> {
+    let (line, tone) = match c {
+        Changed::Same(l) => (format!("  {l}"), theme::FAINT),
+        Changed::Out(l) => (format!("- {l}"), theme::OUT),
+        Changed::In(l) => (format!("+ {l}"), theme::IN),
+        Changed::Gap => ("⋯".to_string(), theme::FAINT),
+    };
+    let rows = match is_whole {
+        true => fold(&line, width),
+        false => vec![cut(&line, width)],
+    };
+    let rows = rows.into_iter().map(|l| Line::styled(l, ink(tone)));
+    rows.collect()
 }
 
 fn more(lines: usize) -> String {

@@ -14,7 +14,7 @@ The home of a goal is `goals/<name of the project>-<8 hex>/<n>/` under hx's root
 - **What a version holds** is everything in the folder but what the project's own `.gitignore` names. The owner's ignore file for all projects does not count: it could drop a folder that the project needs. What is left out is named with the version (`left_out`, at most 100 names).
 - **The owner's list of commits** says what was done: the first line of the message is that of the worker's last words, or of its task when it said nothing, cut to 70 characters. `Version t3.2` stands below.
 - **A repository inside the project** stays the name that the start had, and a new one is left out. hx never lets git look into one: its settings can name programs, and an agent can write them.
-- hx starts git without the owner's settings, without hooks, and without any `GIT_*` variable.
+- hx starts git without the owner's settings, without hooks, and without any `GIT_*` variable. When it asks [what a version changed](window.md#a-result), no program that a setting or an attribute names is started to show a file.
 
 ## Instruments
 
