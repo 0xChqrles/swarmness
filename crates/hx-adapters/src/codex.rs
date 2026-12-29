@@ -19,7 +19,7 @@ use crate::env::{AllowListEnvBuilder, EnvConfig};
 use crate::error::{AdapterError, Result};
 use crate::types::{
     LegStartSpec, LimitWhat, NormalEvent, NormalEventKind, ParsedStream, PreflightOutcome,
-    ProviderKind, QuotaProbeRow, SessionHandle, TokenCounts, ToolPhase,
+    ProviderKind, QuotaProbeRow, SessionHandle, TokenCounts, ToolPhase, PAID_UNSAID,
 };
 
 /// Default pinned Codex version .
@@ -173,8 +173,13 @@ impl CodexAdapter {
         let answer = ask_app_server(&mut cmd, request, timeout, grace)?;
         let mut rows = parse_codex_rate_limits_response(&answer.to_string(), now)?;
         // Credits are spent when the plan is used up.
-        if cfg.read_paid_usage && answer["result"]["rateLimits"]["credits"]["hasCredits"] == true {
-            rows.push(QuotaProbeRow::paid_usage("codex", now));
+        if cfg.read_paid_usage {
+            let credits = &answer["result"]["rateLimits"]["credits"];
+            match credits["hasCredits"].as_bool() {
+                Some(true) => rows.push(QuotaProbeRow::paid_usage("codex", now)),
+                Some(false) => {}
+                None => rows.push(QuotaProbeRow::without_number(PAID_UNSAID, "codex", now)),
+            }
         }
         Ok(rows)
     }

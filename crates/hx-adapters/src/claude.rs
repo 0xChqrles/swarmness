@@ -20,7 +20,8 @@ use crate::env::{AllowListEnvBuilder, EnvConfig};
 use crate::error::{AdapterError, Result};
 use crate::types::{
     LegStartSpec, LimitWhat, NormalEvent, NormalEventKind, ParsedStream, PreflightOutcome,
-    ProviderKind, QuotaProbeRow, SessionHandle, TokenCounts, ToolPhase,
+    ProviderKind, QuotaProbeRow, SessionHandle, TokenCounts, ToolPhase, OF_MODEL, PAID_UNSAID,
+    UNNAMED,
 };
 
 /// Default Claude retry watchdog cap (300,000 ms = 5 minutes).
@@ -775,7 +776,7 @@ pub(crate) fn limits_in(info: &Value, now: DateTime<Utc>) -> Vec<QuotaProbeRow> 
 }
 
 /// Reads the answer to `/usage`: how full each limit of the plan is, and whether usage beyond the
-/// plan would be billed. A limit for one model says nothing about the others and is left out.
+/// plan would be billed. A limit for one model says nothing about the others: its row says of which.
 pub fn parse_claude_usage(stream: &str, now: DateTime<Utc>) -> Result<Vec<QuotaProbeRow>> {
     let lines = stream
         .lines()
@@ -786,12 +787,18 @@ pub fn parse_claude_usage(stream: &str, now: DateTime<Utc>) -> Result<Vec<QuotaP
         .ok_or_else(|| AdapterError::ProbeFailed("/usage gave no report".to_string()))?;
     let mut rows = Vec::new();
     for limit in limits["limits"].as_array().into_iter().flatten() {
-        let has_scope = !limit["scope"].is_null();
-        let name = limit["kind"].as_str().or(limit["group"].as_str());
+        let of = limit["scope"]["model"]["display_name"].as_str();
+        let of = of.filter(|model| !model.trim().is_empty());
+        let of = of.map(|model| format!("{OF_MODEL}{}", model.trim()));
+        if of.is_none() && !limit["scope"].is_null() {
+            continue;
+        }
+        let names = of.as_deref().or(limit["kind"].as_str());
+        let name = names.or(limit["group"].as_str());
         // A plan without 5 hours may still name them: then they have no number and no end.
         let is_empty = limit["percent"].is_null() && limit["resets_at"].is_null();
         let has_none = is_empty && name.is_some_and(|n| map_claude_window_name(n) == "five_hour");
-        if has_scope || has_none {
+        if has_none {
             continue;
         }
         if let Some(name) = name {
@@ -808,10 +815,11 @@ pub fn parse_claude_usage(stream: &str, now: DateTime<Utc>) -> Result<Vec<QuotaP
             });
         } else {
             // It could be any limit of the plan.
-            rows.push(QuotaProbeRow::without_number("unnamed", "claude", now));
+            rows.push(QuotaProbeRow::without_number(UNNAMED, "claude", now));
         }
     }
-    if limits["extra_usage"]["is_enabled"] == true {
+    let is_paid = limits["extra_usage"]["is_enabled"].as_bool();
+    if is_paid == Some(true) {
         rows.push(QuotaProbeRow::paid_usage("claude", now));
     }
     // An answer that says nothing must not read as "paid usage is off".
@@ -819,6 +827,8 @@ pub fn parse_claude_usage(stream: &str, now: DateTime<Utc>) -> Result<Vec<QuotaP
         let words = "/usage gave no limits".to_string();
         return Err(AdapterError::ProbeFailed(words));
     }
+    let unsaid = || QuotaProbeRow::without_number(PAID_UNSAID, "claude", now);
+    rows.extend(is_paid.is_none().then(unsaid));
     Ok(rows)
 }
 

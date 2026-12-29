@@ -149,15 +149,15 @@ The lines of standard error have no place in the stream. In a session that answe
 
 ## The limits and paid usage
 
-Seen with the real tools in the night of 2026-12-26. After a session that ended by itself, before a start when the last reading is old, and every 2 minutes while an account with paid usage is at work, hx asks the tool about its limits. That costs no tokens.
+Seen with the real tools in the night of 2026-12-26. After a session that ended by itself, before a start when the last reading is old, and again and again while an account is at work (every 2 minutes with paid usage, else every 10), hx asks the tool about its limits. That costs no tokens.
 
 | | Asked with | Paid usage is on when |
 |---|---|---|
-| Claude | `claude -p "/usage" --output-format stream-json --verbose`, field `usage_report.rate_limits`. A limit with a `scope` is for one model and does not count for the account. A report without a list of limits is no answer | `extra_usage.is_enabled` |
+| Claude | `claude -p "/usage" --output-format stream-json --verbose`, field `usage_report.rate_limits`. A limit with a `scope` is for one model (`scope.model.display_name`) and does not count for the account: with paid usage on, it closes that model. A report without a list of limits is no answer | `extra_usage.is_enabled` |
 | Codex | `account/rateLimits/read` of its app server | `credits.hasCredits` |
 | Antigravity | `agy usage --json` | it does not say |
 
-What hx does when it is on is in [accounts](accounts.md#paid-usage). On an account where it is off, an answer that cannot be read stops nothing.
+What hx does when it is on is in [accounts](accounts.md#paid-usage). On an account where it is off, an answer that cannot be read stops nothing. Only a plain `false` in these fields switches it off.
 
 **In the stream** only Claude says something about it. A line that was seen, without the fields that hx does not read:
 
@@ -167,7 +167,7 @@ What hx does when it is on is in [accounts](accounts.md#paid-usage). On an accou
 
 | Field | What hx takes from it |
 |---|---|
-| `isUsingOverage: true` | the session is billed: it ends, whatever else stands there. The model is closed until the limit that is nearly used up starts again. When every limit has room the model is not in the plan: then until the last reset that is known, because the next start would be billed too |
+| `isUsingOverage: true` | the session is billed: it ends, whatever else stands there. The model is closed until the limit that is nearly used up starts again, by this line, by the record or by the reading that follows. When every limit has room the model is not in the plan: then until the last reset that is known, because the next start would be billed too |
 | `overageStatus: "rejected"` | the vendor refuses extra usage at the moment, whatever `overageEnabled` says: nothing can be billed, and the line ends nothing. It does not go before `/usage`: when that says that paid usage is on, the account still stops at 10 % left |
 | `overageEnabled: true` with another status | paid usage is on, and that is noted |
 | `utilization` | 0.90 or more ends what runs, if paid usage is on by this line or by the record. The first one belongs to `rateLimitType`: that of a single model closes the model of the session. In `unifiedWindows` only the 5 hours and the week count |
@@ -178,7 +178,8 @@ What hx does when it is on is in [accounts](accounts.md#paid-usage). On an accou
 
 | What | By the vendor's page | What hx does |
 |---|---|---|
-| Fast mode of Claude | "Fast mode usage draws directly from usage credits, even if you have remaining usage on your plan" ([V](https://code.claude.com/docs/en/fast-mode#requirements)) | `CLAUDE_CODE_DISABLE_FAST_MODE=1` switches it off in every session of hx |
+| Fast mode of Claude | "Fast mode usage draws directly from usage credits, even if you have remaining usage on your plan" ([V](https://code.claude.com/docs/en/fast-mode#requirements)) | `CLAUDE_CODE_DISABLE_FAST_MODE=1` switches it off in every session of hx, and in every instrument. An owner's choice of it can hold for all sessions |
+| A cloud review of Claude, `claude ultrareview` | it "bills against usage credits rather than your plan's included usage", "typically \$5 to \$25", and on Team and Enterprise there is no free one ([V](https://code.claude.com/docs/en/ultrareview#pricing-and-free-runs)) | nothing, and hx does not see it: an agent can start it in its shell, and it is in no stream and no limit |
 | Some models of Claude | Fable "can bill to usage credits instead", by plan and seat, and with `-p` "Claude Code bills it without asking" ([V](https://code.claude.com/docs/en/model-config#fable-and-usage-credits)) | nothing before the start: hx knows no names of models. `isUsingOverage` ends the session, and the first answer can be billed |
 | A context of 1M tokens | in the plan for some models and plans, and billed for others ([V](https://code.claude.com/docs/en/model-config#extended-context)) | the same |
 | Codex | "Your included usage comes first", then it "can automatically use credits you already have" ([V](https://help.openai.com/en/articles/12642688-using-credits-for-flexible-usage-in-chatgpt)). The [page on prices](https://learn.chatgpt.com/docs/pricing) names nothing that takes credits while the plan has room | nothing more is needed. Its stream says nothing about credits, so there only the readings count |

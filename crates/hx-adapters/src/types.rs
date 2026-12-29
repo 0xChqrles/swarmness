@@ -126,10 +126,18 @@ impl PreflightOutcome {
 
 /// The `window` of a row that says one thing only: the vendor would bill usage beyond the plan.
 pub const PAID_USAGE: &str = "paid extra usage";
+/// The same: the answer does not say whether it would.
+pub const PAID_UNSAID: &str = "paid extra usage is not named";
 
 /// Before the `window` of a row about the models of other vendors in `agy`: they have limits of their
 /// own.
 pub const OF_OTHERS: &str = "others/";
+
+/// Before the `window` of a row about a single model of Claude, by the name that people see.
+pub const OF_MODEL: &str = "model/";
+
+/// The `window` of a row about a limit without a name: it could be any.
+pub const UNNAMED: &str = "unnamed";
 
 /// One row returned by `Adapter::probe_quota()`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
