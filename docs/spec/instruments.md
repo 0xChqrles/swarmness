@@ -41,6 +41,7 @@ It runs as the owner, with everything the owner's user can, as every agent ([ful
 | `$HX_DATA` | all | the whole path of `data/` |
 | `$HX_CALL` | `run` | `calls/c7` in the home of the goal, a folder for this one call. It stays, and the last part of its path is the ID |
 | `$HX_VERSION` | `run` with a version | the ID of that version |
+| `CLAUDE_CODE_DISABLE_FAST_MODE=1` | all | one that starts `claude` is not [billed apart from the plan](tools.md#the-limits-and-paid-usage) |
 | `$PORT` | `serve` | a port of this computer, picked once for each name and written in `goal.json` (`ports`) |
 | `ask` | all | a command, first on the `PATH`: `ask look [ID or NAME]` and `ask wake "..."`, nothing else ([requests](keeper.md#requests)) |
 | working folder | all | for `run` the copy of the version, else `$HX_CALL`; for `serve` and `stop` `$HX_DATA` |

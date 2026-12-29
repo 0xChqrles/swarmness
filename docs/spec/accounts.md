@@ -8,7 +8,7 @@ The owner wants one pool of accounts, used evenly and to the full, that is conne
 | `keeper.json` | who the owner wants as the keeper, and when they said it |
 | `accounts/<id>.json` | the vendor, whether it is signed in and since when, when its tool said last that it is not (`signed_out_at`), whether it is the sign-in of this computer (`already_here`), whether it is on (`selected`), whether what runs on it has to end (`stop`), how far its removal is (`removal`), and its limits. Several goals change it: each reads it, changes it and writes it under the lock of `accounts/.lock`, which is held only for that |
 
-- **Connecting.** Signing in is the owner's yes to the account being used. The page of the accounts asks them to switch off paid usage first. Then the tool's own login command (`claude auth login`, `codex login`, `agy login`) runs in the owner's terminal, in the account's folder. On Linux without a browser (none of `DISPLAY`, `WAYLAND_DISPLAY` and `BROWSER` is set) it is `codex login --device-auth`: the usual one waits for a browser of the same computer. hx never sees the sign-in. Afterwards the tool is asked for its status, exit code first. For Codex, `config.toml` keeps the sign-in in the account's folder.
+- **Connecting.** Signing in is the owner's yes to the account being used. The page of the accounts asks them to switch off paid usage first, if they can. Then the tool's own login command (`claude auth login`, `codex login`, `agy login`) runs in the owner's terminal, in the account's folder. On Linux without a browser (none of `DISPLAY`, `WAYLAND_DISPLAY` and `BROWSER` is set) it is `codex login --device-auth`: the usual one waits for a browser of the same computer. hx never sees the sign-in. Afterwards the tool is asked for its status, exit code first. For Codex, `config.toml` keeps the sign-in in the account's folder.
 - **The sign-in of this computer.** An account may be the one that the tool has here anyway, taken without a new sign-in. When the window opens, each installed tool without such an account is asked for its status, and one that is signed in is noted, and is off: nothing uses it before the owner turns it on. hx then sets no account variable at all. A first start needs no sign-in that way. The tool's own use by the owner and the sessions of hx share its allowance.
 - **The owner's setup.** All accounts are one pool, for work and for the rest, so each has the owner's own instructions and skills. The sign-in of this computer has them anyway. In the folder of every other account hx makes links to them before a session starts, and before it asks about the limits ([which ones](tools.md#the-owners-instructions-and-skills)). A link follows each change of the owner. One whose target is gone is deleted, and what is in the folder and is no such link is never replaced or deleted. What cannot be linked is missing, and the session starts all the same. Connectors (MCP servers), settings and sign-ins are not shared: they can hold what belongs to one account. `./ask look ACCOUNT` says whether an account has the owner's connectors.
 - **Whose it is.** The tool says the address: `claude auth status --json`, `account/read` of the app server of `codex`, `agy login --status`. The window shows it ([the accounts](window.md#the-accounts)) and hx writes it nowhere. How much is left is asked as before a session, also of an account that is off; no model is called.
@@ -30,11 +30,34 @@ Work goes on until an account says that it is used up, then on another account. 
 |---|---|
 | limit | closed for that model until the reset; without a time, for 10 minutes (PROPOSED). The reset of a limit that was read as full goes before the time in the tool's words, but not in `agy`: there it can be the limit of other models |
 | throttle, failure | closed for that model for 10 minutes (PROPOSED) |
+| ended by hx [inside the plan](#paid-usage) | closed as a whole until the limit starts again, or for that model |
 | signed out | out of use until its tool, asked again every 10 minutes, says that it is signed in, or the owner signs in; nothing, if they did so after the session began |
 | anything else | as it was |
 
 The other sessions on that account go on, and end by their own limit. One that ends well does not open the account again, and a shorter time does not take the place of a longer one.
 
-**Paid usage.** An account whose vendor says that it would bill usage beyond the plan is not used, and it is asked again until that is off ([limits](tools.md#the-limits-and-paid-usage)). This is read from the vendor. Before a session the reading must be recent.
-
 **Room on the disk.** With less than 1 GB free nothing starts.
+
+## Paid usage
+
+An account can be set to go on after its plan, and the vendor bills that. For an account of a company an administrator can switch it on, and its member cannot switch it off. hx never switches it on. Where it is on (`is_paid`, [read from the vendor](tools.md#the-limits-and-paid-usage)), the account is used like any other, but only inside its plan:
+
+- **It stops at 10 % left** (PROPOSED, `PLAN_ENDS`) of the 5 hours or of the week, whichever comes first. Then it counts as used up until that limit starts again: nothing starts on it, and every session on it ends as at a limit. The work is kept, the task is open again, and another account goes on. Nobody has to repair it. A limit without a time is asked about again after 10 minutes. The hourly share in `./ask look` leaves those 10 % out.
+- **Without a number it is not used**, because nobody knows what is left. That is also so when one limit of the plan is named without one. The tool is asked again after 10 minutes. It may never give one, so a task that names such an account does not count as coming: the keeper hears of it.
+- **While a session runs on it**, its limits are read again every 2 minutes (PROPOSED), in a thread: the tool may take half a minute, and no model is called. The record belongs to all goals, so what one engine reads ends the sessions of all. An account that is off and lets its agents finish is read too. A number that is 10 minutes old is dropped when two readings after it brought nothing, whether they failed or hang, and the sessions end. After a sleep that leaves time for a second reading. The clock that never goes back counts too, so a date that is set back keeps no number young.
+- **While a session runs on an account where it is off**, the limits are read every 10 minutes: somebody can switch it on meanwhile. Not for Antigravity, which does not say it.
+- **What is newer counts.** A reading that began before a line of a session came lowers no number. What a whole stream said is not noted again when its session ends. An answer that does not say whether paid usage is on leaves it as it was. A limit that an answer names is not over, even if this clock says so.
+- **The stream of Claude says it sooner**, and each new line is read in every pass ([what it says](tools.md#the-limits-and-paid-usage)). A session that is billed already ends at once, on every account, because the switch can be turned on while hx works. The account is then closed for that model until the reset, and every session with that model on it ends, in all goals. Its tool is asked at once, and nothing starts there before it has answered. A limit of one model that has 10 % left closes that model and not the account, also when a reading says it: the vendor names the model as people do (`Big 5`), and hx closes what that name fits. For a session without a named model only the stream can tell.
+- **They stop at the same time**, because one can take 10 seconds to end.
+
+**This is no guarantee.** What can still be billed:
+
+- What is under way when the limit passes: one long answer, several sessions at once, or the owner's own use of the same account can take more than 10 % between two readings. To the 2 minutes comes what a pass of the engine takes: a large project that is copied, a tool that is slow to answer.
+- The first answer of a session that is billed from its start.
+- What somebody switches on during a session: up to 10 minutes on Codex, on Claude until a line or a reading says it.
+- The sessions of an engine that was killed, until hx runs again for that goal: they go on, and nobody ends them.
+- What starts a vendor's program without being a session of hx: an instrument, or a [cloud review](tools.md#the-limits-and-paid-usage) that an agent starts.
+
+Only the switch at the vendor is sure, so hx still asks for it to be off.
+
+The record has one new field, `said_at`: when a session last said a number. An hx from before does not know it. It sees `is_paid` and does not use the account at all. When the owner turns the switch off, the next reading opens the account again: a look at the page of the accounts or `./ask look ACCOUNT` makes one.

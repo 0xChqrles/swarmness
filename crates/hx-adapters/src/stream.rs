@@ -6,9 +6,11 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use crate::types::ProviderKind;
+use crate::claude::limits_in;
+use crate::types::{ProviderKind, QuotaProbeRow};
 
 /// Reads a file that grows, each line once.
 #[derive(Debug, Default)]
@@ -68,6 +70,41 @@ impl Retry {
             ProviderKind::Agy => return None,
         };
         Some(Self { number })
+    }
+}
+
+/// What a line says about usage that is billed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Billing {
+    /// Usage beyond the plan is on.
+    pub is_on: bool,
+    /// This session uses it already.
+    pub is_used: bool,
+    /// How much of each limit is used.
+    pub limits: Vec<QuotaProbeRow>,
+}
+
+impl Billing {
+    /// `None` for every line that is not about it. Also when the vendor refuses extra usage, whatever
+    /// else is set: nothing can be billed then. Only Claude says it in its stream.
+    pub fn of(vendor: ProviderKind, line: &Value, now: DateTime<Utc>) -> Option<Self> {
+        if vendor != ProviderKind::Claude || line["type"] != "rate_limit_event" {
+            return None;
+        }
+        let info = &line["rate_limit_info"];
+        let is_used = info["isUsingOverage"] == true;
+        if !is_used && info["overageStatus"] == "rejected" {
+            return None;
+        }
+        let mut limits = limits_in(info, now);
+        if let Some(first) = limits.first_mut().filter(|_| info["status"] == "rejected") {
+            first.used_fraction.get_or_insert(1.0);
+        }
+        Some(Self {
+            is_on: is_used || info["overageEnabled"] == true,
+            is_used,
+            limits,
+        })
     }
 }
 

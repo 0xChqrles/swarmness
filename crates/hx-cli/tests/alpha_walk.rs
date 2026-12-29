@@ -245,7 +245,11 @@ impl Window {
             let all = self.sees(&["enter do it", entry]);
             let mut rows = all.lines().map(str::trim);
             let mut rows = rows.by_ref().skip_while(|l| !l.starts_with("Keeper "));
-            let row = rows.position(|l| l.starts_with(entry)).unwrap();
+            let mut row = rows.position(|l| l.starts_with(entry)).unwrap();
+            // It is the last one, also when another row comes before the keys do.
+            if entry.starts_with("Leave") {
+                row += 9;
+            }
             self.types(&"\x1b[B".repeat(row));
             self.types("\r");
             return;
@@ -268,6 +272,11 @@ impl Window {
 
     fn leaves(mut self) {
         self.chooses("Leave, work goes on");
+        let start = Instant::now();
+        while self.hx.try_wait().unwrap().is_none() {
+            assert!(start.elapsed() < LONG, "still open:\n{}", self.text());
+            std::thread::sleep(Duration::from_millis(50));
+        }
         assert!(self.hx.wait().unwrap().success());
     }
 }

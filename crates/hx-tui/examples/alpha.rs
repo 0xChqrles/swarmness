@@ -270,11 +270,16 @@ pub fn closed(mut a: Account, until: DateTime<Utc>) -> Account {
     a
 }
 
-/// The vendor has just said that it would bill more than the plan.
+/// The vendor bills what comes after the plan.
 pub fn paid(mut a: Account) -> Account {
     a.limits.is_paid = true;
     a.limits.read_at = Some(Utc::now());
     a
+}
+
+/// One of those with 8 % left of its 5 hours.
+pub fn stopped_early(id: &str) -> Account {
+    paid(with_times(account(id, Some(0.92))))
 }
 
 /// The sessions have ended before their tasks were done.
@@ -625,8 +630,7 @@ pub fn scenes() -> Vec<(&'static str, App)> {
         out.clone(),
     ];
     view.accounts[3].id = "codex-2".to_string();
-    view.others = vec![paid(account("agy-1", None)), here("agy-2")];
-    view.others[0].selected = false;
+    view.others = vec![off(account("agy-1", None)), here("agy-2")];
     let mut going = off(account("agy-3", None));
     (going.signed_in, going.removal) = (false, Some(Removal::Begun));
     view.others.push(going);
@@ -645,7 +649,7 @@ pub fn scenes() -> Vec<(&'static str, App)> {
         ("accounts-full", 1),
         ("accounts-unnamed", 2),
         ("accounts-out", 3),
-        ("accounts-paid", 4),
+        ("accounts-off", 4),
         ("accounts-here", 5),
         ("accounts-going", 6),
         ("accounts-add", 7),
@@ -657,7 +661,7 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     let mut out_on = account("claude-2", None);
     out_on.signed_in = false;
     odd.accounts = vec![unnamed(account("claude-1", Some(0.78))), out_on];
-    odd.others = vec![off(paid(account("codex-1", None))), here("agy-1")];
+    odd.others = vec![off(account("codex-1", None)), here("agy-1")];
     let mut a = app(odd);
     press(&mut a, &[KeyCode::Tab; 2]);
     let asked = a.to_ask();
@@ -801,8 +805,28 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     view.accounts = vec![out];
     all.push(("signed-out", app(view)));
     let mut view = cut_off(h.view());
-    view.accounts = vec![paid(account("claude-1", None))];
+    view.accounts = vec![stopped_early("claude-1")];
     all.push(("paid", app(view)));
+    // One is used inside its plan, the next one has come to the end of that, and of the third one
+    // nobody knows how much is left.
+    let mut view = h.view();
+    view.accounts = vec![
+        paid(with_times(account("claude-1", Some(0.61)))),
+        stopped_early("claude-2"),
+        paid(account("codex-1", None)),
+        with_times(account("codex-2", Some(0.3))),
+    ];
+    all.push(("work-paid", app(view.clone())));
+    for (name, right) in [
+        ("accounts-paid", 0),
+        ("accounts-stopped", 1),
+        ("accounts-no-number", 2),
+    ] {
+        let mut a = app(view.clone());
+        press(&mut a, &[KeyCode::Tab; 2]);
+        press(&mut a, &vec![KeyCode::Right; right]);
+        all.push((name, a));
+    }
     let mut view = h.view();
     view.trouble = Some("Less than 1 GB is free. I go on when there is room.".to_string());
     all.push(("trouble", app(view)));

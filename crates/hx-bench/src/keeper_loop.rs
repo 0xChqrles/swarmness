@@ -12,19 +12,19 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Duration as StdDuration;
+use std::time::{Duration as StdDuration, Instant};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use hx_adapters::accounts::{
-    after, how_it_ended, note_limits, pick, place, usual_effort, Account, KeeperChoice, Pick,
-    Tools, Want, VENDORS,
+    after, how_it_ended, note_billing, note_limits, note_no_answer, pick, place, usual_effort,
+    Account, KeeperChoice, Pick, Tools, Want, BILLED, REST, STOPPED_EARLY, VENDORS,
 };
 use hx_adapters::activity::Activity;
 #[cfg(target_os = "linux")]
 use hx_adapters::proc::started_at;
-use hx_adapters::stream::{Lines, Retry};
+use hx_adapters::stream::{Billing, Lines, Retry};
 use hx_adapters::types::{
-    is_same_model, LegStartSpec, Models, NormalEventKind, ParsedStream, SessionHandle,
+    is_same_model, LegStartSpec, Models, NormalEventKind, ParsedStream, ProviderKind, SessionHandle,
 };
 use hx_adapters::{is_process_group_alive, stop_process_group, Adapter};
 use hx_core::keeper::{
@@ -65,6 +65,11 @@ pub(crate) const SLEPT: StdDuration = StdDuration::from_secs(120);
 /// again and again, does not.
 /// PROPOSED.
 const SERVES: StdDuration = StdDuration::from_secs(60);
+/// How often the limits are read of an account that is at work and whose vendor would bill what comes
+/// after the plan. PROPOSED.
+const READ_AGAIN: TimeDelta = TimeDelta::minutes(2);
+/// A reading that took longer than this brings nothing any more: the tool has half a minute.
+const ANSWERS: TimeDelta = TimeDelta::seconds(40);
 /// Below this many free bytes nothing starts. PROPOSED.
 pub const DISK_LEFT: u64 = 1_000_000_000;
 pub(crate) const STOP_GRACE: StdDuration = StdDuration::from_secs(1);
@@ -102,6 +107,8 @@ pub(crate) struct KeeperLoop {
     pub(crate) waits: Vec<Waiting>,
     /// By the name of the instrument.
     pub(crate) services: BTreeMap<String, Service>,
+    /// By the account: how its limits are read while it is at work.
+    readings: BTreeMap<String, Readings>,
     /// Whether the disk has room for something new.
     pub(crate) has_room: bool,
     /// The last message of the owner that the running keeper was given: an answer to it brings only
@@ -136,10 +143,31 @@ pub(crate) struct Live {
     pub(crate) shown: Vec<(String, Vec<String>)>,
 }
 
+#[derive(Default)]
+struct Readings {
+    /// When the last one began, by the date and by the clock that never goes back.
+    began: Option<(DateTime<Utc>, StdDuration)>,
+    /// The last one on record, and how many have begun since.
+    known: Option<DateTime<Utc>>,
+    in_vain: usize,
+}
+
+impl Readings {
+    /// How long ago the last one began, by the clock that says more: one of them can stand still while
+    /// the computer sleeps, and the other can be set.
+    fn age(&self, now: DateTime<Utc>, mono: StdDuration) -> Option<TimeDelta> {
+        let (at, began) = self.began?;
+        let awake = TimeDelta::from_std(mono.saturating_sub(began)).unwrap_or(TimeDelta::MAX);
+        Some(awake.max(now - at))
+    }
+}
+
 /// What ended a session.
 pub(crate) enum Over {
     Itself,
     Hx(SessionEnd),
+    /// hx, before or because usage beyond the plan is billed, and why. It counts as a limit.
+    Plan(String),
     /// The keeper, and its reason: only then the task does not go on.
     Keeper(String),
 }
@@ -162,6 +190,7 @@ impl Engine {
             calls: Vec::new(),
             waits: Vec::new(),
             services: BTreeMap::new(),
+            readings: BTreeMap::new(),
             has_room: true,
             told: None,
             back_at: None,
@@ -193,6 +222,7 @@ impl Engine {
         keeper.collect_ended(&mut self.records, now)?;
         keeper.end_taken_away(&mut self.records, now)?;
         keeper.watch_silence(&mut self.records, now, now_mono)?;
+        keeper.stay_in_plan(&mut self.records, now, now_mono)?;
         keeper.see_to_calls(&mut self.records, now)?;
         keeper.ask_who_is_back(now)?;
         let mut is_wanted = false;
@@ -392,13 +422,106 @@ impl KeeperLoop {
 
     /// Ends what runs on an account that the owner took away at once. A task goes on elsewhere.
     fn end_taken_away(&mut self, records: &mut Records, now: DateTime<Utc>) -> Result<()> {
-        let gone = self.config.tools.to_stop()?;
-        let on_it = self.live.values().map(|l| &l.session);
-        let on_it = on_it.filter(|s| gone.contains(&s.account));
-        for id in on_it.map(|s| s.id.clone()).collect::<Vec<_>>() {
-            self.end_session(records, &id, Over::Hx(SessionEnd::Stopped), now)?;
+        for account in self.config.tools.to_stop()? {
+            for id in self.on_account(&account) {
+                self.end_session(records, &id, Over::Hx(SessionEnd::Stopped), now)?;
+            }
         }
         Ok(())
+    }
+
+    /// The sessions that run on an account.
+    fn on_account(&self, account: &str) -> Vec<String> {
+        let on_it = self.live.values().map(|l| &l.session);
+        let on_it = on_it.filter(|s| s.account == account);
+        on_it.map(|s| s.id.clone()).collect()
+    }
+
+    /// Ends what runs on an account before its vendor bills what comes after the plan, and reads the
+    /// limits of what is at work again and again: more often when paid usage is on, and else because it
+    /// can be switched on meanwhile. The tool may take half a minute: hx goes on. An account that is off
+    /// can still be at work.
+    fn stay_in_plan(
+        &mut self,
+        records: &mut Records,
+        now: DateTime<Utc>,
+        mono: StdDuration,
+    ) -> Result<()> {
+        for mut account in self.config.tools.all()? {
+            // Antigravity does not say whether it bills.
+            let is_silent = account.vendor == ProviderKind::Agy;
+            if is_silent || self.on_account(&account.id).is_empty() {
+                continue;
+            }
+            let last = self.readings.entry(account.id.clone()).or_default();
+            if last.known != account.limits.read_at {
+                (last.known, last.in_vain) = (account.limits.read_at, 0);
+            }
+            let age = last.age(now, mono);
+            // The number is too old. One reading can fail because the computer has just woken up.
+            if account.is_unread(now) && last.in_vain >= 2 && age.is_none_or(|age| age >= ANSWERS) {
+                note_no_answer(&mut account, now);
+                // A record that cannot be written saves no session.
+                let noted = &mut |a: &mut Account| note_no_answer(a, now);
+                let _ = self.config.tools.change(&account.id, noted);
+            }
+            let every = match account.limits.is_paid {
+                true => READ_AGAIN,
+                false => REST,
+            };
+            let is_asked_for = account.limits.read_at.is_none() && last.in_vain == 0;
+            let is_due = is_asked_for || age.is_none_or(|age| age >= every);
+
+            let on_it = self.live.values().map(|l| &l.session);
+            let on_it = on_it.filter(|s| s.account == account.id);
+            let over = on_it.filter_map(|s| {
+                let model = s.model.as_deref().unwrap_or("");
+                let why = account.beyond_plan(model, now)?.why;
+                Some((s.id.clone(), why))
+            });
+            let over = over.collect();
+            self.end_before_billed(records, over, now)?;
+            if is_due && account.is_older(every, now) && !self.on_account(&account.id).is_empty() {
+                self.read_again(account, now, mono);
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends these sessions, each for its reason. They stop at the same time, because one can take ten
+    /// seconds to, and the others would go on meanwhile.
+    fn end_before_billed(
+        &mut self,
+        records: &mut Records,
+        over: BTreeMap<String, String>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        std::thread::scope(|all| {
+            let live = self.live.iter_mut();
+            for (_, live) in live.filter(|(id, _)| over.contains_key(*id)) {
+                all.spawn(|| live.adapter.stop(&mut live.handle));
+            }
+        });
+        for (id, why) in over {
+            self.end_session(records, &id, Over::Plan(why), now)?;
+        }
+        Ok(())
+    }
+
+    fn read_again(&mut self, account: Account, now: DateTime<Utc>, mono: StdDuration) {
+        let last = self.readings.entry(account.id.clone()).or_default();
+        last.began = Some((now, mono));
+        last.in_vain += 1;
+        let tools = self.config.tools.clone();
+        std::thread::spawn(move || {
+            let began = Instant::now();
+            let answer = tools.adapter(&account, None).and_then(|a| a.probe_quota());
+            let is_new = ANSWERS.to_std().is_ok_and(|most| began.elapsed() < most);
+            // What cannot be read or noted is read again.
+            if let Some(answer) = answer.ok().filter(|_| is_new) {
+                let _ = tools.change(&account.id, &mut |a| note_limits(a, &answer, now));
+            }
+        });
     }
 
     /// Ends one session: its processes, its work, its account and its records, in this order. `true`
@@ -445,16 +568,35 @@ impl KeeperLoop {
                 end
             }
             Over::Hx(end) => *end,
+            Over::Plan(why) => {
+                words.push(why.clone());
+                SessionEnd::Limit
+            }
             Over::Keeper(_) => SessionEnd::Stopped,
         };
+        // What it said last, when it ended before the next pass.
+        let (mut billing, vendor) = (Vec::new(), vendor_of(&session));
+        live.lines.read(&live.handle.raw_stdout, |line| {
+            let line = serde_json::from_str(line).unwrap_or_default();
+            billing.extend(vendor.and_then(|vendor| Billing::of(vendor, &line, now)));
+        });
         let mut seen = parsed.quota_samples.clone();
         seen.extend(answer.clone().unwrap_or_default());
         let started = live.handle.started_at;
         let noted = self.config.tools.change(&session.account, &mut |account| {
+            // The answer came after all that the session said.
+            for said in &billing {
+                note_billing(account, session.model.as_deref().unwrap_or(""), said, now);
+            }
             if let Some(answer) = &answer {
                 note_limits(account, answer, now);
             }
             let closes = what_it_closes(&session, end);
+            // The plan is not used up: how long the account is closed is noted already.
+            let end = match over {
+                Over::Plan(_) => SessionEnd::Stopped,
+                _ => end,
+            };
             after(account, &closes, started, end, resets_at, &seen, now);
         });
         if let Err(e) = noted {
@@ -604,14 +746,17 @@ impl KeeperLoop {
     ) -> Result<()> {
         let last = self.last_pass.replace(mono);
         let slept = last.is_some_and(|last| mono.saturating_sub(last) > SLEPT);
+        let mut billing = Vec::new();
         for live in self.live.values_mut() {
             let (mut spoke, mut retries) = (false, false);
-            let vendor = place(&live.session.account).map(|(vendor, _)| VENDORS[vendor]);
+            let vendor = vendor_of(&live.session);
             live.lines.read(&live.handle.raw_stdout, |line| {
                 let line = serde_json::from_str(line).unwrap_or_default();
                 live.retry = vendor.and_then(|vendor| Retry::of(vendor, &line));
                 retries = live.retry.is_some();
                 spoke |= !retries;
+                let said = vendor.and_then(|vendor| Billing::of(vendor, &line, now));
+                billing.extend(said.map(|said| (live.session.clone(), said)));
             });
             if spoke {
                 live.silence_said = false;
@@ -626,6 +771,18 @@ impl KeeperLoop {
                 live.retried = Some((since, mono));
             }
         }
+        let mut over = BTreeMap::new();
+        for (session, said) in billing {
+            let (mut has_to_end, model) = (false, session.model.as_deref().unwrap_or(""));
+            self.config.tools.change(&session.account, &mut |account| {
+                has_to_end = note_billing(account, model, &said, now);
+            })?;
+            if has_to_end {
+                let why = if said.is_used { BILLED } else { STOPPED_EARLY };
+                over.insert(session.id, why.to_string());
+            }
+        }
+        self.end_before_billed(records, over, now)?;
         // A silent worker holds up nobody, and the keeper is told of it.
         let is_stuck = |l: &&Live| l.session.role == Role::Keeper && l.is_silent(mono, TOO_LONG);
         let stuck = self.live.values().find(is_stuck);
@@ -673,7 +830,7 @@ impl KeeperLoop {
         // asks no tool whether it is signed in after all.
         let Some(account) = self.take_account(want.as_ref(), now)? else {
             self.notices.lacks_keeper();
-            let comes = want.is_none_or(|want| want.can_be_met(&all));
+            let comes = want.is_none_or(|want| want.will_be_met(&all));
             return Ok(comes || !self.notices.is_told);
         };
         let session = Session {
@@ -748,7 +905,8 @@ impl KeeperLoop {
     ) -> Result<bool> {
         let launched = match self.launch(records, &mut session, task.as_ref(), now) {
             Ok(Some(launched)) => launched,
-            // Paid usage is on: the task has not failed, and the next pass takes another account.
+            // Too little of the plan is left: the task has not failed, and the next pass takes another
+            // account.
             Ok(None) => return Ok(false),
             Err(e) => {
                 self.note_failed_start(records, session, plain(e), now)?;
@@ -808,7 +966,7 @@ impl KeeperLoop {
         record(records, "session.changed", &session)
     }
 
-    /// `None` when the account would cost more than its plan, or was taken away.
+    /// `None` when the account could cost more than its plan, or was taken away.
     fn launch(
         &self,
         records: &Records,
@@ -837,13 +995,12 @@ impl KeeperLoop {
             let answer = adapter.probe_quota();
             account = tools.change(&session.account, &mut |account| match &answer {
                 Ok(answer) => note_limits(account, answer, now),
-                // Without an answer the last one counts: it is asked again in ten minutes.
-                Err(_) if account.limits.is_paid => account.limits.read_at = Some(now),
-                Err(_) => {}
+                Err(_) => note_no_answer(account, now),
             })?;
-            if account.limits.is_paid {
-                return Ok(None);
-            }
+        }
+        let model = session.model.as_deref().unwrap_or("");
+        if account.beyond_plan(model, now).is_some() {
+            return Ok(None);
         }
 
         // Only now: a copy of the project can take long.
@@ -1151,6 +1308,10 @@ pub fn who_is_next(last: Option<&Session>, choice: Option<&KeeperChoice>) -> Opt
     }
 }
 
+fn vendor_of(session: &Session) -> Option<ProviderKind> {
+    place(&session.account).map(|(vendor, _)| VENDORS[vendor])
+}
+
 /// What a session closes on its account when it ends like this.
 fn what_it_closes(session: &Session, end: SessionEnd) -> String {
     let model = session.model.as_deref().unwrap_or_default();
@@ -1294,12 +1455,13 @@ fn last_of(mut lines: Vec<String>, what: &str) -> Vec<String> {
 }
 
 /// Whether a task or a call goes on or comes. A task that names an account which only the owner
-/// can make usable again does not come: the keeper has to hear of it.
+/// can make usable again, or whose tool does not say how much of a plan with paid usage is left, does
+/// not come: the keeper has to hear of it.
 fn is_work_open(l: &Ledger, all: &[Account]) -> Result<bool> {
     let want = |t: &Task| t.model.as_deref().and_then(Want::read);
     let is_open = |t: &Task| match t.state {
         TaskState::Running => true,
-        TaskState::Open => want(t).is_none_or(|want| want.can_be_met(all)),
+        TaskState::Open => want(t).is_none_or(|want| want.will_be_met(all)),
         TaskState::Ended | TaskState::Stopped => false,
     };
     Ok(tasks(l)?.iter().any(is_open) || calls(l)?.iter().any(|c| c.end.is_none()))

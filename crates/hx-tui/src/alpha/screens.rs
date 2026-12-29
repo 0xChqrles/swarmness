@@ -1,10 +1,13 @@
 //! Which of the four screens is shown, its one sentence, and how each is drawn.
 
 use std::collections::BTreeMap;
+use std::slice::from_ref;
 
 use chrono::{DateTime, Utc};
-use hx_adapters::accounts::{pick, shown, usual_effort, Account, Pick, Want};
-use hx_adapters::accounts::{FAILED_LAST, LIMIT_REACHED, VENDORS};
+use hx_adapters::accounts::{percent_left, pick, shown, usual_effort, Account, Pick, Want};
+use hx_adapters::accounts::{
+    BILLED, FAILED_LAST, LIMIT_REACHED, NO_NUMBER, PLAN_ENDS, STOPPED_EARLY, VENDORS,
+};
 use hx_adapters::ProviderKind;
 use hx_bench::ask::{ago, clock};
 use hx_bench::services::address;
@@ -163,23 +166,26 @@ fn keeper_out(v: &View, now: DateTime<Utc>) -> Option<Standing> {
         return None;
     }
     let who = who_words(&want);
+    let picked = pick(&v.accounts, &BTreeMap::new(), Some(&want), now);
     let (why, asks) = if !want.can_be_met(&v.accounts) {
         let asks = "Enter picks another keeper. Or bring it back under Accounts.";
         (out_of_reach(v, &want).says, asks)
     } else {
-        let picked = pick(&v.accounts, &BTreeMap::new(), Some(&want), now);
-        let Pick::Wait { until, why } = picked else {
+        let Pick::Wait { until, why } = &picked else {
             return None;
         };
-        let at = clock(until?, now);
+        let at = clock((*until)?, now);
+        let billed = about_billing(v, Some(&want), &picked, now);
         let why = match why.as_str() {
+            _ if billed.is_some() => billed.unwrap_or_default(),
             LIMIT_REACHED => format!("{who} is used up until {at}."),
             why => format!("I try again at {at}: {why}."),
         };
-        (
-            why,
-            "Enter picks another keeper. Or wait, and I go on then.",
-        )
+        let asks = match is_only_asked(&picked) {
+            true => "Enter picks another keeper.",
+            false => "Enter picks another keeper. Or wait, and I go on then.",
+        };
+        (why, asks)
     };
     let name = want.model.as_deref().map_or(who, clean);
     let says = format!("{name} is not available as the keeper. {why}");
@@ -193,12 +199,21 @@ fn no_account(v: &View, now: DateTime<Utc>) -> Option<Standing> {
         let asks = "Turn one on, or add one, under Accounts.";
         return Some(blocked(says, asks, None));
     }
-    let Pick::Wait { until, .. } = pick(&v.accounts, &BTreeMap::new(), None, now) else {
+    let picked = pick(&v.accounts, &BTreeMap::new(), None, now);
+    let Pick::Wait { until, .. } = picked else {
         return None;
     };
     let all: Vec<&Account> = v.accounts.iter().collect();
     if let Some(blocked) = for_the_owner(&all) {
         return Some(blocked);
+    }
+    if let Some(says) = about_billing(v, None, &picked, now) {
+        let asks = if is_only_asked(&picked) {
+            ""
+        } else {
+            "I go on then."
+        };
+        return Some(blocked(says, asks, None));
     }
     let until = until?;
     let at = clock(until, now);
@@ -211,17 +226,55 @@ fn no_account(v: &View, now: DateTime<Utc>) -> Option<Standing> {
     })
 }
 
+/// Why the account that opens first waits, when that is about usage that is billed.
+fn about_billing(
+    v: &View,
+    want: Option<&Want>,
+    picked: &Pick,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let Pick::Wait { until, why } = picked else {
+        return None;
+    };
+    let is_it = |a: &&Account| pick(from_ref(*a), &BTreeMap::new(), want, now) == *picked;
+    let account = v.accounts.iter().find(is_it)?;
+    let name = account_name(&account.id);
+    let at = clock((*until)?, now);
+    Some(match why.as_str() {
+        STOPPED_EARLY => format!("{name} stopped{}", until_when(account, &at, now)),
+        NO_NUMBER => format!(
+            "Paid usage is on for {name}, and it does not say how much is left. I ask again at {at}."
+        ),
+        BILLED => format!("{name} was billed beyond the plan, so I stopped it until {at}."),
+        _ => return None,
+    })
+}
+
+/// Whether the tool is only asked again then, and may give no number again.
+fn is_only_asked(picked: &Pick) -> bool {
+    matches!(picked, Pick::Wait { why, .. } if why == NO_NUMBER)
+}
+
+/// What comes after "stopped" for an account that hx uses only inside its plan. That nothing is billed
+/// is not said where more was used than hx wanted.
+pub(super) fn until_when(a: &Account, at: &str, now: DateTime<Utc>) -> String {
+    let mut closed = a.limits.closed.values();
+    let was_billed = closed.any(|c| c.why == BILLED && c.until > now);
+    let is_over = a.limits.fullest(now);
+    let is_over = is_over.is_some_and(|(_, w)| percent_left(w.used) == 0);
+    if was_billed || is_over {
+        return format!(" until {at}: paid usage is on.");
+    }
+    let left = percent_left(PLAN_ENDS);
+    format!(" at {left} % left until {at}, so that nothing is billed.")
+}
+
 /// What only the owner can change about these accounts.
 fn for_the_owner(all: &[&Account]) -> Option<Standing> {
-    if let Some(out) = all.iter().find(|a| !a.signed_in) {
-        let says = format!("{} is signed out.", account_name(&out.id));
-        let sign_in = Offers::SignIn(out.id.clone());
-        return Some(blocked(says, "Enter signs in.", Some(sign_in)));
-    }
-    let paid = all.iter().find(|a| a.limits.is_paid)?;
-    let says = format!("Paid extra usage is on for {}.", account_name(&paid.id));
-    let asks = "Switch it off in its settings; I check again.";
-    Some(blocked(says, asks, None))
+    let out = all.iter().find(|a| !a.signed_in)?;
+    let says = format!("{} is signed out.", account_name(&out.id));
+    let sign_in = Offers::SignIn(out.id.clone());
+    Some(blocked(says, "Enter signs in.", Some(sign_in)))
 }
 
 /// The same when every open task names an account that only the owner can make usable again.
@@ -466,6 +519,17 @@ fn next_time(v: &View, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let asked = keeper.and_then(|k| k.wake_at);
     let limits = v.accounts.iter().flat_map(|a| a.limits.closed.values());
     let opens = limits.map(|c| c.until);
+    // A task can wait for an account that is closed as a whole, before its vendor bills.
+    let open = v.tasks.iter().filter(|t| t.state == TaskState::Open);
+    let wants = open.filter_map(|t| Want::read(t.model.as_deref()?));
+    let waits =
+        wants.filter_map(
+            |want| match pick(&v.accounts, &BTreeMap::new(), Some(&want), now) {
+                Pick::Wait { until, .. } => until,
+                _ => None,
+            },
+        );
+    let opens = opens.chain(waits);
     asked.into_iter().chain(opens).filter(|t| *t > now).min()
 }
 

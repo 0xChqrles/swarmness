@@ -7,7 +7,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, TimeDelta, Utc};
-use hx_adapters::accounts::VENDORS;
+use hx_adapters::accounts::{BILLED, NO_NUMBER, STOPPED_EARLY, VENDORS};
 use hx_adapters::activity::{Activity, Changed, Step, StepState, Tokens, What};
 use hx_adapters::stream::{Lines, Retry};
 use hx_adapters::ProviderKind;
@@ -1077,6 +1077,9 @@ fn trouble(session: &Session) -> Option<String> {
         SessionEnd::Interrupted => "You stopped it.".to_string(),
         SessionEnd::Failed if own.is_empty() => "It failed.".to_string(),
         SessionEnd::Failed => format!("It failed: {own}"),
+        SessionEnd::Limit if [STOPPED_EARLY, NO_NUMBER, BILLED].contains(&own) => {
+            format!("I stopped it: {own}.")
+        }
         SessionEnd::Limit => "The account is used up.".to_string(),
         SessionEnd::SignedOut => "The account is signed out.".to_string(),
         _ => return None,

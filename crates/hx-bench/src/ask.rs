@@ -12,9 +12,9 @@ use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Local, Utc};
 use hx_adapters::accounts::{
-    note_limits, percent_left, pick, Account, Model, Pick, Want, Window, FIVE_HOURS,
+    note_limits, percent_left, pick, Account, Model, Pick, Want, Window, FIVE_HOURS, PLAN_ENDS,
 };
-use hx_adapters::types::{QuotaProbeRow, OF_OTHERS};
+use hx_adapters::types::{QuotaProbeRow, OF_MODEL, OF_OTHERS};
 use hx_adapters::AdapterError;
 use hx_core::keeper::{
     calls, in_use, instruments, messages, next_id, sessions, talk, tasks, versions, wakes, Call,
@@ -629,7 +629,8 @@ impl KeeperLoop {
             let asked = tools.adapter(&account, None).and_then(|a| a.probe_quota());
             // A tool can answer without a number, and the last one stays.
             let says_it = |row: &QuotaProbeRow| {
-                row.used_fraction.is_some() && !row.window.starts_with(OF_OTHERS)
+                let beside = [OF_OTHERS, OF_MODEL];
+                row.used_fraction.is_some() && !beside.iter().any(|b| row.window.starts_with(b))
             };
             let is_new = asked.as_ref().is_ok_and(|rows| rows.iter().any(says_it));
             let noted = asked.and_then(|answer| {
@@ -1219,17 +1220,19 @@ fn account_lines(account: &Account, at_work: usize, now: DateTime<Utc>) -> Strin
     if !account.signed_in {
         return format!("  {id}  signed out\n");
     }
-    if limits.is_paid {
-        return format!("  {id}  not used: paid extra usage is on\n");
-    }
-    let closed = limits.closed.iter().filter(|(_, c)| c.until > now);
+    let outside = account.outside_plan(now).map(|c| (String::new(), c));
+    let closed = limits
+        .closed
+        .iter()
+        .chain(outside.iter().map(|(m, c)| (m, c)));
+    let closed = closed.filter(|(_, c)| c.until > now);
     let mut lines = String::new();
     let mut is_closed = false;
     for (model, c) in closed {
         is_closed |= model.is_empty();
         let name = match model.as_str() {
             "" => id.clone(),
-            model => format!("{id} for {model}"),
+            model => format!("{id} for {}", model.trim_start_matches(OF_MODEL)),
         };
         lines += &format!(
             "  {name}  closed until {}: {}\n",
@@ -1239,13 +1242,14 @@ fn account_lines(account: &Account, at_work: usize, now: DateTime<Utc>) -> Strin
     }
     let others = limits.of_others(now);
     if !others.is_empty() {
-        let left = left_of(others, now);
+        let left = left_of(others, 1.0, now);
         lines += &format!("  {id} for models of other vendors  {left}\n");
     }
     if is_closed {
         return lines;
     }
-    let left = match left_of(limits.known(now), now) {
+    let most = if limits.is_paid { PLAN_ENDS } else { 1.0 };
+    let left = match left_of(limits.known(now), most, now) {
         nothing if nothing.is_empty() => "not known how much is left".to_string(),
         left => left,
     };
@@ -1253,17 +1257,24 @@ fn account_lines(account: &Account, at_work: usize, now: DateTime<Utc>) -> Strin
         true => "; no 5-hour limit",
         false => "",
     };
+    let paid = match limits.is_paid {
+        true => format!(
+            "; paid usage is on: hx stops at {} % left",
+            percent_left(PLAN_ENDS)
+        ),
+        false => String::new(),
+    };
     let at_work = match at_work {
         0 => String::new(),
         n => format!("; {n} at work"),
     };
-    format!("  {id}  {left}{none}{at_work}\n{lines}")
+    format!("  {id}  {left}{none}{paid}{at_work}\n{lines}")
 }
 
 /// `60 % left of 5 hours, resets 14:00; 80 % left of the week, resets 2 Jan 14:00: 0.55 % an hour`. The
 /// last is what can be used in each hour so that nothing is left at the reset, and nothing is missing
-/// before it. The 5 hours have none: they only bound what is used at once.
-fn left_of(limits: Vec<(&str, Window)>, now: DateTime<Utc>) -> String {
+/// before it, if hx uses so much of it at most. The 5 hours have none: they only bound what is used at once.
+fn left_of(limits: Vec<(&str, Window)>, most: f64, now: DateTime<Utc>) -> String {
     let each = limits.into_iter().map(|(name, w)| {
         let of = match name {
             "" => String::new(),
@@ -1275,7 +1286,7 @@ fn left_of(limits: Vec<(&str, Window)>, now: DateTime<Utc>) -> String {
         let until = w.resets_at.filter(|_| !["", FIVE_HOURS].contains(&name));
         let hourly = until.map(|t| {
             let hours = ((t - now).num_minutes() as f64 / 60.0).max(1.0);
-            let left = (1.0 - w.used).clamp(0.0, 1.0) * 100.0;
+            let left = (most - w.used).clamp(0.0, 1.0) * 100.0;
             format!(": {:.2} % an hour", left / hours)
         });
         let hourly = hourly.unwrap_or_default();

@@ -3,7 +3,7 @@
 A harness for one person, on a Mac or on Linux. In the folder of a project you type `hx`, say what you want, and leave. One agent, the keeper, talks with you, gives the work to others, builds the instruments it needs (something that measures, a queue, a watch, a page for you), and hands over the result as a new branch, or as a folder beside a project without git.
 
 - **Any goal**: a feature, a proof, a book, a faster kernel. `hx` knows none of them. It gives capable models a few basic tools and gets out of the way.
-- **Your own accounts**: Claude, ChatGPT and Antigravity, several of each if you have them, through the vendors' official programs. No API key and no paid extra usage.
+- **Your own accounts**: Claude, ChatGPT and Antigravity, several of each if you have them, through the vendors' official programs. No API key, and hx never switches on paid extra usage.
 - **It goes on by itself** until the goal is met, you stop it, or something blocks the work.
 
 It is an early version, made for its owner.
@@ -20,7 +20,7 @@ cargo install --path crates/hx-bench --bin hx-ask-goal
 Both programs must end up in the same folder. Then, in the folder of a project, type `hx`. Its own files go to `~/.hx`, or to `$HX_ROOT`.
 
 - Agents work under your own user with full access: they can read, change and delete anything you can, and the network is open. Nothing asks you first. They work in copies of your project, and the result comes as a new branch.
-- Switch off paid extra usage in the settings of each account first: hx cannot do that for you.
+- Switch off paid extra usage in the settings of each account first, if you can: hx cannot do that for you. Where it stays on, as on an account of a company, hx stops at 10 % left of the plan until that starts again. That is no guarantee: an answer that is under way can still pass the limit and be billed.
 - Once you have said what you want, the window has parts: Chat, Workers, Accounts, Settings. Tab goes to the next one, or press it with the mouse. The chat shows what the keeper says and does, and Ctrl+O shows all of it; beside it, or under it in a narrow window, are the workers and how much of each account is left.
 - `Accounts` says which accounts hx may use, also during work. `Keeper`, in the settings, says who the keeper is: the account, the model and the effort. Both count for every project.
 - Ctrl+V puts an image that you copied among your words, and so does dropping an image file on the window. `@` and a few letters offer the files of the project.

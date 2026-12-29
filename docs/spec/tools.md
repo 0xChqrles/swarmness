@@ -4,7 +4,7 @@ hx starts the vendors' own programs, unmodified: `claude`, `codex` and `agy` (An
 
 ## Rules
 
-- **Only the plan of the account.** No API key goes to a tool, no `claude --bare` (it reads only an API key), no cloud mode of `codex`, no `agy acp`. An environment that holds a key is refused. hx never switches on what sends prompts to a vendor: telemetry of `agy`.
+- **Only the plan of the account**, as far as [hx can see to it](accounts.md#paid-usage). No API key goes to a tool, no `claude --bare` (it reads only an API key), no cloud mode of `codex`, no `agy acp`. An environment that holds a key is refused. hx never switches on what sends prompts to a vendor: telemetry of `agy`.
 - **hx never sees a sign-in.** It does not read, copy or send one, and it talks to no server of a vendor itself.
 - **The environment** of a session is made from a list and inherits nothing else: `PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `TERM`, `TMPDIR`, on Linux also those by which a program finds the services and the screen of the login (`XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`; they are those that the engine was started with, so after a login, where it starts before the desktop, the screen is missing until the goal is stopped and goes on), and what the table below adds.
 - **Before a start** hx looks whether the program is there, in the version that was found when the engine started, and whether the account is signed in. That asks no model.
@@ -25,7 +25,7 @@ hx starts the vendors' own programs, unmodified: `claude`, `codex` and `agy` (An
 
 | | Command | Environment added |
 |---|---|---|
-| `claude` | `-p PROMPT --output-format stream-json --verbose --permission-mode bypassPermissions --permission-prompts none --session-id UUID`, `--model`, `--effort` | `CLAUDE_CONFIG_DIR`: the account's folder. `CLAUDE_CODE_RETRY_WATCHDOG=1` and its cap of 5 minutes on the wait for a plan limit: a short one passes in the tool, a long one ends the session. `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=1`. `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0`: else the tool ends its helpers 10 minutes after the last turn, their work is lost, and the exit code can be 0 ([V](https://code.claude.com/docs/en/headless#background-tasks-at-exit)) |
+| `claude` | `-p PROMPT --output-format stream-json --verbose --permission-mode bypassPermissions --permission-prompts none --session-id UUID`, `--model`, `--effort` | `CLAUDE_CONFIG_DIR`: the account's folder. `CLAUDE_CODE_RETRY_WATCHDOG=1` and its cap of 5 minutes on the wait for a plan limit: a short one passes in the tool, a long one ends the session. `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=1`. `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0`: else the tool ends its helpers 10 minutes after the last turn, their work is lost, and the exit code can be 0 ([V](https://code.claude.com/docs/en/headless#background-tasks-at-exit)). `CLAUDE_CODE_DISABLE_FAST_MODE=1`: fast mode is [billed apart from the plan](#the-limits-and-paid-usage) |
 | `codex` | `exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -c agents.max_threads=1`, `--model`, `-c model_reasoning_effort="X"`, `-- PROMPT` | `CODEX_HOME`: the account's folder |
 | `agy` | `-p PROMPT --output-format stream-json --no-server --dangerously-skip-permissions`, `--model`, `--effort` | `HOME`: the account's folder. `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, seen only in user reports and in the program. `CARGO_HOME`, `RUSTUP_HOME` and `GIT_CONFIG_GLOBAL` point to the real home |
 
@@ -149,15 +149,40 @@ The lines of standard error have no place in the stream. In a session that answe
 
 ## The limits and paid usage
 
-Seen with the real tools in the night of 2026-12-26. After a session that ended by itself, and before a start when the last reading is old, hx asks the tool about its limits. That costs no tokens.
+Seen with the real tools in the night of 2026-12-26. After a session that ended by itself, before a start when the last reading is old, and again and again while an account is at work (every 2 minutes with paid usage, else every 10), hx asks the tool about its limits. That costs no tokens.
 
 | | Asked with | Paid usage is on when |
 |---|---|---|
-| Claude | `claude -p "/usage" --output-format stream-json --verbose`, field `usage_report.rate_limits`. A limit with a `scope` is for one model and does not count for the account. A report without a list of limits is no answer | `extra_usage.is_enabled` |
+| Claude | `claude -p "/usage" --output-format stream-json --verbose`, field `usage_report.rate_limits`. A limit with a `scope` is for one model (`scope.model.display_name`) and does not count for the account: with paid usage on, it closes that model. A report without a list of limits is no answer | `extra_usage.is_enabled` |
 | Codex | `account/rateLimits/read` of its app server | `credits.hasCredits` |
 | Antigravity | `agy usage --json` | it does not say |
 
-hx starts no session on an account whose vendor says that usage beyond the plan is billed, and asks again until it is off. This is how the promise "no paid usage" is kept: read, not asked. An answer that cannot be read stops nothing.
+What hx does when it is on is in [accounts](accounts.md#paid-usage). On an account where it is off, an answer that cannot be read stops nothing. Only a plain `false` in these fields switches it off.
+
+**In the stream** only Claude says something about it. A line that was seen, without the fields that hx does not read:
+
+```json
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1798342800,"rateLimitType":"five_hour","utilization":0.91,"overageStatus":"rejected","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":0.91,"resetsAt":1798342800},"seven_day":{"utilization":0.11,"resetsAt":1798480800}},"overageEnabled":true}}
+```
+
+| Field | What hx takes from it |
+|---|---|
+| `isUsingOverage: true` | the session is billed: it ends, whatever else stands there. The model is closed until the limit that is nearly used up starts again, by this line, by the record or by the reading that follows. When every limit has room the model is not in the plan: then until the last reset that is known, because the next start would be billed too |
+| `overageStatus: "rejected"` | the vendor refuses extra usage at the moment, whatever `overageEnabled` says: nothing can be billed, and the line ends nothing. It does not go before `/usage`: when that says that paid usage is on, the account still stops at 10 % left |
+| `overageEnabled: true` with another status | paid usage is on, and that is noted |
+| `utilization` | 0.90 or more ends what runs, if paid usage is on by this line or by the record. The first one belongs to `rateLimitType`: that of a single model closes the model of the session. In `unifiedWindows` only the 5 hours and the week count |
+
+[Documented](https://code.claude.com/docs/en/agent-sdk/typescript#sdkratelimitevent) are `status`, `resetsAt`, `utilization` and `overageEnabled`, which stands only in a warning. The others are only observed, and no line with `isUsingOverage: true` was seen.
+
+**Billed although the plan has room** (read on 2026-12-29):
+
+| What | By the vendor's page | What hx does |
+|---|---|---|
+| Fast mode of Claude | "Fast mode usage draws directly from usage credits, even if you have remaining usage on your plan" ([V](https://code.claude.com/docs/en/fast-mode#requirements)) | `CLAUDE_CODE_DISABLE_FAST_MODE=1` switches it off in every session of hx, and in every instrument. An owner's choice of it can hold for all sessions |
+| A cloud review of Claude, `claude ultrareview` | it "bills against usage credits rather than your plan's included usage", "typically \$5 to \$25", and on Team and Enterprise there is no free one ([V](https://code.claude.com/docs/en/ultrareview#pricing-and-free-runs)) | nothing, and hx does not see it: an agent can start it in its shell, and it is in no stream and no limit |
+| Some models of Claude | Fable "can bill to usage credits instead", by plan and seat, and with `-p` "Claude Code bills it without asking" ([V](https://code.claude.com/docs/en/model-config#fable-and-usage-credits)) | nothing before the start: hx knows no names of models. `isUsingOverage` ends the session, and the first answer can be billed |
+| A context of 1M tokens | in the plan for some models and plans, and billed for others ([V](https://code.claude.com/docs/en/model-config#extended-context)) | the same |
+| Codex | "Your included usage comes first", then it "can automatically use credits you already have" ([V](https://help.openai.com/en/articles/12642688-using-credits-for-flexible-usage-in-chatgpt)). The [page on prices](https://learn.chatgpt.com/docs/pricing) names nothing that takes credits while the plan has room | nothing more is needed. Its stream says nothing about credits, so there only the readings count |
 
 A plan without a 5-hour limit is told by what is missing: no `session` from Claude, only one limit, of 7 days, from Codex, no such bucket from Antigravity. That is how hx reads these answers; none was seen from a real account of such a plan. How that is noted is in [accounts](accounts.md#which-account-serves). When Codex gives a limit neither a name nor a length, which one it is was a guess, and nothing is said about the 5 hours.
 

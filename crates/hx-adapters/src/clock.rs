@@ -68,6 +68,13 @@ impl TestClock {
         guard.now += delta;
     }
 
+    /// Sets the date back, as when a wrong clock is put right: no time has passed.
+    pub fn set_back(&self, delta: Duration) {
+        let mut guard = self.inner.lock().expect("TestClock mutex poisoned");
+        guard.start -= delta;
+        guard.now -= delta;
+    }
+
     /// Advances the virtual clock by `secs` seconds.
     pub fn advance_secs(&self, secs: i64) {
         self.advance(Duration::seconds(secs));
