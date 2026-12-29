@@ -31,7 +31,7 @@ A keeper starts fresh each time, so its prompt has the goal and the talk. **The 
 
 When something is cut or left out, the whole talk is in `talk.md` in the keeper's folder, and the prompt says so. hx writes that file anew from the ledger at each start of a keeper, so what the owner [took back](#the-owner) is in neither place. When nothing is cut there is no such file.
 
-After the talk stands its last [status](#requests), if there is one, with how long ago it said that. It is asked to keep it true whenever something important changes.
+After the talk stands its last [status](#requests), if there is one, with how long ago it said that. It is asked to keep it true whenever something important changes, and told that often only the first 90 characters or so are in sight.
 
 ## What an earlier goal left
 

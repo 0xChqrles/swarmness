@@ -124,7 +124,7 @@ In this folder:
 `./ask run [--version ID] [--stdin] NAME [ARG...]` starts a call and answers at once; you are started again when it has ended. `--stdin` passes on the text that you pipe in
 `./ask wait c7` waits here until that call has ended, and shows it. Meanwhile you hear nobody, not even the owner: for something long, end instead. If your own tool breaks the wait off, start it again.
 `./ask say "..."` talks to the owner
-`./ask status "..."` sets the one short line, at most 200 characters, that the owner always sees beside the talk; `""` takes it away. Keep it true whenever something important changes: where it stands, what comes next, and when, if that can be said
+`./ask status "..."` sets the one short line that the owner always sees beside the talk. It can have 200 characters, but often only the first 90 or so are in sight; `""` takes it away. Keep it true whenever something important changes: where it stands, what comes next, and when, if that can be said
 `./ask wait 12h`: once you have ended, you are started again after that time at the latest
 `./ask give ID "..."` puts this version in the owner's project as a new branch, or beside it as a folder when it has no git, and shows them these words
 `./ask keeper WHO[/NAME][@EFFORT]` is who you are from your next session on. While that one cannot be used nobody is the keeper, and the owner has to pick another. The owner can choose that too, in the window

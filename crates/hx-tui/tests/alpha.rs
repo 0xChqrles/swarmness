@@ -628,6 +628,7 @@ fn the_long_and_the_odd_stay_on_the_screen() {
     let mut h = Home::new(&"goal ".repeat(500));
     h.session("w1", None, "claude-1");
     h.message("n1", "keeper", &odd, None);
+    h.status(&odd.chars().take(200).collect::<String>());
     let mut odd_talk = app(h.view());
     h.instrument("o1", "bench", "in_use", &odd);
     h.page("o2");
@@ -963,6 +964,14 @@ fn the_status_is_in_sight_with_its_age() {
     let (_, y) = place_of(&all, "word");
     assert!(side(&all, y + 2).trim().ends_with('…'));
     assert_eq!(side(&all, y + 3).trim(), "12 min ago");
+
+    // The keeper is told that about 90 characters are in sight: the time at the end is one of them.
+    let usual = "41 of 44 checks pass. The dates are next, then the empty list, and all of it by about 18:00";
+    assert_eq!(usual.len(), 91);
+    for size in [(120, 40), (104, 40), (100, 30), (60, 20)] {
+        let said = page(&mut app(with(none.clone(), usual)), size);
+        assert!(said.contains("18:00"), "{size:?} {said}");
+    }
 
     // Without one there is nothing in its place.
     let all = rows(&mut app(none.clone()), (120, 40));
