@@ -117,7 +117,7 @@ Under the talk stand the [sentence](#the-sentence), with the time and the tokens
 
 After a day of real use more than a quarter of what the owner wrote was "status?" or "ETA?". So the last [`./ask status`](keeper.md#requests) of the keeper stands beside the talk, in its own words, and under it how old it is, faint: "12 min ago". It is plain, and an old one is seen to be old by that alone. It stays when the owner goes back in the talk, when the goal is stopped and when the window was closed, until the keeper says another one.
 
-It stands in the sidebar between the dashboard and the keeper, in at most 3 lines, and what is longer ends with `…`. Without a sidebar it is right above the sentence, in one or two lines with its age at the end. When there is little room it goes after the dashboard and after what is watched, and before a worker or an account does. It gets shorter first, down to one line, and when the sidebar has no room for that either it stands above the sentence there too. Without one there is nothing in its place, no head and no air.
+It stands in the sidebar between the dashboard and the keeper, in at most 3 lines, and what is longer ends with `…`. Without a sidebar it is right above the sentence, in one or two lines with its age at the end. When there is little room it goes after the dashboard and after what is watched, and before a worker or an account does. It gets shorter first, down to one line, and when the sidebar has no room for that either it stands above the sentence there too. There it keeps one line, however many tasks there are: the list of those says "and 8 more". Without one there is nothing in its place, no head and no air.
 
 ### What is watched
 

@@ -849,6 +849,8 @@ fn standing_lines(
     let above = |tasks: usize, left: usize| {
         let mut forms = [2, 1].map(|n| status_above(app, wide, n)).into_iter();
         let form = forms.find(|rows| tasks + rows.len() <= left);
+        // Of many tasks the list says how many more there are. The status has no other place.
+        let form = form.or_else(|| (left > 1).then(|| status_above(app, wide, 1)));
         form.filter(|_| !beside.has_status).unwrap_or_default()
     };
     let mut status;
@@ -878,7 +880,7 @@ fn standing_lines(
         let watching = watching(v, wide, theme::FAINT);
         let is_down = watching.as_ref().is_some_and(|(_, is_down)| *is_down);
         let left = left.saturating_sub(is_down.into());
-        // The status is the second.
+        // The status is the second, but for one line.
         let tasks = open_tasks(v).len();
         status = above(tasks, left);
         let left = left - status.len();

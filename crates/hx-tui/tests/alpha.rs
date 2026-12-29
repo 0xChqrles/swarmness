@@ -1050,7 +1050,7 @@ fn the_status_goes_before_a_worker_or_an_account_does() {
     }
     assert!(seen.iter().all(|n| *n > 0) && under > 0, "{seen:?} {under}");
 
-    // Under the talk the workers and the accounts keep their lines too.
+    // Under the talk it keeps one line, also where the tasks have no room for all of them.
     let said = page(&mut app(v), (80, 24));
     assert!(
         said.contains("just now") && said.contains("Part 4."),
@@ -1061,7 +1061,7 @@ fn the_status_goes_before_a_worker_or_an_account_does() {
     }
     let said = page(&mut app(h.view()), (80, 24));
     assert!(
-        !said.contains("just now") && said.contains("more"),
+        said.contains("just now") && said.contains("Part 4. and 8 more"),
         "{said}"
     );
 }
