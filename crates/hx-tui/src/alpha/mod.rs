@@ -1294,6 +1294,12 @@ impl App {
             self.pastes += 1;
             return Some(Do::Paste);
         }
+        self.put(text);
+        None
+    }
+
+    /// Into the field, also while something else is in front of it.
+    fn put(&mut self, text: &str) {
         match dropped(text) {
             None => self.insert(text),
             Some(Ok(image)) => self.add_image(image),
@@ -1303,19 +1309,20 @@ impl App {
                 self.say(format!("I took only the path of this image: {why}."), false);
             }
         }
-        None
     }
 
-    /// What the owner has copied was read.
+    /// What the owner has copied was read. It was meant for the field, whatever is in front by now.
     pub fn pasted(&mut self, copied: io::Result<Copied>) {
         self.pastes = self.pastes.saturating_sub(1);
         match copied {
-            Ok(Copied::Image(image)) if self.has_field() => {
+            Ok(Copied::Image(image)) => {
                 self.go_to_field();
                 self.add_image(image);
             }
-            Ok(Copied::Text(text)) => drop(self.paste(&text)),
-            Ok(Copied::Image(_)) => {}
+            Ok(Copied::Text(text)) => {
+                self.go_to_field();
+                self.put(&text);
+            }
             Ok(Copied::Nothing) => self.say(
                 "There is no image and no text on the clipboard of this computer.".to_string(),
                 false,

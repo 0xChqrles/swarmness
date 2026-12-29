@@ -1499,6 +1499,42 @@ fn what_was_copied_goes_with_the_words_that_it_was_pasted_into() {
     assert_eq!(a.paste(""), None);
 }
 
+/// The clipboard may take seconds to answer, and the owner goes on meanwhile.
+#[test]
+fn what_was_copied_reaches_the_field_whatever_is_in_front_by_then() {
+    let mut blocked = at_rest().view();
+    blocked.keeper = Some("agy".to_string());
+    type GoesOn = fn(&mut App);
+    let goes_on: [(&str, View, GoesOn); 4] = [
+        ("the keeper", blocked, |a| {
+            assert_eq!(enter(a), Some(Do::AskModels));
+        }),
+        ("the accounts", at_rest().view(), |a| {
+            click(a, "Accounts");
+        }),
+        ("the list", at_rest().view(), |a| {
+            press(a, &[KeyCode::Esc; 2]);
+        }),
+        ("the panel", no_goal(&["claude-1"]), |a| {
+            press(a, &[KeyCode::Tab]);
+        }),
+    ];
+    for (front, view, goes_on) in goes_on {
+        let copied = [
+            (Copied::Text("commas".to_string()), "As here: commas"),
+            (image("one"), "As here: [image 1]"),
+        ];
+        for (copied, typed) in copied {
+            let mut a = app(view.clone());
+            a.paste("As here: ");
+            assert_eq!(a.paste(""), Some(Do::Paste));
+            goes_on(&mut a);
+            a.pasted(Ok(copied));
+            assert_eq!(a.composer.text(), typed, "{front}");
+        }
+    }
+}
+
 #[test]
 fn an_image_that_is_dropped_on_the_window_is_taken() {
     let dir = tempfile::tempdir().unwrap();
