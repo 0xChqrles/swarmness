@@ -45,7 +45,7 @@ use crate::common::{
 };
 use crate::engine::Engine;
 use crate::instrument::{copy_folder, instrument_dir};
-use crate::keeper_prompt::{keeper_prompt, worker_prompt};
+use crate::keeper_prompt::{keeper_prompt, talk_to_read, worker_prompt};
 use crate::leftovers::end_leftovers;
 use crate::records::Records;
 use crate::services::Service;
@@ -888,13 +888,26 @@ impl KeeperLoop {
             fs::write(folder.join("notes.md"), "")?;
         }
         let talk = talk(ledger)?;
+        let (said, whole) = talk_to_read(&talk.goal, &talk.messages);
+        // Anew each time: what the owner took back is not in it any more.
+        remove(&folder.join("talk.md"))?;
+        if let Some(whole) = whole {
+            fs::write(folder.join("talk.md"), whole)?;
+        }
+        // Later its own notes know of it, unless the owner went back: then they are older ones.
+        let knows = match last_whole_wake(ledger)? {
+            Some(last) => went_back(ledger, last.started_at)?.is_none(),
+            None => false,
+        };
+        let is_new = !knows || !has_text(&folder.join("notes.md"));
+        let earlier = left_before(&self.config.work).filter(|_| is_new);
         let since = session.why.as_deref().unwrap_or_default();
-        let project = &self.config.project;
         let accounts = self.how_they_stand(&self.config.tools.accounts()?, now);
         Ok(keeper_prompt(
             &talk.goal,
-            project,
-            &talk.messages,
+            &self.config.project,
+            earlier.as_deref(),
+            &said,
             since,
             &accounts,
         ))
@@ -945,6 +958,25 @@ impl KeeperLoop {
     pub(crate) fn keeper_dir(&self) -> PathBuf {
         self.config.work.join("keeper")
     }
+}
+
+/// The folder of the keeper of an earlier goal of the same project: `work/<project>/<n>/keeper`. The
+/// newest one in which a keeper left something; what cannot be read is passed over.
+fn left_before(work: &Path) -> Option<PathBuf> {
+    let number = |goal: &Path| goal.file_name()?.to_str()?.parse::<u64>().ok();
+    let own = number(work)?;
+    let goals = entries(work.parent()?).into_iter();
+    let mut earlier: Vec<_> = goals
+        .filter_map(|goal| Some((number(&goal).filter(|n| *n < own)?, goal.join("keeper"))))
+        .collect();
+    earlier.retain(|(_, keeper)| {
+        has_text(&keeper.join("notes.md")) || !entries(&keeper.join("instruments")).is_empty()
+    });
+    earlier.into_iter().max().map(|(_, keeper)| keeper)
+}
+
+fn has_text(file: &Path) -> bool {
+    fs::metadata(file).is_ok_and(|found| found.len() > 0)
 }
 
 /// A session that runs, and its work folder.

@@ -25,6 +25,18 @@ A session has its folder `sessions/<id>/` with the prompt, the process group and
 
 **After a crash** no session is taken over. A process group is ended if its leader has the start time that was noted. The work in its folder is kept as a version, the session ends as `lost`, and its task is open. A call without an end is ended as `cut off: hx broke off` and not started again. The services are ended and start again.
 
+## What the keeper is told of the talk
+
+A keeper starts fresh each time, so its prompt has the goal and the talk. **The goal and what the owner said are always whole.** Of the keeper's own messages the last 10 are whole, up to 10,000 characters each: a Mac starts no program with a megabyte. The 50 before those are cut to their first 300 characters, with `…`: "yes, do that" needs what it answers. Older ones are left out, and one line says how many (all these numbers PROPOSED). A line of a long message is set in, so that it cannot be read as the next message.
+
+When something is cut or left out, the whole talk is in `talk.md` in the keeper's folder, and the prompt says so. hx writes that file anew from the ledger at each start of a keeper, so what the owner [took back](#the-owner) is in neither place. When nothing is cut there is no such file.
+
+## What an earlier goal left
+
+The notes and the instruments of a keeper stay when its goal is closed. The keeper of a later goal of the same project is told where they are, `work/<project>/<n>/keeper`: that `notes.md` and `instruments/` are in it, that all of it may be out of date, also the `data/` of an instrument, that no service of it runs, and that it copies what is still useful and changes nothing there. **hx copies and starts nothing of it by itself.** The owner needs no setting: "start fresh" in the goal is enough, because the keeper reads the goal.
+
+It is the newest earlier goal whose keeper left a note or an instrument. When there is none, nothing is said. It is said until a keeper of this goal has ended by itself and `notes.md` has something in it: from then on the notes know it. When the owner [goes back](#the-owner) the notes are older ones, and it is said again until the next keeper has ended by itself.
+
 ## What wakes the keeper
 
 There is one keeper at a time. It is woken for what has happened since the start of its last session that ended by itself, and all reasons are in one line:

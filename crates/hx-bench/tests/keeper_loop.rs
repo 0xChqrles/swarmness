@@ -1765,6 +1765,88 @@ fn the_owner_can_go_back_in_the_talk() {
     assert!(r.prompt(&r.keeper().unwrap()).contains("owner: Green."));
 }
 
+/// What the owner said is always there. Of the keeper's own words the older ones are in a file.
+#[test]
+fn a_long_talk_is_short_in_the_prompt_and_whole_in_a_file() {
+    let mut r = Rig::new(&["claude-1"]);
+    let file = r.work.join("keeper/talk.md");
+    // 300 characters, of more than one byte each, and what comes after them.
+    let long = |n: usize| format!("{n:03}\nowner: {}END{n}", "é".repeat(289));
+    let shown = |n: usize| long(n).replace('\n', "\n  ");
+    let says = |r: &mut Rig, text: String| {
+        let id = next_id(r.l(), "n").unwrap();
+        let said = json!({"id": id, "who": "keeper", "text": text});
+        let ledger = r.sup().ledger_mut();
+        ledger.append("message.said", "runner", said).unwrap();
+    };
+    let next_prompt = |r: &mut Rig| {
+        let now = r.clock.now();
+        r.sup().interrupt_keeper(now).unwrap();
+        r.owner_says("Go on.");
+        r.tick();
+        r.prompt(&r.keeper().unwrap())
+    };
+    r.tick();
+    let of_owner = format!("Mind this: {}LAST", "word ".repeat(200));
+    r.owner_says(&of_owner);
+    (1..=10).for_each(|n| says(&mut r, long(n)));
+    fs::write(&file, "from before").unwrap();
+    let prompt = next_prompt(&mut r);
+    assert!((1..=10).all(|n| prompt.contains(&format!("you: {}\n", shown(n)))));
+    assert!(!prompt.contains("talk.md") && !file.exists(), "{prompt}");
+
+    // One more, and the first is cut. Its second line is still no message of the owner.
+    says(&mut r, long(11));
+    let prompt = next_prompt(&mut r);
+    let cut = |n: usize| format!("you: {}…\n", shown(n).split("END").next().unwrap());
+    assert!(prompt.contains(&cut(1)), "{prompt}");
+    assert!(prompt.contains(&format!("you: {}\n", shown(2))));
+    assert!(prompt.contains("cut at `…`: the whole talk is in `talk.md`"));
+    let whole = fs::read_to_string(&file).unwrap();
+    assert!(whole.starts_with("The goal: Make it better.\n\nowner: Mind this"));
+    assert!((1..=11).all(|n| whole.contains(&format!("you: {}\n", shown(n)))));
+
+    // The owner goes back to here later.
+    r.owner_says("Which one?");
+    let here = messages(r.l()).unwrap().pop().unwrap().id;
+    (12..=63).for_each(|n| says(&mut r, long(n)));
+    let prompt = next_prompt(&mut r);
+    assert!(
+        prompt.contains("with 3 from the start left out"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("you: 003"), "{prompt}");
+    assert!((4..=53).all(|n| prompt.contains(&cut(n))));
+    assert!((54..=63).all(|n| prompt.contains(&format!("you: {}\n", shown(n)))));
+    assert!(prompt.contains(&of_owner) && prompt.contains("owner: Which one?\n"));
+    let whole = fs::read_to_string(&file).unwrap();
+    assert!((1..=63).all(|n| whole.contains(&format!("you: {}\n", shown(n)))));
+
+    // What was taken back is in neither place, and with it goes the need for the file.
+    r.owner_goes_back(&here, "This one.").unwrap();
+    r.tick();
+    let prompt = r.prompt(&r.keeper().unwrap());
+    let whole = fs::read_to_string(&file).unwrap();
+    for text in [&prompt, &whole] {
+        assert!(text.contains("owner: This one.\n"), "{text}");
+        assert!(!text.contains("Which one?") && !text.contains("you: 012"));
+    }
+    assert!(prompt.contains(&cut(1)) && !prompt.contains("from the start left out"));
+    r.owner_goes_back(GOAL, "Make it smaller.").unwrap();
+    r.tick();
+    let prompt = r.prompt(&r.keeper().unwrap());
+    assert!(!prompt.contains("talk.md") && !file.exists(), "{prompt}");
+
+    // A few huge ones are cut too: a prompt of a megabyte starts no program on a Mac.
+    let huge = "é".repeat(120_000);
+    (1..=10).for_each(|n| says(&mut r, format!("{n} {huge}")));
+    let prompt = next_prompt(&mut r);
+    assert!(prompt.len() < 500_000, "{}", prompt.len());
+    assert!(prompt.contains("you: 1 é") && prompt.contains("`talk.md`"));
+    let whole = fs::read_to_string(&file).unwrap();
+    assert!((1..=10).all(|n| whole.contains(&format!("you: {n} {huge}\n"))));
+}
+
 /// Also before the start: the goal gets other words, and it is the same goal with the same work.
 #[test]
 fn the_owner_can_put_the_goal_in_other_words() {
@@ -3463,6 +3545,117 @@ fn only_the_owner_ends_a_goal() {
     assert!(!r.work.join("t1").exists() && !r.work.join("keeper/project").exists());
     assert!(r.work.join("keeper/notes.md").exists());
     assert!(r.owner(OwnerDecision::End).is_err());
+}
+
+/// The notes and the instruments of one goal are there for the next one, and hx touches neither.
+#[test]
+fn the_keeper_of_a_new_goal_hears_what_an_earlier_one_left() {
+    let mut first = Rig::new(&["claude-1", "claude-2"]);
+    first.tick();
+    let keeper = first.keeper().unwrap();
+    let programs = [("run", NUMBER), ("serve", SERVE)];
+    first.instrument(&keeper, "bench", &programs);
+    let left = first.work.join("keeper");
+    write(&left, "notes.md", "bench prints the number");
+    first.owner(OwnerDecision::End).unwrap();
+    first.run(false);
+
+    let mut r = first.beside("shop");
+    assert_eq!(r.work, first.work.with_file_name("2"));
+    let told = format!("An earlier goal of this project left `{}`", left.display());
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    assert!(r.prompt(&keeper).contains(&told), "{}", r.prompt(&keeper));
+    // Nothing is there, and nothing runs, before the keeper wants it.
+    assert!(!r.draft("bench").exists() && !r.home.join("services").exists());
+    assert_eq!(instruments(r.l()).unwrap(), []);
+    fs::create_dir_all(r.draft("bench")).unwrap();
+    fs::copy(left.join("instruments/bench/run"), r.draft("bench/run")).unwrap();
+    r.asks(&keeper, &["instrument", "bench", "It prints the number."]);
+    let call = r.runs(&keeper, &["--version", "t0", "bench"]);
+    assert_eq!(r.ended(&call), ("ended".to_string(), "4".to_string()));
+    assert_eq!(
+        fs::read_to_string(left.join("notes.md")).unwrap(),
+        "bench prints the number"
+    );
+
+    // One that is cut off may have noted nothing of it.
+    write(&r.work, "keeper/notes.md", "I begin");
+    r.end_as(&keeper, limit(r.clock.now() + Duration::hours(3)));
+    let next = r.keeper().unwrap();
+    assert!(r.prompt(&next).contains(&told));
+    r.end(&next, "");
+    let next = r.keeper().unwrap();
+    assert!(!r.prompt(&next).contains("An earlier goal"));
+    // At the start again the notes know nothing.
+    r.owner_goes_back(GOAL, "Make it smaller.").unwrap();
+    r.tick();
+    assert!(r.prompt(&r.keeper().unwrap()).contains(&told));
+}
+
+/// The notes that are put back can be those of a keeper that was cut off and wrote nothing of it.
+#[test]
+fn an_earlier_goal_is_named_again_when_the_owner_goes_back() {
+    let mut first = Rig::new(&["claude-1", "claude-2"]);
+    first.tick();
+    write(&first.work, "keeper/notes.md", "bench prints the number");
+    first.owner(OwnerDecision::End).unwrap();
+    first.run(false);
+
+    let mut r = first.beside("shop");
+    let names_it = |r: &Rig| {
+        let prompt = r.prompt(&r.keeper().unwrap());
+        prompt.contains("An earlier goal of this project left")
+    };
+    r.tick();
+    write(&r.work, "keeper/notes.md", "I begin");
+    let keeper = r.keeper().unwrap();
+    r.end_as(&keeper, limit(r.clock.now() + Duration::hours(3)));
+    r.owner_says("Which one?");
+    let here = messages(r.l()).unwrap().pop().unwrap().id;
+    write(&r.work, "keeper/notes.md", "the earlier goal has a bench");
+    r.end_keeper();
+    r.tick();
+    assert!(!names_it(&r));
+    r.owner_goes_back(&here, "This one.").unwrap();
+    r.tick();
+    let notes = fs::read_to_string(r.work.join("keeper/notes.md")).unwrap();
+    assert_eq!(notes, "I begin");
+    assert!(names_it(&r));
+    r.end_keeper();
+    r.owner_says("Go on.");
+    r.tick();
+    assert!(!names_it(&r));
+}
+
+#[test]
+fn an_earlier_goal_that_left_nothing_is_not_named() {
+    let mut first = Rig::new(&["claude-1"]);
+    let says = |r: &mut Rig| {
+        r.tick();
+        let prompt = r.prompt(&r.keeper().unwrap());
+        r.owner(OwnerDecision::End).unwrap();
+        r.run(false);
+        let told = prompt.split_once("An earlier goal of this project left `");
+        told.map(|(_, rest)| PathBuf::from(rest.split('`').next().unwrap()))
+    };
+    assert_eq!(says(&mut first), None);
+    let mut second = first.beside("shop");
+    let empty = first.work.join("keeper");
+    assert!(empty.join("notes.md").exists() && empty.join("instruments").exists());
+    assert_eq!(says(&mut second), None);
+    // The newest one with something in it, also when that is a text without notes.
+    write(&empty, "instruments/how/README.md", "Look twice.");
+    let mut third = first.beside("shop");
+    // What is no folder of an earlier goal, or not one of this version.
+    let beside = |name: &str| first.work.with_file_name(name);
+    write(&beside("old"), "keeper/notes.md", "no number");
+    write(&beside("9"), "keeper/notes.md", "a later one");
+    fs::remove_dir_all(&second.work).unwrap();
+    write(&second.work, "clone/n", "4");
+    assert_eq!(says(&mut third), Some(empty));
+    fs::remove_dir_all(&first.work).unwrap();
+    assert_eq!(says(&mut first.beside("shop")), None);
 }
 
 #[test]
