@@ -23,6 +23,7 @@ use hx_bench::common::{atomic_write_bytes, plain, BenchError, Result};
 use hx_bench::engine::{Engine, RealDisk};
 use hx_bench::goal::{check_place, find_goal};
 use hx_bench::keeper_loop::{run_goal, KeeperConfig};
+use hx_bench::notices::RealNotify;
 use hx_bench::versions::project_of;
 use hx_core::keeper::GoalFile;
 use hx_tui::alpha::{run_window, Window};
@@ -356,12 +357,14 @@ fn run_engine(home: &Path) -> Result<()> {
     let place = home.strip_prefix(root.join("goals")).unwrap_or(home);
     let work = root.join("work").join(place);
     let mut engine = start(home)?.with_keeper(KeeperConfig {
+        root: root.to_path_buf(),
         work,
         project: goal_file(home)?.project,
         tools: Arc::new(RealTools {
             root: root.to_path_buf(),
         }),
         ask_program: beside("hx-ask-goal")?,
+        notify: Box::new(RealNotify),
     })?;
     run_goal(&mut engine, &stop)
 }

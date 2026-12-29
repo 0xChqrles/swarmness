@@ -9,7 +9,7 @@
 | `hx _engine <home>` | the engine: the only writer of the goal's ledger. It passes about once a second and looks after the owner's requests, the keeper, the workers, the calls and the services ([keeper](keeper.md)). It keeps the computer [awake](#awake) while an agent, a call or a service runs, a task is open that an account can take now or later, or the keeper waits for a time or an account; the service `page` alone does not | when the goal is stopped or closed and nothing of it runs |
 | `hx _login` | starts the parent of every goal that is open and not stopped. Where one runs already, the second ends by itself | at once |
 
-- **The folder of hx** is `$HX_ROOT`, or `~/.hx`; only the owner can read it. `goals/<project>/<n>/` is the home of one goal (its ledger, `log/`, `STOP`), `work/<project>/<n>/` holds the folders of its agents, of which that of the keeper [stays for later goals](keeper.md#what-an-earlier-goal-left), `accounts/` the sign-ins, `tmp/` is the temporary folder of these processes. Nothing is made there when `hx` cannot open: on another system, no terminal, a program missing beside it.
+- **The folder of hx** is `$HX_ROOT`, or `~/.hx`; only the owner can read it. `goals/<project>/<n>/` is the home of one goal (its ledger, `log/`, `STOP`, `looked-at`), `work/<project>/<n>/` holds the folders of its agents, of which that of the keeper [stays for later goals](keeper.md#what-an-earlier-goal-left), `accounts/` the sign-ins, `tmp/` is the temporary folder of these processes. Nothing is made there when `hx` cannot open: on another system, no terminal, a program missing beside it.
 - **After a login** the work goes on by itself. When the window opens on an open goal, or starts the parent of one, it writes a file, if that is missing or differs. The system then starts `hx _login` at each login, with the `PATH` and `LANG` that the window had: there are none at login, and the vendors' tools are found by them. A file that cannot be written stops nothing. With `$HX_ROOT` set there is no such file. hx calls neither `launchctl` nor `systemctl`, so the file counts from the next login.
   - **On a Mac** it is `~/Library/LaunchAgents/dev.swarmness.hx.plist`. `AbandonProcessGroup` is set, else macOS would end the parents together with `_login`, and `ProcessType` is `Interactive`, else it would limit the CPU and the disk of what they start: an instrument that measures a time would measure that.
   - **On Linux** it is `~/.config/systemd/user/dev.swarmness.hx.service`, and a link to it in `default.target.wants/` beside it. `KillMode=process` is set, else systemd would end the parents together with `_login`, and `TasksMax=infinity`, because all agents of all goals count as one service there. The program is started through `sh`: systemd takes none with a quote in its path. systemd starts it with the first login of the owner and ends all of it with the last logout, or, after `loginctl enable-linger`, with the computer. The same holds for what a window in a terminal of the desktop has started. Only what was started over SSH or on a text console stays after a logout, unless `KillUserProcesses` is set for the system. Without systemd nothing reads the file.
@@ -27,6 +27,25 @@ The computer does not go to sleep by itself while there is work. A program holds
 |---|---|
 | Mac | `caffeinate -i -w` |
 | Linux | `systemd-inhibit --what=idle`, which systemd and KDE keep to, and `gnome-session-inhibit --inhibit suspend`, because GNOME looks only at its own. Another desktop may keep to neither. The lock `sleep` of systemd would hold for more of them, but it stands in the way of the owner everywhere, and over SSH it asks for a password |
+
+## Notifications
+
+The engine calls the owner with a notification of the system, with or without a window. The title is `hx: PROJECT`, and the text is one of these. No word of the owner, the keeper or an account is in it: it can show on a locked screen.
+
+| When | Text |
+|---|---|
+| there is a reason to start a keeper, and for 15 minutes (PROPOSED) in which the computer was awake nobody could be it. It is said once, and again only after there was a keeper, one that ended by itself or was at work for a minute (PROPOSED), or no reason to start one. Then the 15 minutes begin again too. So one failure and its rest of 10 minutes say nothing, and a keeper that fails at once each time is told of | "The keeper cannot go on. Open hx to see why." |
+| the keeper said something with [`--needs-answer`](keeper.md#requests) | "The keeper needs an answer." |
+| a version was given | "There is a result." |
+
+Nothing else calls the owner: no other message, no worker that ends, no instrument.
+
+- **At most one in a minute for a goal** (PROPOSED). What comes sooner waits, and of several only the one that stands first in the table is said. After a stop of the goal nothing waits any more, and after a restart of the engine the 15 minutes begin again.
+- **Not while the owner looks at the window of this goal**, and what waited is then not said later. The window keeps a file `looked-at` in the home of the goal while its terminal says that it has the focus: it renews it every 2 s, and takes it away when the focus or the window goes. After 5 s (PROPOSED) it does not count any more. A terminal that does not report the focus counts as one where nobody looks.
+- **The switch** is in the [settings](window.md#the-talk-and-the-other-parts), for every project: `notifications.json` in the folder of hx, `{"on": false}`. Without the file they are on. The engine reads it each time it has something to say.
+- **The program** is `osascript` on a Mac, with the title and the text as arguments of its script and never in it, and `notify-send` on Linux. It is found in the same way as the vendors' tools, so the stand-ins of the tests count for it too. The engine does not wait for it, and when it is missing or fails nothing else happens.
+
+Not tried: how it looks on a real screen, on either system. A Mac shows it under the name of the program for scripts, and may ask the owner once whether that one may show notifications. On Linux it needs a desktop that listens. Which terminals report the focus at the start, and not only when it changes, was not tried either.
 
 ## How the window reaches the engine
 

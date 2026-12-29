@@ -355,6 +355,10 @@ impl Place {
             &story("awake.sh"),
             &place.top().join("tools/systemd-inhibit"),
         );
+        // Nothing may show on the screen of whoever runs the tests. hx finds these as it finds the tools.
+        for shows in ["osascript", "notify-send"] {
+            copy(&story("notify.sh"), &place.top().join("tools").join(shows));
+        }
         copy(&story(name).join("story"), &place.top().join("tools/story"));
         match story(name).join("project") {
             project if project.exists() => copy(&project, &place.project()),
@@ -485,6 +489,21 @@ impl Place {
         ids.lines().map(str::to_string).collect()
     }
 
+    /// The notifications up to now: the last two words of each, the title and the text.
+    fn shown(&self) -> String {
+        fs::read_to_string(self.top().join("tools/shown")).unwrap_or_default()
+    }
+
+    /// Whether a program that has ended was left for the engine to take note of.
+    fn has_zombie(&self) -> bool {
+        let engine = self.processes("_engine").concat();
+        let mut ps = Command::new("/bin/ps");
+        let all = ps.args(["-axo", "ppid=,stat="]).output().unwrap().stdout;
+        let all = String::from_utf8(all).unwrap();
+        let mut all = all.lines().filter_map(|l| l.trim().split_once(' '));
+        all.any(|(parent, state)| parent == engine && state.trim().starts_with('Z'))
+    }
+
     /// Whether the engine keeps the computer from going to sleep.
     fn is_kept_awake(&self) -> bool {
         let engine = self.processes("_engine").concat();
@@ -592,6 +611,8 @@ fn port_of(w: &mut Window) -> String {
     w.clicks("Settings");
     let screen = w.sees(&["Open the dashboard http://localhost:"]);
     w.types("\x1b");
+    // What is typed right after it would be read as one key with it.
+    w.sees_no_more("enter do it");
     let after = screen.split("localhost:").nth(1).unwrap();
     after.chars().take_while(char::is_ascii_digit).collect()
 }
@@ -636,6 +657,11 @@ fn a_feature_arrives_as_a_branch() {
     w.sees(&["Sent."]);
     let done = "It is on branch hx/add-an-export-of-the.";
     w.sees(&[done, "Both checks pass."]);
+    // This terminal does not say that the owner looks. What the keeper only said called nobody, and a
+    // program that fails holds up nothing.
+    place.until("a notification", || !place.shown().is_empty());
+    assert_eq!(place.shown(), "hx: shop | There is a result.\n");
+    place.until("its program is gone", || !place.has_zombie());
 
     assert_eq!(
         place.results("t1.1"),
@@ -742,6 +768,11 @@ fn a_text_needs_no_instrument() {
     w.types("\r");
     w.sees(&["Keeper: Claude, big, low."]);
     say_goal(&mut w, "text");
+    // The terminal says that the owner looks: nothing calls them.
+    w.types("\x1b[I");
+    let looks = || place.home().join("looked-at").exists();
+    w.sees(&["Chat Workers"]);
+    place.until("the sign of the window", looks);
     w.sees(&[
         "It is in the folder shop-write-a-short-story-about.",
         "tell me what she says",
@@ -767,6 +798,9 @@ fn a_text_needs_no_instrument() {
         s.model.as_deref() == Some("big") && s.effort.as_deref() == Some("low")
     };
     assert!(keepers.iter().all(is_chosen), "{keepers:?}");
+    w.types("\x1b[O");
+    place.until("the sign is gone", || !looks());
+    assert_eq!(place.shown(), "");
     ends_it(&place, w);
 }
 
@@ -893,6 +927,9 @@ fn a_goal_goes_on_after_a_restart_of_the_computer() {
     w.sees(&["It is in the folder", "Settings Dashboard"]);
     assert_eq!(port_of(&mut w), port);
     assert_eq!(fs::read(place.login_file()).unwrap(), file);
+    // Also an engine that the login has started finds the stand-in.
+    place.until("a notification", || !place.shown().is_empty());
+    assert_eq!(place.shown(), "hx: shop | There is a result.\n");
 
     // What is stopped or over stays so.
     let nothing_starts = || {

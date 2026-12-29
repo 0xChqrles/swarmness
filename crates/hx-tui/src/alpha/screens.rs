@@ -1332,6 +1332,7 @@ fn settings(app: &mut App, buf: &mut Buffer, page: Rect, chosen: Item) {
             Item::Page => app.view.port.map(address).unwrap_or_default(),
             Item::NoPage => "a web page that the keeper builds for you".to_string(),
             Item::Instruments => "what the keeper built, and what changed".to_string(),
+            Item::Notifications => if app.view.is_quiet { "off" } else { "on" }.to_string(),
             _ => String::new(),
         };
         let left = inside.width.saturating_sub(width(words) as u16 + 3);

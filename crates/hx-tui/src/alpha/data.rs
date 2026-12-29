@@ -12,6 +12,7 @@ use hx_bench::common::usual;
 use hx_bench::engine::{Disk, RealDisk};
 use hx_bench::goal::find_goal;
 use hx_bench::keeper_loop::{who_is_next, DISK_LEFT};
+use hx_bench::notices::are_on;
 use hx_bench::records::{is_engine_running, open_verified_ledger};
 use hx_bench::versions::what_it_starts_from;
 use hx_core::keeper::{
@@ -38,6 +39,8 @@ pub struct View {
     pub others: Vec<Account>,
     /// Who the next keeper is asked to be, as [`accounts::Want::read`] reads it.
     pub keeper: Option<String>,
+    /// The owner has turned the notifications off.
+    pub is_quiet: bool,
     pub home: Option<PathBuf>,
     pub goal: Option<String>,
     /// When the owner put the goal in other words.
@@ -75,6 +78,7 @@ pub fn read(root: &Path, project: &Path) -> io::Result<View> {
     let choice = accounts::keeper_choice(root).map_err(io::Error::other)?;
     let last = view.sessions.iter().rev().find(|s| s.role == Role::Keeper);
     view.keeper = who_is_next(last, choice.as_ref());
+    view.is_quiet = !are_on(root);
     (view.accounts, view.others) = all.into_iter().partition(|a| a.selected);
     Ok(view)
 }

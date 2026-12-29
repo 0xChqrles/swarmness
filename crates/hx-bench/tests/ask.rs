@@ -26,14 +26,17 @@ fn every_verb_is_read() {
         model,
         no_instrument: false,
     };
-    let say = |text: &str| Ask::Say { text: text.into() };
+    let say = |text: &str| Ask::Say {
+        text: text.into(),
+        needs_answer: false,
+    };
     let instrument = |text: &str, drop| Ask::Instrument {
         name: "bench".into(),
         text: text.into(),
         drop,
     };
     let status = |text: &str| Ask::Status { text: text.into() };
-    let cases: [(&[&str], Ask); 24] = [
+    let cases: [(&[&str], Ask); 25] = [
         (&["look"], Ask::Look { id: None }),
         (&["look", "t5.1"], Ask::Look { id: some("t5.1") }),
         (&["task", "Write it."], task(None, None)),
@@ -86,6 +89,13 @@ fn every_verb_is_read() {
         (&["say", "-- and more\nlines"], say("-- and more\nlines")),
         (&["status", "Half is done."], status("Half is done.")),
         (&["status", ""], status("")),
+        (
+            &["say", "--needs-answer", "Red or blue?"],
+            Ask::Say {
+                text: "Red or blue?".into(),
+                needs_answer: true,
+            },
+        ),
         (&["wait", "30m"], Ask::Wait { minutes: 30 }),
         (&["wait", "12h"], Ask::Wait { minutes: 720 }),
         (&["wait", "3d"], Ask::Wait { minutes: 4320 }),
@@ -120,6 +130,17 @@ fn every_verb_is_read() {
     for (line, ask) in cases {
         assert_eq!(parse(&words(line)), Ok(ask), "{line:?}");
     }
+}
+
+/// After an update the engine from before still runs, and it refuses a field that it does not know.
+#[test]
+fn a_plain_message_is_written_as_an_older_engine_reads_it() {
+    let say = parse(&words(&["say", "It works."])).unwrap();
+    let json = serde_json::to_value(say).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({"verb": "say", "text": "It works."})
+    );
 }
 
 /// The options of `run` stand before the name. What comes after it is not for hx.

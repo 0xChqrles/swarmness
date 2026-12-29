@@ -32,6 +32,7 @@ use crate::keeper_loop::{
     find_task, find_version, fresh_dir, last_of_owner, record, refused, what_they_said,
     write_program, KeeperLoop, Over,
 };
+use crate::notices::Need;
 use crate::records::Records;
 use crate::versions::HandedOver;
 
@@ -72,6 +73,9 @@ pub enum Ask {
     Run(Run),
     Say {
         text: String,
+        /// Left out when it is not so: an engine from before an update knows no such field.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        needs_answer: bool,
     },
     /// Where the goal stands. An empty text takes it away.
     Status {
@@ -148,7 +152,7 @@ const USAGE: [(&str, &str); 11] = [
         "ask instrument NAME \"what it is\", or ask instrument NAME --drop \"why\"",
     ),
     ("run", "ask run [--version ID] [--stdin] NAME [ARG...]"),
-    ("say", "ask say \"...\""),
+    ("say", "ask say [--needs-answer] \"...\""),
     ("status", "ask status \"...\""),
     ("give", "ask give ID \"...\""),
     ("wait", "ask wait c7, or ask wait 30m, 12h or 3d"),
@@ -193,7 +197,7 @@ fn parse_run(args: &[String]) -> Option<Ask> {
 fn parse_verb(verb: &str, args: &[String]) -> Option<Ask> {
     let mut words = Vec::new();
     let (mut from, mut model) = (None, None);
-    let (mut no_instrument, mut drop) = (false, false);
+    let (mut no_instrument, mut drop, mut needs_answer) = (false, false, false);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let option = match (verb, arg.as_str()) {
@@ -205,6 +209,10 @@ fn parse_verb(verb: &str, args: &[String]) -> Option<Ask> {
             }
             ("instrument", "--drop") => {
                 drop = true;
+                continue;
+            }
+            ("say", "--needs-answer") => {
+                needs_answer = true;
                 continue;
             }
             // A text may begin with dashes; one word that does is an option nobody knows.
@@ -241,7 +249,10 @@ fn parse_verb(verb: &str, args: &[String]) -> Option<Ask> {
             text: words.next()?,
             drop,
         },
-        "say" => Ask::Say { text: first? },
+        "say" => Ask::Say {
+            text: first?,
+            needs_answer,
+        },
         "status" => Ask::Status { text: first? },
         "keeper" => Ask::Keeper { who: first? },
         "give" => Ask::Give {
@@ -506,9 +517,19 @@ impl KeeperLoop {
                 false => self.use_instrument(records, task, name, text),
             },
             Ask::Run(run) => self.run(records, task, run, now),
-            Ask::Say { text } => tell_owner(records, text),
+            Ask::Say { text, needs_answer } => {
+                let said = tell_owner(records, text)?;
+                if needs_answer {
+                    self.notices.needs(Need::Answer);
+                }
+                Ok(said)
+            }
+            Ask::Give { id, text } => {
+                let said = self.give(records, &id, text)?;
+                self.notices.needs(Need::Result);
+                Ok(said)
+            }
             Ask::Status { text } => say_status(records, &text),
-            Ask::Give { id, text } => self.give(records, &id, text),
             Ask::Wait { minutes } => self.wait(session, minutes, now),
             Ask::WaitFor { id } => {
                 if find_call(records.ledger(), &id)?.end.is_none() {

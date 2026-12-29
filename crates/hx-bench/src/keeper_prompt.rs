@@ -123,7 +123,7 @@ In this folder:
 `./ask instrument NAME "what it is"` puts `instruments/NAME/` in use as it is now, also in place of an earlier state of it; `./ask instrument NAME --drop "why"`
 `./ask run [--version ID] [--stdin] NAME [ARG...]` starts a call and answers at once; you are started again when it has ended. `--stdin` passes on the text that you pipe in
 `./ask wait c7` waits here until that call has ended, and shows it. Meanwhile you hear nobody, not even the owner: for something long, end instead. If your own tool breaks the wait off, start it again.
-`./ask say "..."` talks to the owner
+`./ask say "..."` talks to the owner; `./ask say --needs-answer "..."` also calls them with a notification: only when you cannot go on without them
 `./ask status "..."` sets the one short line that the owner always sees beside the talk. It can have 200 characters, but often only the first 90 or so are in sight; `""` takes it away. Keep it true whenever something important changes: where it stands, what comes next, and when, if that can be said
 `./ask wait 12h`: once you have ended, you are started again after that time at the latest
 `./ask give ID "..."` puts this version in the owner's project as a new branch, or beside it as a folder when it has no git, and shows them these words
