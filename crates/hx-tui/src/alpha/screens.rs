@@ -28,7 +28,7 @@ use crate::kit::{
     self, bold, clear, column, editor, hint, ink, inset, level, lift, line, paragraph, right, row,
     scrollbar, spans,
 };
-use crate::text::{clean, count, cut, fold, width, wrap};
+use crate::text::{clean, count, cut, cut_start, fold, width, wrap};
 use crate::theme;
 
 /// Smallest window that still shows something useful, as for `hx tui`.
@@ -609,6 +609,46 @@ fn field(app: &mut App, buf: &mut Buffer, area: Rect) {
     editor(buf, text, &app.composer, has_cursor, &app.sent);
 }
 
+/// The files that fit what is typed after an `@`, in the lines next to the field. They cover what
+/// stands there, so that nothing moves with each letter.
+fn names(app: &mut App, buf: &mut Buffer, room: Rect, is_above: bool) {
+    app.names.cut_to(usize::from(room.height));
+    let high = app.names.fit.len() as u16;
+    if high == 0 {
+        return;
+    }
+    // A line of air between them and what they do not cover.
+    let whole = (high + 1).min(room.height);
+    let (from, first) = match is_above {
+        true => (room.height - whole, whole - high),
+        false => (0, 0),
+    };
+    let at = level(room, from, whole);
+    clear(buf, at, theme::BG);
+    for (y, name) in (first..).zip(&app.names.fit) {
+        let at = row(at, y);
+        let style = if app.names.chosen.id() == Some(name) {
+            lift(buf, at);
+            bold(theme::INK)
+        } else {
+            ink(theme::MUTE)
+        };
+        let text = inset(at, 2);
+        line(
+            buf,
+            text,
+            0,
+            &cut_start(name, usize::from(text.width)),
+            style,
+        );
+        // Before what they cover.
+        app.places.insert(0, (at, At::Name(name.clone())));
+    }
+}
+
+/// What the keys do while files are offered.
+const KEYS_OF_NAMES: [(&str, &str); 3] = [("↑ ↓", "choose"), ("enter", "select"), ("esc", "close")];
+
 fn field_height(app: &App, area: Rect) -> u16 {
     let (rows, ..) = app.composer.layout(area.width.saturating_sub(4) as usize);
     let pad = if area.height < 12 { 0 } else { 2 };
@@ -638,6 +678,9 @@ fn goal(app: &mut App, buf: &mut Buffer, page: Rect) {
     if is_typing {
         keys.splice(0..0, [("enter", "start"), (app.new_line, "new line")]);
     }
+    if !app.names.fit.is_empty() {
+        keys = KEYS_OF_NAMES.to_vec();
+    }
     let room = footer(app, buf, page, &keys);
     line(buf, room, 0, "What do you want?", bold(theme::INK));
     let under = level(room, 2, room.height);
@@ -650,6 +693,8 @@ fn goal(app: &mut App, buf: &mut Buffer, page: Rect) {
     let keeper = format!("Keeper: {}. Tab changes it.", keeper_words(&app.view));
     start.say(&keeper, ink(theme::FAINT));
     start.draw(buf, level(under, high + 1, under.height), 0);
+    // Above the field is only the question.
+    names(app, buf, level(under, high, under.height), false);
 }
 
 /// The parts as tabs at the top, and under them the one in front.
@@ -711,13 +756,17 @@ fn talk(app: &mut App, buf: &mut Buffer, area: Rect, beside: Beside, names_tab: 
         let room = level(room, 0, room.height.saturating_sub(air(room)));
         return said(app, buf, room);
     }
-    let mut keys = keys_of_talk(app);
+    let mut keys = match app.names.fit.is_empty() {
+        true => keys_of_talk(app),
+        false => KEYS_OF_NAMES.to_vec(),
+    };
     keys.retain(|(key, _)| *key != "tab" || !names_tab);
     let room = footer(app, buf, area, &keys);
     let high = field_height(app, room);
     let at = level(room, room.height - high, high);
     field(app, buf, at);
-    let mut room = level(room, 0, room.height - high);
+    let above = level(room, 0, room.height - high);
+    let mut room = above;
     if let Some(rewording) = &app.rewording {
         let words = chat::going_back(&app.view, &rewording.of, app.now);
         let words = format!("{words} The keeper forgets what came after it.");
@@ -742,6 +791,7 @@ fn talk(app: &mut App, buf: &mut Buffer, area: Rect, beside: Beside, names_tab: 
         buf,
         level(room, 0, room.height.saturating_sub(high + 2 * gap)),
     );
+    names(app, buf, above, true);
 }
 
 fn said(app: &mut App, buf: &mut Buffer, room: Rect) {

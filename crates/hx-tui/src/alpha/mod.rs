@@ -6,6 +6,7 @@
 mod bar;
 pub mod chat;
 pub mod data;
+mod names;
 mod prose;
 pub mod screens;
 mod tiles;
@@ -30,7 +31,8 @@ use hx_adapters::accounts::{
 use hx_adapters::ProviderKind;
 use hx_bench::common::{plain, BenchError};
 use hx_bench::control::{send_owner_command, OwnerCommand, OwnerDecision};
-use hx_bench::goal::{is_at_work, start_goal};
+use hx_bench::goal::{is_at_work, start_goal_with};
+use hx_bench::images::{dropped, forget, keep, name_of, named, Image, Images};
 use hx_bench::notices::{self, end_look, note_look};
 use hx_bench::services::address;
 use hx_bench::versions::{Changes, Versions};
@@ -42,9 +44,10 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use self::chat::{Shown, Streams};
 use self::data::View;
+use self::names::Names;
 use self::screens::{account_name, is_live, screen_of, standing, who_with, Offers, Screen};
 use crate::composer::Composer;
-use crate::desktop;
+use crate::desktop::{self, Copied};
 use crate::fx::Depth;
 use crate::kit::{Cursor, Scroll};
 use crate::terminal::{copy_by_terminal, install_panic_hook, tells_keys_apart, Ending, Guard};
@@ -125,6 +128,8 @@ pub enum Do {
     End,
     /// Puts words where the owner can paste them from.
     Copy(String),
+    /// Reads what the owner has copied, for [`App::pasted`].
+    Paste,
 }
 
 /// What stands in front of the screen.
@@ -207,6 +212,8 @@ enum At {
     Result(Between),
     /// Text that can be marked and copied.
     Text,
+    /// A file that is offered after an `@`.
+    Name(String),
 }
 
 /// Where an entry begins among the lines, and whether it has more to show.
@@ -363,6 +370,11 @@ pub struct App {
     pub depth: Depth,
     /// What is typed. It is kept until it is sent, on every screen.
     pub composer: Composer,
+    /// The images that are named in what is typed, by their numbers there.
+    images: Images,
+    /// How often what was copied is being read, to go into the field.
+    pastes: usize,
+    names: Names,
     /// Something that the owner said before stands in the field.
     recalled: Option<Recalled>,
     /// The width of the box on the last frame: Up and Down go by the lines that are seen.
@@ -438,6 +450,9 @@ impl App {
             now,
             depth: Depth::default(),
             composer: Composer::default(),
+            images: Images::new(),
+            pastes: 0,
+            names: Names::default(),
             recalled: None,
             box_width: 0,
             sent: String::new(),
@@ -564,6 +579,46 @@ impl App {
         }
     }
 
+    /// Whether the files of the project have to be read now: the owner begins to name one.
+    pub fn wants_files(&mut self) -> bool {
+        self.at_word().is_some() && self.names.wants(self.now)
+    }
+
+    pub fn show_files(&mut self, files: Vec<String>) {
+        self.names.take_in(files, self.now);
+    }
+
+    /// What is typed after an `@`, while the field is in front.
+    fn at_word(&self) -> Option<(usize, String)> {
+        let is_in_front = self.front == Front::Nothing && self.has_field();
+        self.composer.at_word().filter(|_| is_in_front)
+    }
+
+    /// The keys of the list of files, while there is one.
+    fn names_key(&mut self, key: KeyEvent) -> bool {
+        if self.names.fit.is_empty() || !key.modifiers.is_empty() {
+            return false;
+        }
+        let Names { fit, chosen, .. } = &mut self.names;
+        match key.code {
+            KeyCode::Up => chosen.step(fit, -1),
+            KeyCode::Down => chosen.step(fit, 1),
+            KeyCode::Tab | KeyCode::Enter => {
+                let name = chosen.id().unwrap_or_default().to_string();
+                self.take_name(&name);
+            }
+            KeyCode::Esc => self.names.close(self.composer.at_word()),
+            _ => return false,
+        }
+        self.esc_at = None;
+        true
+    }
+
+    fn take_name(&mut self, name: &str) {
+        self.composer.fill_at_word(name);
+        self.names.follow(None);
+    }
+
     /// The accounts in sight whose tools have to be asked now. They count as asked then.
     pub fn to_ask(&mut self) -> Vec<Account> {
         let all: Vec<&Account> = match self.screen() {
@@ -654,6 +709,8 @@ impl App {
         let sent = take(&mut self.sent);
         let rewording = self.sent_rewording.take();
         let Some(why) = failed else {
+            // These are with the goal now, and their numbers lead there.
+            named(&sent).for_each(|n| drop(self.images.remove(&n)));
             // What stood in the field before is there again.
             if let Some(rewording) = rewording {
                 self.put_before(&rewording.before);
@@ -678,8 +735,14 @@ impl App {
     fn put_before(&mut self, words: &str) {
         if !words.is_empty() {
             let all = format!("{words}\n{}", self.composer.text());
-            self.composer = Composer::with(all.trim_end());
+            self.fill(all.trim_end());
         }
+    }
+
+    /// Puts a whole text into the field. A name at its end is not being typed.
+    fn fill(&mut self, text: &str) {
+        self.composer = Composer::with(text);
+        self.names.close(self.composer.at_word());
     }
 
     /// What the owner asked for while something else was under way.
@@ -941,6 +1004,7 @@ impl App {
                     At::Watching => self.open_history(),
                     At::Result(of) => return self.open_changes(of),
                     At::Text => self.mark = Some((place(), place())),
+                    At::Name(name) => self.take_name(&name),
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -1010,6 +1074,7 @@ impl App {
         if self.note_ends.is_some_and(|t| t <= self.now) {
             (self.note, self.note_ends) = (None, None);
         }
+        self.names.follow(self.at_word());
         let does = self.offered().filter(|_| self.front == Front::Nothing);
         if does != self.in_sight.0 {
             self.in_sight = (does, self.now);
@@ -1218,11 +1283,69 @@ impl App {
         }
     }
 
-    pub fn paste(&mut self, text: &str) {
+    /// Puts text into the field, or the image that it is the path of. Without text it is no text that
+    /// was copied: some terminals say so in this way.
+    pub fn paste(&mut self, text: &str) -> Option<Do> {
         self.go_to_field();
         if self.front != Front::Nothing || !self.has_field() {
-            return;
+            return None;
         }
+        if text.is_empty() {
+            self.pastes += 1;
+            return Some(Do::Paste);
+        }
+        match dropped(text) {
+            None => self.insert(text),
+            Some(Ok(image)) => self.add_image(image),
+            Some(Err(e)) => {
+                self.insert(text);
+                let why = last_line(&e);
+                self.say(format!("I took only the path of this image: {why}."), false);
+            }
+        }
+        None
+    }
+
+    /// What the owner has copied was read.
+    pub fn pasted(&mut self, copied: io::Result<Copied>) {
+        self.pastes = self.pastes.saturating_sub(1);
+        match copied {
+            Ok(Copied::Image(image)) if self.has_field() => {
+                self.go_to_field();
+                self.add_image(image);
+            }
+            Ok(Copied::Text(text)) => drop(self.paste(&text)),
+            Ok(Copied::Image(_)) => {}
+            Ok(Copied::Nothing) => self.say(
+                "There is no image and no text on the clipboard of this computer.".to_string(),
+                false,
+            ),
+            Err(e) => {
+                let why = last_line(&e);
+                self.say(format!("I could not paste what you copied: {why}."), false);
+            }
+        }
+    }
+
+    /// Its number is the next one of the goal. One that is in no text any more leaves its own free.
+    fn add_image(&mut self, image: Image) {
+        let before = |rewording: &Option<Rewording>| rewording.as_ref().map(|r| r.before.clone());
+        let texts = [
+            Some(self.composer.text().to_string()),
+            Some(self.sent.clone()),
+            before(&self.rewording),
+            before(&self.sent_rewording),
+            self.recalled.as_ref().map(|r| r.draft.clone()),
+        ];
+        let is_named = |n: u32| texts.iter().flatten().any(|t| named(t).any(|m| m == n));
+        self.images.retain(|n, _| is_named(*n));
+        let last = self.images.keys().next_back().copied().unwrap_or(0);
+        let n = last.max(self.view.last_image) + 1;
+        self.images.insert(n, image);
+        self.insert(&name_of(n));
+    }
+
+    fn insert(&mut self, text: &str) {
         let lost = self.composer.insert(text);
         if lost > 0 {
             let words = format!(
@@ -1272,6 +1395,13 @@ impl App {
             return Some(Do::Leave);
         }
         self.mark = None;
+        if self.names_key(key) {
+            return None;
+        }
+        if is_ctrl && key.code == KeyCode::Char('v') {
+            (self.note, self.note_ends, self.esc_at) = (None, None, None);
+            return self.paste("");
+        }
         if self.has_parts() && !matches!(self.front, Front::Asking(_)) {
             match key.code {
                 KeyCode::Tab => self.turn_tab(1),
@@ -1360,7 +1490,7 @@ impl App {
     /// Esc on the talk: once it stops the keeper, twice it goes back.
     fn esc(&mut self, since: Option<DateTime<Utc>>) -> Option<Do> {
         if let Some(rewording) = self.rewording.take() {
-            self.composer = Composer::with(&rewording.before);
+            self.fill(&rewording.before);
             return None;
         }
         if since.is_some_and(|at| self.now - at < TWICE) {
@@ -1417,11 +1547,11 @@ impl App {
         }
         let prompts = self.prompts();
         let text = prompts.iter().find(|(id, ..)| *id == of).map(|p| p.2);
-        let text = Composer::with(text?);
+        let text = text?.to_string();
         self.front = Front::Nothing;
         self.tail = Tail::default();
-        let before = std::mem::replace(&mut self.composer, text);
-        let before = before.text().to_string();
+        let before = self.composer.text().to_string();
+        self.fill(&text);
         self.rewording = Some(Rewording { of, before });
         None
     }
@@ -1554,10 +1684,14 @@ impl App {
             }
             (_, KeyCode::End) if self.tail.back > 0 => self.tail.back = 0,
             _ if self.composer.key(key) => {}
-            (_, KeyCode::Up) if self.composer.step_line(self.box_width, false) => {}
-            (_, KeyCode::Down) if self.composer.step_line(self.box_width, true) => {}
-            (_, KeyCode::Up) => self.recall(true),
-            (_, KeyCode::Down) => self.recall(false),
+            (_, code @ (KeyCode::Up | KeyCode::Down)) => {
+                let is_up = code == KeyCode::Up;
+                if !self.composer.step_line(self.box_width, !is_up) {
+                    self.recall(is_up);
+                }
+                // Nobody is typing that name now, and the next key goes on from here.
+                self.names.close(self.composer.at_word());
+            }
             (_, code) => self.tail_key(code),
         }
         None
@@ -1599,6 +1733,10 @@ impl App {
         // What is typed stays in the field.
         if self.has_no_keeper() {
             return self.pick_keeper(true);
+        }
+        // What was copied belongs to these words, and is there in a moment.
+        if self.pastes > 0 {
+            return None;
         }
         let typed = self.composer.text().trim().to_string();
         if !typed.is_empty() {
@@ -1842,6 +1980,8 @@ fn whole_line(error: &dyn std::fmt::Display) -> String {
 enum News {
     View(io::Result<View>),
     Start(String),
+    /// The files of the project.
+    Files(Vec<String>),
     /// The sign-ins of this computer are found, with the records as they are then.
     Looked(io::Result<View>),
     Models(ProviderKind, Option<Vec<Model>>),
@@ -1854,6 +1994,8 @@ enum News {
     /// No program here took these words for the owner to paste.
     NotCopied(String),
     Changes(Between, Result<Changes, String>),
+    /// What the owner has copied somewhere.
+    Pasted(io::Result<Copied>),
     /// Nothing here could open the page at this port.
     NoBrowser(u16),
 }
@@ -1899,6 +2041,9 @@ pub fn run_window(w: Window) -> io::Result<()> {
         outside.hear(&mut app);
         app.now = Utc::now();
         outside.ask_accounts(&mut app);
+        if app.wants_files() {
+            find_files(&outside.w, &outside.tell);
+        }
         if let Some(act) = app.waiting() {
             outside.start(&mut app, act);
         }
@@ -1930,10 +2075,7 @@ pub fn run_window(w: Window) -> io::Result<()> {
             },
             Event::Key(key) => app.key(key),
             Event::Mouse(mouse) => app.mouse(mouse),
-            Event::Paste(text) => {
-                app.paste(&text);
-                None
-            }
+            Event::Paste(text) => app.paste(&text),
             _ => None,
         };
         match act {
@@ -1959,6 +2101,12 @@ pub fn run_window(w: Window) -> io::Result<()> {
                     if !desktop::copy(&words) {
                         let _ = tell.send(News::NotCopied(words));
                     }
+                });
+            }
+            Some(Do::Paste) => {
+                let tell = outside.tell.clone();
+                std::thread::spawn(move || {
+                    let _ = tell.send(News::Pasted(desktop::copied()));
                 });
             }
             // Beside what is on its way: it changes nothing here.
@@ -2119,6 +2267,7 @@ impl Outside {
             match news {
                 News::View(view) => self.take_in(app, view),
                 News::Start(line) => app.show_start(line),
+                News::Files(files) => app.show_files(files),
                 News::Looked(view) => {
                     app.show_looking(false);
                     self.take_in(app, view);
@@ -2147,6 +2296,7 @@ impl Outside {
                     app.say(said.to_string(), true);
                 }
                 News::Changes(of, read) => app.show_changes(&of, read),
+                News::Pasted(copied) => app.pasted(copied),
                 News::NoBrowser(port) => {
                     let page = address(port);
                     app.say(format!("No browser opens here. It is at {page}."), false);
@@ -2223,6 +2373,7 @@ impl Outside {
     fn start(&mut self, app: &mut App, act: Do) {
         app.begin(&act);
         let (tell, view) = (self.tell.clone(), app.view.clone());
+        let images = app.images.clone();
         let (root, project) = (self.w.root.clone(), self.w.project.clone());
         std::thread::spawn(move || {
             if let Do::Remove(id) = act {
@@ -2230,7 +2381,7 @@ impl Outside {
                 let _ = tell.send(News::Removed(id, outcome, data::read(&root, &project)));
                 return;
             }
-            let outcome = carry_out(&root, &project, &view, act);
+            let outcome = carry_out(&root, &project, &view, &images, act);
             let _ = tell.send(News::Did(outcome, data::read(&root, &project)));
         });
     }
@@ -2264,6 +2415,13 @@ fn find_start(w: &Window, tell: &Sender<News>) {
     let (project, tell) = (w.project.clone(), tell.clone());
     std::thread::spawn(move || {
         let _ = tell.send(News::Start(data::start_line(&project)));
+    });
+}
+
+fn find_files(w: &Window, tell: &Sender<News>) {
+    let (project, tell) = (w.project.clone(), tell.clone());
+    std::thread::spawn(move || {
+        let _ = tell.send(News::Files(data::files_of(&project, data::MOST_FILES)));
     });
 }
 
@@ -2301,9 +2459,15 @@ fn remove(root: &Path, id: &str) -> Result<(), String> {
     })
 }
 
-fn carry_out(root: &Path, project: &Path, view: &View, act: Do) -> Result<Outcome, String> {
+fn carry_out(
+    root: &Path,
+    project: &Path,
+    view: &View,
+    images: &Images,
+    act: Do,
+) -> Result<Outcome, String> {
     if let Do::Start(words) = act {
-        let made = start_goal(root, project, &words);
+        let made = start_goal_with(root, project, &words, images);
         return made.map(|_| Outcome::Seen).map_err(|e| {
             let why = last_line(&plain(e));
             format!("I could not copy the project: {why}. Nothing was changed.")
@@ -2322,16 +2486,8 @@ fn carry_out(root: &Path, project: &Path, view: &View, act: Do) -> Result<Outcom
     let home = view.home.as_deref().ok_or(NO_ANSWER)?;
     let decide = |decision| OwnerCommand::Decide { decision };
     match act {
-        Do::Say(text) => {
-            let instead_of = None;
-            send(home, decide(OwnerDecision::Say { text, instead_of }))?;
-            Ok(Outcome::Sent)
-        }
-        Do::SayInstead(of, text) => {
-            let instead_of = Some(of);
-            send(home, decide(OwnerDecision::Say { text, instead_of }))?;
-            Ok(Outcome::Sent)
-        }
+        Do::Say(text) => say(home, text, None, images),
+        Do::SayInstead(of, text) => say(home, text, Some(of), images),
         Do::Interrupt => send(home, OwnerCommand::Interrupt).map(|()| Outcome::Seen),
         Do::Stop => send(home, OwnerCommand::Stop).map(|()| Outcome::Seen),
         Do::GoOn => {
@@ -2352,12 +2508,33 @@ fn carry_out(root: &Path, project: &Path, view: &View, act: Do) -> Result<Outcom
         | Do::Remove(_)
         | Do::AskModels
         | Do::Copy(_)
+        | Do::Paste
         | Do::OpenPage(_)
         | Do::Notify(_)
         | Do::ReadChanges(_)
         | Do::Keeper(_)
         | Do::Start(_) => Ok(Outcome::Seen),
     }
+}
+
+/// The images first: who reads the words finds them.
+fn say(
+    home: &Path,
+    text: String,
+    instead_of: Option<String>,
+    images: &Images,
+) -> Result<Outcome, String> {
+    let (text, made) = keep(home, &text, images).map_err(|e| {
+        let why = last_line(&plain(e));
+        format!("I could not keep the image: {why}. Nothing was sent.")
+    })?;
+    let decision = OwnerDecision::Say { text, instead_of };
+    let sent = send(home, OwnerCommand::Decide { decision });
+    // Where the words may have arrived after all, they stay.
+    if sent.as_ref().is_err_and(|why| why != NOT_KNOWN) {
+        forget(&made);
+    }
+    sent.map(|()| Outcome::Sent)
 }
 
 fn send(home: &Path, command: OwnerCommand) -> Result<(), String> {
@@ -2422,9 +2599,39 @@ mod tests {
         };
         let stop = dir.path().join("STOP");
         for (act, is_stopped) in [(Do::Stop, true), (Do::GoOn, false)] {
-            let done = carry_out(dir.path(), dir.path(), &view, act);
+            let done = carry_out(dir.path(), dir.path(), &view, &Images::new(), act);
             assert_eq!(done, Ok(Outcome::Seen));
             assert_eq!(stop.exists(), is_stopped);
         }
+    }
+
+    #[test]
+    fn an_image_is_kept_with_the_words_that_arrive_and_with_no_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let mut ledger = Ledger::open(home).unwrap();
+        record_charter(&mut ledger, GOAL, "x").unwrap();
+        drop(ledger);
+        let view = View {
+            home: Some(home.to_path_buf()),
+            ..View::default()
+        };
+        let image = |bytes: &[u8]| Image {
+            kind: "png".to_string(),
+            bytes: Arc::new(bytes.to_vec()),
+        };
+        let images = Images::from([(1, image(b"one")), (2, image(b"two"))]);
+        let does = |act| carry_out(home, home, &view, &images, act);
+        let kept = || std::fs::read_dir(home.join("images")).unwrap().count();
+        let like = "Like [image 2]".to_string();
+        assert!(does(Do::SayInstead("n7".to_string(), like.clone())).is_err());
+        assert_eq!(kept(), 0);
+        assert_eq!(does(Do::Say(like)), Ok(Outcome::Sent));
+        assert_eq!(std::fs::read(home.join("images/2.png")).unwrap(), b"two");
+        let instead = Do::SayInstead(GOAL.to_string(), "Make [image 1]".to_string());
+        assert_eq!(does(instead), Ok(Outcome::Sent));
+        let ledger = Ledger::open(home).unwrap();
+        let goal = hx_core::keeper::talk(&ledger).unwrap().goal;
+        assert_eq!((goal.as_str(), kept()), ("Make [image 1]", 2));
     }
 }

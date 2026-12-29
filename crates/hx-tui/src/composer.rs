@@ -76,6 +76,28 @@ impl Composer {
         i
     }
 
+    /// The word in which the cursor stands, when it begins with an `@`: where that is, and what is
+    /// typed between it and the cursor.
+    pub fn at_word(&self) -> Option<(usize, String)> {
+        let before: Vec<char> = self.text.chars().take(self.cursor).collect();
+        let space = before.iter().rposition(|c| c.is_whitespace());
+        let at = space.map_or(0, |space| space + 1);
+        let typed = before[at..].strip_prefix(&['@'])?;
+        Some((at, typed.iter().collect()))
+    }
+
+    /// Puts this in the place of what stands after that `@`, and a space behind it.
+    pub fn fill_at_word(&mut self, path: &str) {
+        let Some((at, _)) = self.at_word() else {
+            return;
+        };
+        let rest = self.text.chars().skip(self.cursor);
+        let mut end = self.cursor + rest.take_while(|c| !c.is_whitespace()).count();
+        end += usize::from(self.text.chars().nth(end) == Some(' '));
+        self.remove(at + 1, end);
+        self.insert(&format!("{path} "));
+    }
+
     /// Returns whether the key was one of the editor's. Enter alone is not: it sends.
     pub fn key(&mut self, key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -202,6 +224,26 @@ mod tests {
         press(&mut c, KeyCode::End, KeyModifiers::NONE);
         press(&mut c, KeyCode::Char('w'), KeyModifiers::CONTROL);
         assert_eq!(c.text(), "Héllo ");
+    }
+
+    #[test]
+    fn a_name_is_filled_in_after_an_at_that_begins_a_word() {
+        let mut c = Composer::with("é a@b.c @sr then");
+        assert_eq!(c.at_word(), None);
+        for _ in 0..5 {
+            press(&mut c, KeyCode::Left, KeyModifiers::NONE);
+        }
+        assert_eq!(c.at_word(), Some((8, "sr".to_string())));
+        press(&mut c, KeyCode::Left, KeyModifiers::NONE);
+        assert_eq!(c.at_word(), Some((8, "s".to_string())));
+        c.fill_at_word("src/a b.rs");
+        assert_eq!(c.text(), "é a@b.c @src/a b.rs then");
+        c.insert("|");
+        assert_eq!(c.text(), "é a@b.c @src/a b.rs |then");
+        for (text, word) in [("a@b", None), ("@", Some("")), ("a\n@b", Some("b"))] {
+            let word = word.map(String::from);
+            assert_eq!(Composer::with(text).at_word().map(|w| w.1), word, "{text}");
+        }
     }
 
     #[test]

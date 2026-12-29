@@ -740,6 +740,39 @@ fn a_proof_in_an_empty_folder_arrives_as_a_folder() {
     ends_it(&place, w);
 }
 
+/// The words, the image and the name of the file arrive together, and nothing else does.
+#[test]
+fn a_goal_begins_with_an_image_and_the_name_of_a_file() {
+    let place = Place::new("text");
+    fs::write(place.project().join("first-try.txt"), "x").unwrap();
+    let picture = place.top().join("a sketch.png");
+    fs::write(&picture, "picture").unwrap();
+    let mut w = connect(&place, &[]);
+    let drops = |w: &mut Window| {
+        let path = picture.display().to_string().replace(' ', "\\ ");
+        w.types(&format!("\x1b[200~{path}\x1b[201~"));
+    };
+    drops(&mut w);
+    w.types(", ");
+    drops(&mut w);
+    w.sees(&["[image 1], [image 2]"]);
+    w.types(&"\x7f".repeat("[image 2]".len()));
+    w.types("a story as in @ftry");
+    w.sees(&["enter select", "first-try.txt"]);
+    w.types("\r");
+    w.sees(&["enter start"]);
+    w.types("\r");
+    let said = "[image 1], a story as in @first-try.txt";
+    w.sees(&["Chat", said]);
+    let (_, goal) = place.with_ledger(|l| load_charter(l, GOAL));
+    assert_eq!(goal, said);
+    let kept = fs::read_dir(place.home().join("images")).unwrap();
+    let kept: Vec<_> = kept.map(|e| e.unwrap().path()).collect();
+    assert_eq!(kept, [place.home().join("images/1.png")]);
+    assert_eq!(fs::read(&kept[0]).unwrap(), b"picture");
+    ends_it(&place, w);
+}
+
 /// Its own tool signs it out, and its number is not given again.
 #[test]
 fn an_account_is_removed() {

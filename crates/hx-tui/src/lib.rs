@@ -13,5 +13,6 @@ mod terminal;
 mod text;
 pub mod theme;
 
+pub use desktop::Copied;
 pub use fx::Depth;
 pub use text::is_clean;

@@ -2748,6 +2748,42 @@ fn an_answer_carries_what_the_owner_wrote_meanwhile() {
     assert_eq!(r.keeper().unwrap().why.as_deref(), Some(NOTHING));
 }
 
+/// Where an image is stands beside the words of the owner that name it, and nowhere else.
+#[test]
+fn the_keeper_is_told_where_the_images_of_the_owner_are() {
+    let mut r = Rig::new(&["claude-1"]);
+    let folder = r.home.join("images");
+    let told = |name: &str| {
+        let folder = folder.display();
+        format!("the file N in `{folder}`, such as `{name}`.")
+    };
+    write(&r.home, "images/1.png", "");
+    write(&r.home, "images/2.jpg", "");
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    assert!(!r.prompt(&keeper).contains("[image N]"));
+    r.owner_says("Like [image 1].");
+    let said = r.asks(&keeper, &["say", "I look at [image 2]."]);
+    let wrote = "said\nThe owner wrote: \"Like [image 1].\"\n`[image N]` in the owner's words";
+    assert!(said.starts_with(wrote), "{said}");
+    assert!(said.contains(&told("1.png")), "{said}");
+    assert_eq!(r.asks(&keeper, &["say", "Yes."]), "said");
+    r.end(&keeper, "");
+    let prompt = r.prompt(&r.keeper().unwrap());
+    assert!(prompt.contains("owner: Like [image 1].\n"));
+    assert!(prompt.contains(&told("1.png")), "{prompt}");
+
+    // Nothing is said of one that is not there.
+    r.owner_goes_back(GOAL, "Make [image 3].").unwrap();
+    r.tick();
+    let prompt = r.prompt(&r.keeper().unwrap());
+    assert!(!prompt.contains("[image N]"), "{prompt}");
+    r.owner_goes_back(GOAL, "Make [image 2].").unwrap();
+    r.tick();
+    let prompt = r.prompt(&r.keeper().unwrap());
+    assert!(prompt.contains(&told("2.jpg")), "{prompt}");
+}
+
 /// A tool ends a command that takes long, and nobody reads what hx answers it later.
 #[test]
 fn what_the_owner_wrote_is_not_lost_in_an_answer_that_comes_late() {

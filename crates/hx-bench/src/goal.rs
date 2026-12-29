@@ -10,6 +10,7 @@ use hx_core::{is_open, record_charter, sha256_hex, CharterState, Ledger};
 use serde_json::json;
 
 use crate::common::{atomic_write_json, Result};
+use crate::images::{keep, Images};
 use crate::records::{is_engine_running, open_verified_ledger};
 use crate::versions::{make_whole, project_of, short_name, Versions};
 
@@ -26,6 +27,16 @@ pub fn find_goal(root: &Path, project: &Path) -> Result<Option<PathBuf>> {
 
 /// Makes the home of a new goal, or returns the one that somebody else made first.
 pub fn start_goal(root: &Path, project: &Path, words: &str) -> Result<PathBuf> {
+    start_goal_with(root, project, words, &Images::new())
+}
+
+/// The same with the images that the words name.
+pub fn start_goal_with(
+    root: &Path,
+    project: &Path,
+    words: &str,
+    images: &Images,
+) -> Result<PathBuf> {
     let project = project_of(project)?;
     check_place(root, &project)?;
     let goals = goals_of(root, &project);
@@ -34,7 +45,7 @@ pub fn start_goal(root: &Path, project: &Path, words: &str) -> Result<PathBuf> {
     if let Some(open) = find_goal(root, &project)? {
         return Ok(open);
     }
-    let made = make_whole(&home, |new| fill(new, &project, words));
+    let made = make_whole(&home, |new| fill(new, &project, words, images));
     match made {
         Err(_) if home.exists() => {}
         made => made?,
@@ -60,7 +71,7 @@ fn works_with(home: &Path, account: &str) -> Result<bool> {
 }
 
 /// Writes a home. It is renamed afterwards, so no file in it may hold its path.
-fn fill(home: &Path, project: &Path, words: &str) -> Result<()> {
+fn fill(home: &Path, project: &Path, words: &str, images: &Images) -> Result<()> {
     let kept = Versions::open(home).start(project)?;
     let goal = GoalFile {
         project: project.to_path_buf(),
@@ -72,6 +83,7 @@ fn fill(home: &Path, project: &Path, words: &str) -> Result<()> {
     // TOML allows no control characters but these two.
     let is_kept = |c: &char| matches!(c, '\n' | '\t') || !c.is_control();
     let words: String = words.chars().filter(is_kept).collect();
+    let (words, _) = keep(home, &words, images)?;
     record_charter(&mut ledger, GOAL, &words)?;
     let active = json!({"id": GOAL, "state": CharterState::Active.as_str()});
     ledger.append("charter.changed", "owner", active)?;

@@ -10,25 +10,27 @@ use std::mem::take;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 
 use chrono::{Local, TimeDelta, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use example::{
-    account, app, changes, closed, cut_off, did, does, here, models, more, paid, press, says,
-    scenes, Home,
+    account, app, changes, closed, cut_off, did, does, here, models, more, names, paid, press,
+    says, scenes, Home,
 };
 use hx_adapters::accounts::{Account, Closed, Removal, Window, FAILED_LAST, FIVE_HOURS, WEEK};
 use hx_adapters::activity::Changed;
 use hx_adapters::ProviderKind;
 use hx_bench::ask::clock;
+use hx_bench::images::{Image, IMAGE_MAX_BYTES};
 use hx_bench::notices;
 use hx_bench::versions::Changes;
 use hx_core::keeper::{SessionState, Status};
-use hx_tui::alpha::data::{papers, read_goal, start_line, View};
+use hx_tui::alpha::data::{files_of, papers, read_goal, start_line, View, MOST_FILES};
 use hx_tui::alpha::screens::{screen_of, sentence, Screen};
 use hx_tui::alpha::{App, Between, Do};
 use hx_tui::theme::{heat_ink, FAINT, IN, INK, OUT, RAISED, STOP};
-use hx_tui::{is_clean, Depth};
+use hx_tui::{is_clean, Copied, Depth};
 use ratatui::backend::TestBackend;
 use ratatui::style::Modifier;
 use ratatui::Terminal;
@@ -1410,6 +1412,289 @@ fn a_paste_that_is_too_long_is_said_to_be() {
     assert!(!words(&mut a).contains("did not fit"));
     a.paste("12345");
     assert!(words(&mut a).contains("The last 5 characters did not fit."));
+}
+
+fn image(words: &str) -> Copied {
+    Copied::Image(Image {
+        kind: "png".to_string(),
+        bytes: Arc::new(words.as_bytes().to_vec()),
+    })
+}
+
+/// Ctrl+V, and what is on the clipboard then.
+fn pastes(a: &mut App, copied: Copied) {
+    let ctrl_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL);
+    assert_eq!(a.key(ctrl_v), Some(Do::Paste));
+    a.pasted(Ok(copied));
+}
+
+#[test]
+fn an_image_is_a_piece_of_the_text() {
+    let mut h = at_rest();
+    std::fs::create_dir(h.dir.path().join("images")).unwrap();
+    std::fs::write(h.dir.path().join("images/2.png"), "").unwrap();
+    let mut a = app(h.view());
+    a.paste("Like ");
+    pastes(&mut a, image("three"));
+    // It is deleted like any other text, and the next one has its number.
+    press(&mut a, &[KeyCode::Backspace]);
+    assert_eq!(a.composer.text(), "Like [image 3");
+    pastes(&mut a, image("three"));
+    assert_eq!(a.composer.text(), "Like [image 3[image 3]");
+    a.composer
+        .key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    pastes(&mut a, image("three"));
+    a.paste(" or ");
+    pastes(&mut a, image("four"));
+    let said = "[image 3] or [image 4]";
+    assert!(words(&mut a).contains(said));
+    assert_eq!(enter(&mut a), Some(Do::Say(said.to_string())));
+    // While that is on its way its numbers are taken.
+    pastes(&mut a, image("five"));
+    assert_eq!(a.composer.text(), "[image 5]");
+    a.end(Some("No answer yet.".to_string()));
+    assert_eq!(a.composer.text(), format!("{said}\n[image 5]"));
+
+    h.message("n9", "owner", said, None);
+    let mut a = app(h.view());
+    assert!(words(&mut a).contains(said), "the talk shows it too");
+}
+
+#[test]
+fn what_was_copied_goes_with_the_words_that_it_was_pasted_into() {
+    let mut a = app(at_rest().view());
+    // In Workers and Settings a paste opens the chat, as any other.
+    press(&mut a, &[KeyCode::Tab]);
+    a.paste("As here: ");
+    // Some terminals send this when no text was copied.
+    assert_eq!(a.paste(""), Some(Do::Paste));
+    assert_eq!(enter(&mut a), None, "it is still being read");
+    a.pasted(Ok(image("one")));
+    let said = "As here: [image 1]".to_string();
+    assert_eq!(enter(&mut a), Some(Do::Say(said)));
+    a.end(None);
+
+    pastes(&mut a, Copied::Text("words".to_string()));
+    assert_eq!(a.composer.text(), "words");
+    pastes(&mut a, Copied::Nothing);
+    assert!(words(&mut a).contains("There is no image and no text on the clipboard"));
+    assert_eq!(a.paste(""), Some(Do::Paste));
+    a.pasted(Err(std::io::Error::other("xclip is missing")));
+    assert!(words(&mut a).contains("I could not paste what you copied: xclip is missing."));
+    assert_eq!(enter(&mut a), Some(Do::Say("words".to_string())));
+    a.end(None);
+
+    // Two at once: the words wait for both.
+    assert_eq!(a.paste(""), Some(Do::Paste));
+    assert_eq!(a.paste(""), Some(Do::Paste));
+    a.pasted(Ok(image("one")));
+    assert_eq!(enter(&mut a), None, "the second one is still being read");
+    a.pasted(Ok(image("one")));
+    let said = "[image 1][image 2]".to_string();
+    assert_eq!(enter(&mut a), Some(Do::Say(said)));
+    a.end(None);
+
+    // Where there is no field nothing is read.
+    choose(&mut a, "Accounts");
+    assert_eq!(a.paste(""), None);
+}
+
+#[test]
+fn an_image_that_is_dropped_on_the_window_is_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a shot.png");
+    std::fs::write(&file, "one").unwrap();
+    let path = file.display().to_string();
+    let mut a = app(no_goal(&["claude-1"]));
+    a.paste("Make it like ");
+    a.paste(&path.replace(' ', "\\ "));
+    let typed = "Make it like [image 1]";
+    assert_eq!(a.composer.text(), typed);
+    a.paste(&format!(", see {path}"));
+    assert_eq!(a.composer.text(), format!("{typed}, see {path}"));
+    a.composer = Default::default();
+    let large = std::fs::File::create(&file).unwrap();
+    large.set_len(IMAGE_MAX_BYTES + 1).unwrap();
+    a.paste(&path);
+    assert_eq!(a.composer.text(), path);
+    let why = "I took only the path of this image: it is larger than 20 MB.";
+    assert!(words(&mut a).contains(why));
+}
+
+#[test]
+fn a_file_is_named_with_an_at_and_a_few_letters() {
+    // In the chat, and where the goal is written.
+    for view in [at_rest().view(), no_goal(&["claude-1"])] {
+        let mut a = app(view);
+        names(&mut a, "See @order");
+        let all = rows(&mut a, (80, 24)).join("\n");
+        let at = |words: &str| {
+            all.find(words)
+                .unwrap_or_else(|| panic!("no {words} in {all}"))
+        };
+        assert!(at("old/order.py") < at("app/orders.py"));
+        assert!(at("app/orders.py") < at("checks/orders/prices.txt"));
+        assert!(!all.contains("prices.py") && all.contains("enter select"));
+
+        let typed = |a: &App| a.composer.text().to_string();
+        press(&mut a, &[KeyCode::Down, KeyCode::Down, KeyCode::Up]);
+        assert_eq!(enter(&mut a), None, "it chooses and does not send");
+        assert_eq!(typed(&a), "See @app/orders.py ");
+        assert!(!words(&mut a).contains("old/order.py"));
+        // More letters choose anew, and Tab does the same as Enter.
+        a.composer.insert("and @pric");
+        words(&mut a);
+        press(&mut a, &[KeyCode::Down, KeyCode::Char('e')]);
+        words(&mut a);
+        press(&mut a, &[KeyCode::Tab]);
+        assert_eq!(typed(&a), "See @app/orders.py and @app/prices.py ");
+        assert!(matches!(enter(&mut a), Some(Do::Say(_) | Do::Start(_))));
+    }
+}
+
+#[test]
+fn esc_closes_the_list_of_files_and_nothing_else() {
+    let mut h = at_rest();
+    h.session("w4", None, "claude-1");
+    let mut a = app(h.view());
+    names(&mut a, "See @ord");
+    assert_eq!(esc(&mut a), None, "the keeper goes on");
+    assert!(!words(&mut a).contains("old/order.py"));
+    assert_eq!(a.composer.text(), "See @ord");
+    // It stays closed for this name, and the keys do what they do without it.
+    press(&mut a, &[KeyCode::Char('e')]);
+    assert!(!words(&mut a).contains("old/order.py"));
+    assert_eq!(enter(&mut a), Some(Do::Say("See @orde".to_string())));
+    a.end(None);
+    a.composer.insert("@ord");
+    assert!(words(&mut a).contains("old/order.py"));
+    esc(&mut a);
+    assert_eq!(esc(&mut a), Some(Do::Interrupt));
+}
+
+#[test]
+fn without_a_file_that_fits_the_keys_do_what_they_do_else() {
+    for typed in ["me@order", "@", "@nothing", "@old/order.py", "@order "] {
+        let mut a = app(at_rest().view());
+        names(&mut a, "@ord");
+        a.composer = Default::default();
+        a.composer.insert(typed);
+        assert!(!words(&mut a).contains("enter select"), "{typed}");
+        let said = typed.trim().to_string();
+        assert_eq!(enter(&mut a), Some(Do::Say(said)), "{typed}");
+    }
+    // What Up brings back is no name that is being typed.
+    let mut h = at_rest();
+    h.message("n8", "owner", "First.", None);
+    h.message("n9", "owner", "Ask @ord", None);
+    let mut a = app(h.view());
+    names(&mut a, "@ord");
+    a.composer = Default::default();
+    for said in ["Ask @ord", "First."] {
+        words(&mut a);
+        press(&mut a, &[KeyCode::Up]);
+        assert_eq!(a.composer.text(), said);
+    }
+}
+
+/// The keys that move in the text get through a name, and what hx puts into the field is as it was.
+#[test]
+fn a_name_that_nobody_is_typing_opens_no_list() {
+    let mut h = at_rest();
+    h.message("n9", "owner", "Ask @ord", None);
+    let mut a = app(h.view());
+    names(&mut a, "@ord");
+    a.composer = Default::default();
+    a.composer.insert("one\n@old/order.py\ntwo");
+    for _ in 0..2 {
+        words(&mut a);
+        press(&mut a, &[KeyCode::Up]);
+    }
+    a.composer.insert("|");
+    assert_eq!(a.composer.text(), "one|\n@old/order.py\ntwo");
+
+    // It did not arrive, and the next Enter sends the same words.
+    let said = || Some(Do::Say("Ask @ord".to_string()));
+    a.composer = Default::default();
+    a.composer.insert("Ask @ord");
+    words(&mut a);
+    esc(&mut a);
+    assert_eq!(enter(&mut a), said());
+    words(&mut a);
+    a.end(Some("No answer yet.".to_string()));
+    assert!(!words(&mut a).contains("enter select"));
+    assert_eq!(enter(&mut a), said());
+    a.end(None);
+
+    // Neither does it when the owner goes back to it.
+    words(&mut a);
+    for code in [KeyCode::Esc, KeyCode::Esc, KeyCode::Up, KeyCode::Enter] {
+        press(&mut a, &[code]);
+        words(&mut a);
+    }
+    press(&mut a, &[KeyCode::Enter]);
+    assert_eq!(a.composer.text(), "Ask @ord");
+    assert!(!words(&mut a).contains("enter select"));
+}
+
+#[test]
+fn a_file_is_taken_with_the_mouse() {
+    let mut a = app(at_rest().view());
+    names(&mut a, "See @ord");
+    assert_eq!(click(&mut a, "app/orders.py"), None);
+    assert_eq!(a.composer.text(), "See @app/orders.py ");
+}
+
+#[test]
+fn the_files_are_read_when_a_name_begins_and_again_after_a_while() {
+    let mut a = app(at_rest().view());
+    a.composer.insert("me@");
+    assert!(!a.wants_files());
+    a.composer.insert(" @");
+    assert!(a.wants_files());
+    assert!(!a.wants_files(), "they are on their way");
+    a.show_files(vec!["new.txt".to_string()]);
+    a.composer.insert("n");
+    assert!(words(&mut a).contains("new.txt"));
+    assert!(!a.wants_files());
+    a.now += TimeDelta::minutes(2);
+    assert!(a.wants_files());
+    a.show_files(vec!["newer.txt".to_string()]);
+    assert!(words(&mut a).contains("newer.txt"));
+}
+
+#[test]
+fn the_files_are_those_that_git_names_and_else_those_that_are_not_hidden() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path();
+    for file in ["b.txt", "in/é a.txt", "in/.hidden", "out/big.bin", ".rules"] {
+        let file = project.join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "x").unwrap();
+    }
+    symlink("in", project.join("link")).unwrap();
+    let all = ["b.txt", "in/é a.txt", "link", "out/big.bin"];
+    assert_eq!(files_of(project, MOST_FILES), all);
+    git(project, &["init", "-q"]);
+    std::fs::write(project.join(".gitignore"), "out/\n").unwrap();
+    git(project, &["add", "b.txt", ".gitignore"]);
+    let named = [
+        ".gitignore",
+        ".rules",
+        "b.txt",
+        "in/.hidden",
+        "in/é a.txt",
+        "link",
+    ];
+    assert_eq!(files_of(project, MOST_FILES), named);
+    // Of too many those near the top stay, however many new ones lie below them.
+    std::fs::create_dir_all(project.join("a/lot")).unwrap();
+    for n in 0..9 {
+        std::fs::write(project.join(format!("a/lot/{n}")), "x").unwrap();
+    }
+    let near = [".gitignore", ".rules", "b.txt", "link"];
+    assert_eq!(files_of(project, 4), near);
+    assert!(files_of(&project.join("nowhere"), MOST_FILES).is_empty());
 }
 
 #[test]

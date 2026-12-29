@@ -46,7 +46,7 @@ use crate::common::{
 };
 use crate::engine::Engine;
 use crate::instrument::{copy_folder, instrument_dir};
-use crate::keeper_prompt::{keeper_prompt, talk_to_read, worker_prompt};
+use crate::keeper_prompt::{about_images, keeper_prompt, talk_to_read, worker_prompt};
 use crate::leftovers::end_leftovers;
 use crate::notices::{Notices, Notify};
 use crate::records::Records;
@@ -907,7 +907,15 @@ impl KeeperLoop {
             fs::write(folder.join("notes.md"), "")?;
         }
         let talk = talk(ledger)?;
-        let (said, whole) = talk_to_read(&talk.goal, &talk.messages);
+        let (mut said, whole) = talk_to_read(&talk.goal, &talk.messages);
+        let by_owner = talk.messages.iter().filter(|m| m.who == Who::Owner);
+        let by_owner = [talk.goal.as_str()]
+            .into_iter()
+            .chain(by_owner.map(|m| m.text.as_str()));
+        let images = about_images(records.home_dir(), by_owner);
+        if !images.is_empty() {
+            said += &format!("{images}\n\n");
+        }
         // Anew each time: what the owner took back is not in it any more.
         remove(&folder.join("talk.md"))?;
         if let Some(whole) = whole {

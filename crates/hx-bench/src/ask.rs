@@ -32,6 +32,7 @@ use crate::keeper_loop::{
     find_task, find_version, fresh_dir, last_of_owner, record, refused, what_they_said,
     write_program, KeeperLoop, Over,
 };
+use crate::keeper_prompt::about_images;
 use crate::notices::Need;
 use crate::records::Records;
 use crate::versions::HandedOver;
@@ -605,7 +606,7 @@ impl KeeperLoop {
             return Ok(());
         };
         let more = match live.session.role {
-            Role::Keeper => self.new_words(&messages(records.ledger())?),
+            Role::Keeper => self.new_words(records.home_dir(), &messages(records.ledger())?),
             Role::Worker => String::new(),
         };
         self.ask_models(&live.folder, request.to_string(), account, more, now);
@@ -669,7 +670,7 @@ impl KeeperLoop {
         let mut reply = Reply::new(request, done);
         if role == Role::Keeper {
             let all = messages(records.ledger())?;
-            reply.text += &self.new_words(&all);
+            reply.text += &self.new_words(records.home_dir(), &all);
             if !is_late {
                 self.told = last_of_owner(&all);
             }
@@ -684,15 +685,21 @@ impl KeeperLoop {
     }
 
     /// What the owner wrote since the keeper was last told, so that a long session hears it too.
-    fn new_words(&self, all: &[Message]) -> String {
+    fn new_words(&self, home: &Path, all: &[Message]) -> String {
         let from = match &self.told {
             Some(told) => all.iter().position(|m| m.id == *told).map_or(0, |i| i + 1),
             None => 0,
         };
         let by_owner = |m: &&Message| m.who == Who::Owner;
         let new = all[from..].iter().filter(by_owner);
-        new.map(|m| format!("\nThe owner wrote: \"{}\"", m.text))
-            .collect()
+        let new = new.map(|m| m.text.as_str());
+        let said = |text| format!("\nThe owner wrote: \"{text}\"");
+        let mut words: String = new.clone().map(said).collect();
+        let images = about_images(home, new);
+        if !images.is_empty() {
+            words += &format!("\n{images}");
+        }
+        words
     }
 
     fn open_task(

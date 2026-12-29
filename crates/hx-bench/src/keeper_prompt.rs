@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 use hx_core::keeper::{Instrument, Message, Who};
 
+use crate::images::file_of;
+
 /// The keeper's sentence on honest conduct: nothing in the code enforces it.
 const KEEPER_HONESTY: &str = "Do not fake numbers or help anyone look better than they are; if the honest result is bad, that is what the owner wants to know.";
 
@@ -66,6 +68,16 @@ fn line_of(who: Who, text: &str) -> String {
     };
     // Set in, so that a line of a long message cannot be read as the next message.
     format!("{who}: {}\n", text.replace('\n', "\n  "))
+}
+
+/// Where the images are that these words of the owner name. Empty when none of them is there.
+pub fn about_images<'a>(home: &Path, words: impl IntoIterator<Item = &'a str>) -> String {
+    let Some(file) = file_of(home, words) else {
+        return String::new();
+    };
+    let folder = file.parent().unwrap_or(home).display();
+    let name = file.file_name().unwrap_or_default().display();
+    format!("`[image N]` in the owner's words is a picture: the file N in `{folder}`, such as `{name}`. Open it to see it, and give its path to a worker who needs it.")
 }
 
 /// `said` is the talk of [`talk_to_read`], `since` is what has happened since the last session, and
