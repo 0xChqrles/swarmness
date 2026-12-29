@@ -467,7 +467,7 @@ impl KeeperLoop {
         session.words = (!words.is_empty()).then(|| words.join("; "));
         if session.role == Role::Keeper && end == SessionEnd::Ended {
             session.seen = was_told.into_iter().collect();
-            self.notices.has_keeper();
+            self.notices.lacks_nobody();
         }
         forget_who_failed(&mut session);
         record(records, "session.changed", &session)?;
@@ -639,7 +639,7 @@ impl KeeperLoop {
         let mut live = self.live.values();
         if let Some(keeper) = live.find(|l| l.session.role == Role::Keeper) {
             if mono.saturating_sub(keeper.began_at) >= SERVES {
-                self.notices.has_keeper();
+                self.notices.lacks_nobody();
             }
             return Ok(false);
         }
@@ -649,6 +649,7 @@ impl KeeperLoop {
             .collect();
         let all = self.config.tools.accounts()?;
         let Some(why) = wake_reason(records.ledger(), &all, &silent, now)? else {
+            self.notices.lacks_nobody();
             return Ok(false);
         };
         let choice = self.config.tools.keeper_choice()?;

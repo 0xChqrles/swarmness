@@ -3868,6 +3868,35 @@ fn the_owner_is_called_once_when_nobody_can_be_the_keeper() {
 }
 
 #[test]
+fn what_was_missed_before_nobody_was_needed_does_not_count() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    // Each time the owner stops the keeper before it has done anything, and writes hours later.
+    for has_heard in [false, true] {
+        let until = r.clock.now() + Duration::hours(1);
+        r.end_as(&r.keeper().unwrap(), limit(until));
+        r.pass(14);
+        assert_eq!(r.shown(), [""; 0]);
+        if has_heard {
+            r.pass(1);
+            assert_eq!(r.shown(), [NO_KEEPER]);
+        }
+        r.clock.set(until);
+        r.tick();
+        let now = r.clock.now();
+        r.sup().interrupt_keeper(now).unwrap();
+        r.pass(120);
+        assert_eq!(r.shown(), [""; 0], "it waits for the owner");
+        r.owner_says("Go on.");
+        r.tick();
+    }
+    let until = r.clock.now() + Duration::hours(1);
+    r.end_as(&r.keeper().unwrap(), limit(until));
+    r.pass(15);
+    assert_eq!(r.shown(), [NO_KEEPER]);
+}
+
+#[test]
 fn a_keeper_that_fails_once_calls_nobody_and_one_that_fails_each_time_does() {
     let mut r = Rig::new(&["claude-1"]);
     r.tick();

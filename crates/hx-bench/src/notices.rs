@@ -106,7 +106,8 @@ impl Notices {
         self.lacks = true;
     }
 
-    pub(crate) fn has_keeper(&mut self) {
+    /// There is one, or no reason for one: the next time that nobody can be it is another one.
+    pub(crate) fn lacks_nobody(&mut self) {
         (self.lacks, self.lacked, self.is_told) = (false, Duration::ZERO, false);
     }
 

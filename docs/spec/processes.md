@@ -34,7 +34,7 @@ The engine calls the owner with a notification of the system, with or without a 
 
 | When | Text |
 |---|---|
-| there is a reason to start a keeper, and for 15 minutes (PROPOSED) in which the computer was awake nobody could be it. It is said once, and again only after there was a keeper: one that ended by itself, or was at work for a minute (PROPOSED). So one failure and its rest of 10 minutes say nothing, and a keeper that fails at once each time is told of | "The keeper cannot go on. Open hx to see why." |
+| there is a reason to start a keeper, and for 15 minutes (PROPOSED) in which the computer was awake nobody could be it. It is said once, and again only after there was a keeper, one that ended by itself or was at work for a minute (PROPOSED), or no reason to start one. Then the 15 minutes begin again too. So one failure and its rest of 10 minutes say nothing, and a keeper that fails at once each time is told of | "The keeper cannot go on. Open hx to see why." |
 | the keeper said something with [`--needs-answer`](keeper.md#requests) | "The keeper needs an answer." |
 | a version was given | "There is a result." |
 
