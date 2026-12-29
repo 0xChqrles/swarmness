@@ -14,7 +14,7 @@ The home of a goal is `goals/<name of the project>-<8 hex>/<n>/` under hx's root
 - **What a version holds** is everything in the folder but what the project's own `.gitignore` names. The owner's ignore file for all projects does not count: it could drop a folder that the project needs. What is left out is named with the version (`left_out`, at most 100 names).
 - **The owner's list of commits** says what was done: the first line of the message is that of the worker's last words, or of its task when it said nothing, cut to 70 characters. `Version t3.2` stands below.
 - **A repository inside the project** stays the name that the start had, and a new one is left out. hx never lets git look into one: its settings can name programs, and an agent can write them.
-- hx starts git without the owner's settings, without hooks, and without any `GIT_*` variable.
+- hx starts git without the owner's settings, without hooks, and without any `GIT_*` variable. Nor does git fetch an object that is missing: the settings of a project can name a program for that. The filters of the owner's project do run when hx looks at what is not in its last commit, as with any `git status` there: without them git would name files that did not change. When it asks [what a version changed](window.md#a-result), no program that a setting or an attribute names is started to show a file.
 
 ## Instruments
 
@@ -41,6 +41,7 @@ It runs as the owner, with everything the owner's user can, as every agent ([ful
 | `$HX_DATA` | all | the whole path of `data/` |
 | `$HX_CALL` | `run` | `calls/c7` in the home of the goal, a folder for this one call. It stays, and the last part of its path is the ID |
 | `$HX_VERSION` | `run` with a version | the ID of that version |
+| `CLAUDE_CODE_DISABLE_FAST_MODE=1` | all | one that starts `claude` is not [billed apart from the plan](tools.md#the-limits-and-paid-usage) |
 | `$PORT` | `serve` | a port of this computer, picked once for each name and written in `goal.json` (`ports`) |
 | `ask` | all | a command, first on the `PATH`: `ask look [ID or NAME]` and `ask wake "..."`, nothing else ([requests](keeper.md#requests)) |
 | working folder | all | for `run` the copy of the version, else `$HX_CALL`; for `serve` and `stop` `$HX_DATA` |
@@ -70,12 +71,12 @@ With less than 1 GB free on the disk no call and no service is started.
 ## Services
 
 - A service that ends is started again after 10 seconds. After a crash of hx, and when the owner goes on after a stop, it is started again too.
-- Its address is `http://localhost:$PORT`. When another program answers there, or the service cannot start, `services/NAME/trouble` says so in one sentence, and hx tries again.
+- Its address is `http://localhost:$PORT`. When another program answers there, the service cannot start, or it has ended with another exit code than 0, `services/NAME/trouble` says so in one sentence until it is started again, and after an error until it has then run for 10 seconds: one that breaks at every start stays down. The [window](window.md#what-is-watched) says that it is down then, and `./ask look NAME` shows the sentence. One that ends well is not down: it may only have to look now and then.
 - What it prints wakes nobody. `./ask look NAME` shows the end of it.
 - **It ends for good** when the instrument is dropped, when the owner stops the goal, and when the goal is over. Then hx starts the program `stop` and waits for its end, at most 2 minutes, before it ends the service. An instrument with a `stop` and no `serve` gets this too. Everything else goes on meanwhile. When the instrument comes back in use before that is over, the ending is finished first.
 - When the engine is ended by a signal or breaks, services are ended without `stop`.
 
-The service named `page` is the owner's ([keeper](keeper.md#a-page-for-the-owner)).
+The owner sees the names of the services in the chat, and every set in the settings ([window](window.md#the-talk-and-the-other-parts)). The service named `page` is the owner's ([keeper](keeper.md#a-page-for-the-owner)).
 
 ## What this does not hold
 

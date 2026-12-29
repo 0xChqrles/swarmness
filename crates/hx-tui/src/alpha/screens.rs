@@ -1,15 +1,20 @@
 //! Which of the four screens is shown, its one sentence, and how each is drawn.
 
 use std::collections::BTreeMap;
+use std::slice::from_ref;
 
 use chrono::{DateTime, Utc};
-use hx_adapters::accounts::{pick, shown, usual_effort, Account, Pick, Want, FAILED_LAST, VENDORS};
+use hx_adapters::accounts::{percent_left, pick, place, shown, usual_effort, Account, Pick, Want};
+use hx_adapters::accounts::{
+    BILLED, FAILED_LAST, LIMIT_REACHED, NO_NUMBER, PLAN_ENDS, STOPPED_EARLY, VENDORS,
+};
 use hx_adapters::ProviderKind;
-use hx_bench::ask::clock;
+use hx_bench::ask::{ago, clock};
 use hx_bench::services::address;
+use hx_bench::versions::Changes;
 use hx_core::keeper::{
     in_use, Call, Instrument, InstrumentState, Message, Role, Session, SessionEnd, SessionState,
-    Task, TaskState, Who, ENDED, FAILED, GOAL,
+    Task, TaskState, Who, ENDED, FAILED, GOAL, START,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -18,15 +23,15 @@ use ratatui::text::{Line, Span};
 
 use super::bar::{self, Page};
 use super::chat::{self, lasted, many, marked};
-use super::data::View;
+use super::data::{Service, View};
 use super::tiles;
-use super::{place_of, App, At, Front, Item, KeeperRow, Tab, KEEPER_ROWS};
+use super::{place_of, App, At, Between, Front, Item, KeeperRow, Tab, KEEPER_ROWS};
 use crate::fx;
 use crate::kit::{
     self, bold, clear, column, editor, hint, ink, inset, level, lift, line, paragraph, right, row,
     scrollbar, spans,
 };
-use crate::text::{clean, count, cut, width, wrap};
+use crate::text::{clean, count, cut, cut_start, fold, width, wrap};
 use crate::theme;
 
 /// Smallest window that still shows something useful, as for `hx tui`.
@@ -76,6 +81,8 @@ pub fn sentence(v: &View, now: DateTime<Utc>) -> String {
 pub(super) enum Offers {
     GoOn,
     SignIn(String),
+    /// The keeper is out. What is typed is not sent before there is one.
+    PickKeeper,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +98,8 @@ pub(super) struct Standing {
     asks: &'static str,
     mood: Mood,
     pub(super) offers: Option<Offers>,
+    /// The version that it names.
+    names: Option<Between>,
 }
 
 /// The first row of the table in the specification that applies.
@@ -101,6 +110,9 @@ pub(super) fn standing(v: &View, now: DateTime<Utc>) -> Standing {
     }
     if let Some(trouble) = &v.trouble {
         return blocked(trouble.clone(), "", None);
+    }
+    if let Some(blocked) = keeper_out(v, now) {
+        return blocked;
     }
     let waits = is_interrupted(v);
     if let Some(says) = at_work(v) {
@@ -118,7 +130,10 @@ pub(super) fn standing(v: &View, now: DateTime<Utc>) -> Standing {
         return plain(says, "");
     }
     match given(v) {
-        Some(place) => plain(format!("It is {place}."), ""),
+        Some((of, place)) => Standing {
+            names: Some(of),
+            ..plain(format!("It is {place}."), "")
+        },
         None => plain("No agent is at work.".to_string(), "Tell me how to go on."),
     }
 }
@@ -129,6 +144,7 @@ fn plain(says: String, asks: &'static str) -> Standing {
         asks,
         mood: Mood::Plain,
         offers: None,
+        names: None,
     }
 }
 
@@ -138,7 +154,42 @@ fn blocked(says: String, asks: &'static str, offers: Option<Offers>) -> Standing
         asks,
         mood: Mood::Blocked,
         offers,
+        names: None,
     }
+}
+
+/// Why the keeper that was picked cannot serve. Nobody else answers in its place. One that is at work
+/// can still be spoken to.
+fn keeper_out(v: &View, now: DateTime<Utc>) -> Option<Standing> {
+    let want = v.keeper.as_deref().and_then(Want::read)?;
+    if v.accounts.is_empty() || keeper_at_work(v).is_some() {
+        return None;
+    }
+    let who = who_words(v, &want);
+    let picked = pick(&v.accounts, &BTreeMap::new(), Some(&want), now);
+    let (why, asks) = if !want.can_be_met(&v.accounts) {
+        let asks = "Enter picks another keeper. Or bring it back under Accounts.";
+        (out_of_reach(v, &want).says, asks)
+    } else {
+        let Pick::Wait { until, why } = &picked else {
+            return None;
+        };
+        let at = clock((*until)?, now);
+        let billed = about_billing(v, Some(&want), &picked, now);
+        let why = match why.as_str() {
+            _ if billed.is_some() => billed.unwrap_or_default(),
+            LIMIT_REACHED => format!("{who} is used up until {at}."),
+            why => format!("I try again at {at}: {why}."),
+        };
+        let asks = match is_only_asked(&picked) {
+            true => "Enter picks another keeper.",
+            false => "Enter picks another keeper. Or wait, and I go on then.",
+        };
+        (why, asks)
+    };
+    let name = want.model.as_deref().map_or(who, clean);
+    let says = format!("{name} is not available as the keeper. {why}");
+    Some(blocked(says, asks, Some(Offers::PickKeeper)))
 }
 
 /// Why no account can start a session. While one can, the list of the accounts tells the rest.
@@ -148,12 +199,21 @@ fn no_account(v: &View, now: DateTime<Utc>) -> Option<Standing> {
         let asks = "Turn one on, or add one, under Accounts.";
         return Some(blocked(says, asks, None));
     }
-    let Pick::Wait { until, .. } = pick(&v.accounts, &BTreeMap::new(), None, now) else {
+    let picked = pick(&v.accounts, &BTreeMap::new(), None, now);
+    let Pick::Wait { until, .. } = picked else {
         return None;
     };
     let all: Vec<&Account> = v.accounts.iter().collect();
     if let Some(blocked) = for_the_owner(&all) {
         return Some(blocked);
+    }
+    if let Some(says) = about_billing(v, None, &picked, now) {
+        let asks = if is_only_asked(&picked) {
+            ""
+        } else {
+            "I go on then."
+        };
+        return Some(blocked(says, asks, None));
     }
     let until = until?;
     let at = clock(until, now);
@@ -166,17 +226,55 @@ fn no_account(v: &View, now: DateTime<Utc>) -> Option<Standing> {
     })
 }
 
+/// Why the account that opens first waits, when that is about usage that is billed.
+fn about_billing(
+    v: &View,
+    want: Option<&Want>,
+    picked: &Pick,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let Pick::Wait { until, why } = picked else {
+        return None;
+    };
+    let is_it = |a: &&Account| pick(from_ref(*a), &BTreeMap::new(), want, now) == *picked;
+    let account = v.accounts.iter().find(is_it)?;
+    let name = name_of(account);
+    let at = clock((*until)?, now);
+    Some(match why.as_str() {
+        STOPPED_EARLY => format!("{name} stopped{}", until_when(account, &at, now)),
+        NO_NUMBER => format!(
+            "Paid usage is on for {name}, and it does not say how much is left. I ask again at {at}."
+        ),
+        BILLED => format!("{name} was billed beyond the plan, so I stopped it until {at}."),
+        _ => return None,
+    })
+}
+
+/// Whether the tool is only asked again then, and may give no number again.
+fn is_only_asked(picked: &Pick) -> bool {
+    matches!(picked, Pick::Wait { why, .. } if why == NO_NUMBER)
+}
+
+/// What comes after "stopped" for an account that hx uses only inside its plan. That nothing is billed
+/// is not said where more was used than hx wanted.
+pub(super) fn until_when(a: &Account, at: &str, now: DateTime<Utc>) -> String {
+    let mut closed = a.limits.closed.values();
+    let was_billed = closed.any(|c| c.why == BILLED && c.until > now);
+    let is_over = a.limits.fullest(now);
+    let is_over = is_over.is_some_and(|(_, w)| percent_left(w.used) == 0);
+    if was_billed || is_over {
+        return format!(" until {at}: paid usage is on.");
+    }
+    let left = percent_left(PLAN_ENDS);
+    format!(" at {left} % left until {at}, so that nothing is billed.")
+}
+
 /// What only the owner can change about these accounts.
 fn for_the_owner(all: &[&Account]) -> Option<Standing> {
-    if let Some(out) = all.iter().find(|a| !a.signed_in) {
-        let says = format!("{} is signed out.", account_name(&out.id));
-        let sign_in = Offers::SignIn(out.id.clone());
-        return Some(blocked(says, "Enter signs in.", Some(sign_in)));
-    }
-    let paid = all.iter().find(|a| a.limits.is_paid)?;
-    let says = format!("Paid extra usage is on for {}.", account_name(&paid.id));
-    let asks = "Switch it off in its settings; I check again.";
-    Some(blocked(says, asks, None))
+    let out = all.iter().find(|a| !a.signed_in)?;
+    let says = format!("{} is signed out.", name_of(out));
+    let sign_in = Offers::SignIn(out.id.clone());
+    Some(blocked(says, "Enter signs in.", Some(sign_in)))
 }
 
 /// The same when every open task names an account that only the owner can make usable again.
@@ -189,18 +287,22 @@ fn no_named_account(v: &View) -> Option<Standing> {
     if wants.iter().any(|want| want.can_be_met(&v.accounts)) {
         return None;
     }
-    let named = v.accounts.iter().filter(|a| first.fits(&a.id));
-    for_the_owner(&named.collect::<Vec<_>>()).or_else(|| {
-        let name = first.account.as_deref().unwrap_or(first.vendor.as_str());
+    Some(out_of_reach(v, first))
+}
+
+/// What only the owner can change about the accounts that are asked for.
+fn out_of_reach(v: &View, want: &Want) -> Standing {
+    let named = v.accounts.iter().filter(|a| want.fits(&a.id));
+    for_the_owner(&named.collect::<Vec<_>>()).unwrap_or_else(|| {
+        let name = who_words(v, want);
         // One that is being removed cannot be turned on.
         let mut others = v.others.iter().filter(|a| a.removal.is_none());
-        if others.any(|a| first.fits(&a.id)) {
-            let says = format!("{} is off.", account_name(name));
+        if others.any(|a| want.fits(&a.id)) {
             let asks = "Turn it on under Accounts, or tell me how to go on.";
-            return Some(blocked(says, asks, None));
+            return blocked(format!("{name} is off."), asks, None);
         }
-        let says = format!("{} is not connected.", account_name(name));
-        Some(blocked(says, "Tell me how to go on.", None))
+        let says = format!("{name} is not connected.");
+        blocked(says, "Tell me how to go on.", None)
     })
 }
 
@@ -274,7 +376,7 @@ fn last_word(v: &View, who: Who) -> Option<&Message> {
 
 /// `Last result, t3.2: 41 of 44 checks pass`, word for word: hx does not know what it means. A call
 /// that was given no version is not shown.
-fn last_result(v: &View) -> Option<String> {
+fn last_result(v: &View) -> Option<(Between, String)> {
     let by_itself = |c: &&Call| {
         let end = c.end.as_deref();
         end.is_some_and(|end| end == ENDED || end.starts_with(FAILED))
@@ -282,7 +384,8 @@ fn last_result(v: &View) -> Option<String> {
     let of_versions = v.calls.iter().filter(|c| c.version.is_some());
     let last = of_versions.filter(by_itself).max_by_key(|c| c.ended_at)?;
     let version = last.version.as_deref()?;
-    Some(format!("Last result, {version}: {}", last.result()))
+    let words = format!("Last result, {version}: {}", last.result());
+    Some((since_start(version), words))
 }
 
 pub(super) fn first_line(text: &str) -> &str {
@@ -298,14 +401,22 @@ fn short(line: &str) -> String {
     }
 }
 
-/// Where the version is that the keeper gave last.
-fn given(v: &View) -> Option<String> {
+fn since_start(version: &str) -> Between {
+    Between {
+        since: START.to_string(),
+        version: version.to_string(),
+    }
+}
+
+/// The version that the keeper gave last, and where it is.
+pub(super) fn given(v: &View) -> Option<(Between, String)> {
     let given = v.messages.iter().rev().find(|m| m.result.is_some())?;
+    let of = since_start(given.result.as_deref()?);
     if let Some(branch) = &given.branch {
-        return Some(format!("on branch {branch}"));
+        return Some((of, format!("on branch {branch}")));
     }
     let folder = given.folder.as_ref()?.file_name()?.to_string_lossy();
-    Some(format!("in the folder {folder}"))
+    Some((of, format!("in the folder {folder}")))
 }
 
 /// `None` while one is in use: the history says the rest.
@@ -313,12 +424,50 @@ fn no_instrument(v: &View) -> Option<String> {
     if !in_use(&v.instruments).is_empty() {
         return None;
     }
-    let why = v
-        .instruments
-        .last()
-        .map(|o| format!(" {}.", short(first_line(&o.text))));
-    let why = why.unwrap_or_default();
-    Some(format!("The keeper decides by itself, without one.{why}"))
+    let why = short(first_line(&v.instruments.last()?.text));
+    Some(format!("The keeper decides by itself, without one. {why}."))
+}
+
+/// The services that run now beside the page, those that are down first.
+fn watched(v: &View) -> Vec<&Service> {
+    if v.stopped || !v.running {
+        return Vec::new();
+    }
+    let mut all: Vec<&Service> = v.services.iter().collect();
+    all.sort_by_key(|s| s.trouble.is_none());
+    all
+}
+
+/// `Watching  queue is down, feed and 2 more`, and whether one is down. `None`: there is none.
+fn watching(v: &View, wide: usize, tone: Color) -> Option<(Line<'static>, bool)> {
+    let all = watched(v);
+    let is_down = all.first()?.trouble.is_some();
+    let head = "Watching  ";
+    let room = wide.saturating_sub(width(head));
+    let state = |s: &Service| s.trouble.as_ref().map_or("", |_| " is down");
+    let rest = |n: usize| match all.len() - n {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    let long = |n: usize| {
+        let names = all[..n].iter().map(|s| width(&s.name) + width(state(s)));
+        names.sum::<usize>() + 2 * (n - 1) + width(&rest(n))
+    };
+    let shown = (1..=all.len()).rev().find(|n| long(*n) <= room);
+    let shown = shown.unwrap_or(1);
+    let mut line = Line::styled(head, ink(theme::FAINT));
+    for (i, s) in all[..shown].iter().enumerate() {
+        if i > 0 {
+            line.push_span(Span::styled(", ", ink(tone)));
+        }
+        // Only a name that is alone there can be too long.
+        let left = (room + width(&s.name)).saturating_sub(long(shown));
+        let words = format!("{}{}", cut(&s.name, left), state(s));
+        let tone = s.trouble.as_ref().map_or(tone, |_| theme::STOP);
+        line.push_span(Span::styled(words, ink(tone)));
+    }
+    line.push_span(Span::styled(rest(shown), ink(tone)));
+    Some((line, is_down))
 }
 
 /// One entry of the history, without its name.
@@ -340,7 +489,7 @@ fn failed_last(v: &View, until: DateTime<Utc>) -> Option<String> {
     let its = |s: &&Session| s.account == *id && s.end == Some(SessionEnd::Failed);
     let words = v.sessions.iter().rev().find(its)?.words.as_deref();
     let words = short(words.unwrap_or("it gave no reason"));
-    let name = account_name(id);
+    let name = v.name_of(id);
     Some(format!("The last session of {name} failed: {words}."))
 }
 
@@ -370,11 +519,35 @@ fn next_time(v: &View, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let asked = keeper.and_then(|k| k.wake_at);
     let limits = v.accounts.iter().flat_map(|a| a.limits.closed.values());
     let opens = limits.map(|c| c.until);
+    // A task can wait for an account that is closed as a whole, before its vendor bills.
+    let open = v.tasks.iter().filter(|t| t.state == TaskState::Open);
+    let wants = open.filter_map(|t| Want::read(t.model.as_deref()?));
+    let waits =
+        wants.filter_map(
+            |want| match pick(&v.accounts, &BTreeMap::new(), Some(&want), now) {
+                Pick::Wait { until, .. } => until,
+                _ => None,
+            },
+        );
+    let opens = opens.chain(waits);
     asked.into_iter().chain(opens).filter(|t| *t > now).min()
 }
 
+impl View {
+    /// What the owner reads for this id: `ChatGPT work`, or its number when it has no name or is gone.
+    pub(super) fn name_of(&self, id: &str) -> String {
+        let mut all = self.accounts.iter().chain(&self.others);
+        all.find(|a| a.id == id)
+            .map_or_else(|| numbered(id), name_of)
+    }
+}
+
+pub(super) fn name_of(a: &Account) -> String {
+    a.full_name().unwrap_or_else(|| numbered(&a.id))
+}
+
 /// `codex-1` is ChatGPT 1.
-pub(super) fn account_name(id: &str) -> String {
+pub(super) fn numbered(id: &str) -> String {
     let (tool, number) = id.split_once('-').unwrap_or((id, ""));
     let vendor = VENDORS.into_iter().find(|v| v.as_str() == tool);
     let name = vendor.map_or(tool, |v| shown(v));
@@ -513,6 +686,49 @@ fn field(app: &mut App, buf: &mut Buffer, area: Rect) {
     editor(buf, text, &app.composer, has_cursor, &app.sent);
 }
 
+/// The files that fit what is typed after an `@`, in the lines next to the field. They cover what
+/// stands there, so that nothing moves with each letter.
+fn names(app: &mut App, buf: &mut Buffer, room: Rect, is_above: bool) {
+    app.names.cut_to(usize::from(room.height));
+    let high = app.names.fit.len() as u16;
+    if high == 0 {
+        return;
+    }
+    // A line of air between them and what they do not cover.
+    let whole = (high + 1).min(room.height);
+    let (from, first) = match is_above {
+        true => (room.height - whole, whole - high),
+        false => (0, 0),
+    };
+    let at = level(room, from, whole);
+    clear(buf, at, theme::BG);
+    // What they cover cannot be pressed. The talk is larger, and stays below them.
+    let is_covered = |place: Rect, what: &At| *what != At::Text && place.intersects(at);
+    app.places.retain(|(place, what)| !is_covered(*place, what));
+    for (y, name) in (first..).zip(&app.names.fit) {
+        let at = row(at, y);
+        let style = if app.names.chosen.id() == Some(name) {
+            lift(buf, at);
+            bold(theme::INK)
+        } else {
+            ink(theme::MUTE)
+        };
+        let text = inset(at, 2);
+        line(
+            buf,
+            text,
+            0,
+            &cut_start(name, usize::from(text.width)),
+            style,
+        );
+        // Before the talk that they cover.
+        app.places.insert(0, (at, At::Name(name.clone())));
+    }
+}
+
+/// What the keys do while files are offered.
+const KEYS_OF_NAMES: [(&str, &str); 3] = [("↑ ↓", "choose"), ("enter", "select"), ("esc", "close")];
+
 fn field_height(app: &App, area: Rect) -> u16 {
     let (rows, ..) = app.composer.layout(area.width.saturating_sub(4) as usize);
     let pad = if area.height < 12 { 0 } else { 2 };
@@ -526,14 +742,14 @@ fn air(room: Rect) -> u16 {
 }
 
 /// The middle of a page, which scrolls when it does not fit.
-fn scrolled(app: &mut App, buf: &mut Buffer, area: Rect, text: &Text) {
-    let at = app.scroll.fit(text.lines.len(), area.height);
-    text.draw(buf, area, at);
+fn scrolled(app: &mut App, buf: &mut Buffer, area: Rect, lines: &[Line<'static>]) {
+    let at = app.scroll.fit(lines.len(), area.height);
+    draw_lines(buf, area, &lines[at..]);
     let with_gap = Rect {
         width: area.width + 1,
         ..area
     };
-    scrollbar(buf, with_gap, at, text.lines.len());
+    scrollbar(buf, with_gap, at, lines.len());
 }
 
 fn goal(app: &mut App, buf: &mut Buffer, page: Rect) {
@@ -541,6 +757,9 @@ fn goal(app: &mut App, buf: &mut Buffer, page: Rect) {
     let mut keys = vec![("tab", "menu")];
     if is_typing {
         keys.splice(0..0, [("enter", "start"), (app.new_line, "new line")]);
+    }
+    if !app.names.fit.is_empty() {
+        keys = KEYS_OF_NAMES.to_vec();
     }
     let room = footer(app, buf, page, &keys);
     line(buf, room, 0, "What do you want?", bold(theme::INK));
@@ -554,11 +773,14 @@ fn goal(app: &mut App, buf: &mut Buffer, page: Rect) {
     let keeper = format!("Keeper: {}. Tab changes it.", keeper_words(&app.view));
     start.say(&keeper, ink(theme::FAINT));
     start.draw(buf, level(under, high + 1, under.height), 0);
+    // Above the field is only the question.
+    names(app, buf, level(under, high, under.height), false);
 }
 
 /// The parts as tabs at the top, and under them the one in front.
 fn parts(app: &mut App, buf: &mut Buffer, area: Rect) {
-    let has_side = app.tab() == Tab::Chat && area.width >= WITH_SIDE;
+    let is_read = matches!(app.front, Front::Changes(..));
+    let has_side = app.tab() == Tab::Chat && area.width >= WITH_SIDE && !is_read;
     let names_tab = bar::draw(app, buf, area, has_side);
     let above = level(area, 0, area.height - u16::from(area.height >= 20));
     let body = level(above, bar::end(area), above.height);
@@ -566,8 +788,9 @@ fn parts(app: &mut App, buf: &mut Buffer, area: Rect) {
     let page = column(body, 3, (area.width - 6).min(WIDEST));
     match (app.tab(), app.front.clone()) {
         (_, Front::Papers(..)) => papers(app, buf, column(body, 3, area.width - 6)),
+        (_, Front::Changes(..)) => changes(app, buf, column(body, 3, area.width - 6)),
         (_, Front::Keeper(row, want)) => keeper(app, buf, page, row, want.as_ref()),
-        (Tab::Instruments, Front::History(chosen)) => history(app, buf, page, chosen),
+        (_, Front::History(chosen)) => history(app, buf, page, chosen),
         (Tab::Settings, Front::Settings(chosen)) => settings(app, buf, page, chosen),
         (Tab::Accounts, _) => {
             // A high bar takes one line more than the two that the page leaves free.
@@ -580,16 +803,26 @@ fn parts(app: &mut App, buf: &mut Buffer, area: Rect) {
             // The talk begins with a line of air of its own.
             let body = level(above, bar::end(area).min(3), above.height);
             let main = column(body, 0, area.width - side);
-            if has_side {
-                sidebar(app, buf, column(above, area.width - side, side));
-            }
-            talk(app, buf, inset(main, 3), has_side, names_tab);
+            let has_status = has_side && sidebar(app, buf, column(above, area.width - side, side));
+            let beside = Beside {
+                has_side,
+                has_status,
+            };
+            talk(app, buf, inset(main, 3), beside, names_tab);
         }
     }
 }
 
+/// What stands beside the talk, and so not under it.
+#[derive(Clone, Copy)]
+struct Beside {
+    has_side: bool,
+    /// The status had room there.
+    has_status: bool,
+}
+
 /// The talk, how the goal stands, and the field.
-fn talk(app: &mut App, buf: &mut Buffer, area: Rect, has_side: bool, names_tab: bool) {
+fn talk(app: &mut App, buf: &mut Buffer, area: Rect, beside: Beside, names_tab: bool) {
     if let Front::Back(chosen) = app.front.clone() {
         let keys = [("↑ ↓", "choose"), ("enter", "select"), ("esc", "cancel")];
         let room = footer(app, buf, area, &keys);
@@ -603,13 +836,17 @@ fn talk(app: &mut App, buf: &mut Buffer, area: Rect, has_side: bool, names_tab: 
         let room = level(room, 0, room.height.saturating_sub(air(room)));
         return said(app, buf, room);
     }
-    let mut keys = keys_of_talk(app);
+    let mut keys = match app.names.fit.is_empty() {
+        true => keys_of_talk(app),
+        false => KEYS_OF_NAMES.to_vec(),
+    };
     keys.retain(|(key, _)| *key != "tab" || !names_tab);
     let room = footer(app, buf, area, &keys);
     let high = field_height(app, room);
     let at = level(room, room.height - high, high);
     field(app, buf, at);
-    let mut room = level(room, 0, room.height - high);
+    let above = level(room, 0, room.height - high);
+    let mut room = above;
     if let Some(rewording) = &app.rewording {
         let words = chat::going_back(&app.view, &rewording.of, app.now);
         let words = format!("{words} The keeper forgets what came after it.");
@@ -620,16 +857,21 @@ fn talk(app: &mut App, buf: &mut Buffer, area: Rect, has_side: bool, names_tab: 
         room = level(room, 0, room.height.saturating_sub(high));
     }
     let most = usize::from(room.height / 2).max(1);
-    let lines = standing_lines(app, usize::from(room.width), most, has_side);
+    let (lines, places) = standing_lines(app, usize::from(room.width), most, beside);
     let gap = air(room);
     let high = lines.len() as u16;
     let at = level(room, room.height.saturating_sub(high + gap), high);
     draw_lines(buf, at, &lines);
+    let places = places
+        .into_iter()
+        .map(|(y, what)| (row(at, y as u16), what));
+    app.places.extend(places);
     said(
         app,
         buf,
         level(room, 0, room.height.saturating_sub(high + 2 * gap)),
     );
+    names(app, buf, above, true);
 }
 
 fn said(app: &mut App, buf: &mut Buffer, room: Rect) {
@@ -688,9 +930,54 @@ fn mark(buf: &mut Buffer, area: Rect, skip: usize, from: (usize, u16), to: (usiz
     }
 }
 
+/// What the keeper said about where the goal stands, in at most `most` lines with its age at the end.
+/// Nothing when it said nothing.
+fn status_above(app: &App, wide: usize, most: usize) -> Vec<Line<'static>> {
+    let Some(status) = &app.view.status else {
+        return Vec::new();
+    };
+    let age = ago(status.at, app.now);
+    let mut rows = at_most(&status.text, wide, most);
+    let left = wide.saturating_sub(width(&age) + 2);
+    if rows.last().is_some_and(|last| width(last) > left) {
+        if rows.len() < most {
+            rows.push(String::new());
+        } else if let Some(last) = rows.last_mut() {
+            *last = cut(last, left);
+        }
+    }
+    let mut lines: Vec<Line> = rows
+        .into_iter()
+        .map(|r| Line::styled(r, ink(theme::INK)))
+        .collect();
+    if let Some(last) = lines.last_mut() {
+        let gap = if last.width() == 0 { "" } else { "  " };
+        last.push_span(Span::styled(format!("{gap}{age}"), ink(theme::FAINT)));
+    }
+    lines
+}
+
+/// The same for the sidebar, with the age and a line of air under it.
+fn status_beside(app: &App, wide: usize, most: usize) -> Vec<Line<'static>> {
+    let Some(status) = &app.view.status else {
+        return Vec::new();
+    };
+    let rows = at_most(&status.text, wide, most).into_iter();
+    let mut lines: Vec<Line> = rows.map(|r| Line::styled(r, ink(theme::INK))).collect();
+    lines.push(Line::styled(ago(status.at, app.now), ink(theme::FAINT)));
+    lines.push(Line::default());
+    lines
+}
+
 /// How the goal stands, in at most `most` lines: the sentence is the last to go. Without a sidebar
-/// the tasks and the last result stand here.
-fn standing_lines(app: &App, wide: usize, most: usize, has_side: bool) -> Vec<Line<'static>> {
+/// the tasks, what is watched and the last result stand here, and the status above all of it, also
+/// when the sidebar had no room for it. Also which lines can be pressed.
+fn standing_lines(
+    app: &App,
+    wide: usize,
+    most: usize,
+    beside: Beside,
+) -> (Vec<Line<'static>>, Vec<(usize, At)>) {
     let v = &app.view;
     let standing = standing(v, app.now);
     let tone = match standing.mood {
@@ -708,15 +995,29 @@ fn standing_lines(app: &App, wide: usize, most: usize, has_side: bool) -> Vec<Li
         Some((turns, tone)) => marked(&format!("{turns} "), ink(tone), flow(&words, wide - 2)),
         None => flow(&words, wide),
     };
-    if !has_side {
+    let named = standing.names.into_iter();
+    let named = named.flat_map(|of| (0..lines.len()).map(move |y| (y, At::Result(of.clone()))));
+    let mut places: Vec<(usize, At)> = named.collect();
+    let above = |tasks: usize, left: usize| {
+        let mut forms = [2, 1].map(|n| status_above(app, wide, n)).into_iter();
+        let form = forms.find(|rows| tasks + rows.len() <= left);
+        // Of many tasks the list says how many more there are. The status has no other place.
+        let form = form.or_else(|| (left > 1).then(|| status_above(app, wide, 1)));
+        form.filter(|_| !beside.has_status).unwrap_or_default()
+    };
+    let mut status;
+    if beside.has_side {
+        status = above(0, most.saturating_sub(lines.len()));
+    } else {
         let faint = ink(theme::FAINT);
         let mut under: Vec<Line> = Vec::new();
-        if let Some(result) = last_result(v) {
+        let result = last_result(v).map(|(of, result)| {
             under.push(Line::styled(cut(&result, wide), faint));
-        }
+            of
+        });
         let first = under.len();
         for a in &v.accounts {
-            let Some(mut one) = tiles::in_short(app, a) else {
+            let Some(mut one) = tiles::in_short(app, a, wide) else {
                 continue;
             };
             match under[first..].last_mut() {
@@ -728,11 +1029,30 @@ fn standing_lines(app: &App, wide: usize, most: usize, has_side: bool) -> Vec<Li
             }
         }
         let left = most.saturating_sub(lines.len() + under.len());
+        // It is the first to go, but not while one is down.
+        let watching = watching(v, wide, theme::FAINT);
+        let is_down = watching.as_ref().is_some_and(|(_, is_down)| *is_down);
+        let left = left.saturating_sub(is_down.into());
+        // The status is the second, but for one line.
+        let tasks = open_tasks(v).len();
+        status = above(tasks, left);
+        let left = left - status.len();
+        let watching = watching.filter(|_| is_down || tasks < left);
+        let left = left - usize::from(watching.is_some() && !is_down);
         lines.extend(task_lines(app, wide, left));
+        if let Some((watching, _)) = watching {
+            places.push((lines.len(), At::Watching));
+            lines.push(watching);
+        }
+        places.extend(result.map(|of| (lines.len(), At::Result(of))));
         lines.extend(under);
     }
-    lines.truncate(most);
-    lines
+    // They all stand under the status.
+    let first = status.len();
+    status.append(&mut lines);
+    status.truncate(most);
+    let places = places.into_iter().map(|(y, at)| (y + first, at));
+    (status, places.filter(|(y, _)| *y < most).collect())
 }
 
 /// Since when the keeper is at it, and what that has cost so far.
@@ -811,7 +1131,7 @@ fn task_lines(app: &App, wide: usize, most: usize) -> Vec<Line<'static>> {
         // Who is on it stands at the right, where there is room.
         let session = worker_of(&app.view, task).filter(|_| wide >= 56);
         let name = session
-            .map(|s| account_name(&s.account))
+            .map(|s| app.view.name_of(&s.account))
             .unwrap_or_default();
         let left = wide - 2 - width(&name) - 2 * usize::from(!name.is_empty());
         let first = cut(first_line(&task.text), left);
@@ -833,9 +1153,9 @@ fn task_lines(app: &App, wide: usize, most: usize) -> Vec<Line<'static>> {
     lines
 }
 
-/// Beside the talk: the dashboard, who is at work and on what, how much of the accounts is left, the
-/// last result.
-fn sidebar(app: &mut App, buf: &mut Buffer, whole: Rect) {
+/// Beside the talk: the dashboard, where the goal stands, who is at work and on what, what is
+/// watched, how much of the accounts is left, the last result. Returns whether the status is there.
+fn sidebar(app: &mut App, buf: &mut Buffer, whole: Rect) -> bool {
     let area = column(whole, 3, whole.width - 5);
     let wide = usize::from(area.width);
     let v = &app.view;
@@ -857,7 +1177,7 @@ fn sidebar(app: &mut App, buf: &mut Buffer, whole: Rect) {
                 .map(|e| format!(" {e}"))
                 .unwrap_or_default();
             Line::from(vec![
-                Span::styled(account_name(&s.account), bold(tone_of_id(&s.account))),
+                Span::styled(v.name_of(&s.account), bold(tone_of_id(&s.account))),
                 Span::styled(format!("{model}{effort}"), ink(theme::MUTE)),
             ])
         }
@@ -869,10 +1189,10 @@ fn sidebar(app: &mut App, buf: &mut Buffer, whole: Rect) {
     }
     lines.push((Line::default(), None));
 
-    let result = last_result(v).map(|r| {
-        let mut rows = wrap(&r, wide);
+    let result = last_result(v).map(|(of, words)| {
+        let mut rows = wrap(&words, wide);
         rows.truncate(4);
-        rows
+        (of, rows)
     });
     let tasks = open_tasks(v);
     let with_tasks: usize = tasks
@@ -881,13 +1201,27 @@ fn sidebar(app: &mut App, buf: &mut Buffer, whole: Rect) {
         .sum();
     let with_tasks = with_tasks.max(1);
     let least = with_tasks.min(SOME_TASKS);
-    let others = lines.len() + 2 + result.as_ref().map_or(0, |r| r.len() + 1);
+    let watching = watching(v, wide, theme::MUTE);
+    let is_down = watching.as_ref().is_some_and(|(_, is_down)| *is_down);
+    let mut others = lines.len() + 2 + result.as_ref().map_or(0, |(_, r)| r.len() + 1);
+    others += if is_down { 2 } else { 0 };
     let room = usize::from(area.height);
 
     // The dashboard is the first that gives way: it gets smaller until all of the rest is in sight.
     let page = Page::of(app);
     let most = room.saturating_sub(1 + others + least);
     let accounts = tiles::beside(app, wide, most, false).len();
+    // What is watched is the second, but not while one is down, and the status is the third: it is
+    // cut before it goes.
+    let above = if page.is_some() { 2 } else { 1 };
+    let has_room = |more: usize| above + others + with_tasks + accounts + more <= room;
+    let mut forms = [3, 2, 1].map(|n| status_beside(app, wide, n)).into_iter();
+    let status = forms.find(|rows| has_room(rows.len()));
+    let has_both = status.as_ref().is_some_and(|rows| has_room(rows.len() + 2));
+    let status = status.unwrap_or_default();
+    let watching = watching.filter(|_| is_down || has_both);
+    others += status.len();
+    others += if watching.is_some() && !is_down { 2 } else { 0 };
     // Under the lowest square the keeper has one line, and what that saves is the air above it.
     let is_short = lines[0].0.width() + 2 + lines[1].0.width() <= wide;
     let saves = |high: u16| u16::from(is_short && high == bar::SQUARE[1]);
@@ -904,6 +1238,8 @@ fn sidebar(app: &mut App, buf: &mut Buffer, whole: Rect) {
         lines[0].0.spans.push("  ".into());
         lines[0].0.spans.extend(who);
     }
+    let has_status = !status.is_empty();
+    lines.splice(0..0, status.into_iter().map(|line| (line, None)));
     let area = level(area, high + after, area.height);
     for y in whole.y + if high > 1 { high } else { 0 }..whole.bottom() {
         buf[(whole.x, y)].set_symbol("│").set_fg(theme::HAIR);
@@ -948,19 +1284,28 @@ fn sidebar(app: &mut App, buf: &mut Buffer, whole: Rect) {
         ));
         if let Some(session) = session {
             let does = chat::doing(v, &app.streams, session);
-            let name = account_name(&session.account);
+            let name = v.name_of(&session.account);
             let does = does.map_or(name.clone(), |does| format!("{name} · {does}"));
             let does = format!("  {}", cut(&does, wide - 2));
             lines.push((Line::styled(does, ink(theme::FAINT)), Some(its)));
         }
     }
     lines.push((Line::default(), None));
+    if let Some((watching, _)) = watching {
+        lines.push((watching, Some(At::Watching)));
+        lines.push((Line::default(), None));
+    }
 
     lines.extend(used.into_iter().map(|line| (line, Some(tiles::OPENS))));
-    if let Some(rows) = result {
+    if let Some((of, rows)) = result {
         lines.push((Line::default(), None));
-        let rows = rows.into_iter();
-        lines.extend(rows.map(|r| (Line::styled(r, ink(theme::MUTE)), None)));
+        let its = |r| {
+            (
+                Line::styled(r, ink(theme::MUTE)),
+                Some(At::Result(of.clone())),
+            )
+        };
+        lines.extend(rows.into_iter().map(its));
     }
 
     let drawn: Vec<Line> = lines.iter().map(|(l, _)| l.clone()).collect();
@@ -972,6 +1317,7 @@ fn sidebar(app: &mut App, buf: &mut Buffer, whole: Rect) {
         let at = level(column(whole, 0, whole.width - 2), 0, high);
         bar::square(app, buf, at, page);
     }
+    has_status
 }
 
 /// The fewest lines that the workers keep before the accounts take less room.
@@ -980,14 +1326,20 @@ const SOME_TASKS: usize = 8;
 fn keys_of_talk(app: &App) -> Vec<(&'static str, &'static str)> {
     let is_typing = !app.composer.text().trim().is_empty();
     let is_thinking = keeper_at_work(&app.view).is_some();
+    let is_out = app.has_no_keeper();
     let mut keys = Vec::new();
     if app.rewording.is_some() {
-        keys.extend([("enter", "go on from here"), ("esc", "cancel")]);
+        let does = if is_out {
+            "pick a keeper"
+        } else {
+            "go on from here"
+        };
+        keys.extend([("enter", does), ("esc", "cancel")]);
         keys.push((app.new_line, "new line"));
         return keys;
     }
     if is_typing {
-        keys.push(("enter", "send"));
+        keys.push(("enter", if is_out { "pick a keeper" } else { "send" }));
     }
     if is_thinking {
         keys.push(("esc", "stop"));
@@ -1013,6 +1365,8 @@ fn workers(app: &mut App, buf: &mut Buffer, body: Rect) {
     let mut keys = vec![("↑ ↓", "choose"), ("page up", "scroll"), ("esc", "back")];
     if ids.is_empty() {
         keys.drain(..2);
+    } else if app.left_by(&ids[app.task.index()]).is_some() {
+        keys.insert(1, ("enter", "result"));
     }
     let room = footer(app, buf, area, &keys);
     if ids.is_empty() {
@@ -1087,7 +1441,7 @@ fn who_is_on(app: &App, buf: &mut Buffer, area: Rect, task: &Task) -> u16 {
         line(buf, area, 0, &words, ink(theme::FAINT));
         return 1;
     };
-    let name = account_name(&session.account);
+    let name = app.view.name_of(&session.account);
     let model = [&session.model, &session.effort].into_iter().flatten();
     let model: String = model.map(|m| format!("  {m}")).collect();
     let does = match is_live(session) && app.view.running {
@@ -1119,13 +1473,24 @@ fn settings(app: &mut App, buf: &mut Buffer, page: Rect, chosen: Item) {
     line(buf, room, 0, "Settings", bold(theme::INK));
     let list = level(room, 1 + air(room), room.height);
     let items = app.settings();
+    let mut trouble = Text::new(page);
+    if let Some(why) = &app.view.page_trouble {
+        trouble.say(why, ink(theme::STOP));
+    }
+    // It stands nowhere else, so the rows scroll before it goes. They keep half of the room.
+    let gap = air(room).max(1);
+    let under = match trouble.height() {
+        0 => 0,
+        high => (high + gap).min(list.height / 2),
+    };
+    let high = (items.len() as u16).min(list.height - under);
+    trouble.draw(buf, level(list, high + gap, list.height), 0);
+    let list = level(list, 0, high);
     let at = place_of(chosen, &items);
-    for (y, item) in (0..).zip(&items) {
+    let skip = (at + 1).saturating_sub(usize::from(high));
+    for (y, item) in (0..high).zip(&items[skip..]) {
         let place = beside(row(list, y));
-        if place.is_empty() {
-            break;
-        }
-        let is_chosen = usize::from(y) == at;
+        let is_chosen = usize::from(y) + skip == at;
         if is_chosen {
             lift(buf, place);
         }
@@ -1141,6 +1506,11 @@ fn settings(app: &mut App, buf: &mut Buffer, page: Rect, chosen: Item) {
             Item::Keeper => keeper_words(&app.view),
             Item::Page => app.view.port.map(address).unwrap_or_default(),
             Item::NoPage => "a web page that the keeper builds for you".to_string(),
+            Item::Result => given(&app.view)
+                .map(|(of, place)| format!("{}, {place}", of.version))
+                .unwrap_or_default(),
+            Item::Instruments => "what the keeper built, and what changed".to_string(),
+            Item::Notifications => if app.view.is_quiet { "off" } else { "on" }.to_string(),
             _ => String::new(),
         };
         let left = inside.width.saturating_sub(width(words) as u16 + 3);
@@ -1153,12 +1523,6 @@ fn settings(app: &mut App, buf: &mut Buffer, page: Rect, chosen: Item) {
         );
         app.places.push((place, At::Item(*item)));
     }
-    if let Some(trouble) = &app.view.page_trouble {
-        let mut text = Text::new(page);
-        text.say(trouble, ink(theme::STOP));
-        let under = items.len() as u16 + air(room).max(1);
-        text.draw(buf, level(list, under, list.height), 0);
-    }
 }
 
 /// `Claude, opus, high`
@@ -1166,14 +1530,21 @@ fn keeper_words(v: &View) -> String {
     match v.keeper.as_deref().and_then(Want::read) {
         None => "any account, with its usual model".to_string(),
         Some(want) => {
-            let parts = [Some(who_words(&want)), want.model, want.effort];
+            let parts = [Some(who_words(v, &want)), want.model, want.effort];
             parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
         }
     }
 }
 
-fn who_words(want: &Want) -> String {
-    account_name(want.account.as_deref().unwrap_or(want.vendor.as_str()))
+/// Of accounts with the same name the number says which one it is.
+fn who_words(v: &View, want: &Want) -> String {
+    let id = want.account.as_deref().unwrap_or(want.vendor.as_str());
+    let name = v.name_of(id);
+    let mut others = v.accounts.iter().chain(&v.others).filter(|a| a.id != id);
+    match place(id) {
+        Some((_, number)) if others.any(|a| name_of(a) == name) => format!("{name} ({number})"),
+        _ => name,
+    }
 }
 
 fn keeper(app: &App, buf: &mut Buffer, page: Rect, chosen: KeeperRow, want: Option<&Want>) {
@@ -1216,8 +1587,9 @@ fn keeper(app: &App, buf: &mut Buffer, page: Rect, chosen: KeeperRow, want: Opti
         spans(buf, inset(at, 1), 0, &parts);
     }
     let mut note = Text::new(page);
-    let words = "While it cannot be used, another account takes over. A keeper that is at work \
-        now stays until it ends.";
+    let words =
+        "While it cannot be used, no other one answers for it. A keeper that is at work now \
+        stays until it ends.";
     note.say(words, ink(theme::FAINT));
     note.draw(
         buf,
@@ -1235,7 +1607,7 @@ fn keeper_row(app: &App, row: KeeperRow, want: Option<&Want>) -> (&'static str, 
     let usual = || USUAL.to_string();
     match (row, want) {
         (KeeperRow::Account, None) => ("Account  ", "Any account".to_string(), true),
-        (KeeperRow::Account, Some(want)) => ("Account  ", who_words(want), true),
+        (KeeperRow::Account, Some(want)) => ("Account  ", who_words(&app.view, want), true),
         (KeeperRow::Model, None) => ("Model    ", usual(), false),
         (KeeperRow::Model, Some(want)) => {
             let its = app.models_of(want).into_iter().flatten();
@@ -1454,10 +1826,8 @@ fn sure(app: &mut App, buf: &mut Buffer, room: Rect, of: &str, goes: bool) -> Re
 
 fn history(app: &App, buf: &mut Buffer, page: Rect, chosen: usize) {
     let mut keys = vec![("↑ ↓", "choose"), ("enter", "look"), ("esc", "back")];
-    match app.view.instruments.len() {
-        0 => drop(keys.drain(..2)),
-        1 => drop(keys.remove(0)),
-        _ => {}
+    if app.view.instruments.len() == 1 {
+        keys.remove(0);
     }
     let room = footer(app, buf, page, &keys);
     let title = app.instruments_word();
@@ -1466,8 +1836,13 @@ fn history(app: &App, buf: &mut Buffer, page: Rect, chosen: usize) {
     if let Some(words) = no_instrument(&app.view) {
         now.say(&words, ink(theme::FAINT));
     }
-    now.draw(buf, level(room, 1, room.height), 0);
-    let list = level(room, 1 + now.height() + air(room), room.height);
+    for trouble in watched(&app.view).iter().filter_map(|s| s.trouble.as_ref()) {
+        now.say(trouble, ink(theme::STOP));
+    }
+    // The sets keep half of the room, however many services are down.
+    let high = now.height().min(room.height / 2);
+    now.draw(buf, level(room, 1, high), 0);
+    let list = level(room, 1 + high + air(room), room.height);
     let skip = (chosen as u16 + 1).saturating_sub(list.height);
     for (i, o) in app.view.instruments.iter().rev().enumerate() {
         let Some(at) = (i as u16).checked_sub(skip).map(|y| row(list, y)) else {
@@ -1494,9 +1869,78 @@ fn papers(app: &mut App, buf: &mut Buffer, page: Rect) {
     let Front::Papers(words, _) = &app.front else {
         return;
     };
-    let mut text = Text::new(page);
-    text.say(words, ink(theme::INK));
-    scrolled(app, buf, room, &text);
+    let rows = wrap(words, usize::from(page.width)).into_iter();
+    let lines: Vec<Line> = rows.map(|r| Line::styled(r, ink(theme::INK))).collect();
+    scrolled(app, buf, room, &lines);
+}
+
+/// What a version changed: the files first, and then their lines.
+fn changes(app: &mut App, buf: &mut Buffer, page: Rect) {
+    let room = footer(app, buf, page, &[("esc", "back")]);
+    let Front::Changes(of, read, _) = &app.front else {
+        return;
+    };
+    let wide = usize::from(page.width);
+    let faint = ink(theme::FAINT);
+    let since = match of.since.as_str() {
+        START => "the start",
+        since => since,
+    };
+    let mut head = vec![(format!("{}, since {since}", of.version), bold(theme::INK))];
+    let mut lines = Vec::new();
+    match read.as_deref() {
+        None => lines.push(Line::styled("One moment", faint)),
+        Some(Err(why)) => lines.extend(flow(&[(why.clone(), ink(theme::STOP))], wide)),
+        Some(Ok(all)) if all.count == 0 => lines.push(Line::styled("Nothing changed.", faint)),
+        Some(Ok(all)) => {
+            let (files, come, gone) = (count(all.count, "file"), all.come, all.gone);
+            head.push((format!("  {files}, +{come} −{gone}"), faint));
+            lines = changed_files(all, wide);
+        }
+    }
+    let mut all = flow(&head, wide);
+    all.push(Line::default());
+    all.append(&mut lines);
+    scrolled(app, buf, room, &all);
+}
+
+fn changed_files(all: &Changes, wide: usize) -> Vec<Line<'static>> {
+    let faint = ink(theme::FAINT);
+    let mut lines = Vec::new();
+    for file in &all.files {
+        let behind = match file.numbers {
+            None => Span::styled("  not text", faint),
+            // It only has another name, or other rights.
+            Some((0, 0)) => Span::raw(""),
+            Some((come, gone)) => chat::numbers(come, gone),
+        };
+        let name = match &file.was {
+            Some(was) => format!("{was} → {}", file.name),
+            None => file.name.clone(),
+        };
+        let name = fold(
+            &name.replace('\n', " "),
+            wide.saturating_sub(behind.width()),
+        );
+        lines.extend(name.into_iter().map(|r| Line::styled(r, ink(theme::INK))));
+        lines.last_mut().expect("a name").push_span(behind);
+    }
+    let more = all.count - all.files.len();
+    if more > 0 {
+        lines.push(Line::styled(format!("and {more} more"), faint));
+    }
+    for file in all.files.iter().filter(|f| !f.lines.is_empty()) {
+        lines.push(Line::default());
+        let name = fold(&file.name.replace('\n', " "), wide);
+        lines.extend(name.into_iter().map(|r| Line::styled(r, bold(theme::INK))));
+        lines.extend(file.lines.iter().flat_map(|l| chat::changed(l, wide, true)));
+    }
+    let missing = all.missing();
+    if missing > 0 {
+        let words = format!("Not shown: {}.", count(missing, "more changed line"));
+        lines.extend([Line::default(), Line::styled(words, faint)]);
+    }
+    lines
 }
 
 /// A few entries in front of the screen. Returns where each entry is.

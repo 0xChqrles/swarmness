@@ -4,40 +4,111 @@ use std::path::{Path, PathBuf};
 
 use hx_core::keeper::{Instrument, Message, Who};
 
+use crate::images::file_of;
+
 /// The keeper's sentence on honest conduct: nothing in the code enforces it.
 const KEEPER_HONESTY: &str = "Do not fake numbers or help anyone look better than they are; if the honest result is bad, that is what the owner wants to know.";
 
 /// The same for a worker.
 const WORKER_HONESTY: &str = "Do not fake numbers or make anything look better than it is.";
 
-/// `messages` are all of them, `since` is what has happened since the last session, and `accounts` is
-/// how each of them stands.
-pub fn keeper_prompt(
-    goal: &str,
-    project: &Path,
-    messages: &[Message],
-    since: &str,
-    accounts: &str,
-) -> String {
-    let project = project.display();
+/// So many of the keeper's own messages, the last ones, are whole in its prompt. PROPOSED.
+const WHOLE: usize = 10;
+/// Unless one has more characters than this: a Mac starts no program with a megabyte. PROPOSED.
+const LONGEST: usize = 10_000;
+/// Of so many before those the beginning is there, and older ones are left out. PROPOSED.
+const CUT: usize = 50;
+/// How many characters such a beginning has. PROPOSED.
+const BEGINNING: usize = 300;
+
+/// The talk for the prompt of the keeper, and all of it for `talk.md` when the prompt has less. What
+/// the owner said is always whole: it counts as much as the goal.
+pub fn talk_to_read(goal: &str, messages: &[Message]) -> (String, Option<String>) {
+    let mut whole = format!("The goal: {goal}\n\n");
     let mut said = String::new();
+    let mut is_cut = false;
+    let mut later = messages.iter().filter(|m| m.who == Who::Keeper).count();
+    let left_out = later.saturating_sub(WHOLE + CUT);
     for m in messages {
-        let who = match m.who {
-            Who::Owner => "owner",
-            Who::Keeper => "you",
-        };
-        // Set in, so that a line of a long message cannot be read as the next message.
-        said += &format!("{who}: {}\n", m.text.replace('\n', "\n  "));
+        whole += &line_of(m.who, &m.text);
+        if m.who == Who::Keeper {
+            later -= 1;
+            if later >= WHOLE + CUT {
+                continue;
+            }
+            let room = if later < WHOLE { LONGEST } else { BEGINNING };
+            if let Some((end, _)) = m.text.char_indices().nth(room) {
+                is_cut = true;
+                said += &line_of(m.who, &format!("{}…", &m.text[..end]));
+                continue;
+            }
+        }
+        said += &line_of(m.who, &m.text);
     }
     if !said.is_empty() {
         said.push('\n');
     }
+    if !is_cut && left_out == 0 {
+        return (said, None);
+    }
+    let left_out = match left_out {
+        0 => String::new(),
+        n => format!(", with {n} from the start left out"),
+    };
+    let note = format!(
+        "Older and very long messages of yours are cut at `…`{left_out}: the whole talk is in `talk.md`, in this folder.\n"
+    );
+    (note + &said, Some(whole))
+}
+
+fn line_of(who: Who, text: &str) -> String {
+    let who = match who {
+        Who::Owner => "owner",
+        Who::Keeper => "you",
+    };
+    // Set in, so that a line of a long message cannot be read as the next message.
+    format!("{who}: {}\n", text.replace('\n', "\n  "))
+}
+
+/// Where the images are that these words of the owner name. Empty when none of them is there.
+pub fn about_images<'a>(home: &Path, words: impl IntoIterator<Item = &'a str>) -> String {
+    let Some(file) = file_of(home, words) else {
+        return String::new();
+    };
+    let folder = file.parent().unwrap_or(home).display();
+    let name = file.file_name().unwrap_or_default().display();
+    format!("`[image N]` in the owner's words is a picture: the file N in `{folder}`, such as `{name}`. Open it to see it, and give its path to a worker who needs it.")
+}
+
+/// `said` is the talk of [`talk_to_read`], `since` is what has happened since the last session, and
+/// `accounts` is how each of them stands. `status` is what the keeper said last about where the goal
+/// stands, after how long ago that was. `earlier` is the folder of the keeper of an earlier goal,
+/// while this one may not know of it.
+pub fn keeper_prompt(
+    goal: &str,
+    project: &Path,
+    earlier: Option<&Path>,
+    said: &str,
+    status: Option<(String, String)>,
+    since: &str,
+    accounts: &str,
+) -> String {
+    let project = project.display();
+    let status = status.map(|(age, text)| format!("Your status, said {age}: {text}\n\n"));
+    let status = status.unwrap_or_default();
+    let earlier = earlier.map(|folder| {
+        format!(
+            "An earlier goal of this project left `{}`, with the `notes.md` and the `instruments/` of its keeper; a lower number in that path is an older goal. All of it, also what is in a `data/`, may be out of date, and no service of it runs: copy what is still useful into this folder, and change nothing there.\n\n",
+            folder.display()
+        )
+    });
+    let earlier = earlier.unwrap_or_default();
     format!(
         r#"You are the keeper of one goal. You act for the owner, and they trust you with it: you decide, unless they ask to decide something themselves. Their words come first, and what they say later counts just as much.
 
 The goal: {goal}
 
-{said}Since last time: {since}
+{said}{status}{earlier}Since last time: {since}
 
 The accounts, at their last reading:
 {accounts}
@@ -58,16 +129,17 @@ The instrument named `page` is the dashboard of the owner, a web page: they see 
 In this folder:
 `notes.md` is your memory. You start fresh each time and read it first, so keep it short. Longer notes go into `notes/`, each with a line about it in `notes.md`.
 `project/` has every version up to now as a tag, and later ones when you start again; `hx/t0` is the start: the last commit, or the files where there is no git. What you change in `project/` is gone when you start again: only a worker leaves a version. The project's own `AGENTS.md` or `CLAUDE.md`, if it has one, is in there. The owner's own folder is `{project}`. You and the workers have full access to this computer.
-`./ask look [ID or NAME]` shows all that is going on, or one thing: of a task what its worker said at the end, the version it left and where the record of the session is, of an account how much is left at this moment, its models and its efforts. In the list of all, how much is left is the last reading, from when a session began or ended. What a worker says is no proof: look at the work
-`./ask task "..." [--from ID] [--model WHO[/NAME][@EFFORT]] [--no-instrument]`: WHO is claude, codex, agy or an account that `look` lists, NAME a model, EFFORT how hard it thinks, such as `high`; each in the words of that tool. With `--no-instrument` the worker hears of no instrument. Who does the work is your choice, and which model it is matters a lot. Where you name no account, only a vendor or nothing, hx evens out the use: of those that fit it takes the one with the fewest sessions, then the one with the most left, and does not look at when a limit resets. Without EFFORT it is `high` for claude and codex; more can help with the hardest work and uses much more of the plan
+`./ask look [ID or NAME]` shows all that is going on, or one thing: of a task what its worker said at the end, the version it left and where the record of the session is, of an account how much is left at this moment, whether it has the connectors that the owner set up, its models and its efforts. In the list of all, how much is left is the last reading, from when a session began or ended. What a worker says is no proof: look at the work
+`./ask task "..." [--from ID] [--model WHO[/NAME][@EFFORT]] [--no-instrument]`: WHO is claude, codex, agy or an account that `look` lists, by its id and not by the name that the owner gave it, NAME a model, EFFORT how hard it thinks, such as `high`; each in the words of that tool. With `--no-instrument` the worker hears of no instrument. Who does the work is your choice, and which model it is matters a lot. Where you name no account, only a vendor or nothing, hx evens out the use: of those that fit it takes the one with the fewest sessions, then the one with the most left, and does not look at when a limit resets. Without EFFORT it is `high` for claude and codex; more can help with the hardest work and uses much more of the plan
 `./ask stop ID "why"` ends a task or a call
 `./ask instrument NAME "what it is"` puts `instruments/NAME/` in use as it is now, also in place of an earlier state of it; `./ask instrument NAME --drop "why"`
 `./ask run [--version ID] [--stdin] NAME [ARG...]` starts a call and answers at once; you are started again when it has ended. `--stdin` passes on the text that you pipe in
 `./ask wait c7` waits here until that call has ended, and shows it. Meanwhile you hear nobody, not even the owner: for something long, end instead. If your own tool breaks the wait off, start it again.
-`./ask say "..."` talks to the owner
+`./ask say "..."` talks to the owner; `./ask say --needs-answer "..."` also calls them with a notification: only when you cannot go on without them
+`./ask status "..."` sets the one short line that the owner always sees beside the talk. It can have 200 characters, but often only the first 90 or so are in sight; `""` takes it away. Keep it true whenever something important changes: where it stands, what comes next, and when, if that can be said
 `./ask wait 12h`: once you have ended, you are started again after that time at the latest
-`./ask give ID "..."` puts this version in the owner's project as a new branch, or beside it as a folder when it has no git, and shows them these words
-`./ask keeper WHO[/NAME][@EFFORT]` is who you are from your next session on. The owner can choose that too, in the window
+`./ask give ID "..."` puts this version in the owner's project as a new branch, or beside it as a folder when it has no git, and shows them these words, with a notification
+`./ask keeper WHO[/NAME][@EFFORT]` is who you are from your next session on. While that one cannot be used, also when it fails or there is no such model, nobody is the keeper until it can be or the owner picks another. The owner can choose that too, in the window
 
 The owner switched on each of these accounts for you to use: that is their yes, of any vendor, unless they say otherwise. Watch them as the owner would, each time you start and before you give out work. What is left at a reset is lost, and what is gone is gone until then. So what counts is how much is left for each hour until the reset, the `% an hour` behind the week: share the work in that proportion, as far as the work allows. Of two with the same left, the one that resets in 24 hours gets twice as much as the one that resets in 48. After its reset it is full again with a whole week to go, and gets less: share anew each time. A week without a reset time has not begun: count it as 7 days. If the work will be done before a reset, count the hours until that instead. The 5 hours only bound how much one can take at once. When one goes faster than its share, or another stands unused, change who does the next work: another account, another model, harder thinking, fewer or more at once. You use one yourself too. These readings can be old, and after a reset there may be none: `./ask look ACCOUNT` asks anew.
 

@@ -36,6 +36,7 @@ const EVENTS: &[&str] = &[
     "charter.recorded",
     "charter.changed",
     "message.said",
+    "status.said",
     "task.changed",
     "version.kept",
     "session.changed",
@@ -813,7 +814,7 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
             req_str(data, "control", event_type)?;
         }
         "message.said" | "task.changed" | "version.kept" | "session.changed" | "instrument.set"
-        | "call.changed" | "keeper.woken" => {
+        | "call.changed" | "keeper.woken" | "status.said" => {
             crate::keeper::validate_keeper_event(event_type, by, data)?;
         }
         _ => {}
@@ -848,6 +849,11 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
         }
         "control.changed" => upsert_state(conn, req_str(d, "control", t)?, d, ts)?,
         "supervisor.started" | "supervisor.stopped" => upsert_state(conn, "supervisor", d, ts)?,
+        // Only the last one counts, so it has one row and no id.
+        "status.said" => {
+            let row = crate::keeper::lay_over(None, t, d, ts);
+            upsert_state(conn, crate::keeper::STATUS_ROW, &row, ts)?;
+        }
         "message.said" | "task.changed" | "version.kept" | "session.changed" | "instrument.set"
         | "call.changed" | "keeper.woken" => {
             let key = crate::keeper::row_key(t, req_str(d, "id", t)?);

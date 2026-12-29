@@ -4,8 +4,10 @@
 use chrono::{DateTime, TimeDelta, Utc};
 use crossterm::event::KeyCode;
 use hx_adapters::accounts::{
-    percent_left, shown, Account, Window, FIVE_HOURS, LIMIT_REACHED, VENDORS, WEEK,
+    percent_left, shown, Account, Window, FIVE_HOURS, LIMIT_REACHED, NO_NUMBER, PLAN_ENDS, VENDORS,
+    WEEK,
 };
+use hx_adapters::types::OF_MODEL;
 use hx_bench::ask::clock;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -13,8 +15,8 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
 use super::chat::lasted;
-use super::screens::{account_name, draw_lines, flow, who_with};
-use super::{App, Asks, At, Front, Question, Tab, ADD};
+use super::screens::{draw_lines, flow, name_of, until_when, who_with};
+use super::{App, Asks, At, Front, Question, Tab, ADD, NAME_WIDE};
 use crate::fx::{self, Depth};
 use crate::kit::{bold, clear, column, ink, inset, level, line, right, scrollbar, spans};
 use crate::text::{clean, count, cut, width, wrap};
@@ -27,11 +29,8 @@ const CHOSEN: Color = Color::Rgb(236, 236, 242);
 const ON_CHOSEN: Color = Color::Rgb(12, 12, 14);
 /// The fewest lines from one tile to the next.
 const LEAST: u16 = 6;
-/// The two things to know before hx uses an account.
-const NOTES: [&str; 2] = [
-    "Switch off paid usage at the vendor.",
-    "Agents have full access to this computer.",
-];
+/// What to know before hx uses an account.
+const NOTE: &str = "Agents have full access to this computer.";
 const HERE: &str = "signed in without hx";
 /// The sign of something to add.
 const PLUS: [&str; 5] = [
@@ -157,19 +156,40 @@ fn limits_of(app: &App, a: &Account) -> Limits {
 
 /// Why hx cannot use an account whatever its limits, and what helps.
 fn trouble_of(app: &App, a: &Account) -> Option<(&'static str, String)> {
-    if app.removing.contains(&a.id) {
+    if app.removing.contains_key(&a.id) {
         let words = "What runs on it ends first.";
         return Some(("Being removed", words.to_string()));
     }
     if a.removal.is_some() {
         return Some(("Not removed yet", "x tries again.".to_string()));
     }
-    if !a.signed_in {
-        return Some(("Signed out", "Sign in to use it.".to_string()));
+    (!a.signed_in).then(|| ("Signed out", "Sign in to use it.".to_string()))
+}
+
+/// How far hx uses such an account, whole and in few words.
+fn how_far(app: &App, a: &Account) -> Option<[String; 2]> {
+    let left = percent_left(PLAN_ENDS);
+    if !a.limits.is_paid || trouble_of(app, a).is_some() {
+        return None;
     }
-    a.limits.is_paid.then(|| {
-        let helps = format!("Switch it off in the settings of {}.", shown(a.vendor));
-        ("Paid usage is on", helps)
+    let Some(closed) = a.outside_plan(app.now) else {
+        let whole = format!("Paid usage is on. I stop at {left} % left.");
+        return Some([whole, format!("Stops at {left} % left")]);
+    };
+    let until = clock(closed.until, app.now);
+    Some(match closed.why.as_str() {
+        NO_NUMBER if closed.until <= app.now => [
+            "Paid usage is on and what is left is unknown. I ask before I use it.".to_string(),
+            "Asks first".to_string(),
+        ],
+        NO_NUMBER => [
+            format!("Paid usage is on and what is left is unknown. I ask at {until}."),
+            format!("Waits until {until}"),
+        ],
+        _ => [
+            format!("Stopped{}", until_when(a, &until, app.now)),
+            format!("Stopped until {until}"),
+        ],
     })
 }
 
@@ -204,7 +224,7 @@ fn who_is_on(app: &App, a: &Account) -> Option<String> {
 }
 
 fn is_leaving(app: &App, a: &Account) -> bool {
-    a.removal.is_some() || app.removing.contains(&a.id)
+    a.removal.is_some() || app.removing.contains_key(&a.id)
 }
 
 /// All that is known about an account and has no place in its tile.
@@ -212,6 +232,7 @@ fn also(app: &App, a: &Account, form: &Form, room: u16) -> Vec<(String, Style)> 
     let now = app.now;
     let quiet = ink(theme::QUIET);
     let mut says = Vec::new();
+    says.extend(how_far(app, a).map(|[whole, _]| (whole, quiet)));
     // What the tile says in red.
     let is_in_tile = |until: &str| {
         let known = a.limits.known(now);
@@ -225,6 +246,7 @@ fn also(app: &App, a: &Account, form: &Form, room: u16) -> Vec<(String, Style)> 
         if closed.until <= now || !a.signed_in {
             continue;
         }
+        let model = model.trim_start_matches(OF_MODEL);
         let of: Vec<&str> = model.split('@').filter(|w| !w.is_empty()).collect();
         let with = match of[..] {
             [] => String::new(),
@@ -279,10 +301,10 @@ fn also(app: &App, a: &Account, form: &Form, room: u16) -> Vec<(String, Style)> 
         says.push((STAYS.to_string(), quiet));
     }
     if !a.selected && !is_leaving(app, a) {
-        says.extend(NOTES.map(|note| (note.to_string(), quiet)));
+        says.push((NOTE.to_string(), quiet));
     }
     if !says.is_empty() {
-        let name = format!("{}:", account_name(&a.id));
+        let name = format!("{}:", name_of(a));
         says.insert(0, (name, ink(theme::SOFT)));
     }
     says
@@ -590,6 +612,8 @@ struct Tile<'a> {
     whole: Rect,
     inside: Rect,
     is_chosen: bool,
+    /// What is typed as its name. No other key does anything then.
+    typed: Option<String>,
     presses: Vec<(Rect, At)>,
 }
 
@@ -609,9 +633,11 @@ impl Tile<'_> {
         right(self.buf, at, 0, words, style);
     }
 
-    fn key(&mut self, at: (u16, u16), code: KeyCode, words: (&str, &str)) {
+    /// Returns how wide it is.
+    fn key(&mut self, at: (u16, u16), code: KeyCode, words: (&str, &str)) -> u16 {
         let place = key(self.buf, at, words, self.app);
         self.presses.push((place, At::Key(code)));
+        place.width
     }
 
     /// An account that hx may use is lit, and any other one is grey.
@@ -619,20 +645,27 @@ impl Tile<'_> {
         self.head(a);
         let form = self.form;
         let trouble = trouble_of(self.app, a);
-        if self.is_chosen && form.foot > 0 {
+        let has_keys = self.is_chosen && self.typed.is_none();
+        if has_keys && form.foot > 0 {
             let at = self.row(form.foot);
-            if a.already_here {
+            let after = if a.already_here {
                 self.left(form.foot, STAYS, ink(theme::SOFT));
+                width(STAYS) as u16
             } else {
-                let words = format!("remove {}", account_name(&a.id));
-                self.key((at.x, at.y), KeyCode::Char('x'), ("x", &words));
+                self.key((at.x, at.y), KeyCode::Char('x'), ("x", "remove"))
+            };
+            // The line under the tiles names it anyway.
+            if !is_leaving(self.app, a) && after + 3 + 10 <= at.width {
+                let at = (at.x + after + 3, at.y);
+                self.key(at, KeyCode::Char('r'), ("r", "rename"));
             }
         }
         if let Some((title, helps)) = trouble {
             self.left(form.label, title, bold(theme::WARN));
-            if self.is_chosen && !a.signed_in && !is_leaving(self.app, a) {
+            if has_keys && !a.signed_in && !is_leaving(self.app, a) {
                 let at = self.row(form.label + if form.has_times { 2 } else { 1 });
-                return self.key((at.x, at.y), KeyCode::Enter, ("enter", "sign in"));
+                self.key((at.x, at.y), KeyCode::Enter, ("enter", "sign in"));
+                return;
             }
             let lines = wrap(&helps, self.inside.width.min(36).into());
             for (y, words) in (form.label + 1..form.high).zip(lines) {
@@ -668,16 +701,39 @@ impl Tile<'_> {
 
     /// The name, the switch, whose it is and who works with it.
     fn head(&mut self, a: &Account) {
-        let (name_y, wide) = (self.form.name, self.inside.width);
         let tone = match (self.is_chosen, a.selected) {
             (true, _) => theme::INK,
             (_, true) => theme::NAME,
             _ => theme::GREY,
         };
+        match self.typed.clone() {
+            Some(typed) => self.field(a, &typed),
+            None => self.name(a, tone),
+        }
+        if self.form.has_times {
+            self.whose(a);
+        }
+    }
+
+    /// The vendor, and what is typed behind it.
+    fn field(&mut self, a: &Account, typed: &str) {
+        let at = self.row(self.form.name);
+        let wide = NAME_WIDE as u16 + 1;
+        let vendor = cut(shown(a.vendor), (at.width - wide - 1).into());
+        let after = line(self.buf, at, 0, &vendor, bold(theme::INK)) + 1;
+        let field = column(at, after, wide);
+        if !is_flat(self.app.depth) {
+            ground(self.buf, field, theme::KEY);
+        }
+        line(self.buf, field, 0, &format!("{typed}▏"), bold(theme::INK));
+    }
+
+    fn name(&mut self, a: &Account, tone: Color) {
+        let (name_y, wide) = (self.form.name, self.inside.width);
         let is_leaving = is_leaving(self.app, a);
         let has_switch = !is_leaving && !(a.selected && trouble_of(self.app, a).is_some());
         let room = wide - SWITCH - 1;
-        let name = fitting(&account_name(&a.id), room.into());
+        let name = fitting(&name_of(a), room.into());
         let long = width(&name) as u16;
         let at = self.row(name_y);
         if self.is_chosen && is_flat(self.app.depth) {
@@ -699,14 +755,35 @@ impl Tile<'_> {
                 self.key(at, KeyCode::Char(' '), ("space", ""));
             }
         }
-        if self.form.has_times {
-            let whose = whose(self.app, a, wide.into());
-            self.left(name_y + 1, &whose, ink(theme::QUIET));
-            // Where that is too long it is only who.
-            let who = who_is_on(self.app, a).filter(|who| width(who) + 2 <= wide.into());
-            if let Some(who) = who.or_else(|| who_with(&self.app.view, &a.id)) {
-                self.left(name_y + 2, &format!("● {who}"), ink(theme::QUIET));
+    }
+
+    fn whose(&mut self, a: &Account) {
+        let (name_y, wide) = (self.form.name, usize::from(self.inside.width));
+        let whose = whose(self.app, a, wide);
+        self.left(name_y + 1, &whose, ink(theme::QUIET));
+        // Where that is too long it is only who.
+        let app = self.app;
+        let who = |room: usize| {
+            let whole = who_is_on(app, a).filter(|who| width(who) + 2 <= room);
+            whole.or_else(|| who_with(&app.view, &a.id))
+        };
+        let [_, mut far] = how_far(app, a).unwrap_or_default();
+        let y = name_y + 2;
+        let room = |far: &str| wide.saturating_sub(width(far) + 2);
+        let fits = |far: &str| who(room(far)).is_some_and(|who| width(&who) + 2 <= room(far));
+        // A time that is tomorrow has its day, and is longer.
+        let is_long = !fits(&far) && (who(wide).is_some() || width(&far) > wide);
+        if let Some((word, _)) = far.split_once(" until ").filter(|_| is_long) {
+            far = word.to_string();
+        }
+        let (room, is_beside) = (room(&far), fits(&far));
+        if let Some(who) = who(if is_beside { room } else { wide }) {
+            self.left(y, &format!("● {who}"), ink(theme::QUIET));
+            if is_beside {
+                self.right(y, &far, ink(theme::QUIET));
             }
+        } else if width(&far) <= wide {
+            self.left(y, &far, ink(theme::QUIET));
         }
     }
 
@@ -922,7 +999,8 @@ impl Tile<'_> {
                 "+ Add an account",
                 bold(theme::NAME),
             );
-            return self.key((middle + 7, y), KeyCode::Char('a'), ("a", ""));
+            self.key((middle + 7, y), KeyCode::Char('a'), ("a", ""));
+            return;
         }
         let gap = if at.height >= 12 { 2 } else { 1 };
         let mut high = 2 + 3 * gap;
@@ -957,26 +1035,22 @@ impl Tile<'_> {
     }
 }
 
-/// The two things to know, where the free tile has room for them.
+/// What to know, where the free tile has room for it.
 fn notes_in(at: Rect) -> Vec<String> {
-    let lines = NOTES
-        .iter()
-        .flat_map(|note| wrap(note, usize::from(at.width.max(6) - 5)));
-    let lines: Vec<String> = lines.collect();
+    let lines = wrap(NOTE, usize::from(at.width.max(6) - 5));
     match usize::from(at.height) >= 12 + lines.len() {
         true => lines,
         false => Vec::new(),
     }
 }
 
-/// A name in so many cells: its number is what tells it apart.
+/// A name in so many cells: what stands behind the vendor is what tells it apart.
 fn fitting(name: &str, room: usize) -> String {
-    match name.rsplit_once(' ') {
-        Some((vendor, number)) if width(name) > room => {
-            format!(
-                "{} {number}",
-                cut(vendor, room.saturating_sub(number.len() + 1))
-            )
+    match name.split_once(' ') {
+        Some((vendor, own)) if width(name) > room => {
+            let vendor = cut(vendor, room.saturating_sub(width(own) + 1).max(2));
+            let left = room.saturating_sub(width(&vendor) + 1);
+            format!("{vendor} {}", cut(own, left))
         }
         _ => cut(name, room),
     }
@@ -1116,9 +1190,7 @@ pub(super) fn accounts(app: &mut App, buf: &mut Buffer, area: Rect) {
         let (whole, inside) = form.areas(layout.place);
         let says = match all.get(tile) {
             Some(a) => also(app, a, form, inside.width),
-            None if notes_in(whole).is_empty() => NOTES
-                .map(|note| (note.to_string(), ink(theme::QUIET)))
-                .to_vec(),
+            None if notes_in(whole).is_empty() => vec![(NOTE.to_string(), ink(theme::QUIET))],
             None => Vec::new(),
         };
         let says = says.into_iter().enumerate();
@@ -1162,6 +1234,10 @@ pub(super) fn accounts(app: &mut App, buf: &mut Buffer, area: Rect) {
             whole,
             inside: level(inside, 0, form.high),
             is_chosen,
+            typed: match &app.front {
+                Front::Naming(_, typed, _) if is_chosen => Some(typed.clone()),
+                _ => None,
+            },
             presses: Vec::new(),
         };
         let id = match all.get(i) {
@@ -1203,7 +1279,10 @@ pub(super) fn accounts(app: &mut App, buf: &mut Buffer, area: Rect) {
         app.places = ask(app, buf, foot, whole, form.pad, &question);
         return keys(app, buf, foot, 2 + form.pad, &answers_keys(area.width));
     }
-    app.places.append(&mut presses);
+    // While a name is typed only its own two keys can be pressed there, and the tabs.
+    if !matches!(app.front, Front::Naming(..)) {
+        app.places.append(&mut presses);
+    }
     keys(
         app,
         buf,
@@ -1274,8 +1353,7 @@ fn vendors(app: &mut App, buf: &mut Buffer, area: Rect) {
         under = level(under, 4, under.height);
     }
     let words = [
-        "Before you sign in, switch off paid usage at the vendor.",
-        NOTES[1],
+        NOTE,
         "",
         "hx does not see your password.",
         "You can add several, one for work and one of your own.",
@@ -1283,13 +1361,7 @@ fn vendors(app: &mut App, buf: &mut Buffer, area: Rect) {
     let at = column(under, 3, area.width - 6);
     let lines: Vec<(String, Color)> = words
         .iter()
-        .zip([
-            theme::SOFT,
-            theme::SOFT,
-            theme::QUIET,
-            theme::QUIET,
-            theme::QUIET,
-        ])
+        .zip([theme::SOFT, theme::QUIET, theme::QUIET, theme::QUIET])
         .flat_map(|(w, tone)| wrap(w, at.width.into()).into_iter().map(move |w| (w, tone)))
         .collect();
     let has_air = lines.len() <= usize::from(at.height);
@@ -1330,6 +1402,9 @@ fn answers_keys(wide: u16) -> Keys {
 
 /// What the keys do for the chosen account, or for the free tile.
 fn page_keys(app: &App, a: Option<&Account>, wide: u16) -> Keys {
+    if matches!(app.front, Front::Naming(..)) {
+        return vec![("enter", "save"), ("esc", "cancel")];
+    }
     let mut keys = vec![arrows(wide)];
     let Some(a) = a else {
         let opens = if wide >= 60 {
@@ -1349,16 +1424,19 @@ fn page_keys(app: &App, a: Option<&Account>, wide: u16) -> Keys {
         }
         keys.push(match a.selected {
             true if who_with(&app.view, &a.id).is_some() => ("space", "turn off, asks first"),
-            true => ("space", "turn off now"),
-            false => ("space", "turn on now"),
+            true => ("space", "turn off"),
+            false => ("space", "turn on"),
         });
     }
-    if !app.removing.contains(&a.id) {
+    if !app.removing.contains_key(&a.id) {
         keys.push(match a.removal {
             Some(_) => ("x", "tries again"),
             None if a.already_here => ("x", "can't remove"),
             None => ("x", "remove"),
         });
+    }
+    if !is_leaving(app, a) {
+        keys.push(("r", "rename"));
     }
     keys.extend([("a", "add"), app.way_back()]);
     let need = |keys: &Keys| {
@@ -1370,14 +1448,17 @@ fn page_keys(app: &App, a: Option<&Account>, wide: u16) -> Keys {
     if need(&keys) > room {
         keys.remove(0);
     }
-    if need(&keys) > room {
-        for (key, does) in &mut keys {
-            match *key {
-                "space" => *does = if a.selected { "off" } else { "on" },
-                "x" if a.already_here => *does = "stays",
-                _ => {}
-            }
+    let space = if a.selected { "off" } else { "on" };
+    let stays = a.already_here.then_some(("x", "stays"));
+    for (key, short) in stays.into_iter().chain([("space", space)]) {
+        if need(&keys) > room {
+            let its = keys.iter_mut().filter(|(k, _)| *k == key);
+            its.for_each(|(_, does)| *does = short);
         }
+    }
+    // It is needed least often.
+    if need(&keys) > room {
+        keys.retain(|(key, _)| *key != "r");
     }
     keys
 }
@@ -1426,7 +1507,7 @@ fn keys(app: &mut App, buf: &mut Buffer, area: Rect, left: u16, keys: &Keys) {
 
 /// What the owner is asked, and the answers. The first one changes the least.
 fn asked(app: &App, question: &Question) -> (String, Vec<String>, &'static [&'static str]) {
-    let name = account_name(&question.of);
+    let name = app.view.name_of(&question.of);
     let who = who_with(&app.view, &question.of);
     let is = match who.as_deref() {
         Some("Keeper" | "1 worker") => "is",
@@ -1474,6 +1555,8 @@ fn ask(
     // How it stands in a field of this width: its lines, whether the answers share one, its height.
     let fit = |says: &[String], wide: u16, has_air: bool| {
         let inside = wide - 2 * pad;
+        // The end of a name can be what tells it apart.
+        let title = wrap(&title, inside.into());
         let says: Vec<String> = says.iter().flat_map(|w| wrap(w, inside.into())).collect();
         let row: u16 = answers.iter().map(|a| width(a) as u16 + 6).sum();
         let is_row = row - 2 <= inside;
@@ -1482,21 +1565,21 @@ fn ask(
             all if has_air => 2 * all - 1,
             all => all,
         };
-        let high = 2 + says.len() as u16 + rows + 3 * u16::from(has_air);
-        (says, is_row, high)
+        let high = 1 + (title.len() + says.len()) as u16 + rows + 3 * u16::from(has_air);
+        (title, says, is_row, high)
     };
     let most = room.height - 3;
-    let has_air = tile.height >= 12 && fit(&says, tile.width, true).2 <= most;
+    let has_air = tile.height >= 12 && fit(&says, tile.width, true).3 <= most;
     // In a low window it takes more of the width.
-    let wide = match fit(&says, tile.width, has_air).2 <= most {
+    let wide = match fit(&says, tile.width, has_air).3 <= most {
         true => tile.width,
         false => (room.width - 4).min(60),
     };
     // The answers are always in sight.
-    while says.len() > 1 && fit(&says, wide, has_air).2 > most {
+    while says.len() > 1 && fit(&says, wide, has_air).3 > most {
         says.pop();
     }
-    let (says, is_row, high) = fit(&says, wide, has_air);
+    let (title, says, is_row, high) = fit(&says, wide, has_air);
     let high = high.max(tile.height).min(most);
     let at = Rect {
         x: tile.x.min(room.right() - 2 - wide),
@@ -1511,8 +1594,12 @@ fn ask(
     }
     let inside = inset(at, pad);
     let air = u16::from(has_air);
-    line(buf, inside, air, &title, bold(theme::INK));
-    let mut y = 1 + 2 * air;
+    let mut y = air;
+    for words in &title {
+        line(buf, inside, y, words, bold(theme::INK));
+        y += 1;
+    }
+    y += air;
     for words in &says {
         line(buf, inside, y, words, ink(theme::SOFT));
         y += 1;
@@ -1597,12 +1684,12 @@ fn two_ends(left: Vec<Span<'static>>, last: Span<'static>, wide: usize) -> Line<
     line
 }
 
-fn name_beside(a: &Account) -> Span<'static> {
+fn name_beside(a: &Account, room: usize) -> Span<'static> {
     let style = match a.selected {
         true => bold(theme::NAME),
         false => ink(theme::GREY),
     };
-    Span::styled(account_name(&a.id), style)
+    Span::styled(fitting(&name_of(a), room), style)
 }
 
 fn trouble_beside(app: &App, a: &Account) -> Option<Span<'static>> {
@@ -1617,9 +1704,13 @@ fn with_limits(app: &App, a: &Account, wide: usize, has_limits: bool) -> Vec<Lin
     let last = match (a.selected, trouble) {
         (_, Some(trouble)) => trouble,
         (false, None) => off(),
+        (true, None) if a.outside_plan(app.now).is_some() => {
+            Span::styled("stopped", ink(theme::SOFT))
+        }
         (true, None) => Span::raw(""),
     };
-    let mut lines = vec![two_ends(vec![name_beside(a)], last, wide)];
+    let name = name_beside(a, wide - last.width() - 1);
+    let mut lines = vec![two_ends(vec![name], last, wide)];
     if is_whole {
         return lines;
     }
@@ -1684,9 +1775,9 @@ fn with_limits(app: &App, a: &Account, wide: usize, has_limits: bool) -> Vec<Lin
 
 /// `Claude 1  5h 39 %  week 80 %`
 fn in_one_line(app: &App, a: &Account, wide: usize) -> Line<'static> {
-    let name = vec![name_beside(a)];
+    let name = |last: usize| vec![name_beside(a, wide.saturating_sub(last + 1))];
     if let Some(trouble) = trouble_beside(app, a) {
-        return two_ends(name, trouble, wide);
+        return two_ends(name(trouble.width()), trouble, wide);
     }
     let limits = match limits_of(app, a) {
         Limits::One(limit) => vec![("5h or week", Some(limit))],
@@ -1695,7 +1786,8 @@ fn in_one_line(app: &App, a: &Account, wide: usize) -> Line<'static> {
     };
     if limits.iter().all(|(_, limit)| limit.is_none()) {
         let words = if a.selected { "not known" } else { "off" };
-        return two_ends(name, Span::styled(words, ink(theme::QUIET)), wide);
+        let last = Span::styled(words, ink(theme::QUIET));
+        return two_ends(name(last.width()), last, wide);
     }
     let mut last = Vec::new();
     for (name, limit) in limits {
@@ -1709,8 +1801,8 @@ fn in_one_line(app: &App, a: &Account, wide: usize) -> Line<'static> {
             None => Span::styled("    –", ink(theme::QUIET)),
         });
     }
-    let mut line = Line::from(name);
     let taken: usize = last.iter().map(Span::width).sum();
+    let mut line = Line::from(name(taken));
     let gap = wide.saturating_sub(line.width() + taken);
     line.push_span(Span::raw(" ".repeat(gap)));
     line.spans.append(&mut last);
@@ -1718,16 +1810,21 @@ fn in_one_line(app: &App, a: &Account, wide: usize) -> Line<'static> {
 }
 
 /// `Claude 1 5h 39 % left`, for a window without room beside the talk. `None`: nothing is known.
-pub(super) fn in_short(app: &App, a: &Account) -> Option<Line<'static>> {
+pub(super) fn in_short(app: &App, a: &Account, wide: usize) -> Option<Line<'static>> {
     let (name, window) = a.limits.fullest(app.now)?;
     let of = match name {
         FIVE_HOURS => " 5h",
         WEEK => " week",
         _ => "",
     };
+    let left = written(window.used);
+    let name = fitting(
+        &name_of(a),
+        wide.saturating_sub(width(of) + 1 + width(&left)),
+    );
     Some(Line::from(vec![
-        Span::styled(format!("{}{of} ", account_name(&a.id)), ink(theme::FAINT)),
-        Span::styled(written(window.used), ink(heat_ink(window.used))),
+        Span::styled(format!("{name}{of} "), ink(theme::FAINT)),
+        Span::styled(left, ink(heat_ink(window.used))),
     ]))
 }
 
@@ -1816,10 +1913,12 @@ mod tests {
             vendor: hx_adapters::ProviderKind::Claude,
             signed_in: true,
             signed_in_at: None,
+            signed_out_at: None,
             already_here: false,
             selected,
             stop: false,
             removal: None,
+            name: None,
             limits: hx_adapters::accounts::Limits {
                 windows: [(FIVE_HOURS.to_string(), window(0.5))].into(),
                 ..Default::default()
@@ -1905,8 +2004,10 @@ mod tests {
     }
 
     #[test]
-    fn a_long_name_keeps_its_number() {
+    fn a_long_name_keeps_what_tells_it_apart() {
         assert_eq!(fitting("Antigravity 12", 14), "Antigravity 12");
         assert_eq!(fitting("Antigravity 12", 11), "Antigra… 12");
+        assert_eq!(fitting("Claude my work", 11), "Cl… my work");
+        assert_eq!(fitting("ChatGPT number-eleven", 10), "C… number…");
     }
 }

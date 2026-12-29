@@ -12,14 +12,14 @@ use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Local, Utc};
 use hx_adapters::accounts::{
-    note_limits, percent_left, pick, Account, Model, Pick, Want, Window, FIVE_HOURS,
+    note_limits, percent_left, pick, Account, Model, Pick, Want, Window, FIVE_HOURS, PLAN_ENDS,
 };
-use hx_adapters::types::{QuotaProbeRow, OF_OTHERS};
+use hx_adapters::types::{QuotaProbeRow, OF_MODEL, OF_OTHERS};
 use hx_adapters::AdapterError;
 use hx_core::keeper::{
     calls, in_use, instruments, messages, next_id, sessions, talk, tasks, versions, wakes, Call,
-    Instrument, InstrumentState, Message, Role, Session, SessionState, Task, TaskState, Version,
-    Who, FAILED,
+    Instrument, InstrumentState, Message, Role, Session, SessionState, Status, Task, TaskState,
+    Version, Who, FAILED, LINE_MAX_CHARS,
 };
 use hx_core::Ledger;
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,8 @@ use crate::keeper_loop::{
     find_task, find_version, fresh_dir, last_of_owner, record, refused, what_they_said,
     write_program, KeeperLoop, Over,
 };
+use crate::keeper_prompt::about_images;
+use crate::notices::Need;
 use crate::records::Records;
 use crate::versions::HandedOver;
 
@@ -71,6 +73,13 @@ pub enum Ask {
     },
     Run(Run),
     Say {
+        text: String,
+        /// Left out when it is not so: an engine from before an update knows no such field.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        needs_answer: bool,
+    },
+    /// Where the goal stands. An empty text takes it away.
+    Status {
         text: String,
     },
     Give {
@@ -132,7 +141,7 @@ impl Reply {
 
 // --- the side of the session -------------------------------------------------------------------
 
-const USAGE: [(&str, &str); 10] = [
+const USAGE: [(&str, &str); 11] = [
     ("look", "ask look [ID or NAME]"),
     (
         "task",
@@ -144,7 +153,8 @@ const USAGE: [(&str, &str); 10] = [
         "ask instrument NAME \"what it is\", or ask instrument NAME --drop \"why\"",
     ),
     ("run", "ask run [--version ID] [--stdin] NAME [ARG...]"),
-    ("say", "ask say \"...\""),
+    ("say", "ask say [--needs-answer] \"...\""),
+    ("status", "ask status \"...\""),
     ("give", "ask give ID \"...\""),
     ("wait", "ask wait c7, or ask wait 30m, 12h or 3d"),
     ("keeper", "ask keeper ACCOUNT[/NAME][@EFFORT]"),
@@ -188,7 +198,7 @@ fn parse_run(args: &[String]) -> Option<Ask> {
 fn parse_verb(verb: &str, args: &[String]) -> Option<Ask> {
     let mut words = Vec::new();
     let (mut from, mut model) = (None, None);
-    let (mut no_instrument, mut drop) = (false, false);
+    let (mut no_instrument, mut drop, mut needs_answer) = (false, false, false);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let option = match (verb, arg.as_str()) {
@@ -202,6 +212,10 @@ fn parse_verb(verb: &str, args: &[String]) -> Option<Ask> {
                 drop = true;
                 continue;
             }
+            ("say", "--needs-answer") => {
+                needs_answer = true;
+                continue;
+            }
             // A text may begin with dashes; one word that does is an option nobody knows.
             (_, word) if word.starts_with("--") && !word.contains(char::is_whitespace) => {
                 return None;
@@ -213,7 +227,7 @@ fn parse_verb(verb: &str, args: &[String]) -> Option<Ask> {
         };
         *option = Some(args.next()?.clone());
     }
-    if words.iter().any(String::is_empty) {
+    if verb != "status" && words.iter().any(String::is_empty) {
         return None;
     }
     let mut words = words.into_iter();
@@ -236,7 +250,11 @@ fn parse_verb(verb: &str, args: &[String]) -> Option<Ask> {
             text: words.next()?,
             drop,
         },
-        "say" => Ask::Say { text: first? },
+        "say" => Ask::Say {
+            text: first?,
+            needs_answer,
+        },
+        "status" => Ask::Status { text: first? },
         "keeper" => Ask::Keeper { who: first? },
         "give" => Ask::Give {
             id: id?,
@@ -500,8 +518,19 @@ impl KeeperLoop {
                 false => self.use_instrument(records, task, name, text),
             },
             Ask::Run(run) => self.run(records, task, run, now),
-            Ask::Say { text } => tell_owner(records, text),
-            Ask::Give { id, text } => self.give(records, &id, text),
+            Ask::Say { text, needs_answer } => {
+                let said = tell_owner(records, text)?;
+                if needs_answer {
+                    self.notices.needs(Need::Answer);
+                }
+                Ok(said)
+            }
+            Ask::Give { id, text } => {
+                let said = self.give(records, &id, text)?;
+                self.notices.needs(Need::Result);
+                Ok(said)
+            }
+            Ask::Status { text } => say_status(records, &text),
             Ask::Wait { minutes } => self.wait(session, minutes, now),
             Ask::WaitFor { id } => {
                 if find_call(records.ledger(), &id)?.end.is_none() {
@@ -577,15 +606,15 @@ impl KeeperLoop {
             return Ok(());
         };
         let more = match live.session.role {
-            Role::Keeper => self.new_words(&messages(records.ledger())?),
+            Role::Keeper => self.new_words(records.home_dir(), &messages(records.ledger())?),
             Role::Worker => String::new(),
         };
         self.ask_models(&live.folder, request.to_string(), account, more, now);
         Ok(())
     }
 
-    /// Answers with how much of an account is left right now and what it offers, and with `more`
-    /// behind it. Its tool may take half a minute for each: hx goes on meanwhile.
+    /// Answers with how much of an account is left right now, what it has of the owner's and what it
+    /// offers, and with `more` behind it. Its tool may take half a minute for each: hx goes on meanwhile.
     pub(crate) fn ask_models(
         &self,
         folder: &Path,
@@ -600,19 +629,24 @@ impl KeeperLoop {
             let asked = tools.adapter(&account, None).and_then(|a| a.probe_quota());
             // A tool can answer without a number, and the last one stays.
             let says_it = |row: &QuotaProbeRow| {
-                row.used_fraction.is_some() && !row.window.starts_with(OF_OTHERS)
+                let beside = [OF_OTHERS, OF_MODEL];
+                row.used_fraction.is_some() && !beside.iter().any(|b| row.window.starts_with(b))
             };
             let is_new = asked.as_ref().is_ok_and(|rows| rows.iter().any(says_it));
             let noted = asked.and_then(|answer| {
-                tools.change(&account.id, &mut |a| note_limits(a, &answer, now))
+                tools.change_of(&account, &mut |a| note_limits(a, &answer, now))
             });
             let is_old = match is_new && noted.is_ok() {
                 true => "",
                 false => "  its tool did not say how much is left now: a number here is the last reading\n",
             };
             let used = account_lines(&noted.unwrap_or(account.clone()), at_work, now);
+            let setup = match account.already_here {
+                true => "all that the owner set up here, their connectors too",
+                false => "the owner's instructions and skills, but not their connectors",
+            };
             let models = model_lines(tools.models(&account));
-            let text = format!("account\n{used}{is_old}{models}{more}");
+            let text = format!("account\n{used}{is_old}  it has {setup}\n{models}{more}");
             // Else the one who asked has ended, and its folder may be gone.
             if taken_file(&folder, &request).exists() {
                 let _ = send_reply(&folder, &Reply::new(request, Ok(text)));
@@ -637,7 +671,7 @@ impl KeeperLoop {
         let mut reply = Reply::new(request, done);
         if role == Role::Keeper {
             let all = messages(records.ledger())?;
-            reply.text += &self.new_words(&all);
+            reply.text += &self.new_words(records.home_dir(), &all);
             if !is_late {
                 self.told = last_of_owner(&all);
             }
@@ -652,15 +686,21 @@ impl KeeperLoop {
     }
 
     /// What the owner wrote since the keeper was last told, so that a long session hears it too.
-    fn new_words(&self, all: &[Message]) -> String {
+    fn new_words(&self, home: &Path, all: &[Message]) -> String {
         let from = match &self.told {
             Some(told) => all.iter().position(|m| m.id == *told).map_or(0, |i| i + 1),
             None => 0,
         };
         let by_owner = |m: &&Message| m.who == Who::Owner;
         let new = all[from..].iter().filter(by_owner);
-        new.map(|m| format!("\nThe owner wrote: \"{}\"", m.text))
-            .collect()
+        let new = new.map(|m| m.text.as_str());
+        let said = |text| format!("\nThe owner wrote: \"{text}\"");
+        let mut words: String = new.clone().map(said).collect();
+        let images = about_images(home, new);
+        if !images.is_empty() {
+            words += &format!("\n{images}");
+        }
+        words
     }
 
     fn open_task(
@@ -799,7 +839,7 @@ impl KeeperLoop {
         // At once: a session that is cut off has said it too.
         record(records, "session.changed", &live.session)?;
         Ok(format!(
-            "you are {who} from your next session on; while it cannot be used, any other account serves"
+            "you are {who} from your next session on; while it cannot be used, also when it fails, there is no keeper until it can be or the owner picks another"
         ))
     }
 
@@ -988,8 +1028,12 @@ impl KeeperLoop {
             }
             let its = |s: &Session| s.task.as_deref() == Some(id);
             for session in sessions(l)?.into_iter().filter(its) {
-                let live = self.live.get(&session.id).map(|live| live.as_it_is());
-                out += &session_line(&live.unwrap_or(session.clone()));
+                let live = self.live.get(&session.id);
+                let as_it_is = live.map(|live| live.as_it_is());
+                out += &session_line(&as_it_is.unwrap_or(session.clone()));
+                if let Some(retry) = live.and_then(|live| live.retry) {
+                    out += &format!("  {retry}: its tool gets no answer\n");
+                }
                 if let Some(record) = self.record_of(records, &session.id) {
                     out += &format!("  its record: {}\n", record.display());
                 }
@@ -1062,6 +1106,25 @@ fn tell_owner(records: &mut Records, text: String) -> Result<String> {
     };
     record(records, "message.said", &message)?;
     Ok("said".to_string())
+}
+
+/// Keeps the keeper's line on where the goal stands, in place of the one before.
+fn say_status(records: &mut Records, text: &str) -> Result<String> {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let long = text.chars().count();
+    if long > LINE_MAX_CHARS {
+        return Err(refused(&format!(
+            "that is too long: a status has at most {LINE_MAX_CHARS} characters, and this has {long}"
+        )));
+    }
+    let done = if text.is_empty() {
+        "taken away"
+    } else {
+        "said"
+    };
+    let at = DateTime::UNIX_EPOCH;
+    record(records, "status.said", &Status { text, at })?;
+    Ok(done.to_string())
 }
 
 /// `t5.1`, or `t5` for the last version of that task.
@@ -1154,20 +1217,27 @@ fn minutes_since(then: DateTime<Utc>, now: DateTime<Utc>) -> i64 {
 /// vendors in it when they have limits of their own: they can be open when the account is closed.
 fn account_lines(account: &Account, at_work: usize, now: DateTime<Utc>) -> String {
     let (id, limits) = (&account.id, &account.limits);
+    // The owner may speak of it by the name that they gave it.
+    let who = match account.full_name() {
+        Some(name) => format!("{id} \"{name}\""),
+        None => id.clone(),
+    };
     if !account.signed_in {
-        return format!("  {id}  signed out\n");
+        return format!("  {who}  signed out\n");
     }
-    if limits.is_paid {
-        return format!("  {id}  not used: paid extra usage is on\n");
-    }
-    let closed = limits.closed.iter().filter(|(_, c)| c.until > now);
+    let outside = account.outside_plan(now).map(|c| (String::new(), c));
+    let closed = limits
+        .closed
+        .iter()
+        .chain(outside.iter().map(|(m, c)| (m, c)));
+    let closed = closed.filter(|(_, c)| c.until > now);
     let mut lines = String::new();
     let mut is_closed = false;
     for (model, c) in closed {
         is_closed |= model.is_empty();
         let name = match model.as_str() {
-            "" => id.clone(),
-            model => format!("{id} for {model}"),
+            "" => who.clone(),
+            model => format!("{id} for {}", model.trim_start_matches(OF_MODEL)),
         };
         lines += &format!(
             "  {name}  closed until {}: {}\n",
@@ -1177,13 +1247,14 @@ fn account_lines(account: &Account, at_work: usize, now: DateTime<Utc>) -> Strin
     }
     let others = limits.of_others(now);
     if !others.is_empty() {
-        let left = left_of(others, now);
+        let left = left_of(others, 1.0, now);
         lines += &format!("  {id} for models of other vendors  {left}\n");
     }
     if is_closed {
         return lines;
     }
-    let left = match left_of(limits.known(now), now) {
+    let most = if limits.is_paid { PLAN_ENDS } else { 1.0 };
+    let left = match left_of(limits.known(now), most, now) {
         nothing if nothing.is_empty() => "not known how much is left".to_string(),
         left => left,
     };
@@ -1191,17 +1262,24 @@ fn account_lines(account: &Account, at_work: usize, now: DateTime<Utc>) -> Strin
         true => "; no 5-hour limit",
         false => "",
     };
+    let paid = match limits.is_paid {
+        true => format!(
+            "; paid usage is on: hx stops at {} % left",
+            percent_left(PLAN_ENDS)
+        ),
+        false => String::new(),
+    };
     let at_work = match at_work {
         0 => String::new(),
         n => format!("; {n} at work"),
     };
-    format!("  {id}  {left}{none}{at_work}\n{lines}")
+    format!("  {who}  {left}{none}{paid}{at_work}\n{lines}")
 }
 
 /// `60 % left of 5 hours, resets 14:00; 80 % left of the week, resets 2 Jan 14:00: 0.55 % an hour`. The
 /// last is what can be used in each hour so that nothing is left at the reset, and nothing is missing
-/// before it. The 5 hours have none: they only bound what is used at once.
-fn left_of(limits: Vec<(&str, Window)>, now: DateTime<Utc>) -> String {
+/// before it, if hx uses so much of it at most. The 5 hours have none: they only bound what is used at once.
+fn left_of(limits: Vec<(&str, Window)>, most: f64, now: DateTime<Utc>) -> String {
     let each = limits.into_iter().map(|(name, w)| {
         let of = match name {
             "" => String::new(),
@@ -1213,7 +1291,7 @@ fn left_of(limits: Vec<(&str, Window)>, now: DateTime<Utc>) -> String {
         let until = w.resets_at.filter(|_| !["", FIVE_HOURS].contains(&name));
         let hourly = until.map(|t| {
             let hours = ((t - now).num_minutes() as f64 / 60.0).max(1.0);
-            let left = (1.0 - w.used).clamp(0.0, 1.0) * 100.0;
+            let left = (most - w.used).clamp(0.0, 1.0) * 100.0;
             format!(": {:.2} % an hour", left / hours)
         });
         let hourly = hourly.unwrap_or_default();
@@ -1273,6 +1351,16 @@ pub fn clock(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
         .to_string()
 }
 
+/// How long ago that was, in one unit: `12 min ago`.
+pub fn ago(at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    match minutes_since(at, now) {
+        0 => "just now".to_string(),
+        m @ 1..=59 => format!("{m} min ago"),
+        m if m < 48 * 60 => format!("{} h ago", m / 60),
+        m => format!("{} days ago", m / (24 * 60)),
+    }
+}
+
 /// The start of a text in one line, not too long.
 fn start_of(text: &str) -> String {
     let all = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1293,6 +1381,22 @@ mod tests {
     use super::*;
 
     const SHORT: StdDuration = StdDuration::from_millis(60);
+
+    #[test]
+    fn an_age_has_one_unit() {
+        let now = Utc::now();
+        for (minutes, age) in [
+            (-1, "just now"),
+            (0, "just now"),
+            (1, "1 min ago"),
+            (59, "59 min ago"),
+            (60, "1 h ago"),
+            (47 * 60 + 59, "47 h ago"),
+            (48 * 60, "2 days ago"),
+        ] {
+            assert_eq!(ago(now - Duration::minutes(minutes), now), age);
+        }
+    }
 
     /// Without an answer the request is taken back.
     #[test]

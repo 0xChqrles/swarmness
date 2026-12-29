@@ -11,13 +11,14 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration as StdDuration, Instant};
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, TimeDelta, Utc};
 use hx_adapters::accounts::{
-    usual_effort, Account, KeeperChoice, Limits, Model, Tools, Window, FIVE_HOURS, WEEK,
+    usual_effort, Account, KeeperChoice, Limits, Model, Tools, Window, BILLED, FIVE_HOURS,
+    NO_NUMBER, STOPPED_EARLY, WEEK,
 };
 use hx_adapters::adapter::Adapter;
 use hx_adapters::clock::{Clock, TestClock};
@@ -26,7 +27,8 @@ use hx_adapters::types::{
     ProviderKind, QuotaProbeRow, SessionHandle, PAID_USAGE,
 };
 use hx_adapters::{
-    is_process_group_alive, spawn_in_process_group, stop_process_group, AdapterError,
+    is_process_group_alive, parse_claude_stream, spawn_in_process_group, stop_process_group,
+    AdapterError,
 };
 use hx_bench::ask::{parse, Reply, Request};
 use hx_bench::common::Result as BenchResult;
@@ -34,6 +36,7 @@ use hx_bench::control::{apply_owner_decision, send_owner_command, OwnerCommand, 
 use hx_bench::engine::{self, Engine};
 use hx_bench::goal::{is_at_work, start_goal};
 use hx_bench::keeper_loop::{run_goal, wake_reason, KeeperConfig, DISK_LEFT};
+use hx_bench::notices::{end_look, note_look, turn, Notify};
 use hx_core::keeper::*;
 use hx_core::{load_charter, record_charter, CharterState, Ledger};
 use serde::{Deserialize, Serialize};
@@ -55,7 +58,18 @@ struct Player {
     vendor: ProviderKind,
     /// What the vendor says when it is asked about the limits.
     limits: Vec<QuotaProbeRow>,
+    reads: Arc<Reads>,
     clock: Arc<TestClock>,
+}
+
+/// The questions to the tools about their limits.
+#[derive(Default)]
+struct Reads {
+    count: AtomicUsize,
+    /// None gives an answer.
+    fail: AtomicBool,
+    /// While a test holds it, none is answered.
+    is_slow: Mutex<()>,
 }
 
 fn end_file(handle: &SessionHandle) -> PathBuf {
@@ -72,7 +86,12 @@ impl Adapter for Player {
     }
 
     fn probe_quota(&self) -> Result<Vec<QuotaProbeRow>, AdapterError> {
-        Ok(self.limits.clone())
+        let _waits = self.reads.is_slow.lock().unwrap();
+        self.reads.count.fetch_add(1, Ordering::SeqCst);
+        match self.reads.fail.load(Ordering::SeqCst) {
+            true => Err(AdapterError::ProbeFailed("no answer".to_string())),
+            false => Ok(self.limits.clone()),
+        }
     }
 
     fn start(&self, spec: &LegStartSpec) -> Result<SessionHandle, AdapterError> {
@@ -84,7 +103,14 @@ impl Adapter for Player {
         let raw_stderr = spec.raw_dir.join("stderr.txt");
         fs::write(&raw_stdout, "")?;
         fs::write(&raw_stderr, "")?;
-        let child = spawn_in_process_group(Command::new("/bin/sleep").arg("300"))?;
+        let child = match spec.model.as_str() {
+            // It takes its time to end.
+            "slow" => {
+                let sleeps = "exec 2>&-; trap 'sleep 0.7; exit' TERM; while :; do sleep 0.05; done";
+                spawn_in_process_group(Command::new("/bin/sh").args(["-c", sleeps]))?
+            }
+            _ => spawn_in_process_group(Command::new("/bin/sleep").arg("300"))?,
+        };
         Ok(SessionHandle {
             tool_version: "1.2.3".to_string(),
             pid: child.id(),
@@ -98,8 +124,18 @@ impl Adapter for Player {
     }
 
     fn events(&self, handle: &SessionHandle) -> Result<ParsedStream, AdapterError> {
+        let stream = fs::read_to_string(&handle.raw_stdout)?;
+        let quota_samples = match self.vendor {
+            ProviderKind::Claude => {
+                parse_claude_stream(&stream, "", None, None, &*self.clock).quota_samples
+            }
+            _ => Vec::new(),
+        };
         let Ok(raw) = fs::read(end_file(handle)) else {
-            return Ok(ParsedStream::default());
+            return Ok(ParsedStream {
+                quota_samples,
+                ..ParsedStream::default()
+            });
         };
         let played: Played = serde_json::from_slice(&raw)?;
         let at = self.clock.now();
@@ -110,6 +146,7 @@ impl Adapter for Player {
                 .collect(),
             auth_error: played.auth_error,
             models: played.models,
+            quota_samples,
             ..ParsedStream::default()
         })
     }
@@ -134,27 +171,25 @@ struct FakeTools {
     paid: Mutex<Vec<String>>,
     /// How much of the 5 hours is used, for an account whose tool says it.
     used: Mutex<BTreeMap<String, f64>>,
+    reads: Arc<Reads>,
     accounts: Mutex<Vec<Account>>,
     choice: Mutex<Option<KeeperChoice>>,
     /// What the last adapter was made with.
     effort: Mutex<Option<String>>,
     /// While a test holds it, no tool says which models it has.
     is_slow: Mutex<()>,
+    /// The accounts whose tool says that they are signed in, when it is asked again.
+    back: Mutex<Vec<String>>,
     /// The owner takes this account away while a session of it is being started.
     taken_at_start: Mutex<Option<String>>,
+    /// They connect another one in its place meanwhile, and it has the same number.
+    is_swapped_at_start: AtomicBool,
     clock: Arc<TestClock>,
 }
 
 impl Tools for FakeTools {
-    fn accounts(&self) -> Result<Vec<Account>, AdapterError> {
-        let mut all = self.accounts.lock().unwrap().clone();
-        all.retain(|a| a.selected);
-        Ok(all)
-    }
-
-    fn to_stop(&self) -> Result<Vec<String>, AdapterError> {
-        let all = self.accounts.lock().unwrap().clone().into_iter();
-        Ok(all.filter(|a| a.stop).map(|a| a.id).collect())
+    fn all(&self) -> Result<Vec<Account>, AdapterError> {
+        Ok(self.accounts.lock().unwrap().clone())
     }
 
     fn keeper_choice(&self) -> Result<Option<KeeperChoice>, AdapterError> {
@@ -165,6 +200,9 @@ impl Tools for FakeTools {
         *self.effort.lock().unwrap() = effort.map(str::to_string);
         if self.taken_at_start.lock().unwrap().as_ref() == Some(&a.id) {
             self.change(&a.id, &mut |a| a.selected = false)?;
+        }
+        if self.is_swapped_at_start.swap(false, Ordering::SeqCst) {
+            self.change(&a.id, &mut |a| a.signed_in_at = Some(self.clock.now()))?;
         }
         let row = |window: &str, used_fraction| QuotaProbeRow {
             provider: a.vendor.to_string(),
@@ -182,6 +220,7 @@ impl Tools for FakeTools {
         Ok(Box::new(Player {
             vendor: a.vendor,
             limits: paid.into_iter().chain(used).collect(),
+            reads: self.reads.clone(),
             clock: self.clock.clone(),
         }))
     }
@@ -201,6 +240,10 @@ impl Tools for FakeTools {
             model("big", "Big 5", &["low", "high"]),
             model("old", "old", &[]),
         ])
+    }
+
+    fn is_signed_in(&self, a: &Account) -> Result<bool, AdapterError> {
+        Ok(self.back.lock().unwrap().contains(&a.id))
     }
 
     fn change(&self, id: &str, how: &mut dyn FnMut(&mut Account)) -> Result<Account, AdapterError> {
@@ -223,6 +266,16 @@ impl engine::Disk for Disk {
     }
 }
 
+/// What the owner would have been shown.
+#[derive(Default, Clone)]
+struct Shown(Arc<Mutex<Vec<String>>>);
+
+impl Notify for Shown {
+    fn show(&self, title: &str, text: &str) {
+        self.0.lock().unwrap().push(format!("{title}: {text}"));
+    }
+}
+
 // --- the rig -------------------------------------------------------------------------------------
 
 /// One test after the other: here many engines share one process, and what one of them starts can
@@ -238,6 +291,7 @@ struct Rig {
     clock: Arc<TestClock>,
     tools: Arc<FakeTools>,
     disk: Arc<Disk>,
+    shown: Shown,
     sup: Option<Engine>,
 }
 
@@ -274,19 +328,24 @@ impl Rig {
             },
             signed_in: true,
             signed_in_at: None,
+            signed_out_at: None,
             already_here: false,
             selected: true,
             stop: false,
             removal: None,
+            name: None,
             limits: Limits::default(),
         };
         let tools = Arc::new(FakeTools {
             paid: Mutex::default(),
             used: Mutex::default(),
+            reads: Arc::default(),
             choice: Mutex::default(),
             effort: Mutex::default(),
             is_slow: Mutex::default(),
+            back: Mutex::default(),
             taken_at_start: Mutex::default(),
+            is_swapped_at_start: AtomicBool::default(),
             accounts: Mutex::new(accounts.iter().map(account).collect()),
             clock: clock.clone(),
         });
@@ -323,6 +382,7 @@ impl Rig {
             clock,
             tools,
             disk: Arc::default(),
+            shown: Shown::default(),
             sup: None,
         };
         rig.start();
@@ -333,15 +393,27 @@ impl Rig {
         fs::canonicalize(self.tmp.path()).unwrap()
     }
 
+    /// The folder of hx.
+    fn root(&self) -> PathBuf {
+        self.top().join("root")
+    }
+
+    /// What was shown since the last time.
+    fn shown(&self) -> Vec<String> {
+        std::mem::take(&mut *self.shown.0.lock().unwrap())
+    }
+
     /// Starts an engine. One that was there is gone without a word, as after a crash.
     fn start(&mut self) {
         self.sup = None;
         let sup = Engine::start(&self.home, self.clock.clone(), self.disk.clone()).unwrap();
         let config = KeeperConfig {
+            root: self.root(),
             work: self.work.clone(),
             project: self.project.clone(),
             tools: self.tools.clone(),
             ask_program: PathBuf::from(env!("CARGO_BIN_EXE_hx-ask-goal")),
+            notify: Box::new(self.shown.clone()),
         };
         self.sup = Some(sup.with_keeper(config).unwrap());
     }
@@ -374,6 +446,14 @@ impl Rig {
             self.clock.advance_mins(1);
             self.tick();
         }
+    }
+
+    /// The tool of a session prints this.
+    fn prints(&self, session: &Session, text: &str) {
+        let raw = self.home.join("sessions").join(&session.id);
+        let mut file = fs::OpenOptions::new();
+        let file = file.append(true).open(raw.join("raw/stdout.jsonl"));
+        file.unwrap().write_all(text.as_bytes()).unwrap();
     }
 
     fn sessions(&self) -> Vec<Session> {
@@ -1219,13 +1299,11 @@ fn a_task_for_a_model_without_an_account_waits_and_others_go_on() {
 /// Such a task waits for the owner, who may be asleep: the keeper can choose another account.
 #[test]
 fn the_keeper_hears_of_a_task_whose_account_is_out_of_use() {
-    let mut r = Rig::new(&["claude-1", "claude-2", "agy-1"]);
-    r.tools.paid.lock().unwrap().push("agy-1".to_string());
+    let mut r = Rig::new(&["claude-1", "claude-2"]);
     r.open(&[&["First.", "--model", "claude-2"]]);
     let worker = r.worker("t1").unwrap();
     r.end_as(&worker, signed_out());
     assert_eq!(r.task("t1").state, TaskState::Open);
-    // The first pass finds that agy-1 would cost more.
     r.tick();
     let keeper = r.keeper().unwrap();
     assert_eq!(keeper.why.as_deref(), Some(NOTHING));
@@ -1233,12 +1311,6 @@ fn the_keeper_hears_of_a_task_whose_account_is_out_of_use() {
     let waits = "open\n  t1  waits for claude-2 (claude-2 is signed out): First.";
     assert!(look.contains(waits), "{look}");
 
-    // With paid usage it is the same, and the keeper hears it at once.
-    let second = ["task", "Second.", "--from", "t0", "--model", "agy"];
-    let said = r.asks(&keeper, &second);
-    let waits = "t2 is open, from t0; it waits for agy until ";
-    assert!(said.starts_with(waits), "{said}");
-    assert!(said.ends_with(" (paid extra usage is on)"), "{said}");
     // It has heard: once is enough, until something else happens.
     r.end(&keeper, "");
     r.pass(30);
@@ -1271,6 +1343,52 @@ fn a_session_from_before_the_sign_in_does_not_sign_the_account_out_again() {
     let again = r.worker("t2").or(r.worker("t1")).unwrap();
     r.end_as(&again, signed_out());
     assert!(!r.tools.accounts().unwrap()[0].signed_in);
+}
+
+/// A pass takes half a minute when a tool is slow, and the owner signs in meanwhile: after the time that
+/// the pass goes by.
+#[test]
+fn a_session_from_before_the_sign_in_says_nothing_in_a_slow_pass_either() {
+    for end in [signed_out(), broken()] {
+        let mut r = Rig::new(&["claude-1"]);
+        r.open(&[&["First."]]);
+        let first = r.worker("t1").unwrap();
+        let signed_in_at = r.clock.now() + TimeDelta::seconds(5);
+        r.tools.accounts.lock().unwrap()[0].signed_in_at = Some(signed_in_at);
+        r.end_as(&first, end);
+        let account = &r.tools.accounts().unwrap()[0];
+        assert!(account.signed_in && account.limits.closed.is_empty());
+    }
+}
+
+/// The tool of a computer that slept, or was offline, said that it is signed out. Nobody answers in the
+/// place of the chosen keeper, and it comes back without the owner.
+#[test]
+fn a_keeper_whose_sign_in_was_only_out_of_reach_comes_back() {
+    let mut r = Rig::new(&["agy-1", "codex-1"]);
+    *r.tools.choice.lock().unwrap() = Some(KeeperChoice {
+        who: Some("agy/big".to_string()),
+        at: r.clock.now(),
+    });
+    r.tick();
+    r.end_as(&r.keeper().unwrap(), signed_out());
+    r.owner_says("Who are you?");
+    r.tick();
+    assert_eq!(r.live(), []);
+    // Its tool is asked after a rest, and again after another one.
+    r.pass(11);
+    assert!(!r.tools.accounts().unwrap()[0].signed_in);
+    r.tools.back.lock().unwrap().push("agy-1".to_string());
+    r.pass(5);
+    assert_eq!(r.live(), []);
+    r.pass(6);
+    let back = r.keeper().unwrap();
+    assert_eq!(
+        (&*back.account, back.model.as_deref()),
+        ("agy-1", Some("big"))
+    );
+    let why = back.why.unwrap();
+    assert!(why.contains("the owner wrote"), "{why}");
 }
 
 #[test]
@@ -1335,7 +1453,7 @@ fn two_goals_share_an_account() {
 }
 
 #[test]
-fn the_keeper_says_who_it_is_and_another_serves_while_that_one_is_used_up() {
+fn the_keeper_says_who_it_is_and_nobody_else_serves_while_that_one_is_used_up() {
     let mut r = Rig::new(&["claude-1", "claude-2", "codex-1"]);
     r.tick();
     let keeper = r.keeper().unwrap();
@@ -1361,14 +1479,15 @@ fn the_keeper_says_who_it_is_and_another_serves_while_that_one_is_used_up() {
     r.end_keeper();
     assert_eq!(who(&r), big());
 
-    // While it is used up, the owner is heard all the same.
+    // While it is used up, no other one takes its place.
     let until = r.clock.now() + Duration::hours(3);
     let keeper = r.keeper().unwrap();
     r.end_as(&keeper, limit(until));
-    assert_eq!(who(&r), ("codex-1".to_string(), None));
-    r.clock.set(until + Duration::minutes(1));
     r.owner_says("And now?");
-    r.end_keeper();
+    r.tick();
+    assert_eq!(r.live(), []);
+    r.clock.set(until + Duration::minutes(1));
+    r.tick();
     assert_eq!(who(&r), big());
 }
 
@@ -1413,11 +1532,11 @@ fn the_owner_chooses_the_keeper() {
     choose(&r, Some("codex@max"));
     assert_eq!(next(&mut r), as_who("codex-1", None, Some("max")));
 
-    // After a failure another one serves, and when the rest is over it is the chosen one again.
+    // After a failure nobody serves, and when the rest is over it is the chosen one again.
     let keeper = r.keeper().unwrap();
     r.end_as(&keeper, broken());
-    assert_eq!(r.keeper().unwrap().account, "claude-1");
-    r.pass(30);
+    assert_eq!(r.keeper(), None);
+    r.pass(11);
     assert_eq!(next(&mut r), as_who("codex-1", None, Some("max")));
     r.clock.set(r.clock.now() + Duration::seconds(5));
     choose(&r, None);
@@ -1472,14 +1591,15 @@ fn a_failure_with_the_usual_effort_is_one_without_an_effort() {
     );
     assert_eq!(named.next_keeper.as_deref(), Some("codex/big"));
     r.end_as(&named, broken());
-    // It was the one that was asked for, so it is not asked for again.
-    let failed = r.sessions().into_iter().find(|s| s.id == named.id).unwrap();
-    assert_eq!(failed.next_keeper, None);
     assert_eq!(closed(&r, "codex-1"), "big");
 
     // With an effort that was named, only the two together.
+    r.pass(11);
     let keeper = r.keeper().unwrap();
-    assert_eq!(keeper.account, "claude-1");
+    assert_eq!(
+        keeper.account, "codex-1",
+        "it is still the one that was named"
+    );
     r.asks(&keeper, &["keeper", "claude/big@high"]);
     r.owner_says("Go on.");
     r.end_keeper();
@@ -1596,7 +1716,8 @@ fn look_lists_what_an_account_offers_and_holds_up_nobody() {
     assert_eq!(
         models,
         "account\n  claude-1  not known how much is left; 1 at work\n  its tool did not say how much is left now: \
-         a number here is the last reading\nmodels, and their efforts\n  \
+         a number here is the last reading\n  it has the owner's instructions and skills, but not \
+         their connectors\nmodels, and their efforts\n  \
          big (Big 5): low, high\n  old\nThe owner wrote: \"Use blue.\""
     );
     let words = "\nits tool did not say which models it has: codex app-server timed out after 30s";
@@ -1717,6 +1838,123 @@ fn the_owner_can_go_back_in_the_talk() {
     assert!(r.prompt(&r.keeper().unwrap()).contains("owner: Green."));
 }
 
+/// The next keeper reads it with its age, and the talk has nothing of it.
+#[test]
+fn the_keeper_says_where_the_goal_stands() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    assert!(!r.prompt(&keeper).contains("Your status, said"));
+    let kept = |r: &Rig| status(r.l()).unwrap().map(|s| s.text);
+    assert_eq!(
+        r.asks(&keeper, &["status", "Half is done.\n\nThe rest  by 18:00."]),
+        "said"
+    );
+    let line = "Half is done. The rest by 18:00.";
+    assert_eq!(kept(&r).as_deref(), Some(line));
+    // One that is too long changes nothing.
+    assert_eq!(
+        r.is_refused(&keeper, &["status", &"é".repeat(201)]),
+        "that is too long: a status has at most 200 characters, and this has 201"
+    );
+    assert_eq!(kept(&r).as_deref(), Some(line));
+    assert_eq!(messages(r.l()).unwrap(), []);
+
+    r.end_keeper();
+    r.owner_says("Go on.");
+    r.owner_goes_back("n1", "Stop there.").unwrap();
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let prompt = r.prompt(&keeper);
+    let it = prompt.lines().find(|l| l.starts_with("Your status, said "));
+    let it = it.unwrap_or_else(|| panic!("no status in {prompt}"));
+    assert!(it.ends_with(&format!(": {line}")), "{it}");
+    assert_eq!(r.asks(&keeper, &["status", ""]), "taken away");
+    assert_eq!(kept(&r), None);
+}
+
+/// What the owner said is always there. Of the keeper's own words the older ones are in a file.
+#[test]
+fn a_long_talk_is_short_in_the_prompt_and_whole_in_a_file() {
+    let mut r = Rig::new(&["claude-1"]);
+    let file = r.work.join("keeper/talk.md");
+    // 300 characters, of more than one byte each, and what comes after them.
+    let long = |n: usize| format!("{n:03}\nowner: {}END{n}", "é".repeat(289));
+    let shown = |n: usize| long(n).replace('\n', "\n  ");
+    let says = |r: &mut Rig, text: String| {
+        let id = next_id(r.l(), "n").unwrap();
+        let said = json!({"id": id, "who": "keeper", "text": text});
+        let ledger = r.sup().ledger_mut();
+        ledger.append("message.said", "runner", said).unwrap();
+    };
+    let next_prompt = |r: &mut Rig| {
+        let now = r.clock.now();
+        r.sup().interrupt_keeper(now).unwrap();
+        r.owner_says("Go on.");
+        r.tick();
+        r.prompt(&r.keeper().unwrap())
+    };
+    r.tick();
+    let of_owner = format!("Mind this: {}LAST", "word ".repeat(200));
+    r.owner_says(&of_owner);
+    (1..=10).for_each(|n| says(&mut r, long(n)));
+    fs::write(&file, "from before").unwrap();
+    let prompt = next_prompt(&mut r);
+    assert!((1..=10).all(|n| prompt.contains(&format!("you: {}\n", shown(n)))));
+    assert!(!prompt.contains("talk.md") && !file.exists(), "{prompt}");
+
+    // One more, and the first is cut. Its second line is still no message of the owner.
+    says(&mut r, long(11));
+    let prompt = next_prompt(&mut r);
+    let cut = |n: usize| format!("you: {}…\n", shown(n).split("END").next().unwrap());
+    assert!(prompt.contains(&cut(1)), "{prompt}");
+    assert!(prompt.contains(&format!("you: {}\n", shown(2))));
+    assert!(prompt.contains("cut at `…`: the whole talk is in `talk.md`"));
+    let whole = fs::read_to_string(&file).unwrap();
+    assert!(whole.starts_with("The goal: Make it better.\n\nowner: Mind this"));
+    assert!((1..=11).all(|n| whole.contains(&format!("you: {}\n", shown(n)))));
+
+    // The owner goes back to here later.
+    r.owner_says("Which one?");
+    let here = messages(r.l()).unwrap().pop().unwrap().id;
+    (12..=63).for_each(|n| says(&mut r, long(n)));
+    let prompt = next_prompt(&mut r);
+    assert!(
+        prompt.contains("with 3 from the start left out"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("you: 003"), "{prompt}");
+    assert!((4..=53).all(|n| prompt.contains(&cut(n))));
+    assert!((54..=63).all(|n| prompt.contains(&format!("you: {}\n", shown(n)))));
+    assert!(prompt.contains(&of_owner) && prompt.contains("owner: Which one?\n"));
+    let whole = fs::read_to_string(&file).unwrap();
+    assert!((1..=63).all(|n| whole.contains(&format!("you: {}\n", shown(n)))));
+
+    // What was taken back is in neither place, and with it goes the need for the file.
+    r.owner_goes_back(&here, "This one.").unwrap();
+    r.tick();
+    let prompt = r.prompt(&r.keeper().unwrap());
+    let whole = fs::read_to_string(&file).unwrap();
+    for text in [&prompt, &whole] {
+        assert!(text.contains("owner: This one.\n"), "{text}");
+        assert!(!text.contains("Which one?") && !text.contains("you: 012"));
+    }
+    assert!(prompt.contains(&cut(1)) && !prompt.contains("from the start left out"));
+    r.owner_goes_back(GOAL, "Make it smaller.").unwrap();
+    r.tick();
+    let prompt = r.prompt(&r.keeper().unwrap());
+    assert!(!prompt.contains("talk.md") && !file.exists(), "{prompt}");
+
+    // A few huge ones are cut too: a prompt of a megabyte starts no program on a Mac.
+    let huge = "é".repeat(120_000);
+    (1..=10).for_each(|n| says(&mut r, format!("{n} {huge}")));
+    let prompt = next_prompt(&mut r);
+    assert!(prompt.len() < 500_000, "{}", prompt.len());
+    assert!(prompt.contains("you: 1 é") && prompt.contains("`talk.md`"));
+    let whole = fs::read_to_string(&file).unwrap();
+    assert!((1..=10).all(|n| whole.contains(&format!("you: {n} {huge}\n"))));
+}
+
 /// Also before the start: the goal gets other words, and it is the same goal with the same work.
 #[test]
 fn the_owner_can_put_the_goal_in_other_words() {
@@ -1829,8 +2067,9 @@ fn nothing_starts_on_an_account_that_is_taken_away_meanwhile() {
     assert_eq!(all, ["codex-1"], "and that is no failure");
 }
 
+/// As for one that the owner chose: nobody else answers, also when there is no such model.
 #[test]
-fn a_keeper_that_failed_as_the_one_it_named_is_not_tried_again() {
+fn a_keeper_that_failed_as_the_one_it_named_is_tried_again_after_its_rest() {
     for at_the_start in [true, false] {
         let mut r = Rig::new(&["claude-1", "claude-2"]);
         r.tick();
@@ -1839,23 +2078,34 @@ fn a_keeper_that_failed_as_the_one_it_named_is_not_tried_again() {
         let who = format!("claude-2/{name}");
         r.asks(&keeper, &["keeper", &who]);
         r.end(&keeper, "");
-        if at_the_start {
-            r.tick();
-        } else {
+        if !at_the_start {
             let keeper = r.keeper().unwrap();
             assert_eq!(keeper.model.as_deref(), Some("big"));
             r.end_as(&keeper, broken());
         }
-        let next = r.keeper().unwrap();
-        assert_eq!((next.model, next.next_keeper), (None, None));
-        let why = next.why.unwrap();
+        r.owner_says("Hello.");
+        r.pass(9);
+        assert_eq!((r.keeper(), r.sessions().len()), (None, 2));
+        r.pass(2);
+        let again = r.sessions().pop().unwrap();
+        assert_eq!(
+            (r.sessions().len(), again.model.as_deref()),
+            (3, Some(name))
+        );
+        let why = again.why.unwrap();
         let failed = format!("your last session, as {who}, failed: ");
         assert!(why.contains(&failed), "{why}");
-        // Not again when its rest is over either.
-        r.pass(30);
-        r.owner_says("Hello.");
-        r.end_keeper();
-        assert_eq!(r.keeper().unwrap().model, None);
+        // The owner picks another one.
+        *r.tools.choice.lock().unwrap() = Some(KeeperChoice {
+            who: Some("claude-1".to_string()),
+            at: r.clock.now(),
+        });
+        if let Some(keeper) = r.keeper() {
+            r.end_as(&keeper, broken());
+        }
+        r.tick();
+        let next = r.keeper().unwrap();
+        assert_eq!((&*next.account, next.model), ("claude-1", None));
     }
 }
 
@@ -1892,6 +2142,91 @@ fn a_silent_worker_wakes_the_keeper_once_and_goes_on() {
     write(&raw, "raw/stdout.jsonl", "a line\n");
     r.pass(46);
     assert!(r.keeper().is_some());
+}
+
+/// As the tools were seen to write it.
+fn retries(n: i64) -> String {
+    let line = json!({"type": "system", "subtype": "api_retry", "attempt": n, "max_retries": 299,
+        "error": "unknown"});
+    format!("{line}\n")
+}
+
+#[test]
+fn a_worker_that_only_retries_wakes_the_keeper_once() {
+    let mut r = Rig::new(&["claude-1", "claude-2"]);
+    r.open(&[&["Long work."]]);
+    let worker = r.worker("t1").unwrap();
+    r.pass(30);
+    // It got through after one try, and thinks: that is no long time of trying.
+    r.prints(&worker, "{\"type\":\"assistant\"}\n");
+    r.prints(&worker, &retries(1));
+    r.pass(30);
+    assert!(r.keeper().is_none());
+    r.prints(&worker, "{\"type\":\"assistant\"}\n");
+    for n in 0..15 {
+        r.prints(&worker, &retries(n));
+        r.pass(1);
+        assert!(r.keeper().is_none(), "{n}");
+    }
+    // A line that is not whole yet is nothing, and then it is one more try.
+    let last = retries(54);
+    let (start, end) = last.split_at(20);
+    r.prints(&worker, start);
+    r.pass(1);
+    assert!(r.keeper().is_none());
+    r.prints(&worker, end);
+    r.pass(1);
+    let keeper = r.keeper().unwrap();
+    let why = "t1 has only been retrying for a long time: its tool gets no answer";
+    assert_eq!(keeper.why.as_deref(), Some(why));
+    let seen = r.asks(&keeper, &["look", "t1"]);
+    assert!(
+        seen.contains("  Retrying, try 54: its tool gets no answer\n"),
+        "{seen}"
+    );
+    r.end_keeper();
+    for n in 55..155 {
+        r.prints(&worker, &retries(n));
+        r.pass(1);
+    }
+    assert!(r.keeper().is_none(), "it is told once");
+
+    // It got through, and later it is cut off again.
+    r.prints(&worker, "{\"type\":\"assistant\"}\n");
+    r.pass(1);
+    for n in 0..17 {
+        r.prints(&worker, &retries(n));
+        r.pass(1);
+    }
+    assert_eq!(r.keeper().unwrap().why.as_deref(), Some(why));
+}
+
+#[test]
+fn a_worker_that_waits_for_the_limit_of_its_plan_is_at_work() {
+    let mut r = Rig::new(&["claude-1", "claude-2"]);
+    r.open(&[&["Long work."]]);
+    let worker = r.worker("t1").unwrap();
+    let line = json!({"type": "system", "subtype": "api_retry", "attempt": 1,
+        "error": "rate_limit", "usage_limit": {"resets_at": 1_800_000_000}});
+    for _ in 0..60 {
+        r.prints(&worker, &format!("{line}\n"));
+        r.pass(1);
+    }
+    assert!(r.keeper().is_none());
+}
+
+#[test]
+fn a_keeper_that_only_retries_is_ended_like_a_silent_one() {
+    let mut r = Rig::new(&["codex-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    for n in 0..120 {
+        assert_eq!(r.sessions().len(), 1, "{n}");
+        let line = json!({"type": "error", "message": "Reconnecting... 4/5 (timeout)"});
+        r.prints(&keeper, &format!("{line}\n"));
+        r.pass(1);
+    }
+    assert_eq!(r.sessions()[0].end, Some(SessionEnd::Silent));
 }
 
 #[test]
@@ -2203,6 +2538,7 @@ fn a_worker_has_the_instruments_and_nothing_else_of_the_keeper() {
         &["stop", "t1", "why"],
         &["give", "t0", "Done."],
         &["say", "Hello."],
+        &["status", "Half is done."],
         &["wait", "3d"],
         &["keeper", "claude-1"],
         &["instrument", "bench", "--drop", "Not needed."],
@@ -2472,6 +2808,42 @@ fn an_answer_carries_what_the_owner_wrote_meanwhile() {
     assert_eq!(r.keeper().unwrap().why.as_deref(), Some(NOTHING));
 }
 
+/// Where an image is stands beside the words of the owner that name it, and nowhere else.
+#[test]
+fn the_keeper_is_told_where_the_images_of_the_owner_are() {
+    let mut r = Rig::new(&["claude-1"]);
+    let folder = r.home.join("images");
+    let told = |name: &str| {
+        let folder = folder.display();
+        format!("the file N in `{folder}`, such as `{name}`.")
+    };
+    write(&r.home, "images/1.png", "");
+    write(&r.home, "images/2.jpg", "");
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    assert!(!r.prompt(&keeper).contains("[image N]"));
+    r.owner_says("Like [image 1].");
+    let said = r.asks(&keeper, &["say", "I look at [image 2]."]);
+    let wrote = "said\nThe owner wrote: \"Like [image 1].\"\n`[image N]` in the owner's words";
+    assert!(said.starts_with(wrote), "{said}");
+    assert!(said.contains(&told("1.png")), "{said}");
+    assert_eq!(r.asks(&keeper, &["say", "Yes."]), "said");
+    r.end(&keeper, "");
+    let prompt = r.prompt(&r.keeper().unwrap());
+    assert!(prompt.contains("owner: Like [image 1].\n"));
+    assert!(prompt.contains(&told("1.png")), "{prompt}");
+
+    // Nothing is said of one that is not there.
+    r.owner_goes_back(GOAL, "Make [image 3].").unwrap();
+    r.tick();
+    let prompt = r.prompt(&r.keeper().unwrap());
+    assert!(!prompt.contains("[image N]"), "{prompt}");
+    r.owner_goes_back(GOAL, "Make [image 2].").unwrap();
+    r.tick();
+    let prompt = r.prompt(&r.keeper().unwrap());
+    assert!(prompt.contains(&told("2.jpg")), "{prompt}");
+}
+
 /// A tool ends a command that takes long, and nobody reads what hx answers it later.
 #[test]
 fn what_the_owner_wrote_is_not_lost_in_an_answer_that_comes_late() {
@@ -2612,7 +2984,7 @@ fn a_call_gets_what_it_is_given_as_it_is() {
     r.tick();
     let keeper = r.keeper().unwrap();
     let run = "#!/bin/sh\necho \"$HX_DATA\"\necho \"$HX_CALL\"\npwd\necho \"$HX_VERSION\"\n\
-               cat n\nprintf '<%s>' \"$@\"\necho\ncat\n";
+               echo \"fast $CLAUDE_CODE_DISABLE_FAST_MODE\"\ncat n\nprintf '<%s>' \"$@\"\necho\ncat\n";
     r.instrument(&keeper, "bench", &[("run", run)]);
     let given = ["--fast", "two words", "", "--", "--version", "*", "$HOME\n"];
     let line = [
@@ -2632,7 +3004,7 @@ fn a_call_gets_what_it_is_given_as_it_is() {
     let given: String = given.iter().map(|word| format!("<{word}>")).collect();
     assert_eq!(
         printed,
-        format!("{}t0\n4\n{given}\none\n  two\n", places.concat())
+        format!("{}t0\nfast 1\n4\n{given}\none\n  two\n", places.concat())
     );
     // The folder stays, without the copy.
     assert!(dir.is_dir() && !copy.exists());
@@ -3332,6 +3704,117 @@ fn only_the_owner_ends_a_goal() {
     assert!(r.owner(OwnerDecision::End).is_err());
 }
 
+/// The notes and the instruments of one goal are there for the next one, and hx touches neither.
+#[test]
+fn the_keeper_of_a_new_goal_hears_what_an_earlier_one_left() {
+    let mut first = Rig::new(&["claude-1", "claude-2"]);
+    first.tick();
+    let keeper = first.keeper().unwrap();
+    let programs = [("run", NUMBER), ("serve", SERVE)];
+    first.instrument(&keeper, "bench", &programs);
+    let left = first.work.join("keeper");
+    write(&left, "notes.md", "bench prints the number");
+    first.owner(OwnerDecision::End).unwrap();
+    first.run(false);
+
+    let mut r = first.beside("shop");
+    assert_eq!(r.work, first.work.with_file_name("2"));
+    let told = format!("An earlier goal of this project left `{}`", left.display());
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    assert!(r.prompt(&keeper).contains(&told), "{}", r.prompt(&keeper));
+    // Nothing is there, and nothing runs, before the keeper wants it.
+    assert!(!r.draft("bench").exists() && !r.home.join("services").exists());
+    assert_eq!(instruments(r.l()).unwrap(), []);
+    fs::create_dir_all(r.draft("bench")).unwrap();
+    fs::copy(left.join("instruments/bench/run"), r.draft("bench/run")).unwrap();
+    r.asks(&keeper, &["instrument", "bench", "It prints the number."]);
+    let call = r.runs(&keeper, &["--version", "t0", "bench"]);
+    assert_eq!(r.ended(&call), ("ended".to_string(), "4".to_string()));
+    assert_eq!(
+        fs::read_to_string(left.join("notes.md")).unwrap(),
+        "bench prints the number"
+    );
+
+    // One that is cut off may have noted nothing of it.
+    write(&r.work, "keeper/notes.md", "I begin");
+    r.end_as(&keeper, limit(r.clock.now() + Duration::hours(3)));
+    let next = r.keeper().unwrap();
+    assert!(r.prompt(&next).contains(&told));
+    r.end(&next, "");
+    let next = r.keeper().unwrap();
+    assert!(!r.prompt(&next).contains("An earlier goal"));
+    // At the start again the notes know nothing.
+    r.owner_goes_back(GOAL, "Make it smaller.").unwrap();
+    r.tick();
+    assert!(r.prompt(&r.keeper().unwrap()).contains(&told));
+}
+
+/// The notes that are put back can be those of a keeper that was cut off and wrote nothing of it.
+#[test]
+fn an_earlier_goal_is_named_again_when_the_owner_goes_back() {
+    let mut first = Rig::new(&["claude-1", "claude-2"]);
+    first.tick();
+    write(&first.work, "keeper/notes.md", "bench prints the number");
+    first.owner(OwnerDecision::End).unwrap();
+    first.run(false);
+
+    let mut r = first.beside("shop");
+    let names_it = |r: &Rig| {
+        let prompt = r.prompt(&r.keeper().unwrap());
+        prompt.contains("An earlier goal of this project left")
+    };
+    r.tick();
+    write(&r.work, "keeper/notes.md", "I begin");
+    let keeper = r.keeper().unwrap();
+    r.end_as(&keeper, limit(r.clock.now() + Duration::hours(3)));
+    r.owner_says("Which one?");
+    let here = messages(r.l()).unwrap().pop().unwrap().id;
+    write(&r.work, "keeper/notes.md", "the earlier goal has a bench");
+    r.end_keeper();
+    r.tick();
+    assert!(!names_it(&r));
+    r.owner_goes_back(&here, "This one.").unwrap();
+    r.tick();
+    let notes = fs::read_to_string(r.work.join("keeper/notes.md")).unwrap();
+    assert_eq!(notes, "I begin");
+    assert!(names_it(&r));
+    r.end_keeper();
+    r.owner_says("Go on.");
+    r.tick();
+    assert!(!names_it(&r));
+}
+
+#[test]
+fn an_earlier_goal_that_left_nothing_is_not_named() {
+    let mut first = Rig::new(&["claude-1"]);
+    let says = |r: &mut Rig| {
+        r.tick();
+        let prompt = r.prompt(&r.keeper().unwrap());
+        r.owner(OwnerDecision::End).unwrap();
+        r.run(false);
+        let told = prompt.split_once("An earlier goal of this project left `");
+        told.map(|(_, rest)| PathBuf::from(rest.split('`').next().unwrap()))
+    };
+    assert_eq!(says(&mut first), None);
+    let mut second = first.beside("shop");
+    let empty = first.work.join("keeper");
+    assert!(empty.join("notes.md").exists() && empty.join("instruments").exists());
+    assert_eq!(says(&mut second), None);
+    // The newest one with something in it, also when that is a text without notes.
+    write(&empty, "instruments/how/README.md", "Look twice.");
+    let mut third = first.beside("shop");
+    // What is no folder of an earlier goal, or not one of this version.
+    let beside = |name: &str| first.work.with_file_name(name);
+    write(&beside("old"), "keeper/notes.md", "no number");
+    write(&beside("9"), "keeper/notes.md", "a later one");
+    fs::remove_dir_all(&second.work).unwrap();
+    write(&second.work, "clone/n", "4");
+    assert_eq!(says(&mut third), Some(empty));
+    fs::remove_dir_all(&first.work).unwrap();
+    assert_eq!(says(&mut first.beside("shop")), None);
+}
+
 #[test]
 fn the_owners_decisions_wait_for_no_supervisor() {
     let mut r = Rig::new(&["claude-1"]);
@@ -3359,35 +3842,743 @@ fn the_owners_decisions_wait_for_no_supervisor() {
     );
 }
 
-// --- the accounts ---------------------------------------------------------------------------------
+// --- the notifications ---------------------------------------------------------------------------
+
+const RESULT: &str = "hx: shop: There is a result.";
+const ANSWER: &str = "hx: shop: The keeper needs an answer.";
+const NO_KEEPER: &str = "hx: shop: The keeper cannot go on. Open hx to see why.";
 
 #[test]
-fn an_account_with_paid_usage_starts_nothing() {
-    let mut r = Rig::new(&["claude-1", "claude-2"]);
-    r.tools.paid.lock().unwrap().push("claude-1".to_string());
-    r.tick();
-    assert_eq!(r.live(), []);
-    let all = r.tools.accounts().unwrap();
-    assert!(all[0].limits.is_paid);
-    // The next pass takes the other one, and nothing has failed.
+fn the_owner_is_called_for_an_answer_and_a_result_and_for_nothing_else() {
+    let mut r = Rig::new(&["claude-1"]);
     r.tick();
     let keeper = r.keeper().unwrap();
-    assert_eq!(
-        (keeper.id.as_str(), keeper.account.as_str()),
-        ("w1", "claude-2")
+    r.asks(&keeper, &["say", "I begin."]);
+    r.asks(&keeper, &["task", "First."]);
+    let worker = r.worker("t1").unwrap();
+    r.end(&worker, "Done.");
+    r.is_refused(&keeper, &["give", "t9", "It works."]);
+    assert_eq!(r.shown(), [""; 0]);
+    // Nobody's words are in it.
+    r.asks(&keeper, &["say", "--needs-answer", "Red or blue?"]);
+    assert_eq!(r.shown(), [ANSWER]);
+    let said = messages(r.l()).unwrap().pop().unwrap();
+    assert_eq!(said.text, "Red or blue?");
+    r.pass(1);
+    r.asks(&keeper, &["give", "t1", "It works."]);
+    assert_eq!(r.shown(), [RESULT]);
+    r.pass(5);
+    assert_eq!(r.shown(), [""; 0]);
+    // The keeper knows what each of the two does.
+    let prompt = r.home.join("sessions").join(&keeper.id).join("prompt.md");
+    let prompt = fs::read_to_string(prompt).unwrap();
+    for ask in ["`./ask say \"...\"`", "`./ask give ID \"...\"`"] {
+        let line = prompt.lines().find(|line| line.starts_with(ask)).unwrap();
+        assert!(line.contains("with a notification"), "{line}");
+    }
+}
+
+#[test]
+fn several_calls_for_the_owner_become_one() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.asks(&keeper, &["give", "t0", "One."]);
+    r.asks(&keeper, &["say", "--needs-answer", "Red or blue?"]);
+    r.asks(&keeper, &["give", "t0", "Two."]);
+    r.clock.advance_secs(59);
+    r.tick();
+    assert_eq!(r.shown(), [RESULT]);
+    r.clock.advance_secs(1);
+    r.tick();
+    assert_eq!(r.shown(), [ANSWER]);
+    // What waited is not said when the owner has looked, or has stopped the goal, meanwhile.
+    r.asks(&keeper, &["give", "t0", "Three."]);
+    note_look(&r.home);
+    r.tick();
+    end_look(&r.home);
+    r.pass(3);
+    r.asks(&keeper, &["give", "t0", "Four."]);
+    r.asks(&keeper, &["give", "t0", "Five."]);
+    r.stop();
+    r.goes_on();
+    r.pass(3);
+    assert_eq!(r.shown(), [RESULT]);
+}
+
+#[test]
+fn an_owner_who_looks_at_the_window_is_not_called() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    note_look(&r.home);
+    r.asks(&keeper, &["give", "t0", "One."]);
+    r.pass(2);
+    assert_eq!(r.shown(), [""; 0]);
+    // A window that broke leaves its sign, and that is soon too old.
+    note_look(&r.home);
+    let sign = fs::OpenOptions::new()
+        .write(true)
+        .open(r.home.join("looked-at"));
+    let before = std::time::SystemTime::now() - StdDuration::from_secs(10);
+    sign.unwrap().set_modified(before).unwrap();
+    r.asks(&keeper, &["give", "t0", "Two."]);
+    assert_eq!(r.shown(), [RESULT]);
+}
+
+#[test]
+fn the_switch_of_the_notifications_counts_at_once() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    turn(&r.root(), false).unwrap();
+    r.asks(&keeper, &["give", "t0", "One."]);
+    turn(&r.root(), true).unwrap();
+    r.pass(2);
+    assert_eq!(r.shown(), [""; 0], "not later either");
+    r.asks(&keeper, &["give", "t0", "Two."]);
+    assert_eq!(r.shown(), [RESULT]);
+}
+
+#[test]
+fn the_owner_is_called_once_when_nobody_can_be_the_keeper() {
+    let mut r = Rig::new(&["claude-1"]);
+    let use_up = |r: &mut Rig| {
+        let until = r.clock.now() + Duration::hours(9);
+        r.end_as(&r.keeper().unwrap(), limit(until));
+        until
+    };
+    r.tick();
+    let mut until = use_up(&mut r);
+    for _ in 0..2 {
+        // The computer sleeps: nobody was missed then.
+        for _ in 0..3 {
+            r.clock.advance_hours(1);
+            r.tick();
+        }
+        r.pass(14);
+        assert_eq!(r.shown(), [""; 0]);
+        r.pass(1);
+        assert_eq!(r.shown(), [NO_KEEPER]);
+        r.pass(60);
+        assert_eq!(r.shown(), [""; 0]);
+        // Once there was a keeper it is said again.
+        r.clock.set(until);
+        r.tick();
+        r.pass(1);
+        until = use_up(&mut r);
+    }
+}
+
+#[test]
+fn what_was_missed_before_nobody_was_needed_does_not_count() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    // Each time the owner stops the keeper before it has done anything, and writes hours later.
+    for has_heard in [false, true] {
+        let until = r.clock.now() + Duration::hours(1);
+        r.end_as(&r.keeper().unwrap(), limit(until));
+        r.pass(14);
+        assert_eq!(r.shown(), [""; 0]);
+        if has_heard {
+            r.pass(1);
+            assert_eq!(r.shown(), [NO_KEEPER]);
+        }
+        r.clock.set(until);
+        r.tick();
+        let now = r.clock.now();
+        r.sup().interrupt_keeper(now).unwrap();
+        r.pass(120);
+        assert_eq!(r.shown(), [""; 0], "it waits for the owner");
+        r.owner_says("Go on.");
+        r.tick();
+    }
+    let until = r.clock.now() + Duration::hours(1);
+    r.end_as(&r.keeper().unwrap(), limit(until));
+    r.pass(15);
+    assert_eq!(r.shown(), [NO_KEEPER]);
+}
+
+#[test]
+fn a_keeper_that_fails_once_calls_nobody_and_one_that_fails_each_time_does() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    r.end_as(&r.keeper().unwrap(), broken());
+    // After its rest it is there again, and at work.
+    r.pass(20);
+    assert!(r.keeper().is_some());
+    // Now it starts each time, and fails at once.
+    let fails = |r: &mut Rig, minutes| {
+        for _ in 0..minutes {
+            if let Some(keeper) = r.keeper() {
+                r.end_as(&keeper, broken());
+            }
+            r.pass(1);
+        }
+    };
+    fails(&mut r, 14);
+    assert_eq!(r.shown(), [""; 0]);
+    fails(&mut r, 30);
+    assert_eq!(r.shown(), [NO_KEEPER]);
+}
+
+/// Its vendor cannot be reached the whole night.
+#[test]
+fn the_owner_is_called_when_every_keeper_only_retries() {
+    for fails in [false, true] {
+        let mut r = Rig::new(&["claude-1"]);
+        r.tick();
+        let mut told = Vec::new();
+        for n in 0..300 {
+            // It fails after two minutes, or is ended as silent after two hours.
+            if let Some(keeper) = r.keeper() {
+                r.prints(&keeper, &retries(n));
+                r.pass(1);
+                r.prints(&keeper, &retries(n));
+                r.pass(1);
+                if fails {
+                    r.end_as(&keeper, broken());
+                }
+            }
+            r.pass(1);
+            told.extend(r.shown().into_iter().map(|said| (n, said)));
+        }
+        assert!(r.sessions().len() > 2);
+        let [(n, said)] = &told[..] else {
+            panic!("{told:?}");
+        };
+        assert_eq!(said, NO_KEEPER);
+        assert!(*n < 20, "{n}");
+    }
+    // One that got through after a few tries, and thinks for long, is at work.
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    for n in 0..5 {
+        r.prints(&keeper, &retries(n));
+        r.pass(1);
+    }
+    r.pass(60);
+    assert_eq!(r.shown(), [""; 0]);
+}
+
+/// Only the owner can bring this keeper back. The computer sleeps once they were told, and not before: its
+/// tool may only have been out of reach, and is asked again meanwhile.
+#[test]
+fn the_computer_stays_awake_until_the_owner_was_told_that_nobody_is_the_keeper() {
+    for asked_for_a_time in [false, true] {
+        let mut r = Rig::new(&["claude-1", "codex-1"]);
+        *r.tools.choice.lock().unwrap() = Some(KeeperChoice {
+            who: Some("claude-1".to_string()),
+            at: r.clock.now(),
+        });
+        r.tick();
+        let keeper = r.keeper().unwrap();
+        if asked_for_a_time {
+            r.asks(&keeper, &["wait", "30m"]);
+            r.end(&keeper, "");
+            r.tools.accounts.lock().unwrap()[0].signed_in = false;
+            r.pass(29);
+        } else {
+            r.end_as(&keeper, signed_out());
+        }
+        r.pass(14);
+        assert!(r.keeper().is_none() && r.sup().keeps_awake());
+        r.pass(3);
+        assert_eq!(r.shown(), [NO_KEEPER]);
+        assert!(!r.sup().keeps_awake());
+        r.pass(60);
+        assert!(!r.sup().keeps_awake());
+        // It was only out of reach.
+        r.tools.back.lock().unwrap().push("claude-1".to_string());
+        r.pass(11);
+        assert!(r.keeper().is_some() && r.sup().keeps_awake());
+    }
+}
+
+// --- the accounts ---------------------------------------------------------------------------------
+
+/// Usage beyond the plan is on for claude-1, and its tool says how much of the 5 hours is used.
+fn paid_rig(used: f64) -> Rig {
+    let r = Rig::new(&["claude-1", "claude-2"]);
+    r.tools.paid.lock().unwrap().push("claude-1".to_string());
+    r.uses(used);
+    r
+}
+
+impl Rig {
+    fn uses(&self, used: f64) {
+        let mut all = self.tools.used.lock().unwrap();
+        all.insert("claude-1".to_string(), used);
+    }
+
+    fn limits(&self) -> Limits {
+        self.tools.all().unwrap()[0].limits.clone()
+    }
+
+    /// Waits for the reading that is due while the account is at work.
+    fn reads(&mut self) {
+        let count = |r: &Self| r.tools.reads.count.load(Ordering::SeqCst);
+        let before = count(self);
+        self.tick();
+        self.until("it is read", |r| count(r) > before);
+    }
+}
+
+#[test]
+fn an_account_with_paid_usage_works_inside_its_plan() {
+    let mut r = paid_rig(0.5);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    assert_eq!(keeper.account, "claude-1");
+    r.asks(&keeper, &["task", "First.", "--model", "claude-1"]);
+    let worker = r.worker("t1").unwrap();
+    write(&r.folder(&worker).join("project"), "n", "5\n");
+    let look = r.asks(&keeper, &["look"]);
+    let says = "claude-1  50 % left of 5 hours; paid usage is on: hx stops at 10 % left; 2 at work";
+    assert!(look.contains(says), "{look}");
+
+    // Its limits are read again every two minutes, and hx goes on while its tool thinks.
+    let reads = r.tools.reads.clone();
+    let slow = reads.is_slow.lock().unwrap();
+    let before = reads.count.load(Ordering::SeqCst);
+    r.uses(0.9);
+    r.clock.advance_mins(2);
+    r.tick();
+    assert!(r.asks(&keeper, &["say", "I go on."]).starts_with("said"));
+    r.pass(3);
+    assert_eq!(r.live().len(), 2);
+    drop(slow);
+    r.until("both have ended", |r| r.worker("t1").is_none());
+    // Two readings in all that time, and one before the next keeper started elsewhere.
+    r.until("both are answered", |r| {
+        r.tools.reads.count.load(Ordering::SeqCst) == before + 3
+    });
+
+    // The work is kept, and another account goes on.
+    let ended = r.sessions();
+    for session in &ended[..2] {
+        assert_eq!(session.end, Some(SessionEnd::Limit));
+        assert_eq!(session.words.as_deref(), Some(STOPPED_EARLY));
+    }
+    assert_eq!(r.version("t1.1").task, "t1");
+    assert_eq!(r.task("t1").state, TaskState::Open);
+    assert!(r.limits().closed.is_empty());
+    r.until("another one is the keeper", |r| r.keeper().is_some());
+    let keeper = r.keeper().unwrap();
+    assert_eq!(keeper.account, "claude-2");
+    let look = r.asks(&keeper, &["look"]);
+    let closed = format!(": {STOPPED_EARLY}\n");
+    assert!(look.contains("claude-1  closed until ") && look.contains(&closed));
+    // It comes back by itself: nobody is called to repair it.
+    let said = r.asks(
+        &keeper,
+        &["task", "More.", "--from", "t0", "--model", "claude-1"],
     );
+    assert!(said.ends_with(&format!(" ({STOPPED_EARLY})")), "{said}");
+    r.end(&keeper, "");
+    r.pass(3);
+    assert_eq!(r.live(), []);
+    r.uses(0.1);
+    r.pass(11);
+    assert_eq!(r.worker("t1").unwrap().account, "claude-1");
+}
+
+/// The first start asks the tool, and nothing has failed when the plan is as good as used up.
+#[test]
+fn an_account_at_the_end_of_its_plan_starts_nothing() {
+    for used in [Some(0.93), None] {
+        let mut r = paid_rig(0.93);
+        if used.is_none() {
+            r.tools.used.lock().unwrap().clear();
+        }
+        r.tick();
+        assert_eq!(r.live(), []);
+        r.tick();
+        let keeper = r.keeper().unwrap();
+        assert_eq!((&*keeper.id, &*keeper.account), ("w1", "claude-2"));
+        let why = used.map_or(NO_NUMBER, |_| STOPPED_EARLY);
+        assert!(r.asks(&keeper, &["look"]).contains(why));
+        // When the owner switches it off, the plan is used to its end.
+        r.tools.paid.lock().unwrap().clear();
+        r.pass(11);
+        r.asks(&keeper, &["task", "First."]);
+        assert_eq!(r.worker("t1").unwrap().account, "claude-1");
+    }
+}
+
+#[test]
+fn without_a_reading_for_ten_minutes_nothing_runs_on_paid_usage() {
+    let mut r = paid_rig(0.5);
+    r.tick();
+    assert_eq!(r.keeper().unwrap().account, "claude-1");
+    r.tools.reads.fail.store(true, Ordering::SeqCst);
+    for _ in 0..4 {
+        r.clock.advance_mins(2);
+        r.reads();
+    }
+    assert_eq!(r.keeper().unwrap().id, "w1", "the last number is still new");
+    r.clock.advance_mins(2);
+    r.reads();
+    r.until("it has ended", |r| r.sessions()[0].end.is_some());
+    let first = &r.sessions()[0];
+    assert_eq!(first.end, Some(SessionEnd::Limit));
+    assert_eq!(first.words.as_deref(), Some(NO_NUMBER));
+    r.until("another one is the keeper", |r| r.keeper().is_some());
+    assert_eq!(r.keeper().unwrap().account, "claude-2");
+    // An account without paid usage is not asked again and again: its start had no answer either.
+    r.reads();
+    let count = r.tools.reads.count.load(Ordering::SeqCst);
+    r.pass(8);
+    assert_eq!(r.tools.reads.count.load(Ordering::SeqCst), count);
+}
+
+/// Another account can have the number since, and nothing is known of its paid usage yet.
+#[test]
+fn an_account_that_has_the_number_of_another_is_asked_at_once() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tools.reads.fail.store(true, Ordering::SeqCst);
+    r.tick();
+    r.reads();
+    let count = |r: &Rig| r.tools.reads.count.load(Ordering::SeqCst);
+    let before = count(&r);
+    r.pass(2);
+    assert_eq!(count(&r), before, "not again for ten minutes");
+    r.tools.accounts.lock().unwrap()[0].signed_in_at = Some(r.clock.now());
+    r.reads();
+}
+
+/// The first answer about a new account counts, also in a pass that began before the owner signed in.
+#[test]
+fn a_new_account_whose_plan_is_used_up_is_not_started_on() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tools.paid.lock().unwrap().push("claude-1".to_string());
+    r.uses(1.0);
+    let signed_in_at = r.clock.now() + TimeDelta::seconds(2);
+    r.tools.accounts.lock().unwrap()[0].signed_in_at = Some(signed_in_at);
+    r.tick();
+    assert_eq!(r.live(), []);
+    assert!(r.tools.accounts().unwrap()[0].limits.is_paid);
+}
+
+/// What was asked about the one before says nothing about it.
+#[test]
+fn nothing_starts_on_another_account_that_got_the_number_meanwhile() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tools.paid.lock().unwrap().push("claude-1".to_string());
+    r.uses(0.5);
+    r.tools.is_swapped_at_start.store(true, Ordering::SeqCst);
+    r.tick();
+    assert_eq!(r.sessions(), []);
+    assert_eq!(r.tools.accounts().unwrap()[0].limits.read_at, None);
+    r.tick();
+    assert_eq!(r.live().len(), 1);
+    assert!(r.tools.accounts().unwrap()[0].limits.is_paid);
+}
+
+/// The owner may speak of "Claude work", and a task takes the id.
+#[test]
+fn the_keeper_reads_what_the_owner_calls_an_account() {
+    let mut r = Rig::new(&["claude-1", "claude-2", "codex-1"]);
+    {
+        let mut all = r.tools.accounts.lock().unwrap();
+        all[1].name = Some("work".to_string());
+        // The owner has taken this one away.
+        all[2].name = Some(String::new());
+    }
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let prompt = r.prompt(&keeper);
+    let look = r.asks(&keeper, &["look"]);
+    for said in [prompt, look] {
+        assert!(
+            said.contains("\n  claude-2 \"Claude work\"  not known"),
+            "{said}"
+        );
+        assert!(said.contains("\n  claude-1  not known"), "{said}");
+        assert!(said.contains("\n  codex-1  not known"), "{said}");
+    }
+    r.asks(&keeper, &["task", "First.", "--model", "claude-2"]);
+    assert_eq!(r.worker("t1").unwrap().account, "claude-2");
+    r.tools.accounts.lock().unwrap()[1].signed_in = false;
     let look = r.asks(&keeper, &["look"]);
     assert!(
-        look.contains("claude-1  not used: paid extra usage is on"),
+        look.contains("claude-2 \"Claude work\"  signed out"),
         "{look}"
     );
-    r.asks(&keeper, &["task", "First."]);
-    assert_eq!(r.worker("t1").unwrap().account, "claude-2");
-    // Switched off: hx sees it by itself.
-    r.tools.paid.lock().unwrap().clear();
+}
+
+/// The record is shared: what one engine has read ends the sessions of all. So it does on an account
+/// that is off and lets its agents finish.
+#[test]
+fn what_one_goal_reads_of_paid_usage_counts_for_every_goal() {
+    let mut r = paid_rig(0.5);
+    r.tick();
+    let mut other = r.beside("garden");
+    // The other account is as busy.
+    r.tools.accounts.lock().unwrap()[1].signed_in = false;
+    other.tick();
+    assert_eq!(other.keeper().unwrap().account, "claude-1");
+    r.tools.accounts.lock().unwrap()[0].selected = false;
+    r.uses(0.95);
+    r.clock.advance_mins(2);
+    r.until("it is read", |r| r.keeper().is_none());
+    assert!(other.keeper().is_some());
+    other.tick();
+    assert_eq!(other.sessions()[0].end, Some(SessionEnd::Limit));
+}
+
+/// What Claude says in its stream when paid usage is on and 9 % are left, with other fields.
+fn limit_line(changes: Value) -> String {
+    let mut info = json!({"status": "allowed_warning", "rateLimitType": "five_hour",
+        "utilization": 0.91, "overageStatus": "allowed", "isUsingOverage": false,
+        "overageEnabled": true});
+    let fields = info.as_object_mut().unwrap();
+    fields.extend(changes.as_object().unwrap().clone());
+    let line = json!({"type": "rate_limit_event", "rate_limit_info": info});
+    format!("{line}\n")
+}
+
+/// `paid_rig`, where nobody else can go on. Its keeper runs.
+fn alone_on_paid_usage(used: f64) -> Rig {
+    let mut r = paid_rig(used);
+    r.tools.accounts.lock().unwrap()[1].signed_in = false;
+    r.tick();
+    assert_eq!(r.keeper().unwrap().account, "claude-1");
+    r
+}
+
+/// The whole stream is read again when a session ends, and what it said an hour ago is no news.
+#[test]
+fn an_old_line_does_not_take_the_place_of_a_newer_reading() {
+    for fails in [false, true] {
+        let mut r = alone_on_paid_usage(0.5);
+        let keeper = r.keeper().unwrap();
+        let resets_at = (r.clock.now() + Duration::hours(4)).timestamp();
+        let said = json!({"utilization": 0.76, "resetsAt": resets_at});
+        r.prints(&keeper, &limit_line(said));
+        r.tick();
+        assert_eq!(r.limits().windows[FIVE_HOURS].used, 0.76);
+        r.uses(0.93);
+        r.tools.reads.fail.store(fails, Ordering::SeqCst);
+        r.pass(if fails { 11 } else { 2 });
+        r.until("it has ended", |r| r.keeper().is_none());
+        r.pass(3);
+        assert_eq!(r.live(), []);
+        let used = r.limits().windows.get(FIVE_HOURS).map(|w| w.used);
+        assert_eq!(used, (!fails).then_some(0.93));
+    }
+}
+
+#[test]
+fn a_reading_that_began_before_a_line_does_not_open_the_account_again() {
+    let mut r = alone_on_paid_usage(0.5);
+    let keeper = r.keeper().unwrap();
+    let reads = r.tools.reads.clone();
+    let before = reads.count.load(Ordering::SeqCst);
+    let slow = reads.is_slow.lock().unwrap();
+    r.uses(0.89);
+    r.clock.advance_mins(2);
+    r.tick();
+    r.clock.advance_secs(5);
+    r.prints(&keeper, &limit_line(json!({})));
+    r.tick();
+    assert_eq!(r.live(), []);
+    drop(slow);
+    r.until("it is read", |r| {
+        r.tools.reads.count.load(Ordering::SeqCst) > before
+    });
+    for _ in 0..20 {
+        std::thread::sleep(StdDuration::from_millis(10));
+        r.tick();
+    }
+    assert_eq!(r.live(), []);
+    assert_eq!(r.limits().windows[FIVE_HOURS].used, 0.91);
+}
+
+/// A number gets old whatever its next reading does, and whatever happens to the date.
+#[test]
+fn a_reading_that_hangs_or_a_wrong_clock_lets_nothing_run_on() {
+    let mut r = alone_on_paid_usage(0.5);
+    let reads = r.tools.reads.clone();
+    let slow = reads.is_slow.lock().unwrap();
+    r.pass(9);
+    assert_eq!(r.live().len(), 1, "the last number is still new");
+    r.pass(2);
+    assert_eq!(r.sessions()[0].words.as_deref(), Some(NO_NUMBER));
+    drop(slow);
+    drop(r);
+
+    let mut r = alone_on_paid_usage(0.5);
+    r.clock.set_back(Duration::hours(3));
+    r.uses(1.0);
+    r.pass(3);
+    r.until("it is read", |r| r.keeper().is_none());
+    assert_eq!(r.sessions()[0].words.as_deref(), Some(STOPPED_EARLY));
+}
+
+/// The network needs a moment, and one question without an answer means nothing then.
+#[test]
+fn after_a_sleep_a_second_reading_is_waited_for() {
+    for comes_back in [true, false] {
+        let mut r = alone_on_paid_usage(0.5);
+        r.tools.reads.fail.store(true, Ordering::SeqCst);
+        r.clock.advance_mins(60);
+        r.reads();
+        r.pass(1);
+        assert_eq!(r.live().len(), 1);
+        r.tools.reads.fail.store(!comes_back, Ordering::SeqCst);
+        r.clock.advance_mins(1);
+        r.reads();
+        r.until("it is noted", |r| {
+            !comes_back || r.limits().read_at == Some(r.clock.now())
+        });
+        r.pass(1);
+        assert_eq!(r.live().len(), usize::from(comes_back));
+    }
+}
+
+/// Somebody can add credits while a session runs, and Codex says nothing about it in its stream.
+#[test]
+fn paid_usage_that_is_switched_on_meanwhile_is_seen() {
+    let mut r = Rig::new(&["codex-1"]);
+    let uses = |r: &Rig, used| {
+        let mut all = r.tools.used.lock().unwrap();
+        all.insert("codex-1".to_string(), used);
+    };
+    uses(&r, 0.5);
+    r.tick();
+    assert!(r.keeper().is_some());
+    r.tools.paid.lock().unwrap().push("codex-1".to_string());
+    uses(&r, 1.0);
+    r.pass(10);
+    r.until("it has ended", |r| r.keeper().is_none());
+    assert_eq!(r.sessions()[0].words.as_deref(), Some(STOPPED_EARLY));
+}
+
+/// One of them says it first, and the others are billed as well: also those of another goal.
+#[test]
+fn one_that_is_billed_ends_the_others_with_its_model() {
+    let mut r = alone_on_paid_usage(0.5);
+    let keeper = r.keeper().unwrap();
+    for model in ["claude/big", "claude/big", "claude/old"] {
+        r.asks(&keeper, &["task", "It.", "--from", "t0", "--model", model]);
+        r.tick();
+    }
+    let [first, second, third] = ["t1", "t2", "t3"].map(|t| r.worker(t).unwrap());
+    let mut other = r.beside("garden");
+    other.tick();
+    let theirs = other.keeper().unwrap();
+    other.asks(&theirs, &["task", "It.", "--model", "claude/big"]);
+    assert!(other.worker("t1").is_some());
+
+    // The plan is used up, which nobody has read.
+    r.uses(1.0);
+    let billed = json!({"isUsingOverage": true, "status": "allowed", "utilization": null});
+    r.prints(&first, &limit_line(billed));
+    r.tick();
+    for ended in [&first, &second] {
+        let all = r.sessions();
+        let ended = all.iter().find(|s| s.id == ended.id).unwrap();
+        assert_eq!(ended.words.as_deref(), Some(BILLED));
+    }
+    other.tick();
+    assert!(other.worker("t1").is_none());
+    // The tool is asked at once, and not only two minutes after the last time.
+    r.until("the rest ends", |r| r.live().is_empty());
+    let all = r.sessions();
+    let third = all.iter().find(|s| s.id == third.id).unwrap();
+    assert_eq!(third.words.as_deref(), Some(STOPPED_EARLY));
+    assert_eq!(all.len(), 4, "nothing started meanwhile");
+}
+
+#[test]
+fn the_sessions_of_an_account_stop_at_the_same_time() {
+    let mut r = alone_on_paid_usage(0.5);
+    let keeper = r.keeper().unwrap();
+    for _ in 0..4 {
+        let line = ["task", "It.", "--from", "t0", "--model", "claude/slow"];
+        r.asks(&keeper, &line);
+        r.tick();
+    }
+    assert_eq!(r.live().len(), 5);
+    let mut all = r.tools.accounts.lock().unwrap();
+    let limits = &mut all[0].limits;
+    limits.windows.get_mut(FIVE_HOURS).unwrap().used = 0.95;
+    drop(all);
+    std::thread::sleep(StdDuration::from_millis(200));
+    let start = Instant::now();
+    r.tick();
+    assert_eq!(r.live(), []);
+    // Each takes 0.7 seconds and more.
+    assert!(start.elapsed() < StdDuration::from_millis(2500));
+}
+
+/// A tool may never give a number: the keeper hears of the task then, and chooses another account.
+#[test]
+fn the_keeper_hears_of_a_task_whose_account_says_no_number() {
+    let mut r = paid_rig(0.5);
+    r.tools.used.lock().unwrap().clear();
+    // The first start finds it out.
+    r.tick();
+    r.open(&[&["First.", "--model", "claude-1"]]);
+    r.pass(1);
+    assert_eq!(r.task("t1").state, TaskState::Open);
+    assert_eq!(r.keeper().unwrap().why.as_deref(), Some(NOTHING));
+}
+
+/// The stream of a session is faster than a question to its tool.
+#[test]
+fn a_session_that_says_that_it_is_billed_ends_at_once() {
+    let line = limit_line;
+    let start = || {
+        let mut r = Rig::new(&["claude-1"]);
+        r.open(&[
+            &["First.", "--model", "claude/big"],
+            &["Second.", "--model", "claude/old"],
+        ]);
+        let both = ["t1", "t2"].map(|t| r.worker(t).unwrap());
+        let resets_at = (r.clock.now() + Duration::minutes(90)).timestamp();
+        (r, both, resets_at)
+    };
+    // The vendor refuses extra usage: the plan is used to its end.
+    let (mut r, [first, _], resets_at) = start();
+    let refused = json!({"overageStatus": "rejected", "resetsAt": resets_at});
+    r.prints(&first, &line(refused));
+    r.tick();
+    assert_eq!(r.live().len(), 2);
+    assert!(!r.limits().is_paid);
+    // It would bill, which nobody knew: everything on that account ends.
+    r.prints(&first, &line(json!({"resetsAt": resets_at})));
+    r.tick();
+    assert_eq!(r.live(), []);
+    for task in ["t1", "t2"] {
+        assert_eq!(r.ends(task), [("claude-1".to_string(), SessionEnd::Limit)]);
+    }
+    r.pass(80);
+    assert_eq!(r.live(), []);
     r.pass(11);
-    r.asks(&keeper, &["task", "Second.", "--from", "t0"]);
-    assert_eq!(r.worker("t2").unwrap().account, "claude-1");
+    assert!(r.worker("t1").is_some());
+
+    drop(r);
+
+    // It is billed already: this one ends, and its model rests. The plan has room for the others.
+    let (mut r, [first, second], resets_at) = start();
+    let billed = json!({"isUsingOverage": true, "status": "allowed", "utilization": 0.2,
+        "resetsAt": resets_at});
+    r.prints(&first, &line(billed.clone()));
+    r.tick();
+    assert_eq!(r.live(), std::slice::from_ref(&second));
+    assert_eq!(r.sessions()[1].words.as_deref(), Some(BILLED));
+    let closed = r.limits().closed;
+    assert_eq!(closed.keys().collect::<Vec<_>>(), ["big"]);
+    assert_eq!(closed["big"].until.timestamp(), resets_at);
+
+    // One that has ended by itself has done its work, and closes its model all the same.
+    r.prints(&second, &line(billed));
+    r.end(&second, "Done.");
+    assert_eq!(r.task("t2").state, TaskState::Ended);
+    assert_eq!(r.limits().closed["old"].why, BILLED);
 }
 
 /// The keeper reads of each limit what the owner sees in the window.
@@ -3484,6 +4675,14 @@ fn the_keeper_sees_at_each_start_how_much_an_hour_each_account_has() {
     has(&r, "claude-1", 0.0, 7 * 24);
     let look = r.asks(&keeper, &["look"]);
     assert!(of(&look, "claude-1").contains(": 0.60 % an hour"), "{look}");
+    // hx does not use the last 10 % where more is billed: those are not to be shared out.
+    has(&r, "claude-1", 0.88, 20);
+    for (is_paid, rate) in [(false, ": 0.60 % an hour"), (true, ": 0.10 % an hour")] {
+        r.tools.accounts.lock().unwrap()[0].limits.is_paid = is_paid;
+        let look = r.asks(&keeper, &["look"]);
+        assert!(of(&look, "claude-1").contains(rate), "{look}");
+    }
+    r.tools.accounts.lock().unwrap()[0].limits.is_paid = false;
     // Close to the reset it is no more than what is left.
     has(&r, "claude-1", 0.4, 0);
     let look = r.asks(&keeper, &["look"]);
@@ -3506,8 +4705,10 @@ fn a_look_at_an_account_asks_how_much_is_left_now() {
         reply.text
     };
     let left = "account\n  claude-1  29 % left of 5 hours; 1 at work\n";
+    let has = "  it has the owner's instructions and skills, but not their connectors\n";
     let text = ask(&mut r);
-    assert!(text.starts_with(&format!("{left}models, ")), "{text}");
+    let expected = format!("{left}{has}models, ");
+    assert!(text.starts_with(&expected), "{text}");
     // It is noted for everybody.
     let look = r.asks(&keeper, &["look"]);
     assert!(
@@ -3518,7 +4719,13 @@ fn a_look_at_an_account_asks_how_much_is_left_now() {
     r.tools.used.lock().unwrap().clear();
     let text = ask(&mut r);
     let old = "  its tool did not say how much is left now: a number here is the last reading\n";
-    assert!(text.starts_with(&format!("{left}{old}models, ")), "{text}");
+    let expected = format!("{left}{old}{has}models, ");
+    assert!(text.starts_with(&expected), "{text}");
+    // The sign-in of this computer lacks nothing.
+    r.tools.accounts.lock().unwrap()[0].already_here = true;
+    let text = ask(&mut r);
+    let all = "\n  it has all that the owner set up here, their connectors too\nmodels, ";
+    assert!(text.contains(all), "{text}");
 }
 
 // --- services -------------------------------------------------------------------------------------
@@ -3623,11 +4830,15 @@ fn a_service_that_ends_is_started_again_after_ten_seconds() {
     while !r.asks(&keeper, &["look", "page"]).contains(ended) {
         assert!(start.elapsed() < StdDuration::from_secs(30));
     }
+    // One that ends well is not down.
+    let trouble = r.service_dir("page").join("trouble");
+    assert!(!trouble.exists());
     r.clock.advance_secs(11);
     assert_eq!(r.service_says("page", "hello"), "it is up");
 
     // One that ends at once does not come back at once.
-    let broken = "#!/bin/sh\necho x >> starts\necho broken >&2\nexit 1\n";
+    let broken = "#!/bin/sh\necho x >> starts\necho broken >&2\n\
+                  while [ -e works ]; do sleep 0.02; done\nexit 1\n";
     r.instrument(&keeper, "page", &[("serve", broken)]);
     let starts = r.data("page").join("starts");
     let count = || {
@@ -3644,12 +4855,26 @@ fn a_service_that_ends_is_started_again_after_ten_seconds() {
     assert_eq!(count(), 1);
     let look = r.asks(&keeper, &["look", "page"]);
     assert!(look.contains(": has ended\nbroken\n"), "{look}");
+    // The window hears of one that breaks, until it is taken out of use.
+    let words = "The page failed, exit code 1. I start it again.";
+    assert_eq!(fs::read_to_string(&trouble).unwrap(), words);
+    assert!(look.contains(words), "{look}");
+    // A start is no proof that it works, so the word does not come and go with each.
+    fs::write(r.data("page").join("works"), "").unwrap();
     r.clock.advance_secs(11);
     r.until("it has started again", |_| count() == 2);
+    assert_eq!(fs::read_to_string(&trouble).unwrap(), words);
+    r.clock.advance_secs(11);
+    r.pass(1);
+    assert!(!trouble.exists());
 
+    // One that is down is that no more once it is taken out of use.
+    fs::remove_file(r.data("page").join("works")).unwrap();
+    r.until("it is down again", |_| trouble.exists());
     r.asks(&keeper, &["instrument", "page", "--drop", "Enough."]);
     r.pass(2);
     assert_eq!(count(), 2);
+    assert!(!trouble.exists());
 }
 
 #[test]

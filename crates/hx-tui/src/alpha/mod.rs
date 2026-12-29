@@ -6,6 +6,7 @@
 mod bar;
 pub mod chat;
 pub mod data;
+mod names;
 mod prose;
 pub mod screens;
 mod tiles;
@@ -14,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::mem::take;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -29,9 +31,12 @@ use hx_adapters::accounts::{
 use hx_adapters::ProviderKind;
 use hx_bench::common::{plain, BenchError};
 use hx_bench::control::{send_owner_command, OwnerCommand, OwnerDecision};
-use hx_bench::goal::{is_at_work, start_goal};
+use hx_bench::goal::{is_at_work, start_goal_with};
+use hx_bench::images::{self, dropped, forget, keep, named, Image, Images};
+use hx_bench::notices::{self, end_look, note_look};
 use hx_bench::services::address;
-use hx_core::keeper::{Role, TaskState, Who, GOAL};
+use hx_bench::versions::{Changes, Versions};
+use hx_core::keeper::{Role, TaskState, Who, GOAL, START};
 use ratatui::layout::{Position, Rect};
 use ratatui::text::Line;
 use ratatui::Frame;
@@ -39,12 +44,14 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use self::chat::{Shown, Streams};
 use self::data::View;
-use self::screens::{account_name, is_live, screen_of, standing, who_with, Offers, Screen};
+use self::names::Names;
+use self::screens::{is_live, name_of, numbered, screen_of, standing, who_with, Offers, Screen};
 use crate::composer::Composer;
-use crate::desktop;
+use crate::desktop::{self, Copied};
 use crate::fx::Depth;
 use crate::kit::{Cursor, Scroll};
 use crate::terminal::{copy_by_terminal, install_panic_hook, tells_keys_apart, Ending, Guard};
+use crate::text::{clean, width};
 
 /// How often the records are read.
 const LOOK: Duration = Duration::from_secs(1);
@@ -63,6 +70,9 @@ const TWICE: TimeDelta = TimeDelta::seconds(2);
 /// How long what a tool said about an account counts, before it is asked again.
 const ASK_AGAIN: TimeDelta = TimeDelta::minutes(5);
 
+/// The most cells of the name that the owner gives an account.
+const NAME_WIDE: usize = 12;
+
 const NO_ANSWER: &str = "No answer yet. Try once more.";
 const NOT_KNOWN: &str =
     "I do not know yet whether that arrived. Look above before you send it again.";
@@ -73,6 +83,13 @@ pub struct Window {
     /// Starts the supervisor of a home when none runs.
     #[allow(clippy::type_complexity)]
     pub ensure_running: Box<dyn Fn(&Path) -> io::Result<()>>,
+}
+
+/// A version, and the one that it is held against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Between {
+    pub since: String,
+    pub version: String,
 }
 
 /// What the owner has decided, for the loop to carry out.
@@ -90,6 +107,11 @@ pub enum Do {
         is_on: bool,
         stop: bool,
     },
+    /// What the owner calls this account from now on. An empty name gives its number back.
+    Rename {
+        account: String,
+        name: String,
+    },
     /// Signs this account out and forgets it.
     Remove(String),
     /// Asks the tools which models they have.
@@ -106,11 +128,17 @@ pub enum Do {
     GoOn,
     /// Reads the files of an instrument.
     Read(String),
+    /// Reads what changed between two versions.
+    ReadChanges(Between),
     OpenPage(u16),
+    /// Whether a notification may call the owner, in every project.
+    Notify(bool),
     /// Ends this goal.
     End,
     /// Puts words where the owner can paste them from.
     Copy(String),
+    /// Reads what the owner has copied, for [`App::pasted`].
+    Paste,
 }
 
 /// What stands in front of the screen.
@@ -121,6 +149,8 @@ enum Front {
     Menu(Item),
     /// Something about an account that is not done without an answer.
     Asking(Question),
+    /// The account that gets a name, what is typed of it, and what it was when the field was opened.
+    Naming(String, String, String),
     /// Who the keeper is: the chosen row, and what is set so far.
     Keeper(KeeperRow, Option<Want>),
     /// What the owner has said, and the id of the chosen entry: they can go back there. `None`: they
@@ -132,6 +162,9 @@ enum Front {
     History(usize),
     /// The files of the chosen one.
     Papers(String, usize),
+    /// What changed between two versions, or why it cannot be read, and what stood in front before.
+    /// `None` while it is being read.
+    Changes(Between, Option<Rc<Result<Changes, String>>>, Box<Front>),
     /// The tasks, and what their workers do.
     Workers,
     /// What can be set and done, and what is chosen in it.
@@ -143,25 +176,17 @@ enum Front {
 enum Tab {
     Chat,
     Workers,
-    Instruments,
     Accounts,
     Settings,
 }
 
-const TABS: [Tab; 5] = [
-    Tab::Chat,
-    Tab::Workers,
-    Tab::Instruments,
-    Tab::Accounts,
-    Tab::Settings,
-];
+const TABS: [Tab; 4] = [Tab::Chat, Tab::Workers, Tab::Accounts, Tab::Settings];
 
 impl Tab {
     fn words(self) -> &'static str {
         match self {
             Self::Chat => "Chat",
             Self::Workers => "Workers",
-            Self::Instruments => "Instruments",
             Self::Accounts => "Accounts",
             Self::Settings => "Settings",
         }
@@ -192,8 +217,14 @@ enum At {
     Page(u16),
     /// Where the page will be: a press asks the keeper for one.
     NoPage,
+    /// The services that are watched: a press opens the history of the instruments.
+    Watching,
+    /// What names a version: a press shows what changed in it.
+    Result(Between),
     /// Text that can be marked and copied.
     Text,
+    /// A file that is offered after an `@`.
+    Name(String),
 }
 
 /// Where an entry begins among the lines, and whether it has more to show.
@@ -237,6 +268,9 @@ enum Item {
     GoOn,
     Page,
     NoPage,
+    Result,
+    Instruments,
+    Notifications,
     Accounts,
     Keeper,
     SomethingNew,
@@ -252,6 +286,9 @@ impl Item {
             Self::GoOn => "Go on",
             Self::Page => "Open the dashboard",
             Self::NoPage => "Ask for a dashboard",
+            Self::Result => "Read the last result",
+            Self::Instruments => "Instruments",
+            Self::Notifications => "Notifications",
             Self::Accounts => "Accounts",
             Self::Keeper => "Keeper",
             Self::SomethingNew => "End this, start something new",
@@ -344,6 +381,11 @@ pub struct App {
     pub depth: Depth,
     /// What is typed. It is kept until it is sent, on every screen.
     pub composer: Composer,
+    /// The images that are named in what is typed, by their numbers there.
+    images: Images,
+    /// How often what was copied is being read, to go into the field.
+    pastes: usize,
+    names: Names,
     /// Something that the owner said before stands in the field.
     recalled: Option<Recalled>,
     /// The width of the box on the last frame: Up and Down go by the lines that are seen.
@@ -360,6 +402,8 @@ pub struct App {
     /// The key for a new line, as this terminal has it.
     pub new_line: &'static str,
     front: Front,
+    /// The page of the keeper was opened from the chat, and leads back there.
+    picks_from_chat: bool,
     /// The accounts stay in front until the owner goes on: there may be more than one to add.
     at_accounts: Option<By>,
     /// The sign-ins of this computer are being looked for.
@@ -369,14 +413,18 @@ pub struct App {
     vendor: usize,
     /// How many tiles stand beside each other on the last frame.
     across: usize,
-    /// The accounts that are on their way out. It can take minutes, and all else goes on.
-    removing: BTreeSet<String>,
+    /// The accounts that are on their way out, with what they are called. It can take minutes, and all
+    /// else goes on.
+    removing: BTreeMap<String, String>,
     /// An account that was just connected: the next view has it.
     go_to: Option<String>,
     /// What each tool answered. `None`: nothing of use.
     models: BTreeMap<&'static str, Option<Vec<Model>>>,
     /// By the id of the account.
     asked: BTreeMap<String, Asked>,
+    /// Those that were signed in here and whose tool has not said yet whose they are. The name that it
+    /// had before comes back then.
+    is_new: BTreeSet<String>,
     scroll: Scroll,
     /// What the keeper does, as its tool tells it.
     streams: Streams,
@@ -417,6 +465,9 @@ impl App {
             now,
             depth: Depth::default(),
             composer: Composer::default(),
+            images: Images::new(),
+            pastes: 0,
+            names: Names::default(),
             recalled: None,
             box_width: 0,
             sent: String::new(),
@@ -426,15 +477,17 @@ impl App {
             stops_next: false,
             new_line: "ctrl+j",
             front: Front::Nothing,
+            picks_from_chat: false,
             at_accounts: None,
             looks: false,
             chosen: Cursor::default(),
             vendor: 0,
             across: 1,
-            removing: BTreeSet::new(),
+            removing: BTreeMap::new(),
             go_to: None,
             models: BTreeMap::new(),
             asked: BTreeMap::new(),
+            is_new: BTreeSet::new(),
             scroll: Scroll::default(),
             streams: Streams::default(),
             shown: Shown::Talk,
@@ -466,6 +519,26 @@ impl App {
         if self.view.home != view.home {
             self.lines.clear();
             self.tail = Tail::default();
+        } else if let Front::History(chosen) | Front::Papers(_, chosen) = &mut self.front {
+            // The newest stands first, so a new one moves the others.
+            let before = self.view.instruments.len();
+            *chosen += view.instruments.len().saturating_sub(before);
+        }
+        let of = |v: &View, id: &str| {
+            let mut all = v.accounts.iter().chain(&v.others);
+            all.find(|a| a.id == id).map(|a| a.signed_in_at)
+        };
+        // After another sign-in it can be somebody else.
+        let old = &self.view;
+        self.asked.retain(|id, _| of(old, id) == of(&view, id));
+        // The lines that are kept say names too.
+        let names = |v: &View| {
+            let all = v.accounts.iter().chain(&v.others);
+            all.filter_map(|a| Some((a.id.clone(), a.full_name()?)))
+                .collect::<BTreeMap<_, _>>()
+        };
+        if names(old) != names(&view) {
+            self.lines.clear();
         }
         self.view = view;
         self.has_view = true;
@@ -478,6 +551,7 @@ impl App {
             Front::Workers
                 | Front::History(_)
                 | Front::Papers(..)
+                | Front::Changes(..)
                 | Front::Settings(_)
                 | Front::Back(_)
                 | Front::Sure(..)
@@ -493,8 +567,15 @@ impl App {
                 self.front = Front::Nothing;
             }
         }
+        if let Front::Naming(of, ..) = &self.front {
+            if self.account(of).is_none_or(|a| a.removal.is_some()) {
+                self.front = Front::Nothing;
+            }
+        }
         let is_new = |a: &&Account| Some(&a.id) == self.go_to.as_ref();
-        if self.all_accounts().any(|a| is_new(&a)) {
+        // Not while a name is typed or something is asked: that stands in the chosen tile.
+        let is_open = matches!(self.front, Front::Naming(..) | Front::Asking(_));
+        if !is_open && self.all_accounts().any(|a| is_new(&a)) {
             self.chosen.select(self.go_to.take().unwrap_or_default());
         }
         if self.front == Front::Nothing && in_front(self) != before {
@@ -514,6 +595,15 @@ impl App {
         }
     }
 
+    /// What changed, unless the owner looks at something else by now.
+    pub fn show_changes(&mut self, of: &Between, read: Result<Changes, String>) {
+        if let Front::Changes(now, there, _) = &mut self.front {
+            if now == of {
+                *there = Some(Rc::new(read));
+            }
+        }
+    }
+
     /// While `looks`, the sign-ins of this computer are being looked for.
     pub fn show_looking(&mut self, looks: bool) {
         self.looks = looks;
@@ -526,6 +616,45 @@ impl App {
             let words = format!("{} did not tell me its models.", shown(vendor));
             self.say(words, false);
         }
+    }
+
+    /// Whether the files of the project have to be read now: the owner begins to name one.
+    pub fn wants_files(&mut self) -> bool {
+        let is_typed = self.is_field_in_front() && self.composer.at_word().is_some();
+        is_typed && self.names.wants(self.now)
+    }
+
+    pub fn show_files(&mut self, files: Vec<String>) {
+        self.names.take_in(files, self.now);
+    }
+
+    fn is_field_in_front(&self) -> bool {
+        self.front == Front::Nothing && self.has_field()
+    }
+
+    /// The keys of the list of files, while there is one.
+    fn names_key(&mut self, key: KeyEvent) -> bool {
+        if self.names.fit.is_empty() || !key.modifiers.is_empty() {
+            return false;
+        }
+        let Names { fit, chosen, .. } = &mut self.names;
+        match key.code {
+            KeyCode::Up => chosen.step(fit, -1),
+            KeyCode::Down => chosen.step(fit, 1),
+            KeyCode::Tab | KeyCode::Enter => {
+                let name = chosen.id().unwrap_or_default().to_string();
+                self.take_name(&name);
+            }
+            KeyCode::Esc => self.names.close(self.composer.at_word()),
+            _ => return false,
+        }
+        self.esc_at = None;
+        true
+    }
+
+    fn take_name(&mut self, name: &str) {
+        self.composer.fill_at_word(name);
+        self.names.follow(None, false);
     }
 
     /// The accounts in sight whose tools have to be asked now. They count as asked then.
@@ -551,6 +680,9 @@ impl App {
 
     /// A tool has answered. Without an address the last one stays.
     pub fn show_address(&mut self, id: &str, address: Option<String>) {
+        if address.is_some() {
+            self.is_new.remove(id);
+        }
         let asked = self.asked.entry(id.to_string()).or_default();
         asked.done_at = Some(self.now);
         asked.address = address.or(asked.address.take());
@@ -560,8 +692,9 @@ impl App {
     pub fn connected(&mut self, account: &Account) {
         // It may be somebody else now.
         self.asked.remove(&account.id);
+        self.is_new.insert(account.id.clone());
         self.go_to = Some(account.id.clone());
-        self.say(format!("{} is connected.", account_name(&account.id)), true);
+        self.say(format!("{} is connected.", name_of(account)), true);
     }
 
     pub fn say(&mut self, words: String, is_good: bool) {
@@ -572,7 +705,7 @@ impl App {
     /// A decision is on its way.
     pub fn begin(&mut self, act: &Do) {
         if let Do::Remove(id) = act {
-            self.removing.insert(id.clone());
+            self.removing.insert(id.clone(), self.view.name_of(id));
             return;
         }
         self.busy = Some(match act {
@@ -597,12 +730,30 @@ impl App {
         }
     }
 
+    /// The same for a name. Its tool is asked whose it is, so that the name can be remembered.
+    pub fn renamed(&mut self, id: &str, name: String) {
+        let v = &mut self.view;
+        let mut all = v.accounts.iter_mut().chain(&mut v.others);
+        if let Some(account) = all.find(|a| a.id == id) {
+            account.name = Some(name);
+        }
+        self.lines.clear();
+        let asked = self.asked.entry(id.to_string()).or_default();
+        asked.done_at = Some(DateTime::UNIX_EPOCH);
+    }
+
+    /// The same for the notifications.
+    pub fn turn_notifications(&mut self, on: bool) {
+        self.view.is_quiet = !on;
+    }
+
     /// An account is gone, or it is not and this is why.
     pub fn removed(&mut self, id: &str, failed: Option<String>) {
-        self.removing.remove(id);
+        let name = self.removing.remove(id);
+        let name = name.unwrap_or_else(|| numbered(id));
         match failed {
             Some(why) => self.say(why, false),
-            None => self.say(format!("{} is removed.", account_name(id)), true),
+            None => self.say(format!("{name} is removed."), true),
         }
     }
 
@@ -613,32 +764,49 @@ impl App {
         let sent = take(&mut self.sent);
         let rewording = self.sent_rewording.take();
         let Some(why) = failed else {
+            // These are with the goal now, and their numbers lead there.
+            named(&sent).for_each(|n| drop(self.images.remove(&n)));
             // What stood in the field before is there again.
             if let Some(rewording) = rewording {
                 self.put_before(&rewording.before);
             }
             return;
         };
-        match (&mut self.rewording, rewording) {
-            // Meanwhile the field holds other words, meant for another place.
-            (Some(open), None) if !sent.is_empty() => {
-                let all = format!("{sent}\n{}", open.before);
-                open.before = all.trim_end().to_string();
-                return self.say(why, false);
-            }
-            (open, Some(failed)) => *open = Some(failed),
-            _ => {}
-        }
         self.put_before(&sent);
+        match rewording {
+            // It is still meant for the same place, unless the owner went to another one meanwhile.
+            Some(failed) if self.rewording.is_none() => self.rewording = Some(failed),
+            Some(failed) => self.put_before(&failed.before),
+            None => {}
+        }
         self.say(why, false);
     }
 
-    /// Puts words into the field, before what was typed since.
+    /// Puts words into the field, before what was typed since. While the field holds other words,
+    /// meant for another place, they wait behind those.
     fn put_before(&mut self, words: &str) {
-        if !words.is_empty() {
-            let all = format!("{words}\n{}", self.composer.text());
-            self.composer = Composer::with(all.trim_end());
+        if words.is_empty() {
+            return;
         }
+        let all = |since: &str| format!("{words}\n{since}").trim_end().to_string();
+        if let Some(open) = &mut self.rewording {
+            open.before = all(&open.before);
+            return;
+        }
+        // What Up has brought back is not what they typed.
+        let recalled = self.recalled.take();
+        let recalled = recalled.filter(|r| r.text == self.composer.text());
+        let all = match recalled {
+            Some(recalled) => all(&recalled.draft),
+            None => all(self.composer.text()),
+        };
+        self.fill(&all);
+    }
+
+    /// Puts a whole text into the field. A name at its end is not being typed.
+    fn fill(&mut self, text: &str) {
+        self.composer = Composer::with(text);
+        self.names.close(self.composer.at_word());
     }
 
     /// What the owner asked for while something else was under way.
@@ -666,11 +834,17 @@ impl App {
     }
 
     fn tab(&self) -> Tab {
-        match self.front {
+        // What changed belongs to where it was opened.
+        let front = match &self.front {
+            Front::Changes(_, _, before) => before,
+            front => front,
+        };
+        match front {
             _ if self.at_accounts.is_some() => Tab::Accounts,
             Front::Workers => Tab::Workers,
-            Front::History(_) | Front::Papers(..) => Tab::Instruments,
-            Front::Settings(_) | Front::Keeper(..) => Tab::Settings,
+            Front::Settings(_) | Front::Keeper(..) | Front::History(_) | Front::Papers(..) => {
+                Tab::Settings
+            }
             _ => Tab::Chat,
         }
     }
@@ -686,7 +860,6 @@ impl App {
         self.front = match tab {
             Tab::Chat => Front::Nothing,
             Tab::Workers => Front::Workers,
-            Tab::Instruments => Front::History(0),
             Tab::Accounts => {
                 self.at_accounts = Some(By::Owner);
                 self.choose_tile(None);
@@ -694,6 +867,29 @@ impl App {
             }
             Tab::Settings => Front::Settings(self.settings()[0]),
         };
+    }
+
+    /// The history of the instruments is a page of the settings.
+    fn open_history(&mut self) {
+        self.open(Tab::Settings);
+        self.front = Front::History(0);
+    }
+
+    fn open_changes(&mut self, of: Between) -> Option<Do> {
+        let before = std::mem::replace(&mut self.front, Front::Nothing);
+        self.front = Front::Changes(of.clone(), None, Box::new(before));
+        self.scroll = Scroll::default();
+        Some(Do::ReadChanges(of))
+    }
+
+    /// The last version that a task left, and the one that its work began with.
+    fn left_by(&self, task: &str) -> Option<Between> {
+        let mut all = self.view.versions.iter().rev();
+        let last = all.find(|v| v.task == task)?;
+        Some(Between {
+            since: last.from.clone().unwrap_or(START.to_string()),
+            version: last.id.clone(),
+        })
     }
 
     /// The part after this one, or before it.
@@ -812,6 +1008,10 @@ impl App {
                 match hit.map(|(_, what)| what.clone())? {
                     At::Tab(tab) => self.open(tab),
                     At::Task(id) => {
+                        let is_again = self.front == Front::Workers && self.task.id() == Some(&id);
+                        if let Some(of) = self.left_by(&id).filter(|_| is_again) {
+                            return self.open_changes(of);
+                        }
                         if self.front != Front::Workers {
                             self.open(Tab::Workers);
                         }
@@ -865,7 +1065,10 @@ impl App {
                     }
                     At::Page(port) => return Some(Do::OpenPage(port)),
                     At::NoPage => self.ask_for_page(),
+                    At::Watching => self.open_history(),
+                    At::Result(of) => return self.open_changes(of),
                     At::Text => self.mark = Some((place(), place())),
+                    At::Name(name) => self.take_name(&name),
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -935,6 +1138,8 @@ impl App {
         if self.note_ends.is_some_and(|t| t <= self.now) {
             (self.note, self.note_ends) = (None, None);
         }
+        let is_hidden = !self.is_field_in_front();
+        self.names.follow(self.composer.at_word(), is_hidden);
         let does = self.offered().filter(|_| self.front == Front::Nothing);
         if does != self.in_sight.0 {
             self.in_sight = (does, self.now);
@@ -955,9 +1160,24 @@ impl App {
                     vendor: self.view.accounts.iter().find(|a| a.id == id)?.vendor,
                     account: Some(id),
                 }),
+                // That is a page of the window.
+                Offers::PickKeeper => None,
             },
             Screen::Accounts | Screen::Goal => None,
         }
+    }
+
+    /// The keeper that was picked cannot serve, and nobody else answers.
+    fn has_no_keeper(&self) -> bool {
+        let has_talk = matches!(self.screen(), Some(Screen::Talk | Screen::Work));
+        has_talk && standing(&self.view, self.now).offers == Some(Offers::PickKeeper)
+    }
+
+    fn pick_keeper(&mut self, from_chat: bool) -> Option<Do> {
+        self.picks_from_chat = from_chat;
+        let set = self.view.keeper.as_deref().and_then(Want::read);
+        self.front = Front::Keeper(KeeperRow::Account, set);
+        Some(Do::AskModels)
     }
 
     /// What the settings hold.
@@ -973,6 +1193,13 @@ impl App {
         } else if self.can_ask_for_page() {
             items.push(Item::NoPage);
         }
+        if screens::given(&self.view).is_some() {
+            items.push(Item::Result);
+        }
+        if !self.view.instruments.is_empty() {
+            items.push(Item::Instruments);
+        }
+        items.push(Item::Notifications);
         items.push(Item::SomethingNew);
         items.push(if self.view.stopped {
             Item::Leave
@@ -1121,11 +1348,80 @@ impl App {
         }
     }
 
-    pub fn paste(&mut self, text: &str) {
-        self.go_to_field();
-        if self.front != Front::Nothing || !self.has_field() {
-            return;
+    /// Puts text into the field, or the image that it is the path of. Without text it is no text that
+    /// was copied: some terminals say so in this way.
+    pub fn paste(&mut self, text: &str) -> Option<Do> {
+        if let Front::Naming(_, name, _) = &mut self.front {
+            add_to_name(name, text);
+            return None;
         }
+        self.go_to_field();
+        if !self.is_field_in_front() {
+            return None;
+        }
+        if text.is_empty() {
+            self.pastes += 1;
+            return Some(Do::Paste);
+        }
+        self.put(text);
+        None
+    }
+
+    /// Into the field, also while something else is in front of it.
+    fn put(&mut self, text: &str) {
+        match dropped(text) {
+            None => self.insert(text),
+            Some(Ok(image)) => self.add_image(image),
+            Some(Err(e)) => {
+                self.insert(text);
+                let why = last_line(&e);
+                self.say(format!("I took only the path of this image: {why}."), false);
+            }
+        }
+    }
+
+    /// What the owner has copied was read. It was meant for the field, whatever is in front by now.
+    pub fn pasted(&mut self, copied: io::Result<Copied>) {
+        self.pastes = self.pastes.saturating_sub(1);
+        match copied {
+            Ok(Copied::Image(image)) => {
+                self.go_to_field();
+                self.add_image(image);
+            }
+            Ok(Copied::Text(text)) => {
+                self.go_to_field();
+                self.put(&text);
+            }
+            Ok(Copied::Nothing) => self.say(
+                "There is no image and no text on the clipboard of this computer.".to_string(),
+                false,
+            ),
+            Err(e) => {
+                let why = last_line(&e);
+                self.say(format!("I could not paste what you copied: {why}."), false);
+            }
+        }
+    }
+
+    /// Its number is the next one of the goal. One that is in no text any more leaves its own free.
+    fn add_image(&mut self, image: Image) {
+        let before = |rewording: &Option<Rewording>| rewording.as_ref().map(|r| r.before.clone());
+        let texts = [
+            Some(self.composer.text().to_string()),
+            Some(self.sent.clone()),
+            before(&self.rewording),
+            before(&self.sent_rewording),
+            self.recalled.as_ref().map(|r| r.draft.clone()),
+        ];
+        let is_named = |n: u32| texts.iter().flatten().any(|t| named(t).any(|m| m == n));
+        self.images.retain(|n, _| is_named(*n));
+        let last = self.images.keys().next_back().copied().unwrap_or(0);
+        let n = last.max(self.view.last_image) + 1;
+        self.images.insert(n, image);
+        self.insert(&images::name_of(n));
+    }
+
+    fn insert(&mut self, text: &str) {
         let lost = self.composer.insert(text);
         if lost > 0 {
             let words = format!(
@@ -1140,7 +1436,11 @@ impl App {
     fn go_to_field(&mut self) {
         let is_read = matches!(
             self.front,
-            Front::Workers | Front::History(_) | Front::Papers(..) | Front::Settings(_)
+            Front::Workers
+                | Front::History(_)
+                | Front::Papers(..)
+                | Front::Changes(..)
+                | Front::Settings(_)
         );
         if is_read {
             self.open(Tab::Chat);
@@ -1171,6 +1471,16 @@ impl App {
             return Some(Do::Leave);
         }
         self.mark = None;
+        if let Front::Naming(of, name, before) = self.front.clone() {
+            return self.name_key(key, of, name, before);
+        }
+        if self.names_key(key) {
+            return None;
+        }
+        if is_ctrl && key.code == KeyCode::Char('v') {
+            (self.note, self.note_ends, self.esc_at) = (None, None, None);
+            return self.paste("");
+        }
         if self.has_parts() && !matches!(self.front, Front::Asking(_)) {
             match key.code {
                 KeyCode::Tab => self.turn_tab(1),
@@ -1195,9 +1505,11 @@ impl App {
         let looks_back = match self.front {
             Front::Back(_) | Front::Sure(..) => true,
             Front::Nothing => is_esc && self.has_talk(),
-            Front::Workers | Front::History(_) | Front::Papers(..) | Front::Settings(_) => {
-                !is_enter
-            }
+            Front::Workers
+            | Front::History(_)
+            | Front::Papers(..)
+            | Front::Changes(..)
+            | Front::Settings(_) => !is_enter,
             _ => false,
         };
         let is_switch =
@@ -1224,13 +1536,12 @@ impl App {
             return None;
         }
         match self.front.clone() {
-            Front::Workers => {
-                self.workers_key(key.code);
-                None
-            }
+            Front::Workers => self.workers_key(key.code),
             Front::Settings(chosen) => self.settings_key(key.code, chosen),
             Front::Menu(chosen) => self.menu_key(key.code, chosen),
             Front::Asking(question) => self.question_key(key.code, question),
+            // It has its keys before all others.
+            Front::Naming(of, name, before) => self.name_key(key, of, name, before),
             Front::Keeper(row, want) => self.keeper_key(key.code, row, want),
             Front::Back(chosen) => self.back_key(key.code, chosen),
             Front::Sure(of, goes) => self.sure_key(key.code, of, goes),
@@ -1244,6 +1555,15 @@ impl App {
                 }
                 None
             }
+            Front::Changes(_, _, before) => {
+                if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
+                    self.front = *before;
+                    self.scroll = Scroll::default();
+                } else {
+                    self.scroll_key(key.code);
+                }
+                None
+            }
             Front::Nothing => self.screen_key(key),
         }
     }
@@ -1251,7 +1571,7 @@ impl App {
     /// Esc on the talk: once it stops the keeper, twice it goes back.
     fn esc(&mut self, since: Option<DateTime<Utc>>) -> Option<Do> {
         if let Some(rewording) = self.rewording.take() {
-            self.composer = Composer::with(&rewording.before);
+            self.fill(&rewording.before);
             return None;
         }
         if since.is_some_and(|at| self.now - at < TWICE) {
@@ -1308,24 +1628,32 @@ impl App {
         }
         let prompts = self.prompts();
         let text = prompts.iter().find(|(id, ..)| *id == of).map(|p| p.2);
-        let text = Composer::with(text?);
+        let text = text?.to_string();
         self.front = Front::Nothing;
         self.tail = Tail::default();
-        let before = std::mem::replace(&mut self.composer, text);
-        let before = before.text().to_string();
+        let before = self.composer.text().to_string();
+        self.fill(&text);
         self.rewording = Some(Rewording { of, before });
         None
     }
 
-    fn workers_key(&mut self, code: KeyCode) {
+    fn workers_key(&mut self, code: KeyCode) -> Option<Do> {
         let ids = self.follow_tasks();
         match code {
             KeyCode::Up => self.task.step(&ids, -1),
             KeyCode::Down => self.task.step(&ids, 1),
-            KeyCode::Esc => return self.open(Tab::Chat),
-            _ => return self.tail_key(code),
+            KeyCode::Enter => {
+                let of = self.left_by(self.task.id()?)?;
+                return self.open_changes(of);
+            }
+            KeyCode::Esc => self.open(Tab::Chat),
+            _ => {
+                self.tail_key(code);
+                return None;
+            }
         }
         self.tail = Tail::default();
+        None
     }
 
     fn settings_key(&mut self, code: KeyCode, chosen: Item) -> Option<Do> {
@@ -1375,7 +1703,7 @@ impl App {
         match code {
             KeyCode::Up => self.front = Front::History(chosen.saturating_sub(1)),
             KeyCode::Down => self.front = Front::History((chosen + 1).min(last)),
-            KeyCode::Esc => self.front = Front::Nothing,
+            KeyCode::Esc => self.front = Front::Settings(Item::Instruments),
             KeyCode::Enter => {
                 let it = self.view.instruments.iter().rev().nth(chosen)?;
                 return Some(Do::Read(it.id.clone()));
@@ -1402,16 +1730,21 @@ impl App {
                 self.ask_for_page();
                 None
             }
+            Item::Result => {
+                let (of, _) = screens::given(&self.view)?;
+                self.open_changes(of)
+            }
+            Item::Instruments => {
+                self.open_history();
+                None
+            }
+            Item::Notifications => Some(Do::Notify(self.view.is_quiet)),
             Item::Accounts => {
                 self.at_accounts = Some(By::Owner);
                 self.choose_tile(None);
                 None
             }
-            Item::Keeper => {
-                let set = self.view.keeper.as_deref().and_then(Want::read);
-                self.front = Front::Keeper(KeeperRow::Account, set);
-                Some(Do::AskModels)
-            }
+            Item::Keeper => self.pick_keeper(false),
             Item::SomethingNew => {
                 self.front = Front::Nothing;
                 Some(Do::End)
@@ -1432,10 +1765,14 @@ impl App {
             }
             (_, KeyCode::End) if self.tail.back > 0 => self.tail.back = 0,
             _ if self.composer.key(key) => {}
-            (_, KeyCode::Up) if self.composer.step_line(self.box_width, false) => {}
-            (_, KeyCode::Down) if self.composer.step_line(self.box_width, true) => {}
-            (_, KeyCode::Up) => self.recall(true),
-            (_, KeyCode::Down) => self.recall(false),
+            (_, code @ (KeyCode::Up | KeyCode::Down)) => {
+                let is_up = code == KeyCode::Up;
+                if !self.composer.step_line(self.box_width, !is_up) {
+                    self.recall(is_up);
+                }
+                // Nobody is typing that name now, and the next key goes on from here.
+                self.names.close(self.composer.at_word());
+            }
             (_, code) => self.tail_key(code),
         }
         None
@@ -1474,6 +1811,14 @@ impl App {
     }
 
     fn enter(&mut self, screen: Screen) -> Option<Do> {
+        // What is typed stays in the field.
+        if self.has_no_keeper() {
+            return self.pick_keeper(true);
+        }
+        // What was copied belongs to these words, and is there in a moment.
+        if self.pastes > 0 {
+            return None;
+        }
         let typed = self.composer.text().trim().to_string();
         if !typed.is_empty() {
             self.composer = Composer::default();
@@ -1501,19 +1846,23 @@ impl App {
             return self.vendor_key(code);
         };
         // Of one that is on its way out nothing else can be changed.
-        let is_leaving = account.removal.is_some() || self.removing.contains(&id);
+        let is_leaving = account.removal.is_some() || self.removing.contains_key(&id);
         match code {
             KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right => self.step_tile(code),
             KeyCode::Char('a') => self.choose_tile(Some(ADD.to_string())),
             KeyCode::Char('x') if account.already_here => {
-                let name = account_name(&id);
+                let name = name_of(&account);
                 let words =
                     format!("{name} is signed in without hx. It can be turned off, not removed.");
                 self.say(words, false);
             }
-            KeyCode::Char('x') if self.removing.contains(&id) => {}
+            KeyCode::Char('x') if self.removing.contains_key(&id) => {}
             KeyCode::Char('x') if is_leaving => return Some(Do::Remove(id)),
             KeyCode::Char('x') => self.ask(Asks::Remove, id),
+            KeyCode::Char('r') if !is_leaving => {
+                let name = account.name.unwrap_or_default();
+                self.front = Front::Naming(id, name.clone(), name);
+            }
             KeyCode::Char(' ') if !is_leaving => {
                 if account.selected && who_with(&self.view, &id).is_some() {
                     self.ask(Asks::TurnOff, id);
@@ -1586,6 +1935,36 @@ impl App {
         self.front = Front::Asking(Question { asks, of, at: 0 });
     }
 
+    /// While a name is typed every key is for it.
+    fn name_key(
+        &mut self,
+        key: KeyEvent,
+        of: String,
+        mut name: String,
+        before: String,
+    ) -> Option<Do> {
+        let [is_ctrl, is_alt] =
+            [KeyModifiers::CONTROL, KeyModifiers::ALT].map(|m| key.modifiers.contains(m));
+        (self.note, self.note_ends) = (None, None);
+        self.front = Front::Nothing;
+        match key.code {
+            KeyCode::Esc => return None,
+            KeyCode::Enter => {
+                let name = name.trim_end().to_string();
+                // Not that of the record: the one of before can have come back meanwhile.
+                return (name != before).then_some(Do::Rename { account: of, name });
+            }
+            KeyCode::Backspace => _ = name.pop(),
+            // Some terminals say AltGr as both.
+            KeyCode::Char(c) if is_ctrl == is_alt => {
+                add_to_name(&mut name, c.encode_utf8(&mut [0; 4]));
+            }
+            _ => {}
+        }
+        self.front = Front::Naming(of, name, before);
+        None
+    }
+
     /// The key that leaves the accounts, and what it does.
     fn way_back(&self) -> (&'static str, &'static str) {
         let has_place = self.at_accounts == Some(By::Owner) || self.has_parts();
@@ -1631,7 +2010,7 @@ impl App {
 
     fn keeper_key(&mut self, code: KeyCode, row: KeeperRow, want: Option<Want>) -> Option<Do> {
         let at = row as usize;
-        let back = match self.has_parts() {
+        let back = match self.has_parts() && !self.picks_from_chat {
             true => Front::Settings(Item::Keeper),
             false => Front::Nothing,
         };
@@ -1659,6 +2038,22 @@ impl App {
             KeyCode::Home => self.scroll.at = 0,
             KeyCode::End => self.scroll.at = self.scroll.max,
             _ => {}
+        }
+    }
+}
+
+/// Adds what is typed or pasted to a name, as much as fits: one line, and one space at a time.
+fn add_to_name(name: &mut String, more: &str) {
+    let space = |c: char| if c.is_whitespace() { ' ' } else { c };
+    let more: String = more.chars().map(space).collect();
+    for c in clean(&more).chars() {
+        if c == ' ' && (name.is_empty() || name.ends_with(' ')) {
+            continue;
+        }
+        name.push(c);
+        if width(name) > NAME_WIDE {
+            name.pop();
+            break;
         }
     }
 }
@@ -1716,17 +2111,22 @@ fn whole_line(error: &dyn std::fmt::Display) -> String {
 enum News {
     View(io::Result<View>),
     Start(String),
+    /// The files of the project.
+    Files(Vec<String>),
     /// The sign-ins of this computer are found, with the records as they are then.
     Looked(io::Result<View>),
     Models(ProviderKind, Option<Vec<Model>>),
     /// What the tool of an account said about it. What is used of it is on record then.
-    Address(String, Option<String>),
+    Address(Account, Option<String>),
     /// How a decision went, with the records as they are after it.
     Did(Result<Outcome, String>, io::Result<View>),
     /// The same for an account that was to be removed.
     Removed(String, Result<(), String>, io::Result<View>),
     /// No program here took these words for the owner to paste.
     NotCopied(String),
+    Changes(Between, Result<Changes, String>),
+    /// What the owner has copied somewhere.
+    Pasted(io::Result<Copied>),
     /// Nothing here could open the page at this port.
     NoBrowser(u16),
 }
@@ -1767,14 +2167,19 @@ pub fn run_window(w: Window) -> io::Result<()> {
         news,
         started: None,
     };
+    let mut focus = Focus::default();
     while !ending.asked.load(Ordering::Relaxed) {
         outside.hear(&mut app);
         app.now = Utc::now();
         outside.ask_accounts(&mut app);
+        if app.wants_files() {
+            find_files(&outside.w, &outside.tell);
+        }
         if let Some(act) = app.waiting() {
             outside.start(&mut app, act);
         }
         app.look();
+        focus.show(app.view.home.as_deref());
         guard.screen.draw(|f| app.draw(f))?;
         if !event::poll(Duration::from_millis(100))? {
             continue;
@@ -1785,10 +2190,12 @@ pub fn run_window(w: Window) -> io::Result<()> {
         while is_moved(&event) && event::poll(Duration::ZERO)? {
             event = event::read()?;
         }
+        focus.hear(&event);
         let act = match event {
             Event::Key(key) if key.modifiers.contains(KeyModifiers::CONTROL) => match key.code {
                 KeyCode::Char('z') => {
                     guard.suspend()?;
+                    focus.is_here = false;
                     None
                 }
                 KeyCode::Char('l') => {
@@ -1799,10 +2206,7 @@ pub fn run_window(w: Window) -> io::Result<()> {
             },
             Event::Key(key) => app.key(key),
             Event::Mouse(mouse) => app.mouse(mouse),
-            Event::Paste(text) => {
-                app.paste(&text);
-                None
-            }
+            Event::Paste(text) => app.paste(&text),
             _ => None,
         };
         match act {
@@ -1812,8 +2216,9 @@ pub fn run_window(w: Window) -> io::Result<()> {
                 let done = sign_in(&mut guard, &outside.w.root, vendor, account.as_deref())?;
                 // The owner was away for a while, and what they typed was for the tool.
                 app.now = Utc::now();
+                focus.is_here = false;
                 while event::poll(Duration::ZERO)? {
-                    event::read()?;
+                    focus.hear(&event::read()?);
                 }
                 match done {
                     Ok(account) => app.connected(&account),
@@ -1829,6 +2234,12 @@ pub fn run_window(w: Window) -> io::Result<()> {
                     }
                 });
             }
+            Some(Do::Paste) => {
+                let tell = outside.tell.clone();
+                std::thread::spawn(move || {
+                    let _ = tell.send(News::Pasted(desktop::copied()));
+                });
+            }
             // Beside what is on its way: it changes nothing here.
             Some(Do::OpenPage(port)) => {
                 let tell = outside.tell.clone();
@@ -1836,6 +2247,16 @@ pub fn run_window(w: Window) -> io::Result<()> {
                     if !desktop::open(&address(port)) {
                         let _ = tell.send(News::NoBrowser(port));
                     }
+                });
+            }
+            // The same: a large change takes a while, and the owner can write on.
+            Some(Do::ReadChanges(of)) => {
+                let (tell, home) = (outside.tell.clone(), app.view.home.clone());
+                std::thread::spawn(move || {
+                    let versions = Versions::open(&home.unwrap_or_default());
+                    let read = versions.changes(&of.since, &of.version);
+                    let read = read.map_err(|e| format!("I could not read it: {}.", last_line(&e)));
+                    let _ = tell.send(News::Changes(of, read));
                 });
             }
             Some(Do::AskModels) => outside.ask_models(&mut app),
@@ -1848,10 +2269,60 @@ pub fn run_window(w: Window) -> io::Result<()> {
                 Ok(()) => app.turn(&account, is_on),
                 Err(e) => app.say(whole_line(&e), false),
             },
+            Some(Do::Rename { account, name }) => {
+                match accounts::rename(&outside.w.root, &account, &name) {
+                    Ok(()) => app.renamed(&account, name),
+                    Err(e) => app.say(whole_line(&e), false),
+                }
+            }
+            Some(Do::Notify(on)) => match notices::turn(&outside.w.root, on) {
+                Ok(()) => app.turn_notifications(on),
+                Err(e) => app.say(whole_line(&plain(e)), false),
+            },
             Some(act) => outside.start(&mut app, act),
         }
     }
     Ok(())
+}
+
+/// Whether the owner looks at this window, as far as its terminal says it. The engine is shown it, and
+/// calls them only when they do not. While another program has the terminal nothing is known.
+#[derive(Default)]
+struct Focus {
+    is_here: bool,
+    /// The goal that has the sign, and since when.
+    shown: Option<(PathBuf, Instant)>,
+}
+
+impl Focus {
+    fn hear(&mut self, event: &Event) {
+        match event {
+            Event::FocusGained => self.is_here = true,
+            Event::FocusLost => self.is_here = false,
+            _ => {}
+        }
+    }
+
+    fn show(&mut self, home: Option<&Path>) {
+        let home = home.filter(|_| self.is_here);
+        if let Some((of, at)) = &self.shown {
+            if home != Some(of) {
+                end_look(of);
+            } else if at.elapsed() < notices::RENEWED {
+                return;
+            }
+        }
+        self.shown = home.map(|home| {
+            note_look(home);
+            (home.to_path_buf(), Instant::now())
+        });
+    }
+}
+
+impl Drop for Focus {
+    fn drop(&mut self) {
+        self.show(None);
+    }
 }
 
 type Kept<'a> = (
@@ -1933,12 +2404,19 @@ impl Outside {
             match news {
                 News::View(view) => self.take_in(app, view),
                 News::Start(line) => app.show_start(line),
+                News::Files(files) => app.show_files(files),
                 News::Looked(view) => {
                     app.show_looking(false);
                     self.take_in(app, view);
                 }
                 News::Models(vendor, models) => app.show_models(vendor, models),
-                News::Address(id, address) => app.show_address(&id, address),
+                News::Address(of, address) => {
+                    let now = app.account(&of.id);
+                    // Else another one has its number by now.
+                    if now.is_some_and(|a| a.signed_in_at == of.signed_in_at) {
+                        app.show_address(&of.id, address);
+                    }
+                }
                 News::Did(outcome, view) => {
                     app.end(outcome.as_ref().err().cloned());
                     match outcome {
@@ -1960,6 +2438,8 @@ impl Outside {
                                 Shift held.";
                     app.say(said.to_string(), true);
                 }
+                News::Changes(of, read) => app.show_changes(&of, read),
+                News::Pasted(copied) => app.pasted(copied),
                 News::NoBrowser(port) => {
                     let page = address(port);
                     app.say(format!("No browser opens here. It is at {page}."), false);
@@ -2020,12 +2500,18 @@ impl Outside {
         for account in app.to_ask() {
             let (root, tell) = (self.w.root.clone(), self.tell.clone());
             let look = self.look.clone();
+            let is_new = app.is_new.contains(&account.id);
             std::thread::spawn(move || {
                 std::thread::scope(|both| {
                     // Without an answer the last reading stays.
                     let _ = both.spawn(|| accounts::read_limits(&root, &account).is_ok());
-                    let address = accounts::address(&root, &account).ok().flatten();
-                    let _ = tell.send(News::Address(account.id.clone(), address));
+                    let whose = accounts::whose(&root, &account).ok().flatten();
+                    // Without it the name is not remembered, and that is all.
+                    let _ = whose
+                        .as_ref()
+                        .map(|whose| accounts::remember_name(&root, &account, whose, is_new));
+                    let address = whose.map(|whose| whose.address);
+                    let _ = tell.send(News::Address(account.clone(), address));
                 });
                 let _ = look.send(());
             });
@@ -2036,14 +2522,15 @@ impl Outside {
     fn start(&mut self, app: &mut App, act: Do) {
         app.begin(&act);
         let (tell, view) = (self.tell.clone(), app.view.clone());
+        let images = app.images.clone();
         let (root, project) = (self.w.root.clone(), self.w.project.clone());
         std::thread::spawn(move || {
             if let Do::Remove(id) = act {
-                let outcome = remove(&root, &id);
+                let outcome = remove(&root, &id, &view.name_of(&id));
                 let _ = tell.send(News::Removed(id, outcome, data::read(&root, &project)));
                 return;
             }
-            let outcome = carry_out(&root, &project, &view, act);
+            let outcome = carry_out(&root, &project, &view, &images, act);
             let _ = tell.send(News::Did(outcome, data::read(&root, &project)));
         });
     }
@@ -2080,6 +2567,13 @@ fn find_start(w: &Window, tell: &Sender<News>) {
     });
 }
 
+fn find_files(w: &Window, tell: &Sender<News>) {
+    let (project, tell) = (w.project.clone(), tell.clone());
+    std::thread::spawn(move || {
+        let _ = tell.send(News::Files(data::files_of(&project, data::MOST_FILES)));
+    });
+}
+
 /// Lends the terminal to the vendor's own sign-in. The inner result is what to tell the owner.
 fn sign_in(
     guard: &mut Guard,
@@ -2107,16 +2601,22 @@ fn sign_in(
     Ok(done.map_err(|e| whole_line(&e)))
 }
 
-fn remove(root: &Path, id: &str) -> Result<(), String> {
+fn remove(root: &Path, id: &str, name: &str) -> Result<(), String> {
     accounts::remove(root, id, || is_at_work(root, id)).map_err(|e| {
-        let (name, why) = (account_name(id), last_line(&e));
+        let why = last_line(&e);
         format!("{name} is not removed yet: {why}. It is not used any more. Press x to try again.")
     })
 }
 
-fn carry_out(root: &Path, project: &Path, view: &View, act: Do) -> Result<Outcome, String> {
+fn carry_out(
+    root: &Path,
+    project: &Path,
+    view: &View,
+    images: &Images,
+    act: Do,
+) -> Result<Outcome, String> {
     if let Do::Start(words) = act {
-        let made = start_goal(root, project, &words);
+        let made = start_goal_with(root, project, &words, images);
         return made.map(|_| Outcome::Seen).map_err(|e| {
             let why = last_line(&plain(e));
             format!("I could not copy the project: {why}. Nothing was changed.")
@@ -2135,16 +2635,8 @@ fn carry_out(root: &Path, project: &Path, view: &View, act: Do) -> Result<Outcom
     let home = view.home.as_deref().ok_or(NO_ANSWER)?;
     let decide = |decision| OwnerCommand::Decide { decision };
     match act {
-        Do::Say(text) => {
-            let instead_of = None;
-            send(home, decide(OwnerDecision::Say { text, instead_of }))?;
-            Ok(Outcome::Sent)
-        }
-        Do::SayInstead(of, text) => {
-            let instead_of = Some(of);
-            send(home, decide(OwnerDecision::Say { text, instead_of }))?;
-            Ok(Outcome::Sent)
-        }
+        Do::Say(text) => say(home, text, None, images),
+        Do::SayInstead(of, text) => say(home, text, Some(of), images),
         Do::Interrupt => send(home, OwnerCommand::Interrupt).map(|()| Outcome::Seen),
         Do::Stop => send(home, OwnerCommand::Stop).map(|()| Outcome::Seen),
         Do::GoOn => {
@@ -2162,13 +2654,37 @@ fn carry_out(root: &Path, project: &Path, view: &View, act: Do) -> Result<Outcom
         Do::Leave
         | Do::SignIn { .. }
         | Do::Select { .. }
+        | Do::Rename { .. }
         | Do::Remove(_)
         | Do::AskModels
         | Do::Copy(_)
+        | Do::Paste
         | Do::OpenPage(_)
+        | Do::Notify(_)
+        | Do::ReadChanges(_)
         | Do::Keeper(_)
         | Do::Start(_) => Ok(Outcome::Seen),
     }
+}
+
+/// The images first: who reads the words finds them.
+fn say(
+    home: &Path,
+    text: String,
+    instead_of: Option<String>,
+    images: &Images,
+) -> Result<Outcome, String> {
+    let (text, made) = keep(home, &text, images).map_err(|e| {
+        let why = last_line(&plain(e));
+        format!("I could not keep the image: {why}. Nothing was sent.")
+    })?;
+    let decision = OwnerDecision::Say { text, instead_of };
+    let sent = send(home, OwnerCommand::Decide { decision });
+    // Where the words may have arrived after all, they stay.
+    if sent.as_ref().is_err_and(|why| why != NOT_KNOWN) {
+        forget(&made);
+    }
+    sent.map(|()| Outcome::Sent)
 }
 
 fn send(home: &Path, command: OwnerCommand) -> Result<(), String> {
@@ -2199,6 +2715,27 @@ mod tests {
         assert_eq!(last_line(&""), "");
     }
 
+    #[test]
+    fn the_goal_has_the_sign_only_while_its_window_has_the_focus() {
+        let [one, two] = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let has = |home: &tempfile::TempDir| home.path().join("looked-at").exists();
+        let mut focus = Focus::default();
+        focus.show(Some(one.path()));
+        assert!(!has(&one), "a terminal that says nothing");
+        focus.hear(&Event::FocusGained);
+        focus.show(Some(one.path()));
+        assert!(has(&one));
+        focus.hear(&Event::FocusLost);
+        focus.show(Some(one.path()));
+        assert!(!has(&one));
+        focus.hear(&Event::FocusGained);
+        focus.show(Some(one.path()));
+        focus.show(Some(two.path()));
+        assert!(!has(&one) && has(&two), "the next goal");
+        drop(focus);
+        assert!(!has(&two), "the window has closed");
+    }
+
     /// Also without a supervisor: then the window writes under its lock.
     #[test]
     fn stop_and_go_on_reach_the_goal() {
@@ -2212,9 +2749,39 @@ mod tests {
         };
         let stop = dir.path().join("STOP");
         for (act, is_stopped) in [(Do::Stop, true), (Do::GoOn, false)] {
-            let done = carry_out(dir.path(), dir.path(), &view, act);
+            let done = carry_out(dir.path(), dir.path(), &view, &Images::new(), act);
             assert_eq!(done, Ok(Outcome::Seen));
             assert_eq!(stop.exists(), is_stopped);
         }
+    }
+
+    #[test]
+    fn an_image_is_kept_with_the_words_that_arrive_and_with_no_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let mut ledger = Ledger::open(home).unwrap();
+        record_charter(&mut ledger, GOAL, "x").unwrap();
+        drop(ledger);
+        let view = View {
+            home: Some(home.to_path_buf()),
+            ..View::default()
+        };
+        let image = |bytes: &[u8]| Image {
+            kind: "png".to_string(),
+            bytes: Arc::new(bytes.to_vec()),
+        };
+        let images = Images::from([(1, image(b"one")), (2, image(b"two"))]);
+        let does = |act| carry_out(home, home, &view, &images, act);
+        let kept = || std::fs::read_dir(home.join("images")).unwrap().count();
+        let like = "Like [image 2]".to_string();
+        assert!(does(Do::SayInstead("n7".to_string(), like.clone())).is_err());
+        assert_eq!(kept(), 0);
+        assert_eq!(does(Do::Say(like)), Ok(Outcome::Sent));
+        assert_eq!(std::fs::read(home.join("images/2.png")).unwrap(), b"two");
+        let instead = Do::SayInstead(GOAL.to_string(), "Make [image 1]".to_string());
+        assert_eq!(does(instead), Ok(Outcome::Sent));
+        let ledger = Ledger::open(home).unwrap();
+        let goal = hx_core::keeper::talk(&ledger).unwrap().goal;
+        assert_eq!((goal.as_str(), kept()), ("Make [image 1]", 2));
     }
 }

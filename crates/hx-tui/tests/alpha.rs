@@ -10,21 +10,31 @@ use std::mem::take;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 
 use chrono::{Local, TimeDelta, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use example::{
-    account, app, closed, cut_off, did, does, here, models, more, paid, press, says, scenes, Home,
+    account, app, changes, closed, cut_off, did, does, here, models, more, names, press, says,
+    scenes, stopped_early, Home,
 };
-use hx_adapters::accounts::{Account, Closed, Removal, Window, FAILED_LAST, FIVE_HOURS, WEEK};
+use hx_adapters::accounts::{
+    note_billing, Account, Closed, Removal, Window, BILLED, FAILED_LAST, FIVE_HOURS, STOPPED_EARLY,
+    WEEK,
+};
+use hx_adapters::activity::Changed;
+use hx_adapters::stream::Billing;
 use hx_adapters::ProviderKind;
 use hx_bench::ask::clock;
-use hx_core::keeper::SessionState;
-use hx_tui::alpha::data::{papers, read_goal, start_line, View};
+use hx_bench::images::{Image, IMAGE_MAX_BYTES};
+use hx_bench::notices;
+use hx_bench::versions::Changes;
+use hx_core::keeper::{SessionState, Status};
+use hx_tui::alpha::data::{files_of, papers, read_goal, start_line, View, MOST_FILES};
 use hx_tui::alpha::screens::{screen_of, sentence, Screen};
-use hx_tui::alpha::{App, Do};
-use hx_tui::theme::{heat_ink, RAISED};
-use hx_tui::{is_clean, Depth};
+use hx_tui::alpha::{App, Between, Do};
+use hx_tui::theme::{heat_ink, FAINT, IN, INK, OUT, RAISED, STOP};
+use hx_tui::{is_clean, Copied, Depth};
 use ratatui::backend::TestBackend;
 use ratatui::style::Modifier;
 use ratatui::Terminal;
@@ -137,7 +147,7 @@ fn choose(app: &mut App, item: &str) -> Option<Do> {
         press(app, &[KeyCode::Tab]);
         panel_rows(app)
     } else {
-        if ["Accounts", "Instruments"].contains(&item) {
+        if item == "Accounts" {
             return click(app, item);
         }
         click(app, "Settings");
@@ -200,6 +210,56 @@ fn one_screen_for_each_state() {
 /// One case for each row of the table in `docs/spec/window.md`, in its order:
 /// each view also has what the later rows ask for.
 #[test]
+fn an_account_that_was_billed_is_not_said_to_have_cost_nothing() {
+    let now = Utc::now();
+    let mut h = Home::new("Make a small thing");
+    h.task("t1", "open", "It.");
+    let mut v = h.view();
+    let mut a = stopped_early("claude-1");
+    let resets_at = now + TimeDelta::minutes(130);
+    let line = serde_json::json!({"type": "rate_limit_event", "rate_limit_info": {
+        "status": "rejected", "rateLimitType": "five_hour", "utilization": 1.0,
+        "isUsingOverage": true, "resetsAt": resets_at.timestamp()}});
+    let said = Billing::of(ProviderKind::Claude, &line, now).unwrap();
+    note_billing(&mut a, "", &said, now);
+    v.accounts = vec![a.clone()];
+    let says = sentence(&v, now);
+    assert!(says.starts_with("Claude 1 was billed beyond the plan, so I stopped it until "));
+
+    // Nor is it on the page, or where only more was used than hx wanted.
+    let mut unsaid = a.clone();
+    unsaid.limits.closed.clear();
+    for a in [a, unsaid] {
+        v.accounts = vec![a];
+        let mut app = app(v.clone());
+        choose(&mut app, "Accounts");
+        let said = words(&mut app);
+        assert!(said.contains("Claude 1: Stopped until "), "{said}");
+        assert!(said.contains(": paid usage is on."), "{said}");
+        assert!(!said.contains("nothing is billed"), "{said}");
+    }
+}
+
+/// Its time to be asked again has passed, and nobody has asked.
+#[test]
+fn an_account_without_a_number_is_not_said_to_stop_at_10_percent() {
+    let mut h = Home::new("Make a small thing");
+    h.task("t1", "open", "It.");
+    let mut v = h.view();
+    let mut a = example::paid(account("codex-1", None));
+    a.limits.read_at = Some(Utc::now() - TimeDelta::minutes(11));
+    v.accounts = vec![a];
+    let mut app = app(v);
+    choose(&mut app, "Accounts");
+    let said = words(&mut app);
+    assert!(
+        said.contains("what is left is unknown. I ask before I use it."),
+        "{said}"
+    );
+    assert!(!said.contains("top at 10 % left"), "{said}");
+}
+
+#[test]
 fn the_first_row_that_applies_is_said() {
     let now = Utc::now();
     let mut h = Home::new("Do it");
@@ -208,7 +268,7 @@ fn the_first_row_that_applies_is_said() {
     h.message("n1", "keeper", "I would take this one.", Some("t1.1"));
     h.session("w1", Some("t1"), "claude-1");
     let mut v = h.view();
-    v.accounts = vec![account("claude-1", None), paid(account("codex-1", None))];
+    v.accounts = vec![account("claude-1", None), stopped_early("codex-1")];
     v.accounts[0].signed_in = false;
     v.trouble = Some("Less than 1 GB is free. I go on when there is room.".to_string());
     v.stopped = true;
@@ -227,9 +287,26 @@ fn the_first_row_that_applies_is_said() {
     none_on.others = take(&mut none_on.accounts);
     let says = "No account is on. Turn one on, or add one, under Accounts.";
     assert_eq!(sentence(&none_on, now), says);
-    let is_paid = "Paid extra usage is on for ChatGPT 1. Switch it off in its settings; I check \
-        again.";
-    assert_eq!(sentence(&v, now), is_paid);
+    let resets_at = v.accounts[0].limits.windows[FIVE_HOURS].resets_at.unwrap();
+    let stopped = format!(
+        "ChatGPT 1 stopped at 10 % left until {}, so that nothing is billed. I go on then.",
+        clock(resets_at, now)
+    );
+    assert_eq!(sentence(&v, now), stopped);
+    let limits = &mut v.accounts[0].limits;
+    (limits.used, limits.windows) = (None, BTreeMap::new());
+    let unknown =
+        "Paid usage is on for ChatGPT 1, and it does not say how much is left. I ask again at ";
+    // It may give no number then either.
+    let asks_at = v.accounts[0].limits.read_at.unwrap() + TimeDelta::minutes(10);
+    let unknown = format!("{unknown}{}.", clock(asks_at, now));
+    assert_eq!(sentence(&v, now), unknown);
+    v.accounts[0].limits.is_paid = false;
+    let (until, why) = (now + TimeDelta::minutes(30), BILLED.to_string());
+    let shut = Closed { until, why };
+    v.accounts[0].limits.closed.insert(String::new(), shut);
+    let billed = "ChatGPT 1 was billed beyond the plan, so I stopped it until ";
+    assert!(sentence(&v, now).starts_with(billed));
 
     let until = now + TimeDelta::minutes(30);
     let later = now + TimeDelta::hours(50);
@@ -248,7 +325,7 @@ fn the_first_row_that_applies_is_said() {
 
     // While one account is open the work goes on, whatever is wrong with the others.
     v.calls.clear();
-    v.accounts = vec![out, paid(account("codex-1", None)), account("agy-1", None)];
+    v.accounts = vec![out, stopped_early("codex-1"), account("agy-1", None)];
     assert_eq!(sentence(&v, now), "I go on in a moment.");
 }
 
@@ -287,9 +364,10 @@ fn a_task_that_waits_for_the_owner_is_said() {
     let says = "ChatGPT is off. Turn it on under Accounts, or tell me how to go on.";
     assert_eq!(sentence(&not_on, now), says);
 
+    // One that stopped before it is billed comes back by itself.
     let mut costs = with(v.clone(), "codex");
-    costs.accounts[1] = paid(account("codex-1", None));
-    assert!(sentence(&costs, now).starts_with("Paid extra usage is on for ChatGPT 1."));
+    costs.accounts[1] = stopped_early("codex-1");
+    assert!(sentence(&costs, now).starts_with("I go on at "));
 
     // Another task can start, or an agent runs.
     h.task("t2", "open", "Go on.");
@@ -431,7 +509,8 @@ fn every_scene_draws_at_every_size() {
 fn each_screen_says_what_the_specification_says() {
     let mut said: BTreeMap<&str, String> = BTreeMap::new();
     for (name, mut app) in scenes() {
-        let text = match name.starts_with("accounts") {
+        let is_page = name.starts_with("accounts") || name.starts_with("result");
+        let text = match is_page {
             true => page(&mut app, (80, 24)),
             false => words(&mut app),
         };
@@ -441,8 +520,7 @@ fn each_screen_says_what_the_specification_says() {
         ("accounts-none", "Which accounts may I use? "),
         (
             "accounts-none",
-            "Claude ChatGPT Antigravity enter sign in Before you sign in, switch off paid usage at \
-             the vendor. Agents have full access to this computer. hx does not see your password. You \
+            "Claude ChatGPT Antigravity enter sign in Agents have full access to this computer. hx does not see your password. You \
              can add several, one for work and one of your own. arrows choose enter opens its \
              sign-in tab menu",
         ),
@@ -454,23 +532,22 @@ fn each_screen_says_what_the_specification_says() {
         ("accounts-first", "+ Add an account a"),
         (
             "accounts-first",
-            "space turn on now x can't remove a add tab menu",
+            "space turn on x can't remove r rename a add tab menu",
         ),
         (
             "accounts-first",
-            "Can be turned off, not removed. Switch off paid usage at the vendor. Agents have \
-             full access to this computer.",
+            "Can be turned off, not removed. Agents have full access to this computer.",
         ),
         ("accounts", "Claude 1 on ChatGPT 1 paused"),
         ("accounts", "ChatGPT 1 paused "),
         ("accounts", "39 % left Signed out"),
         (
             "accounts",
-            "enter sign in space turn off now x remove a add",
+            "enter sign in space turn off x remove r rename a add",
         ),
         (
             "accounts-asked",
-            "enter go on space turn off now x remove a add esc back",
+            "enter go on space turn off x remove r rename a add esc back",
         ),
         (
             "accounts-odd",
@@ -481,8 +558,8 @@ fn each_screen_says_what_the_specification_says() {
         ("accounts-odd", "Week 80 % left Week 67 % left"),
         (
             "accounts-odd",
-            "ChatGPT 2 paused Antigravity 1 off Antigravity 2 off Signed out Paid usage is on 5 \
-             hours not known yet Sign in to use it. Switch it off in the",
+            "ChatGPT 2 paused Antigravity 1 off Antigravity 2 off Signed out 5 hours not known yet 5 \
+             hours not known yet Sign in to use it.",
         ),
         (
             "accounts-odd",
@@ -496,16 +573,24 @@ fn each_screen_says_what_the_specification_says() {
         ("accounts-many", "1 worker at work"),
         (
             "accounts-many",
-            "space turn off, asks first x remove a add esc back",
+            "space turn off, asks first x remove r rename a add esc back",
         ),
         ("accounts-many", "18 % left"),
         ("accounts-many", "no limit"),
         ("accounts-full", "me@work.example."),
         ("accounts-unnamed", "It is not known which limit that is. "),
-        ("accounts-out", "Signed out Paid usage is on"),
+        ("accounts-out", "Signed out 5 hours"),
+        // With the time where it has room: after ten in the evening it is that of tomorrow.
+        ("accounts-paid", "1 worker at work Stopped"),
+        ("accounts-paid", "Claude 1: Paid usage is on. I stop at 10 % left."),
+        ("accounts-stopped", "Claude 2: Stopped at 10 % left until "),
+        (
+            "accounts-no-number",
+            "ChatGPT 1: Paid usage is on and what is left is unknown. I ask at ",
+        ),
         (
             "accounts-out",
-            "enter sign in space turn off now x remove a add esc back",
+            "enter sign in space turn off x remove r rename a add esc back",
         ),
         (
             "accounts-here",
@@ -517,7 +602,7 @@ fn each_screen_says_what_the_specification_says() {
         ),
         (
             "accounts-add",
-            "Switch off paid usage at the vendor. Agents have full access to this computer.",
+            "Agents have full access to this computer.",
         ),
         ("accounts-add", "Add an account "),
         (
@@ -550,7 +635,7 @@ fn each_screen_says_what_the_specification_says() {
         ),
         (
             "talk-thinking",
-            "Chat Workers Instruments Accounts Settings + Dashboard › Show that every even number",
+            "Chat Workers Accounts Settings + Dashboard › Show that every even number",
         ),
         ("talk-thinking", "The keeper is thinking. "),
         ("talk", "● Before I build anything:"),
@@ -575,11 +660,13 @@ fn each_screen_says_what_the_specification_says() {
         ("workers", "● Running python -m pytest checks/empty.py"),
         (
             "settings",
-            "Keeper any account, with its usual model Stop Ask for a dashboard a web page that the keeper builds for you End this",
+            "Keeper any account, with its usual model Stop Ask for a dashboard a web page that the keeper builds for you Instruments what the keeper built, and what changed Notifications on End this",
         ),
         ("dropped", "Not in use any more: It counted one list twice."),
-        ("page", "Settings Dashboard › The day first"),
+        ("page", "Settings Dashboard localhost:4711 › The day first"),
         ("page-trouble", "Settings Dashboard is down"),
+        ("watching", "with the new button on them. Watching feed, queue Last result"),
+        ("watching-down", "Watching queue is down, feed Last result"),
         ("history", "Instruments bench "),
         (
             "history",
@@ -591,10 +678,23 @@ fn each_screen_says_what_the_specification_says() {
             "Not in use any more: It counted one list twice. bench ",
         ),
         ("papers", "What changed since "),
+        ("result-opening", "t1.1, since the start One moment esc back"),
+        (
+            "result",
+            "t1.1, since the start 4 files, +3 −3 ropes.md → left-out/ropes.md sea.jpg not text \
+             talk.md +2 −3 times.md +1 −0 talk.md # The talk",
+        ),
+        ("result", " Then the storm. ⋯ - Thank you."),
+        ("result-large", "257 files, +9310 −3 ropes.md"),
+        ("result-large", "times.md +1 −0 and 253 more talk.md"),
         ("given", "It is on branch hx/csv-export."),
-        ("paid", "Paid extra usage is on for Claude 1."),
+        ("paid", "Claude 1 stopped at 10 % left until "),
         ("stopped", "Stopped. Enter goes on."),
         ("signed-out", "ChatGPT 1 is signed out. Enter signs in."),
+        (
+            "keeper-out",
+            "big-6 is not available as the keeper. ChatGPT 1 is signed out. Enter picks another",
+        ),
         ("message", "Nothing was changed."),
     ] {
         assert!(said[scene].contains(text), "{scene}: {}", said[scene]);
@@ -622,6 +722,7 @@ fn the_long_and_the_odd_stay_on_the_screen() {
     let mut h = Home::new(&"goal ".repeat(500));
     h.session("w1", None, "claude-1");
     h.message("n1", "keeper", &odd, None);
+    h.status(&odd.chars().take(200).collect::<String>());
     let mut odd_talk = app(h.view());
     h.instrument("o1", "bench", "in_use", &odd);
     h.page("o2");
@@ -755,9 +856,326 @@ fn the_records_are_read_as_they_are() {
     // One that is only a text has no address.
     h.instrument("o4", "page", "in_use", "Later.");
     assert_eq!(read_goal(&dir).unwrap().port, None);
+
+    // The other services, each with its own trouble: a set without a `serve`, and one that is not in
+    // use any more, are none.
+    assert_eq!(v.services, []);
+    h.service("o5", "queue");
+    h.service("o6", "feed");
+    h.service("o7", "old");
+    h.instrument("o8", "old", "dropped", "Enough.");
+    h.instrument("o9", "bench", "in_use", "Seven.");
+    h.files("o9", &[("run", "#!/bin/sh\n")]);
+    std::fs::create_dir_all(dir.join("services/queue")).unwrap();
+    std::fs::write(dir.join("services/queue/trouble"), "It failed.").unwrap();
+    let services = read_goal(&dir).unwrap().services;
+    let services = services
+        .iter()
+        .map(|s| (s.name.as_str(), s.trouble.as_deref()));
+    let all: Vec<_> = services.collect();
+    assert_eq!(all, [("feed", None), ("queue", Some("It failed."))]);
 }
 
-/// An account that was removed is nowhere, and a keeper that was chosen on it is any one again.
+/// A service that breaks is seen from the chat, and one that runs is said quietly.
+#[test]
+fn what_is_watched_is_said_beside_the_talk() {
+    let mut h = at_rest();
+    h.task("t1", "open", "Begin.");
+    h.page("o1");
+    assert!(!page(&mut app(h.view()), (120, 40)).contains("Watching"));
+    let without = rows(&mut app(h.view()), (120, 40));
+    for (id, name) in [("o2", "feed"), ("o3", "queue")] {
+        h.service(id, name);
+    }
+    let two = h.view();
+    let all = rows(&mut app(two.clone()), (120, 40));
+    let (x, y) = place_of(&all, "Watching  feed, queue");
+    // Between the workers and the accounts, with air on both sides. The page has its own place.
+    let side = |y: usize| all[y].chars().skip(x).collect::<String>();
+    assert!(side(y - 2).starts_with("○ Begin.") && side(y - 1).trim().is_empty());
+    assert!(side(y + 1).trim().is_empty() && side(y + 2).starts_with("Claude 1"));
+    // Without one there is not even air.
+    assert_eq!(
+        place_of(&without, "39 % left").1 + 2,
+        place_of(&all, "39 % left").1
+    );
+
+    // Nothing is watched while the goal is stopped or no engine runs.
+    for size in [(120, 40), (80, 24)] {
+        let (mut stopped, mut down) = (two.clone(), two.clone());
+        stopped.stopped = true;
+        down.running = false;
+        assert!(page(&mut app(two.clone()), size).contains("Watching feed, queue"));
+        assert!(!page(&mut app(stopped), size).contains("Watching"));
+        assert!(!page(&mut app(down), size).contains("Watching"));
+    }
+
+    // One that is down stands first, in red, and a press leads to why.
+    let trouble = "The queue failed, exit code 1. I start it again.";
+    let mut v = two.clone();
+    v.services[1].trouble = Some(trouble.to_string());
+    for size in [(120, 40), (80, 24), (60, 20), (40, 12)] {
+        let mut a = app(v.clone());
+        let mut term = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        let all = rows(&mut a, size);
+        let (x, y) = place_of(&all, "queue is down, feed");
+        let tone = |x: usize| term.backend().buffer()[(x as u16, y as u16)].fg;
+        assert!(tone(x) == STOP && tone(x + 15) != STOP, "{size:?}");
+        assert_eq!(click_at(&mut a, (x, y)), None);
+        let said = page(&mut a, size);
+        assert!(said.contains("Instruments The queue failed"), "{said}");
+        press(&mut a, &[KeyCode::Esc]);
+        let said = page(&mut a, size);
+        assert!(said.contains("Settings Keeper"), "{said}");
+    }
+
+    // However many are down, the sets under them can be chosen in sight.
+    let mut other = at_rest();
+    for n in 1..=5 {
+        other.service(&format!("o{n}"), &format!("feed-{n}"));
+    }
+    let mut all_down = other.view();
+    for s in &mut all_down.services {
+        s.trouble = Some(format!(
+            "The {} failed, exit code 1. I start it again.",
+            s.name
+        ));
+    }
+    let mut a = app(all_down);
+    choose(&mut a, "Instruments");
+    let said = page(&mut a, (40, 12));
+    assert!(said.contains("The feed-1 failed"), "{said}");
+    let first = clock(other.view().instruments[4].at, Utc::now());
+    assert!(said.contains(&format!("feed-5 {first}")), "{said}");
+
+    // What does not fit is counted, and the name of one that is down is cut before what it says.
+    let mut many = two.clone();
+    for name in ["mail", "prices", "weather-at-sea", "tides"] {
+        let mut more = many.services[0].clone();
+        more.name = name.to_string();
+        many.services.push(more);
+    }
+    let said = page(&mut app(many.clone()), (120, 44));
+    assert!(said.contains("Watching feed, queue and 4 more"), "{said}");
+    many.services[4].name = "a-long-name".repeat(6);
+    many.services[4].trouble = Some(trouble.to_string());
+    let said = page(&mut app(many), (120, 44));
+    assert!(said.contains("… is down and 5 more"), "{said}");
+
+    // Whatever the height, it takes no line of a worker, an account or the last result.
+    let mut a = scene("work-many");
+    let mut b = scene("work-many");
+    let mut v = {
+        let mut h = at_rest();
+        for n in 1..=5 {
+            h.task(&format!("t{n}"), "open", &format!("Part {n}."));
+        }
+        h.view()
+    };
+    v.accounts = example::eight();
+    v.accounts.truncate(3);
+    a.show(v.clone());
+    v.services = two.services.clone();
+    b.show(v);
+    let mut seen = 0;
+    for high in 12..=50 {
+        let side = |a: &mut App| {
+            let all = rows(a, (120, high)).into_iter();
+            let all = all.map(|r| r.chars().skip(82).collect::<String>());
+            let from = all.skip_while(|r| !r.contains("Keeper"));
+            from.filter(|r| !r.trim().is_empty()).collect::<Vec<_>>()
+        };
+        let (without, mut with) = (side(&mut a), side(&mut b));
+        with.retain(|r| !r.contains("Watching"));
+        seen += usize::from(side(&mut b).len() > with.len());
+        // Under the lowest square the keeper has one line in place of two.
+        let words = |all: Vec<String>| {
+            let all = all.join(" ");
+            all.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(words(with), words(without), "{high}");
+    }
+    assert!((15..35).contains(&seen), "{seen}");
+
+    // In little room it goes before a worker or an account does, but not while one is down.
+    for n in 2..=12 {
+        h.task(&format!("t{n}"), "open", &format!("Part {n}."));
+    }
+    let mut full = h.view();
+    for size in [(120, 26), (80, 24)] {
+        assert!(!page(&mut app(full.clone()), size).contains("Watching"));
+    }
+    full.services[1].trouble = Some(trouble.to_string());
+    for size in [(120, 26), (120, 16), (80, 24)] {
+        let said = page(&mut app(full.clone()), size);
+        assert!(said.contains("Watching queue is down, feed"), "{said}");
+    }
+}
+
+/// What the keeper said about where the goal stands is in sight wherever there is room, with its age.
+#[test]
+fn the_status_is_in_sight_with_its_age() {
+    let text = "Half of it is done. The rest comes next, by about 18:00.";
+    let with = |mut v: View, text: &str| {
+        let at = Utc::now() - TimeDelta::minutes(12);
+        let text = text.to_string();
+        v.status = Some(Status { text, at });
+        v
+    };
+    let mut h = at_rest();
+    h.page("o1");
+    let none = h.view();
+    assert_eq!(none.status, None);
+
+    // From the ledger, and there again when the window was closed.
+    h.status(text);
+    assert_eq!(h.view().status.unwrap().text, text);
+    let said = page(&mut app(h.view()), (120, 40));
+    assert!(said.contains("just now"), "{said}");
+
+    // Right under the dashboard and above the keeper, in at most three lines. It is plain.
+    let mut a = app(with(none.clone(), text));
+    let all = rows(&mut a, (120, 40));
+    let (x, y) = place_of(&all, "Half of it is done.");
+    let side = |all: &[String], y: usize| all[y].chars().skip(x).collect::<String>();
+    assert!(
+        all[y - 2].contains('▄') || all[y - 2].contains('▀'),
+        "{}",
+        all[y - 2]
+    );
+    assert!(side(&all, y - 1).trim().is_empty());
+    assert_eq!(side(&all, y + 1).trim(), "next, by about 18:00.");
+    assert_eq!(side(&all, y + 2).trim(), "12 min ago");
+    assert!(side(&all, y + 3).trim().is_empty());
+    assert!(side(&all, y + 4).starts_with("Keeper"));
+    let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    term.draw(|f| a.draw(f)).unwrap();
+    let tone = |y: usize| term.backend().buffer()[(x as u16, y as u16)].fg;
+    assert_eq!((tone(y), tone(y + 2)), (INK, FAINT));
+    let long = "word ".repeat(40);
+    let all = rows(&mut app(with(none.clone(), long.trim())), (120, 40));
+    let (_, y) = place_of(&all, "word");
+    assert!(side(&all, y + 2).trim().ends_with('…'));
+    assert_eq!(side(&all, y + 3).trim(), "12 min ago");
+
+    // The keeper is told that about 90 characters are in sight: the time at the end is one of them.
+    let usual = "41 of 44 checks pass. The dates are next, then the empty list, and all of it by about 18:00";
+    assert_eq!(usual.len(), 91);
+    for size in [(120, 40), (104, 40), (100, 30), (60, 20)] {
+        let said = page(&mut app(with(none.clone(), usual)), size);
+        assert!(said.contains("18:00"), "{size:?} {said}");
+    }
+
+    // Without one there is nothing in its place.
+    let all = rows(&mut app(none.clone()), (120, 40));
+    let (_, keeper) = place_of(&all, "Keeper");
+    assert_eq!(keeper, y);
+
+    // Without a sidebar it stands right above the sentence, in one or two lines.
+    let sentence = "No agent is at work.";
+    for size in [(100, 30), (80, 24), (60, 20), (40, 12)] {
+        let without = rows(&mut app(none.clone()), size);
+        assert!(!without.join(" ").contains(" ago"));
+        for text in [text, long.trim()] {
+            let all = rows(&mut app(with(none.clone(), text)), size);
+            let (_, y) = place_of(&all, sentence);
+            assert!(
+                all[y - 1].trim().ends_with("12 min ago"),
+                "{size:?} {all:?}"
+            );
+            assert_eq!(y, place_of(&without, sentence).1, "{size:?}");
+        }
+    }
+}
+
+/// A press finds the line of what is watched also under a status.
+#[test]
+fn the_status_moves_no_press_to_another_line() {
+    let mut h = at_rest();
+    h.service("o1", "feed");
+    h.status("Half of it is done.");
+    let mut a = app(h.view());
+    let (x, y) = place_of(&rows(&mut a, (80, 24)), "Watching  feed");
+    assert_eq!(click_at(&mut a, (x, y)), None);
+    let said = page(&mut a, (80, 24));
+    assert!(said.contains("Instrument feed"), "{said}");
+
+    // The last result and the version that was given lie under it too.
+    h.task("t1", "ended", "Write it.");
+    h.version("t1.1");
+    h.message("n1", "keeper", "Here it is.", Some("t1.1"));
+    h.call("c1", Some("t1.1"), Some("ended"), "Good.");
+    let opens = Some(Do::ReadChanges(Between {
+        since: "t0".to_string(),
+        version: "t1.1".to_string(),
+    }));
+    for words in ["Last result, t1.1", "It is on branch"] {
+        let mut a = app(h.view());
+        let at = place_of(&rows(&mut a, (80, 24)), words);
+        assert_eq!(click_at(&mut a, at), opens, "{words}");
+    }
+}
+
+/// In little room the dashboard goes first, then what is watched, then the status, which is cut
+/// before that and then stands under the talk. A worker and an account go last.
+#[test]
+fn the_status_goes_before_a_worker_or_an_account_does() {
+    let mut h = at_rest();
+    for n in 1..=4 {
+        h.task(&format!("t{n}"), "open", &format!("Part {n}."));
+    }
+    h.service("o1", "feed");
+    let without = h.view();
+    h.status(&"word ".repeat(40));
+    let v = h.view();
+    let (mut seen, mut under) = ([0; 4], 0);
+    for high in 12..=45 {
+        let halves = |v: &View| {
+            let all = rows(&mut app(v.clone()), (120, high));
+            let part = |from: usize, most: usize| {
+                let of = |r: &String| r.chars().skip(from).take(most).collect::<String>();
+                all.iter().map(of).collect::<Vec<_>>()
+            };
+            (part(0, 81), part(82, 38))
+        };
+        let ((left, side), (_, plain)) = (halves(&v), halves(&without));
+        let count = |all: &[String], what: &str| all.iter().filter(|r| r.contains(what)).count();
+        for what in ["Part ", "more", "Claude 1", "ChatGPT 1", "left"] {
+            assert_eq!(count(&side, what), count(&plain, what), "{high} {what}");
+        }
+        let lines = count(&side, "word");
+        seen[lines] += 1;
+        assert_eq!(count(&side, "just now"), usize::from(lines > 0));
+        // It is in one place or in the other.
+        let below = count(&left, "just now");
+        assert!(below + usize::from(lines > 0) <= 1, "{high}");
+        under += below;
+        // What is watched is gone before the status loses a line.
+        assert!(lines == 3 || count(&side, "Watching") == 0, "{high}");
+        // And the dashboard is small before that.
+        let is_large = count(&side, "A web page") == 1;
+        assert!(!is_large || count(&side, "Watching") == 1, "{high}");
+    }
+    assert!(seen.iter().all(|n| *n > 0) && under > 0, "{seen:?} {under}");
+
+    // Under the talk it keeps one line, also where the tasks have no room for all of them.
+    let said = page(&mut app(v), (80, 24));
+    assert!(
+        said.contains("just now") && said.contains("Part 4."),
+        "{said}"
+    );
+    for n in 5..=12 {
+        h.task(&format!("t{n}"), "open", &format!("Part {n}."));
+    }
+    let said = page(&mut app(h.view()), (80, 24));
+    assert!(
+        said.contains("just now") && said.contains("Part 4. and 8 more"),
+        "{said}"
+    );
+}
+
+/// An account that was removed is nowhere, and a keeper that was chosen on it is still the one.
 #[test]
 fn a_removed_account_is_not_shown() {
     let root = tempfile::tempdir().unwrap();
@@ -779,9 +1197,15 @@ fn a_removed_account_is_not_shown() {
     (gone.selected, gone.removal) = (false, Some(Removal::Done));
     write(&gone);
     let v = read();
-    assert_eq!(v.keeper, None);
+    assert_eq!(v.keeper.as_deref(), Some("claude-1/big"));
     let ids: Vec<&str> = v.accounts.iter().map(|a| a.id.as_str()).collect();
     assert_eq!((ids, v.others.len()), (vec!["codex-1"], 0));
+    // Without a file, or with one that nobody can read, the notifications are on.
+    assert!(!v.is_quiet);
+    notices::turn(root.path(), false).unwrap();
+    assert!(read().is_quiet);
+    std::fs::write(root.path().join("notifications.json"), "").unwrap();
+    assert!(!read().is_quiet);
 }
 
 #[test]
@@ -846,8 +1270,137 @@ fn the_history_shows_the_files_and_what_changed() {
     assert!(words(&mut a).contains("Settings + Dashboard It was wrong."));
     press(&mut a, &[KeyCode::Esc]);
     assert_eq!(enter(&mut a), Some(Do::Read("o2".into())));
+    // What is chosen stays chosen when a new set comes, also behind the files.
+    let mut b = app(h.view());
+    choose(&mut b, "Instruments");
+    press(&mut b, &[KeyCode::Down; 2]);
+    let mut more = h.view();
+    more.instruments.push(more.instruments[4].clone());
+    b.show(more.clone());
+    assert_eq!(enter(&mut b), Some(Do::Read("o3".into())));
+    b.show_papers("Its files.".to_string());
+    more.instruments.push(more.instruments[4].clone());
+    b.show(more);
+    press(&mut b, &[KeyCode::Esc]);
+    assert_eq!(enter(&mut b), Some(Do::Read("o3".into())));
+    // Once none is in use, it says so, and why.
+    let mut none = h.view();
+    none.instruments.truncate(2);
+    let mut b = app(none);
+    choose(&mut b, "Instruments");
+    let says = "The keeper decides by itself, without one. It was wrong.";
+    assert!(words(&mut b).contains(says));
+    // From there to the settings, where the entry is still chosen, and then to the chat.
     press(&mut a, &[KeyCode::Esc]);
+    assert!(words(&mut a).contains("Leave, work goes on"));
+    assert_eq!(enter(&mut a), None);
+    assert_eq!(enter(&mut a), Some(Do::Read("o5".into())));
+    press(&mut a, &[KeyCode::Esc; 2]);
     assert!(words(&mut a).contains("› Do it"));
+}
+
+/// From the chat, the settings and the workers, and Esc leads back there.
+#[test]
+fn a_result_is_read_from_where_it_is_named() {
+    let mut h = at_rest();
+    let none = settings_words(&h);
+    assert!(!none.contains("Read the last result"), "{none}");
+    h.task("t1", "ended", "Write it.");
+    h.task("t2", "ended", "Look at it.");
+    h.version("t1.1");
+    h.message("n1", "keeper", "Here it is.", Some("t1.1"));
+    let of = |since: &str, version: &str| Between {
+        since: since.to_string(),
+        version: version.to_string(),
+    };
+    let opens = Some(Do::ReadChanges(of("t0", "t1.1")));
+
+    // The sentence names the version that was given, and the result of a call its own.
+    let mut a = app(h.view());
+    assert_eq!(click(&mut a, "It is on branch"), opens);
+    assert!(words(&mut a).contains("t1.1, since the start One moment"));
+    // What was read for another page does not stand here.
+    a.show_changes(&of("t0", "t9.1"), Err("Not this.".to_string()));
+    assert!(words(&mut a).contains("One moment"));
+    let mut evil = changes();
+    evil.files[2].name = "a\u{1b}[31m\nb".to_string();
+    evil.files[2].lines[2] = Changed::Out("gone\u{1b}[2J\u{202e}".to_string());
+    a.show_changes(&of("t0", "t1.1"), Ok(evil));
+    let said = page(&mut a, (80, 24));
+    let all = "a[31m b +2 −3 times.md +1 −0 a[31m b # The talk - gone[2J - First the ropes. +";
+    assert!(said.contains(all), "{said}");
+    let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    term.draw(|f| a.draw(f)).unwrap();
+    let buf = term.backend().buffer();
+    let tone = |sign: &str| {
+        let row = (0..24).find(|y| buf[(3, *y)].symbol() == sign).unwrap();
+        buf[(3, row)].fg
+    };
+    assert_eq!((tone("+"), tone("-")), (IN, OUT), "as in the talk");
+    let mut large = changes();
+    large.come = 9_310;
+    a.show_changes(&of("t0", "t1.1"), Ok(large));
+    words(&mut a);
+    press(&mut a, &[KeyCode::End]);
+    assert!(page(&mut a, (80, 24))
+        .ends_with("storm: 9 minutes Not shown: 9307 more changed lines. esc back"));
+    a.show_changes(&of("t0", "t1.1"), Ok(Changes::default()));
+    assert!(words(&mut a).contains("t1.1, since the start Nothing changed."));
+    press(&mut a, &[KeyCode::Esc]);
+    assert!(words(&mut a).contains("● Here it is."));
+    // It is too late now.
+    a.show_changes(&of("t0", "t1.1"), Err("Too late.".to_string()));
+    assert!(!words(&mut a).contains("Too late."));
+
+    assert_eq!(choose(&mut a, "Read the last result"), opens);
+    a.show_changes(
+        &of("t0", "t1.1"),
+        Err("I could not read it: no.".to_string()),
+    );
+    assert!(words(&mut a).contains("I could not read it: no."));
+    press(&mut a, &[KeyCode::Esc]);
+    let said = words(&mut a);
+    assert!(said.contains("Read the last result t1.1, on branch hx/csv-export"));
+    assert_eq!(enter(&mut a), opens, "it is still chosen");
+    a.paste("Thanks");
+    assert_eq!(a.composer.text(), "Thanks", "typing talks to the keeper");
+
+    // The last version of a task, since the one that it began with.
+    let mut v = h.view();
+    v.versions.push(hx_core::keeper::Version {
+        id: "t2.1".to_string(),
+        task: "t2".to_string(),
+        from: Some("t1.1".to_string()),
+        ..v.versions[1].clone()
+    });
+    let mut a = app(v.clone());
+    press(&mut a, &[KeyCode::Tab]);
+    let second = Some(Do::ReadChanges(of("t1.1", "t2.1")));
+    assert!(words(&mut a).contains("enter result"));
+    assert_eq!(enter(&mut a), second);
+    assert!(words(&mut a).contains("t2.1, since t1.1"));
+    press(&mut a, &[KeyCode::Esc]);
+    assert_eq!(click(&mut a, "t1 Write"), None, "one press chooses");
+    assert_eq!(click(&mut a, "t1 Write"), opens);
+    v.versions.clear();
+    let mut a = app(v);
+    press(&mut a, &[KeyCode::Tab]);
+    assert!(!words(&mut a).contains("enter result"));
+    assert_eq!(enter(&mut a), None);
+
+    // Beside the talk and under it, the result of a call.
+    h.call("c1", Some("t2.1"), Some("ended"), "Good.");
+    let of_call = Some(Do::ReadChanges(of("t0", "t2.1")));
+    assert_eq!(click(&mut app(h.view()), "Last result"), of_call);
+    let mut a = app(h.view());
+    let place = place_of(&rows(&mut a, (120, 36)), "Last result");
+    assert_eq!(click_at(&mut a, place), of_call);
+}
+
+fn settings_words(h: &Home) -> String {
+    let mut a = app(h.view());
+    press(&mut a, &[KeyCode::BackTab]);
+    words(&mut a)
 }
 
 #[test]
@@ -939,6 +1492,442 @@ fn a_paste_that_is_too_long_is_said_to_be() {
     assert!(words(&mut a).contains("The last 5 characters did not fit."));
 }
 
+fn image(words: &str) -> Copied {
+    Copied::Image(Image {
+        kind: "png".to_string(),
+        bytes: Arc::new(words.as_bytes().to_vec()),
+    })
+}
+
+/// Ctrl+V, and what is on the clipboard then.
+fn pastes(a: &mut App, copied: Copied) {
+    let ctrl_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL);
+    assert_eq!(a.key(ctrl_v), Some(Do::Paste));
+    a.pasted(Ok(copied));
+}
+
+#[test]
+fn an_image_is_a_piece_of_the_text() {
+    let mut h = at_rest();
+    std::fs::create_dir(h.dir.path().join("images")).unwrap();
+    std::fs::write(h.dir.path().join("images/2.png"), "").unwrap();
+    let mut a = app(h.view());
+    a.paste("Like ");
+    pastes(&mut a, image("three"));
+    // It is deleted like any other text, and the next one has its number.
+    press(&mut a, &[KeyCode::Backspace]);
+    assert_eq!(a.composer.text(), "Like [image 3");
+    pastes(&mut a, image("three"));
+    assert_eq!(a.composer.text(), "Like [image 3[image 3]");
+    a.composer
+        .key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    pastes(&mut a, image("three"));
+    a.paste(" or ");
+    pastes(&mut a, image("four"));
+    let said = "[image 3] or [image 4]";
+    assert!(words(&mut a).contains(said));
+    assert_eq!(enter(&mut a), Some(Do::Say(said.to_string())));
+    // While that is on its way its numbers are taken.
+    pastes(&mut a, image("five"));
+    assert_eq!(a.composer.text(), "[image 5]");
+    a.end(Some("No answer yet.".to_string()));
+    assert_eq!(a.composer.text(), format!("{said}\n[image 5]"));
+
+    h.message("n9", "owner", said, None);
+    let mut a = app(h.view());
+    assert!(words(&mut a).contains(said), "the talk shows it too");
+}
+
+#[test]
+fn what_was_copied_goes_with_the_words_that_it_was_pasted_into() {
+    let mut a = app(at_rest().view());
+    // In Workers and Settings a paste opens the chat, as any other.
+    press(&mut a, &[KeyCode::Tab]);
+    a.paste("As here: ");
+    // Some terminals send this when no text was copied.
+    assert_eq!(a.paste(""), Some(Do::Paste));
+    assert_eq!(enter(&mut a), None, "it is still being read");
+    a.pasted(Ok(image("one")));
+    let said = "As here: [image 1]".to_string();
+    assert_eq!(enter(&mut a), Some(Do::Say(said)));
+    a.end(None);
+
+    pastes(&mut a, Copied::Text("words".to_string()));
+    assert_eq!(a.composer.text(), "words");
+    pastes(&mut a, Copied::Nothing);
+    assert!(words(&mut a).contains("There is no image and no text on the clipboard"));
+    assert_eq!(a.paste(""), Some(Do::Paste));
+    a.pasted(Err(std::io::Error::other("xclip is missing")));
+    assert!(words(&mut a).contains("I could not paste what you copied: xclip is missing."));
+    assert_eq!(enter(&mut a), Some(Do::Say("words".to_string())));
+    a.end(None);
+
+    // Two at once: the words wait for both.
+    assert_eq!(a.paste(""), Some(Do::Paste));
+    assert_eq!(a.paste(""), Some(Do::Paste));
+    a.pasted(Ok(image("one")));
+    assert_eq!(enter(&mut a), None, "the second one is still being read");
+    a.pasted(Ok(image("one")));
+    let said = "[image 1][image 2]".to_string();
+    assert_eq!(enter(&mut a), Some(Do::Say(said)));
+    a.end(None);
+
+    // Where there is no field nothing is read.
+    choose(&mut a, "Accounts");
+    assert_eq!(a.paste(""), None);
+}
+
+/// The clipboard may take seconds to answer, and the owner goes on meanwhile.
+#[test]
+fn what_was_copied_reaches_the_field_whatever_is_in_front_by_then() {
+    let mut blocked = at_rest().view();
+    blocked.keeper = Some("agy".to_string());
+    type GoesOn = fn(&mut App);
+    let goes_on: [(&str, View, GoesOn); 4] = [
+        ("the keeper", blocked, |a| {
+            assert_eq!(enter(a), Some(Do::AskModels));
+        }),
+        ("the accounts", at_rest().view(), |a| {
+            click(a, "Accounts");
+        }),
+        ("the list", at_rest().view(), |a| {
+            press(a, &[KeyCode::Esc; 2]);
+        }),
+        ("the panel", no_goal(&["claude-1"]), |a| {
+            press(a, &[KeyCode::Tab]);
+        }),
+    ];
+    for (front, view, goes_on) in goes_on {
+        let copied = [
+            (Copied::Text("commas".to_string()), "As here: commas"),
+            (image("one"), "As here: [image 1]"),
+        ];
+        for (copied, typed) in copied {
+            let mut a = app(view.clone());
+            a.paste("As here: ");
+            assert_eq!(a.paste(""), Some(Do::Paste));
+            goes_on(&mut a);
+            a.pasted(Ok(copied));
+            assert_eq!(a.composer.text(), typed, "{front}");
+        }
+    }
+}
+
+#[test]
+fn an_image_that_is_dropped_on_the_window_is_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a shot.png");
+    std::fs::write(&file, "one").unwrap();
+    let path = file.display().to_string();
+    let mut a = app(no_goal(&["claude-1"]));
+    a.paste("Make it like ");
+    a.paste(&path.replace(' ', "\\ "));
+    let typed = "Make it like [image 1]";
+    assert_eq!(a.composer.text(), typed);
+    a.paste(&format!(", see {path}"));
+    assert_eq!(a.composer.text(), format!("{typed}, see {path}"));
+    a.composer = Default::default();
+    let large = std::fs::File::create(&file).unwrap();
+    large.set_len(IMAGE_MAX_BYTES + 1).unwrap();
+    a.paste(&path);
+    assert_eq!(a.composer.text(), path);
+    let why = "I took only the path of this image: it is larger than 20 MB.";
+    assert!(words(&mut a).contains(why));
+}
+
+#[test]
+fn a_file_is_named_with_an_at_and_a_few_letters() {
+    // In the chat, and where the goal is written.
+    for view in [at_rest().view(), no_goal(&["claude-1"])] {
+        let mut a = app(view);
+        names(&mut a, "See @order");
+        let all = rows(&mut a, (80, 24)).join("\n");
+        let at = |words: &str| {
+            all.find(words)
+                .unwrap_or_else(|| panic!("no {words} in {all}"))
+        };
+        assert!(at("old/order.py") < at("app/orders.py"));
+        assert!(at("app/orders.py") < at("checks/orders/prices.txt"));
+        assert!(!all.contains("prices.py") && all.contains("enter select"));
+
+        let typed = |a: &App| a.composer.text().to_string();
+        press(&mut a, &[KeyCode::Down, KeyCode::Down, KeyCode::Up]);
+        assert_eq!(enter(&mut a), None, "it chooses and does not send");
+        assert_eq!(typed(&a), "See @app/orders.py ");
+        assert!(!words(&mut a).contains("old/order.py"));
+        // More letters choose anew, and Tab does the same as Enter.
+        a.composer.insert("and @pric");
+        words(&mut a);
+        press(&mut a, &[KeyCode::Down, KeyCode::Char('e')]);
+        words(&mut a);
+        press(&mut a, &[KeyCode::Tab]);
+        assert_eq!(typed(&a), "See @app/orders.py and @app/prices.py ");
+        assert!(matches!(enter(&mut a), Some(Do::Say(_) | Do::Start(_))));
+    }
+}
+
+#[test]
+fn esc_closes_the_list_of_files_and_nothing_else() {
+    let mut h = at_rest();
+    h.session("w4", None, "claude-1");
+    let mut a = app(h.view());
+    names(&mut a, "See @ord");
+    assert_eq!(esc(&mut a), None, "the keeper goes on");
+    assert!(!words(&mut a).contains("old/order.py"));
+    assert_eq!(a.composer.text(), "See @ord");
+    // It stays closed for this name, and the keys do what they do without it.
+    press(&mut a, &[KeyCode::Char('e')]);
+    assert!(!words(&mut a).contains("old/order.py"));
+    assert_eq!(enter(&mut a), Some(Do::Say("See @orde".to_string())));
+    a.end(None);
+    a.composer.insert("@ord");
+    assert!(words(&mut a).contains("old/order.py"));
+    esc(&mut a);
+    assert_eq!(esc(&mut a), Some(Do::Interrupt));
+}
+
+/// Whatever was in front meanwhile, the next Enter sends the words as they are.
+#[test]
+fn a_list_of_files_that_was_closed_stays_closed_behind_another_page() {
+    let look = || Some(Do::Say("Look at @ord".to_string()));
+    let mut a = app(at_rest().view());
+    names(&mut a, "Look at @ord");
+    esc(&mut a);
+    for code in [KeyCode::Tab, KeyCode::BackTab] {
+        press(&mut a, &[code]);
+        words(&mut a);
+    }
+    assert_eq!(enter(&mut a), look());
+    // What did not arrive comes back while the owner looks at the workers.
+    press(&mut a, &[KeyCode::Tab]);
+    words(&mut a);
+    a.end(Some("No answer yet.".to_string()));
+    words(&mut a);
+    press(&mut a, &[KeyCode::BackTab]);
+    assert_eq!(enter(&mut a), look());
+    // One that is open is there again.
+    a.end(None);
+    a.composer.insert("@ord");
+    assert!(words(&mut a).contains("old/order.py"));
+    click(&mut a, "Workers");
+    assert!(!words(&mut a).contains("old/order.py"));
+    click(&mut a, "Chat");
+    assert!(words(&mut a).contains("old/order.py"));
+}
+
+#[test]
+fn without_a_file_that_fits_the_keys_do_what_they_do_else() {
+    for typed in ["me@order", "@", "@nothing", "@old/order.py", "@order "] {
+        let mut a = app(at_rest().view());
+        names(&mut a, "@ord");
+        a.composer = Default::default();
+        a.composer.insert(typed);
+        assert!(!words(&mut a).contains("enter select"), "{typed}");
+        let said = typed.trim().to_string();
+        assert_eq!(enter(&mut a), Some(Do::Say(said)), "{typed}");
+    }
+    // What Up brings back is no name that is being typed.
+    let mut h = at_rest();
+    h.message("n8", "owner", "First.", None);
+    h.message("n9", "owner", "Ask @ord", None);
+    let mut a = app(h.view());
+    names(&mut a, "@ord");
+    a.composer = Default::default();
+    for said in ["Ask @ord", "First."] {
+        words(&mut a);
+        press(&mut a, &[KeyCode::Up]);
+        assert_eq!(a.composer.text(), said);
+    }
+}
+
+/// The keys that move in the text get through a name, and what hx puts into the field is as it was.
+#[test]
+fn a_name_that_nobody_is_typing_opens_no_list() {
+    let mut h = at_rest();
+    h.message("n9", "owner", "Ask @ord", None);
+    let mut a = app(h.view());
+    names(&mut a, "@ord");
+    a.composer = Default::default();
+    a.composer.insert("one\n@old/order.py\ntwo");
+    for _ in 0..2 {
+        words(&mut a);
+        press(&mut a, &[KeyCode::Up]);
+    }
+    a.composer.insert("|");
+    assert_eq!(a.composer.text(), "one|\n@old/order.py\ntwo");
+
+    // It did not arrive, and the next Enter sends the same words.
+    let said = || Some(Do::Say("Ask @ord".to_string()));
+    a.composer = Default::default();
+    a.composer.insert("Ask @ord");
+    words(&mut a);
+    esc(&mut a);
+    assert_eq!(enter(&mut a), said());
+    words(&mut a);
+    a.end(Some("No answer yet.".to_string()));
+    assert!(!words(&mut a).contains("enter select"));
+    assert_eq!(enter(&mut a), said());
+    a.end(None);
+
+    // Neither does it when the owner goes back to it.
+    words(&mut a);
+    for code in [KeyCode::Esc, KeyCode::Esc, KeyCode::Up, KeyCode::Enter] {
+        press(&mut a, &[code]);
+        words(&mut a);
+    }
+    press(&mut a, &[KeyCode::Enter]);
+    assert_eq!(a.composer.text(), "Ask @ord");
+    assert!(!words(&mut a).contains("enter select"));
+}
+
+#[test]
+fn while_files_are_offered_tab_is_named_nowhere_as_the_key_of_the_next_part() {
+    let mut a = app(at_rest().view());
+    let is_named = |a: &mut App| rows(a, (140, 42)).join(" ").contains("tab next");
+    assert!(is_named(&mut a));
+    names(&mut a, "See @ord");
+    assert!(!is_named(&mut a));
+    esc(&mut a);
+    assert!(is_named(&mut a));
+}
+
+#[test]
+fn a_file_is_taken_with_the_mouse() {
+    let mut a = app(at_rest().view());
+    names(&mut a, "See @ord");
+    assert_eq!(click(&mut a, "app/orders.py"), None);
+    assert_eq!(a.composer.text(), "See @app/orders.py ");
+}
+
+/// The line of air above them had the last result under it.
+#[test]
+fn what_the_offered_files_cover_cannot_be_pressed() {
+    let mut h = at_rest();
+    h.call("c1", Some("t1.1"), Some("ended"), "41 of 44");
+    for typed in ["@dates", "@ord"] {
+        let mut a = app(h.view());
+        assert!(words(&mut a).contains("Last result, t1.1"));
+        names(&mut a, typed);
+        let all = rows(&mut a, (80, 24));
+        let blank = (0..all.len()).filter(|y| all[*y].trim().is_empty());
+        for y in blank {
+            assert_eq!(click_at(&mut a, (10, y)), None, "{typed} {y} {all:#?}");
+        }
+    }
+}
+
+#[test]
+fn the_files_are_read_when_a_name_begins_and_again_after_a_while() {
+    let mut a = app(at_rest().view());
+    a.composer.insert("me@");
+    assert!(!a.wants_files());
+    a.composer.insert(" @");
+    assert!(a.wants_files());
+    assert!(!a.wants_files(), "they are on their way");
+    a.show_files(vec!["new.txt".to_string()]);
+    a.composer.insert("n");
+    assert!(words(&mut a).contains("new.txt"));
+    assert!(!a.wants_files());
+    a.now += TimeDelta::minutes(2);
+    assert!(a.wants_files());
+    a.show_files(vec!["newer.txt".to_string()]);
+    assert!(words(&mut a).contains("newer.txt"));
+}
+
+#[test]
+fn the_files_are_those_that_git_names_and_else_those_that_are_not_hidden() {
+    // It runs in a process of its own: what the owner ignores everywhere counts, and what their
+    // terminal says of another repository does not.
+    let Some(project) = std::env::var_os("PROJECT") else {
+        let dir = tempfile::tempdir().unwrap();
+        let place = |name: &str| {
+            std::fs::create_dir_all(dir.path().join(name)).unwrap();
+            dir.path().join(name)
+        };
+        std::fs::write(place("home/.config/git").join("ignore"), "*.own\n").unwrap();
+        git(&place("other"), &["init", "-q"]);
+        let name = "the_files_are_those_that_git_names_and_else_those_that_are_not_hidden";
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env("HOME", place("home"))
+            .env_remove("XDG_CONFIG_HOME")
+            .env("GIT_DIR", place("other/.git"))
+            .env("PROJECT", place("project"))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains("1 passed"), "{said}");
+        return;
+    };
+    let project = Path::new(&project);
+    for file in ["b.txt", "in/é a.txt", "in/.hidden", "out/big.bin", ".rules"] {
+        let file = project.join(file);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "x").unwrap();
+    }
+    symlink("in", project.join("link")).unwrap();
+    let all = ["b.txt", "in/é a.txt", "link", "out/big.bin"];
+    assert_eq!(files_of(project, MOST_FILES), all);
+    git(project, &["init", "-q"]);
+    std::fs::write(project.join(".gitignore"), "out/\n").unwrap();
+    std::fs::write(project.join("a.own"), "x").unwrap();
+    git(project, &["add", "b.txt", ".gitignore"]);
+    let named = [
+        ".gitignore",
+        ".rules",
+        "b.txt",
+        "in/.hidden",
+        "in/é a.txt",
+        "link",
+    ];
+    assert_eq!(files_of(project, MOST_FILES), named);
+    // Of too many those near the top stay, however many new ones lie below them.
+    std::fs::create_dir_all(project.join("a/lot")).unwrap();
+    for n in 0..9 {
+        std::fs::write(project.join(format!("a/lot/{n}")), "x").unwrap();
+    }
+    let near = [".gitignore", ".rules", "b.txt", "link"];
+    assert_eq!(files_of(project, 4), near);
+    assert!(files_of(&project.join("nowhere"), MOST_FILES).is_empty());
+}
+
+/// The settings of a project can name one that brings what is missing.
+#[test]
+fn looking_at_a_project_starts_no_program_that_fetches() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("shop");
+    std::fs::create_dir(&project).unwrap();
+    git(&project, &["init", "-q"]);
+    std::fs::write(project.join(".gitignore"), "out/\n").unwrap();
+    git(&project, &["add", ".gitignore"]);
+    git(&project, &["commit", "-qm", "One"]);
+    git(&project, &["update-index", "--skip-worktree", ".gitignore"]);
+    std::fs::remove_file(project.join(".gitignore")).unwrap();
+    std::fs::write(project.join("new.txt"), "x").unwrap();
+    // `printf 'out/\n' | git hash-object --stdin`
+    let missing = "89/f9ac04aac6c8ee66e158853e7d0439b3ec782d";
+    std::fs::remove_file(project.join(".git/objects").join(missing)).unwrap();
+    let (program, ran) = (dir.path().join("program"), dir.path().join("ran"));
+    std::fs::write(&program, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (name, value) in [
+        ("core.repositoryformatversion", "1"),
+        ("extensions.partialClone", "origin"),
+        ("remote.origin.promisor", "true"),
+        ("remote.origin.url", "/nowhere"),
+        ("remote.origin.uploadpack", program.to_str().unwrap()),
+    ] {
+        git(&project, &["config", name, value]);
+    }
+    assert_eq!(files_of(&project, MOST_FILES), [".gitignore", "new.txt"]);
+    assert!(start_line(&project).contains("from the last commit"));
+    assert!(!ran.exists());
+    // The program is one that git would start.
+    git(&project, &["status"]);
+    assert!(ran.exists());
+}
+
 #[test]
 fn what_is_read_stays_in_sight() {
     let mut h = at_rest();
@@ -1011,6 +2000,20 @@ fn up_brings_back_what_the_owner_said() {
 }
 
 #[test]
+fn a_draft_is_not_lost_when_a_message_fails_while_an_earlier_one_is_looked_at() {
+    let mut a = app(at_rest().view());
+    a.paste("Send this");
+    let act = enter(&mut a).unwrap();
+    a.begin(&act);
+    a.paste("my long draft");
+    words(&mut a);
+    press(&mut a, &[KeyCode::Up]);
+    assert_eq!(a.composer.text(), "Do it");
+    a.end(Some("No answer yet.".to_string()));
+    assert_eq!(a.composer.text(), "Send this\nmy long draft");
+}
+
+#[test]
 fn the_settings_have_what_can_be_done_now() {
     let shown = |view: View| {
         let mut a = app(view);
@@ -1020,12 +2023,14 @@ fn the_settings_have_what_can_be_done_now() {
     };
     let mut h = at_rest();
     let first = "Keeper any account, with its usual model Stop";
-    let last = "End this, start something new Leave, work goes on";
+    let last = "Notifications on End this, start something new Leave, work goes on";
     let none = "Ask for a dashboard a web page that the keeper builds for you";
     assert_eq!(shown(h.view()), format!("{first} {none} {last}"));
     let quiet = h.view();
     h.page("o3");
-    let page = "Open the dashboard http://localhost:4711";
+    // The history of the instruments is there once there is one.
+    let page = "Open the dashboard http://localhost:4711 Instruments what the keeper built, and \
+        what changed";
     assert_eq!(shown(h.view()), format!("{first} {page} {last}"));
     let open = Some(Do::OpenPage(4711));
     assert_eq!(choose(&mut app(h.view()), "Open the dashboard"), open);
@@ -1038,6 +2043,13 @@ fn the_settings_have_what_can_be_done_now() {
     press(&mut none, &[KeyCode::Tab]);
     let none = panel_rows(&mut none);
     assert_eq!(none, ["Go back", "Accounts", "Keeper", "Leave"]);
+
+    // One switch for every project. The settings stay in front.
+    let mut a = app(quiet.clone());
+    assert_eq!(choose(&mut a, "Notifications"), Some(Do::Notify(false)));
+    a.turn_notifications(false);
+    assert!(words(&mut a).contains("Notifications off"));
+    assert_eq!(enter(&mut a), Some(Do::Notify(true)));
 
     let mut a = app(quiet.clone());
     assert_eq!(choose(&mut a, "Stop"), Some(Do::Stop));
@@ -1119,7 +2131,7 @@ fn an_account_is_added_and_then_enter_goes_on() {
     press(&mut a, &[KeyCode::Tab]);
     assert!(panel_rows(&mut a).join(" ").starts_with("Go back Leave"));
     press(&mut a, &[KeyCode::Esc]);
-    let foot = "enter go on space turn off now x remove a add tab menu";
+    let foot = "enter go on space turn off x remove r rename a add tab menu";
     assert!(words(&mut a).contains(foot));
     assert_eq!(enter(&mut a), None);
     assert!(words(&mut a).contains("What do you want?"));
@@ -1129,7 +2141,7 @@ fn an_account_is_added_and_then_enter_goes_on() {
     assert_eq!(key(&mut a, KeyCode::Char('a')), None);
     let said = words(&mut a);
     assert!(said.contains("Add an account"), "{said}");
-    assert!(said.contains("Switch off paid usage at the vendor."));
+    assert!(said.contains("Agents have full access to this computer."));
     assert_eq!(enter(&mut a), sign_in(ProviderKind::Claude, None));
     press(&mut a, &[KeyCode::Down]);
     assert_eq!(enter(&mut a), sign_in(vendor, None));
@@ -1168,7 +2180,7 @@ fn the_space_bar_turns_an_account_on_and_off_at_once() {
     carried_out(&mut a, act);
     let said = page(&mut a, (80, 24));
     assert!(said.contains("Claude 1 on ChatGPT 1 off"), "{said}");
-    assert!(said.contains("enter go on space turn off now"), "{said}");
+    assert!(said.contains("enter go on space turn off"), "{said}");
     let act = key(&mut a, SPACE);
     assert_eq!(act, turn("claude-1", false));
     carried_out(&mut a, act);
@@ -1355,6 +2367,241 @@ fn an_account_is_removed_after_a_question() {
         said.contains("It can be turned off, not removed."),
         "{said}"
     );
+}
+
+/// `r` puts a field behind the vendor, and every key is for it until Enter or Esc.
+#[test]
+fn an_account_gets_a_name() {
+    const R: KeyCode = KeyCode::Char('r');
+    let rename = |name: &str| {
+        let (account, name) = ("claude-1".to_string(), name.to_string());
+        Some(Do::Rename { account, name })
+    };
+    let types = |a: &mut App, words: &str| {
+        for c in words.chars() {
+            assert_eq!(key(a, KeyCode::Char(c)), None);
+        }
+    };
+    let mut v = no_goal(&["claude-1", "claude-2"]);
+    v.others = vec![here("codex-1")];
+    let mut a = app(v.clone());
+    choose(&mut a, "Accounts");
+    assert_eq!(key(&mut a, R), None);
+    let said = page(&mut a, (80, 24));
+    assert!(said.contains("Claude ▏ Claude 2"), "{said}");
+    assert!(said.contains("enter save esc cancel"), "{said}");
+    // What these keys do elsewhere they do not do here.
+    types(&mut a, "  x a1");
+    for code in [KeyCode::Tab, KeyCode::Right, KeyCode::Down, KeyCode::Delete] {
+        assert_eq!(key(&mut a, code), None);
+    }
+    let said = page(&mut a, (80, 24));
+    assert!(said.contains("Claude x a1▏ Claude 2"), "{said}");
+    // What is behind it cannot be pressed either.
+    assert_eq!(click(&mut a, "ChatGPT 1"), None);
+    assert!(page(&mut a, (80, 24)).contains("Claude x a1▏"));
+    press(&mut a, &[KeyCode::Backspace; 9]);
+    types(&mut a, "work ");
+    assert_eq!(click(&mut a, "enter save"), rename("work"));
+
+    // It is there at once, everywhere, and its tool is asked whose it is.
+    a.to_ask();
+    a.show_address("claude-1", None);
+    assert!(a.to_ask().is_empty());
+    a.renamed("claude-1", "work".to_string());
+    assert_eq!(a.to_ask()[0].id, "claude-1");
+    assert!(page(&mut a, (80, 24)).contains("Claude work on"));
+    // Esc leaves it, and so does the same name once more.
+    key(&mut a, R);
+    types(&mut a, "er");
+    assert_eq!(esc(&mut a), None);
+    assert!(page(&mut a, (80, 24)).contains("Claude work on"));
+    key(&mut a, R);
+    assert_eq!(enter(&mut a), None);
+    // None gives the number back.
+    key(&mut a, R);
+    press(&mut a, &[KeyCode::Backspace; 4]);
+    assert_eq!(enter(&mut a), rename(""));
+    a.renamed("claude-1", String::new());
+    assert!(page(&mut a, (80, 24)).contains("Claude 1 on"));
+
+    // A paste goes into it, as one line and as much as fits. Wide letters take two cells.
+    for (pasted, kept) in [
+        (" my\r\nown \u{1b}  one ", "my own one"),
+        ("0123456789abcdef", "0123456789ab"),
+        ("日本語テストです", "日本語テスト"),
+    ] {
+        key(&mut a, R);
+        assert_eq!(a.paste(pasted), None);
+        assert_eq!(enter(&mut a), rename(kept), "{pasted:?}");
+    }
+    assert_eq!(a.composer.text(), "");
+
+    // The sign-in of this computer has one too, and the free tile none.
+    click(&mut a, "ChatGPT 1");
+    key(&mut a, R);
+    assert!(page(&mut a, (80, 24)).contains("ChatGPT ▏"));
+    esc(&mut a);
+    press(&mut a, &[KeyCode::Char('a'), R]);
+    assert!(!page(&mut a, (80, 24)).contains('▏'));
+
+    // Another part of the window closes it, and so does the end of the account.
+    let mut v = at_rest().view();
+    let mut a = app(v.clone());
+    choose(&mut a, "Accounts");
+    key(&mut a, R);
+    click(&mut a, "Chat ");
+    click(&mut a, "Accounts");
+    assert!(!page(&mut a, (80, 24)).contains('▏'));
+    key(&mut a, R);
+    v.accounts[0].removal = Some(Removal::Begun);
+    a.show(v);
+    assert!(!page(&mut a, (80, 24)).contains('▏'));
+    assert_eq!(key(&mut a, R), None);
+    assert!(!page(&mut a, (80, 24)).contains('▏'));
+}
+
+/// The records go on being read while a name is typed.
+#[test]
+fn the_field_of_a_name_stays_with_its_account() {
+    const R: KeyCode = KeyCode::Char('r');
+    let both = no_goal(&["claude-1", "claude-2"]);
+    let mut a = app(no_goal(&["claude-1"]));
+    choose(&mut a, "Accounts");
+    // The view with the new account comes after the field was opened.
+    a.connected(&both.accounts[1]);
+    key(&mut a, R);
+    a.show(both.clone());
+    let said = page(&mut a, (80, 24));
+    assert!(said.contains("Claude ▏ Claude 2"), "{said}");
+    esc(&mut a);
+    a.show(both.clone());
+    assert_eq!(lifted(&mut a, (80, 24)), "Claude 2");
+}
+
+/// The name that it had before comes back while the field is open.
+#[test]
+fn enter_on_a_field_that_nobody_touched_takes_no_name_away() {
+    let both = no_goal(&["claude-1", "claude-2"]);
+    let mut a = app(both.clone());
+    choose(&mut a, "Accounts");
+    key(&mut a, KeyCode::Char('r'));
+    let mut v = both;
+    v.accounts[0] = example::named(v.accounts[0].clone(), "work");
+    a.show(v);
+    assert_eq!(enter(&mut a), None);
+    assert!(page(&mut a, (80, 24)).contains("Claude work on"));
+}
+
+fn named(id: &str, name: &str) -> Account {
+    example::named(example::account(id, Some(0.4)), name)
+}
+
+/// The page of the keeper shows no address.
+#[test]
+fn the_number_tells_two_keepers_with_one_name_apart() {
+    let mut v = no_goal(&["codex-1"]);
+    v.accounts
+        .extend(["claude-1", "claude-2"].map(|id| named(id, "work")));
+    v.keeper = Some("claude-2/big".to_string());
+    let mut a = app(v.clone());
+    let said = words(&mut a);
+    assert!(said.contains("Keeper: Claude work (2), big."), "{said}");
+    choose(&mut a, "Keeper");
+    assert!(words(&mut a).contains("Account ‹ Claude work (2) ›"));
+    press(&mut a, &[KeyCode::Left]);
+    assert!(words(&mut a).contains("Account ‹ Claude work (1) ›"));
+    v.accounts[1].name = None;
+    a.show(v);
+    assert!(words(&mut a).contains("Account ‹ Claude 1 ›"));
+}
+
+/// Long names can differ only at their end. The answers stay in sight.
+#[test]
+fn a_question_says_the_whole_name() {
+    for id in ["claude-1", "codex-1", "agy-1"] {
+        for size in [(160, 44), (104, 24), (80, 24), (60, 20), (40, 12)] {
+            let mut v = no_goal(&["claude-9", "codex-9"]);
+            v.accounts.insert(1, named(id, "work mail 12"));
+            let mut a = app(v);
+            choose(&mut a, "Accounts");
+            click(&mut a, "work ");
+            key(&mut a, KeyCode::Char('x'));
+            let all = rows(&mut a, size);
+            let (x, y) = place_of(&all, "Remove ");
+            let beside = |row: &String| row.chars().skip(x).take(34).collect::<String>();
+            let title: String = all[y..y + 2].iter().map(beside).collect();
+            assert!(title.contains("12?"), "{id} {size:?} {all:#?}");
+            assert!(all.join(" ").contains("Remove it"), "{size:?} {all:#?}");
+        }
+    }
+}
+
+#[test]
+fn a_long_name_does_not_cut_how_much_is_left() {
+    let mut h = at_rest();
+    h.task("t1", "running", "One.");
+    let mut v = h.view();
+    v.accounts = vec![named("agy-1", "0123456789ab")];
+    let said = page(&mut app(v), (40, 12));
+    assert!(said.contains("0123456789ab 5h 60 % left"), "{said}");
+}
+
+/// Wherever the window names an account. One that is gone has its number, and so has every other.
+#[test]
+fn the_name_of_an_account_stands_everywhere() {
+    let mut h = at_rest();
+    h.session_ended("w8", "keeper", "codex-7", serde_json::json!({}));
+    h.task("t1", "running", "One.");
+    h.session("w9", Some("t1"), "claude-1");
+    let mut v = h.view();
+    let mut a = app(v.clone());
+    more(&mut a);
+    assert!(rows(&mut a, (160, 44)).join(" ").contains("Claude 1"));
+    v.accounts[0] = example::named(v.accounts[0].clone(), "work");
+    // The lines of what is over were drawn already.
+    a.show(v.clone());
+    for tab in 0..2 {
+        press(&mut a, &vec![KeyCode::Tab; tab]);
+        let said = rows(&mut a, (160, 44)).join(" ");
+        assert!(said.contains("Claude work"), "{said}");
+        assert!(!said.contains("Claude 1"), "{said}");
+        assert!(tab > 0 || said.contains("ChatGPT 7 worked"), "{said}");
+    }
+    v.keeper = Some("claude-1/big".to_string());
+    v.accounts[0].signed_in = false;
+    let v = cut_off(v);
+    let says = sentence(&v, Utc::now());
+    assert!(says.contains("Claude work is signed out."), "{says}");
+    let mut a = app(v);
+    click(&mut a, "Settings");
+    assert!(words(&mut a).contains("Claude work, big"));
+    choose(&mut a, "Accounts");
+    press(&mut a, &[KeyCode::Char('x')]);
+    let said = page(&mut a, (80, 24));
+    assert!(said.contains("Remove Claude work?"), "{said}");
+    // It is said with its name also when its record is gone by then.
+    a.begin(&Do::Remove("claude-1".to_string()));
+    a.show(no_goal(&["codex-1"]));
+    a.removed("claude-1", None);
+    assert!(words(&mut a).contains("Claude work is removed."));
+}
+
+/// Another account can get the number, and what was known of the one before is not its own.
+#[test]
+fn a_number_that_is_used_again_has_no_address_of_before() {
+    let mut v = no_goal(&["claude-1"]);
+    v.accounts[0].signed_in_at = Some(Utc::now() - TimeDelta::hours(1));
+    let mut a = app(v.clone());
+    choose(&mut a, "Accounts");
+    a.to_ask();
+    a.show_address("claude-1", Some("me@home.example".into()));
+    a.show(v.clone());
+    assert!(words(&mut a).contains("me@home.example"));
+    v.accounts[0].signed_in_at = Some(Utc::now());
+    a.show(v);
+    assert!(!words(&mut a).contains("me@home.example"));
+    assert_eq!(a.to_ask().len(), 1);
 }
 
 /// The last account can be turned off or removed during a goal: the owner still reads the talk,
@@ -1791,10 +3038,7 @@ fn all_that_is_said_about_an_account_can_be_reached() {
     });
     choose(&mut a, "Accounts");
     all.insert("one-model", a);
-    let notes = [
-        "Switch off paid usage at the vendor.",
-        "Agents have full access to this computer.",
-    ];
+    let note = "Agents have full access to this computer.";
     for (name, says) in [
         (
             "accounts-odd",
@@ -1803,16 +3047,21 @@ fn all_that_is_said_about_an_account_can_be_reached() {
         ("accounts-full", vec!["Used up until", "me@work.example"]),
         ("accounts-unnamed", vec!["22 % left", "not known which"]),
         ("accounts-out", vec!["Signed out", "sign in"]),
+        ("accounts-off", vec![note]),
         (
             "accounts-paid",
-            [&["Paid usage is on", "Switch it off in the"], &notes[..]].concat(),
+            vec!["Paid usage is on. I stop at 10 % left."],
+        ),
+        (
+            "accounts-stopped",
+            vec!["Stopped at 10 % left until", "so that nothing is billed."],
         ),
         (
             "accounts-here",
-            [&["Can be turned off, not removed."], &notes[..]].concat(),
+            vec!["Can be turned off, not removed.", note],
         ),
         ("accounts-going", vec!["Not removed yet", "x tries again."]),
-        ("accounts-add", notes.to_vec()),
+        ("accounts-add", vec![note]),
         (
             "one-model",
             vec![
@@ -1881,7 +3130,7 @@ fn the_accounts_can_be_used_with_the_mouse_alone() {
     let act = click(&mut a, "space");
     assert_eq!(act, turn("codex-1", false));
     carried_out(&mut a, act);
-    assert_eq!(click(&mut a, "space turn on now"), turn("codex-1", true));
+    assert_eq!(click(&mut a, "space turn on"), turn("codex-1", true));
     assert_eq!(click(&mut a, " on"), turn("claude-1", false));
 
     // The free tile, and in it a vendor.
@@ -1970,10 +3219,19 @@ fn the_sidebar_has_a_bar_for_each_limit() {
     );
 
     let (_, _, text) = side("work-odd", (160, 44));
-    let odd = "ChatGPT 1 5h or week 22 % left ChatGPT 2 signed out Antigravity 1 paid usage is on \
-               Antigravity 2 off";
+    let odd = "ChatGPT 1 5h or week 22 % left ChatGPT 2 signed out Antigravity 1 off \
+               5 hours not known Week not known Antigravity 2 off";
     assert!(text.contains(odd), "{text}");
     assert!(!text.contains("Antigravity 3"), "it is on its way out");
+    // One that hx stopped before it is billed has one quiet word, and only then.
+    let (_, _, text) = side("work-paid", (160, 44));
+    for beside in [
+        "Claude 1 5 hours",
+        "Claude 2 stopped 5 hours",
+        "ChatGPT 2 5 hours",
+    ] {
+        assert!(text.contains(beside), "{text}");
+    }
     // Where there is little room, one account on a line.
     let (_, _, text) = side("work-eight", (120, 30));
     let low = "Left Claude 1 5h 39 % week 80 % Claude 2 week 47 % Claude 3 5h 56 % week 8 % \
@@ -2111,6 +3369,36 @@ fn going_back_does_not_get_in_the_way_of_a_message() {
     assert_eq!(a.composer.text(), "Third.");
 }
 
+/// Two places at once: what stood in the field before each of them comes back at the end.
+#[test]
+fn going_back_twice_loses_nothing_that_was_typed() {
+    let mut h = at_rest();
+    h.message("n1", "owner", "First.", None);
+    h.message("n2", "owner", "Second.", None);
+    let failed = || Some("No answer yet. Try once more.".to_string());
+    for (failed, before) in [
+        (None, "Old draft.\nNew draft."),
+        (failed(), "Old draft.\nSecond.\nNew draft."),
+    ] {
+        let mut a = app(h.view());
+        let back = |a: &mut App, typed: &str, ups: usize| {
+            a.paste(typed);
+            press(a, &[KeyCode::Esc; 2]);
+            press(a, &vec![KeyCode::Up; ups]);
+            press(a, &[KeyCode::Enter; 2]);
+        };
+        back(&mut a, "Old draft.", 1);
+        let act = enter(&mut a).unwrap();
+        assert_eq!(act, Do::SayInstead("n2".into(), "Second.".into()));
+        a.begin(&act);
+        back(&mut a, "New draft.", 2);
+        a.end(failed);
+        assert_eq!(a.composer.text(), "First.");
+        esc(&mut a);
+        assert_eq!(a.composer.text(), before);
+    }
+}
+
 #[test]
 fn a_long_list_to_go_back_to_keeps_the_chosen_one_in_sight() {
     let mut h = at_rest();
@@ -2245,7 +3533,8 @@ fn git(repo: &Path, args: &[&str]) {
     git.arg("-C")
         .arg(repo)
         .args(["-c", "user.name=t", "-c", "user.email=t@t"]);
-    git.env("GIT_CONFIG_GLOBAL", "/dev/null");
+    git.env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("GIT_DIR");
     let out = git.args(args).output().unwrap();
     assert!(out.status.success(), "{out:?}");
 }
@@ -2290,6 +3579,62 @@ fn the_start_is_named_with_what_is_not_in_it() {
     std::fs::create_dir(shop.join("own")).unwrap();
     let own = start_line(&shop.join("own"));
     assert!(own.starts_with("In own. No commit here"), "{own}");
+}
+
+#[test]
+fn a_session_that_gets_no_answer_says_so_in_the_place_of_what_it_does() {
+    let mut h = at_rest();
+    h.task("t2", "running", "Paint it.");
+    h.session("w2", None, "claude-1");
+    h.session("w3", Some("t2"), "codex-1");
+    let does_it = does("1", "Bash", json!({"command": "make all"}));
+    let mut keeper = vec![
+        does_it,
+        did("1", "", false, json!(null)),
+        json!({"type": "system", "subtype": "api_retry", "attempt": 54, "error": "unknown"}),
+    ];
+    // Nothing came before it.
+    let worker = json!({"type": "error", "message": "Reconnecting... 4/5 (timeout)"});
+    h.stream("w2", &keeper);
+    h.stream("w3", &[worker]);
+    let mut a = app(h.view());
+    let said = words(&mut a);
+    let line = "● At work: 1 command ⎿ Retrying, try 54";
+    assert!(said.contains(line), "{said}");
+    let beside = rows(&mut a, (120, 30)).join("\n");
+    assert!(beside.contains("ChatGPT 1 · Retrying, try 4"), "{beside}");
+    more(&mut a);
+    assert!(words(&mut a).contains("● Retrying, try 54"));
+    click(&mut a, "Workers");
+    let said = words(&mut a);
+    assert!(said.contains("● Retrying, try 4"), "{said}");
+
+    // The next thing that comes takes its place.
+    keeper.push(says("a", "It is built.", 10, 0));
+    h.stream("w2", &keeper);
+    let said = words(&mut app(h.view()));
+    let line = "● At work: 1 command ⎿ It is built.";
+    assert!(said.contains(line), "{said}");
+}
+
+/// They write because nothing comes, and still see why.
+#[test]
+fn a_keeper_that_gets_no_answer_says_so_under_what_the_owner_wrote_last() {
+    let mut h = at_rest();
+    h.session("w2", None, "claude-1");
+    let retry = json!({"type": "system", "subtype": "api_retry", "attempt": 54});
+    h.stream("w2", &[says("a", "I look.", 10, 0), retry]);
+    h.message("n1", "owner", "Are you there?", None);
+    let mut a = app(h.view());
+    let said = words(&mut a);
+    let after = "› Are you there? ● At work ⎿ Retrying, try 54";
+    assert!(said.contains(after), "{said}");
+    more(&mut a);
+    let said = words(&mut a);
+    assert!(
+        said.contains("› Are you there? ● Retrying, try 54"),
+        "{said}"
+    );
 }
 
 #[test]
@@ -2404,6 +3749,13 @@ fn what_was_done_between_two_messages_is_one_line() {
     let done = "● One is on it. ● Worked for 0s, 3.0k tokens, 1 command ⎿ The account is used up.";
     let said = words(&mut app(h.view()));
     assert!(said.contains(done), "{said}");
+    let mut v = h.view();
+    v.sessions.last_mut().unwrap().words = Some(STOPPED_EARLY.to_string());
+    let said = words(&mut app(v));
+    assert!(
+        said.contains(&format!("⎿ I stopped it: {STOPPED_EARLY}.")),
+        "{said}"
+    );
 
     // The owner asked, before it or while it was at work, and it answered without `./ask say`.
     h.message("n2", "owner", "And now?", None);
@@ -2791,7 +4143,7 @@ fn where_the_dashboard_will_be_the_owner_can_ask_for_one() {
 /// name and a light under it, and the dashboard has one place and not two.
 #[test]
 fn the_tabs_stand_in_every_window() {
-    let names = ["Chat", "Workers", "Instruments", "Accounts", "Settings"];
+    let names = ["Chat", "Workers", "Accounts", "Settings"];
     for name in ["work-many", "work-eight", "page", "page-trouble", "stopped"] {
         let mut a = scene(name);
         for w in (40..=200).step_by(9).chain([80, 103, 104, 120]) {
@@ -2828,7 +4180,7 @@ fn the_tabs_stand_in_every_window() {
     let mut a = scene("work-many");
     for size in [(160, 44), (80, 24), (60, 20), (40, 12)] {
         for y in 0..3 {
-            for tab in ["Settings", "Accounts", "Instruments", "Workers", "Chat"] {
+            for tab in ["Settings", "Accounts", "Workers", "Chat"] {
                 let all = rows(&mut a, size);
                 let bar = if size.1 > 30 {
                     3
@@ -2859,11 +4211,17 @@ fn the_tabs_stand_in_every_window() {
     let bar = |name| rows(&mut scene(name), (160, 44))[1].clone();
     assert!(bar("work-many").contains("Workers  2 ") && bar("work-many").contains("Accounts  ! "));
     assert!(!bar("given").contains("Workers  0") && !bar("given").contains('!'));
+    // Nor for an account that only stops before its vendor bills, or that gives no number.
+    let mut view = at_rest().view();
+    let unknown = example::paid(account("codex-1", None));
+    view.accounts = vec![stopped_early("claude-1"), unknown];
+    let quiet = rows(&mut app(view), (160, 44))[1].clone();
+    assert!(!quiet.contains('!'), "{quiet}");
     // A session ended at the limit before the number of the account says so.
     assert!(bar("used-up").contains("Accounts  ! "));
     // Nothing is written over the light, and there is air between it and the accounts.
     let mut a = scene("work-many");
-    press(&mut a, &[KeyCode::Tab; 3]);
+    press(&mut a, &[KeyCode::Tab; 2]);
     let quiet = rows(&mut a, (160, 44));
     assert!(quiet[3].trim().is_empty(), "{quiet:#?}");
     a.show_looking(true);
@@ -3013,7 +4371,7 @@ fn the_top_can_be_read_without_colours() {
             let mut a = scene(name);
             a.depth = depth;
             for size in [(160, 44), (110, 32), (80, 24), (60, 20), (40, 12)] {
-                for tab in ["Chat", "Workers", "Instruments", "Accounts", "Settings"] {
+                for tab in ["Chat", "Workers", "Accounts", "Settings"] {
                     let mut term = Terminal::new(TestBackend::new(size.0, size.1)).unwrap();
                     term.draw(|f| a.draw(f)).unwrap();
                     let buf = term.backend().buffer();
@@ -3080,6 +4438,110 @@ fn a_task_that_never_began_and_a_dashboard_that_is_down_say_why() {
     assert!(words(&mut a).contains(trouble));
     let narrow = rows(&mut a, (72, 24));
     assert!(narrow[0].contains("Dashboard"), "{}", narrow[0]);
+}
+
+/// In the narrowest windows it stands nowhere else.
+#[test]
+fn the_settings_say_why_the_dashboard_is_down_in_every_window() {
+    let mut h = at_rest();
+    h.page("o1");
+    h.message("n1", "keeper", "Take it.", Some("t1.1"));
+    let mut v = h.view();
+    let trouble = "Another program uses the address of the page, http://localhost:4711.";
+    v.page_trouble = Some(trouble.to_string());
+    for size in [(40, 12), (45, 12), (60, 13), (60, 14), (80, 12), (60, 20)] {
+        let mut a = app(v.clone());
+        press(&mut a, &[KeyCode::BackTab]);
+        assert!(page(&mut a, size).contains(trouble), "{size:?}");
+        // The chosen row stays in sight, also above a long message, and a press takes the one it is on.
+        press(&mut a, &[KeyCode::Down; 7]);
+        a.say(
+            "No browser opens here. It is at http://localhost:4711.".to_string(),
+            false,
+        );
+        let all = rows(&mut a, size);
+        let last = place_of(&all, "Leave, work goes on");
+        assert_eq!(click_at(&mut a, last), Some(Do::Leave), "{size:?}");
+    }
+}
+
+/// Nobody answers in the place of the keeper that was picked: the prompt is blocked, says why, and leads to
+/// the page where another one is picked. What was typed stays.
+#[test]
+fn without_the_keeper_that_was_picked_nothing_is_sent() {
+    let now = Utc::now();
+    let mut v = at_rest().view();
+    v.accounts = vec![account("claude-1", None), account("agy-1", None)];
+    v.keeper = Some("agy/big-6".to_string());
+    let is_free = |v: &View| !sentence(v, now).contains("not available");
+    assert!(is_free(&v));
+
+    let out = |why: &str, then: &str| {
+        format!("big-6 is not available as the keeper. {why} Enter picks another keeper. Or {then}")
+    };
+    let back = "bring it back under Accounts.";
+    let mut signed_out = v.clone();
+    signed_out.accounts[1].signed_in = false;
+    let mut is_off = v.clone();
+    is_off.others = vec![example::off(is_off.accounts.remove(1))];
+    let mut gone = v.clone();
+    gone.accounts.pop();
+    for (v, why) in [
+        (&signed_out, "Antigravity 1 is signed out."),
+        (&is_off, "Antigravity is off."),
+        (&gone, "Antigravity is not connected."),
+    ] {
+        assert_eq!(sentence(v, now), out(why, back));
+    }
+    // What passes by itself says when.
+    let until = now + TimeDelta::minutes(30);
+    let mut waits = v.clone();
+    for (why, says) in [
+        ("limit reached", "Antigravity is used up until "),
+        ("the last session failed", "I try again at "),
+        (
+            BILLED,
+            "Antigravity 1 was billed beyond the plan, so I stopped it",
+        ),
+    ] {
+        let why = why.to_string();
+        let closed = Closed { until, why };
+        waits.accounts[1]
+            .limits
+            .closed
+            .insert("big-6".to_string(), closed);
+        let said = sentence(&waits, now);
+        assert!(said.contains(says), "{said}");
+        assert!(said.ends_with("Or wait, and I go on then."), "{said}");
+    }
+    // Any account may be the keeper: then one that is out does not matter.
+    waits.keeper = None;
+    assert!(is_free(&waits));
+
+    let mut a = app(signed_out.clone());
+    a.composer.insert("Hello.");
+    assert!(words(&mut a).contains("enter pick a keeper"));
+    assert_eq!(enter(&mut a), Some(Do::AskModels));
+    assert!(words(&mut a).contains("Who is the keeper?"));
+    press(&mut a, &[KeyCode::Left]);
+    let picked = enter(&mut a);
+    assert!(matches!(&picked, Some(Do::Keeper(who)) if who.as_deref() != Some("agy/big-6")));
+    // It leads back to the chat, and now it is sent.
+    assert_eq!(a.composer.text(), "Hello.");
+    signed_out.keeper = Some("claude".to_string());
+    a.show(signed_out.clone());
+    assert_eq!(enter(&mut a), Some(Do::Say("Hello.".to_string())));
+
+    // One that is at work hears the owner, whoever comes next.
+    signed_out.keeper = Some("agy/big-6".to_string());
+    let keeper = signed_out
+        .sessions
+        .iter_mut()
+        .rfind(|s| s.role == hx_core::keeper::Role::Keeper);
+    let keeper = keeper.unwrap();
+    (keeper.state, keeper.end, keeper.ended_at) = (SessionState::Started, None, None);
+    signed_out.running = true;
+    assert!(is_free(&signed_out));
 }
 
 /// One plain line where another model answered, and nothing elsewhere.

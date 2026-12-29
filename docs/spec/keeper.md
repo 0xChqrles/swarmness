@@ -10,7 +10,7 @@ The engine does this about once a second:
 
 1. It answers the requests of the live sessions.
 2. It ends the records of sessions that are over: first the rest of their processes, then `version.kept`, `session.changed`, `task.changed`. A task is `ended` when its worker ended by itself. After a limit, a throttle, a sign-out, a failure, a loss, a silence or the owner's stop it is `open` again, and the next worker goes on in the same folder. After two failures in a row it is `ended` with the words of the tool. Only the keeper's `stop` makes it `stopped`.
-3. It looks at silence. A worker without output for 45 minutes wakes the keeper once (PROPOSED), and goes on: it holds up nobody. A keeper that is silent for 2 hours is ended. A session that waits for a call is not silent. After a gap of more than 2 minutes between two passes the machine slept, and these times begin again.
+3. It looks at silence. A worker without output for 45 minutes wakes the keeper once (PROPOSED), and goes on: it holds up nobody. A line in which the tool [only says that it tries again](tools.md#a-tool-that-gets-no-answer) is no output. When nothing but such lines came for 15 minutes, from the first to the last of them, the keeper is woken then (PROPOSED). It is told again only after a new sign of life. A keeper that is silent for 2 hours is ended, also when it tries again all the time. A session that waits for a call is not silent. After a gap of more than 2 minutes between two passes the machine slept, and these times begin again. In the same lines it reads whether a session is billed, and it ends what would go [beyond the plan](accounts.md#paid-usage) of an account with paid usage.
 4. It answers the programs of the calls, and writes the end of each call that is over ([calls](instruments.md#calls)).
 5. It starts the keeper if there is a reason, then one worker, for the oldest open task that has an account ([accounts](accounts.md#which-account-serves)). One in each pass, because a start takes seconds and nobody is answered meanwhile.
 6. It looks at the services: starts, starts again, ends, and answers them ([services](instruments.md#services)). This goes on when the goal is stopped or over, until none is left.
@@ -25,6 +25,22 @@ A session has its folder `sessions/<id>/` with the prompt, the process group and
 
 **After a crash** no session is taken over. A process group is ended if its leader has the start time that was noted. The work in its folder is kept as a version, the session ends as `lost`, and its task is open. A call without an end is ended as `cut off: hx broke off` and not started again. The services are ended and start again.
 
+## What the keeper is told of the talk
+
+A keeper starts fresh each time, so its prompt has the goal and the talk. **The goal and what the owner said are always whole.** Of the keeper's own messages the last 10 are whole, up to 10,000 characters each: a Mac starts no program with a megabyte. The 50 before those are cut to their first 300 characters, with `…`: "yes, do that" needs what it answers. Older ones are left out, and one line says how many (all these numbers PROPOSED). A line of a long message is set in, so that it cannot be read as the next message.
+
+When something is cut or left out, the whole talk is in `talk.md` in the keeper's folder, and the prompt says so. hx writes that file anew from the ledger at each start of a keeper, so what the owner [took back](#the-owner) is in neither place. When nothing is cut there is no such file.
+
+**Files and images.** `@src/main.txt` in the owner's words is [a file of the project](window.md#names-of-files), and nothing is said about it. Where the owner's words name an image that [is there](records.md#the-images), one sentence after the talk says that `[image N]` is the file N in that folder, with its whole path. The same sentence stands under [what the owner wrote meanwhile](#what-the-owner-wrote-meanwhile). The keeper opens the file with its own tool ([which can](tools.md#images)), and gives a worker the path.
+
+After the talk stands its last [status](#requests), if there is one, with how long ago it said that. It is asked to keep it true whenever something important changes, and told that often only the first 90 characters or so are in sight.
+
+## What an earlier goal left
+
+The notes and the instruments of a keeper stay when its goal is closed. The keeper of a later goal of the same project is told where they are, `work/<project>/<n>/keeper`: that `notes.md` and `instruments/` are in it, that all of it may be out of date, also the `data/` of an instrument, that no service of it runs, and that it copies what is still useful and changes nothing there. **hx copies and starts nothing of it by itself.** The owner needs no setting: "start fresh" in the goal is enough, because the keeper reads the goal.
+
+It is the newest earlier goal whose keeper left a note or an instrument. When there is none, nothing is said. It is said until a keeper of this goal has ended by itself and `notes.md` has something in it: from then on the notes know it. When the owner [goes back](#the-owner) the notes are older ones, and it is said again until the next keeper has ended by itself.
+
 ## What wakes the keeper
 
 There is one keeper at a time. It is woken for what has happened since the start of its last session that ended by itself, and all reasons are in one line:
@@ -33,7 +49,7 @@ There is one keeper at a time. It is woken for what has happened since the start
 - a task ended: `t3 ended`;
 - a program of an instrument said `ask wake`: `queue says: TEXT` for a service, `c7 (queue) says: TEXT` for a call. When one source said it several times, its last text and `(and 12 before)`;
 - a call ended: `c7 (bench, t3.2) ended: LINE`, `c8 (submit) failed, exit code 3: LINE`, `c9 (bench) was cut off: hx was stopped`. A call that somebody stopped is no reason;
-- a worker is silent;
+- a worker is silent: `t3 has said nothing for a long time`, or `t3 has only been retrying for a long time: its tool gets no answer`;
 - the time it asked for has come.
 
 Of the calls and of the sources that spoke only the last 10 are named, then `and 40 more calls`. Calls that ended while their worker was at work are the first to be left out: the worker could read them itself. The end of a worker's call is no reason while the task of that worker runs: the worker reads it, with `wait` or `look`. When the task does not run any more, the keeper hears of it. `ask wake` is for the keeper, whoever started the program.
@@ -42,7 +58,7 @@ Of the calls and of the sources that spoke only the last 10 are named, then `and
 
 **What a worker put in use** is told with the next reason, `t3 put bench in use as o4`, and is no reason by itself: a worker that builds an instrument may do it many times. `look t3` shows it too, so whoever reads the end of the task knows of it.
 
-If no task is open or running, no call runs, no time is waited for, and its last session gave no version, it is woken **once more** with "no task or call is open and nothing is planned". A service does not count here. That reason does not count twice in a row: then only the owner starts it. But when the keeper has read the end of a task or a call that came while it was at work, it has done something, and is woken with that reason again. An open task that names an account which only the owner can make usable again (it is signed out, not selected, bills extra usage, or is gone) does not count as open here: the keeper can choose another one.
+If no task is open or running, no call runs, no time is waited for, and its last session gave no version, it is woken **once more** with "no task or call is open and nothing is planned". A service does not count here. That reason does not count twice in a row: then only the owner starts it. But when the keeper has read the end of a task or a call that came while it was at work, it has done something, and is woken with that reason again. An open task that names an account which only the owner can make usable again (it is signed out, not selected, or is gone), or one with [paid usage](accounts.md#paid-usage) whose tool gives no number, does not count as open here: the keeper can choose another one.
 
 A session that is cut off has dealt with nothing: the next one gets the same reasons and messages, and "your last session was cut off", because its notes do not say what was done already. After the owner's own stop ([below](#the-owner)) it is "the owner stopped your last session". After a failure it reads who it was and the words of the tool: "your last session, as claude-2/NAME, failed: ...".
 
@@ -52,7 +68,7 @@ A session has a program `./ask`. It writes `outbox/<id>.json` and waits for `inb
 
 | Request | Who | What it does |
 |---|---|---|
-| `look [ID or NAME]` | all | the state in plain text; with an id all about a task (also what its worker put in use), a version, a call or a set; with a name all about an instrument: its files, its data, its service, its history and its last 50 calls. Of each session of a task it says the account, the model and the effort it was started with, [which model answered](tools.md#which-model-answered) if the tool said so, and where its raw stream is. Last words that were cut say so. With an account it says how much is left at this moment, "39 % left of 5 hours; 80 % left of the week" or "no 5-hour limit", and lists the models and efforts that its tool offers ([below](#requests-that-take-long)). Without an id: how much of each account was left when a session last began or ended on it and how many sessions of this goal work with it, "39 % left of 5 hours, resets 14:00; 3 at work", the instruments, what runs, waits and has ended. Of the ended tasks and calls it shows the last 20 of each and how many there were before, and of a task the first 200 bytes of its worker's last words in one line |
+| `look [ID or NAME]` | all | the state in plain text; with an id all about a task (also what its worker put in use), a version, a call or a set; with a name all about an instrument: its files, its data, its service, its history and its last 50 calls. Of each session of a task it says the account, the model and the effort it was started with, [which model answered](tools.md#which-model-answered) if the tool said so, and where its raw stream is, and while its tool gets no answer "Retrying, try 54". Last words that were cut say so. With an account it says how much is left at this moment, "39 % left of 5 hours; 80 % left of the week" or "no 5-hour limit", and lists the models and efforts that its tool offers ([below](#requests-that-take-long)). Without an id: how much of each account was left when a session last began or ended on it and how many sessions of this goal work with it, "39 % left of 5 hours, resets 14:00; 3 at work", and beside its id [the name](accounts.md#numbers-and-names) that the owner gave it, `claude-2 "Claude work"`; the instruments, what runs, waits and has ended. Of the ended tasks and calls it shows the last 20 of each and how many there were before, and of a task the first 200 bytes of its worker's last words in one line |
 | `task "..." [--from ID] [--model claude\|codex\|agy\|ACCOUNT[/NAME][@EFFORT]] [--no-instrument]` | keeper | opens a task. Without `--from` it starts from `t0`, and is refused as soon as there is another version. The answer says what the task waits for, if no account is open for it |
 | `stop ID "why"` | keeper; a worker only for its own calls | ends a task and keeps its work, or ends a call. Whoever waits for a call that somebody else stopped would not hear of it |
 | `instrument NAME "what it is"` | keeper, worker | puts `instruments/NAME/` of the keeper's folder in use as it is now ([instruments](instruments.md#instruments)) |
@@ -60,10 +76,11 @@ A session has a program `./ask`. It writes `outbox/<id>.json` and waits for `inb
 | `run [--version ID] [--stdin] NAME [ARG...]` | keeper, worker | starts a call and answers at once with its ID ([calls](instruments.md#calls)). What stands after the name goes to the program as it is. `--stdin` passes on what `./ask` reads there; it has to be said, because the standard input of an agent may never end |
 | `wait c7` | keeper, worker | answers when that call has ended, with what `look c7` says. hx sets no time limit, but the tool around the command has one: `claude` ends or moves away a command after at most 10 minutes [V]. The agents are told to start the wait again then: the call goes on |
 | `wake "..."` | a program of an instrument | wakes the keeper ([below](#what-wakes-the-keeper)). It prints nothing |
-| `say "..."` | keeper | a message to the owner |
-| `give ID "..."` | keeper | puts a version in the owner's project as a new branch, or as a folder beside it without git, and shows the words. It ends nothing, and can be asked again |
+| `say [--needs-answer] "..."` | keeper | a message to the owner. With `--needs-answer` a [notification](processes.md#notifications) calls them too: for when the keeper cannot go on without them |
+| `give ID "..."` | keeper | puts a version in the owner's project as a new branch, or as a folder beside it without git, and shows the words. A [notification](processes.md#notifications) calls the owner. It ends nothing, and can be asked again |
+| `status "..."` | keeper | one line for the [owner's window](window.md#where-it-stands): where the goal stands, what comes next, and when, if that can be said. Line breaks become spaces. It has at most 200 characters (PROPOSED), and a longer one is refused. An empty text takes it away. hx keeps the last one and does not read it. It is no message and no part of the talk |
 | `wait 12h` | keeper | the time of its next start, if nothing happens before |
-| `keeper WHO[/NAME][@EFFORT]` | keeper | who the keeper is from its next session on: a vendor or an account, a model and an effort. It holds until something else is said, here or by the owner in the window ([accounts](accounts.md)). When a session failed as that one, it is forgotten |
+| `keeper WHO[/NAME][@EFFORT]` | keeper | who the keeper is from its next session on: a vendor or an account, a model and an effort. It holds until something else is said, here or by the owner in the window ([accounts](accounts.md)). While it cannot be used [there is no keeper](accounts.md#which-account-serves). When a session failed as that one, it is tried again after its rest |
 
 An ID may be written as the tag of the version too: `hx/t3.1`.
 
@@ -73,7 +90,7 @@ While hx holds a request, it stays in `outbox/` under its new name, `<id>.json.t
 
 ### Requests that take long
 
-`wait c7` is answered when the call has ended. `look ACCOUNT` asks the tool of that account twice, without a model call: how much is left, which is noted for the account, and which models it has. Each may take 30 seconds. A thread of its own does that, so the engine and every other request go on. A tool that does not answer, or answers without a number for the account, is said not to: "its tool did not say how much is left now: a number here is the last reading", "its tool did not say which models it has: ...". One who has ended meanwhile gets no answer. The engine does not wait for the tool when it ends: the tool sees its input closed and ends by itself. One that hangs for good would stay.
+`wait c7` is answered when the call has ended. `look ACCOUNT` asks the tool of that account twice, without a model call: how much is left, which is noted for the account, and which models it has. Each may take 30 seconds. The answer also says whether the account has the [owner's connectors](accounts.md). A thread of its own does that, so the engine and every other request go on. A tool that does not answer, or answers without a number for the account, is said not to: "its tool did not say how much is left now: a number here is the last reading", "its tool did not say which models it has: ...". One who has ended meanwhile gets no answer. The engine does not wait for the tool when it ends: the tool sees its input closed and ends by itself. One that hangs for good would stay.
 
 ### What the owner wrote meanwhile
 
@@ -85,7 +102,7 @@ The owner's decisions are written to the ledger, with or without an engine, and 
 
 **Stopping it.** The owner can end the keeper's session and nothing else (`interrupt` of the control requests; it ends as `interrupted`). Then no reason of [What wakes the keeper](#what-wakes-the-keeper) starts a keeper before the owner has written. The workers, the calls and the open tasks go on.
 
-**Going back.** The owner can put something they said in other words, or the goal. That is one `message.said` with `instead_of` ([records](records.md)): the talk goes on from there, and the next prompt has nothing of what was said after it. The keeper at work is ended, and `notes.md` and `notes/` are as they were at the start of the first keeper that heard those words: hx copies them to `sessions/<id>/notes/` at each start of a keeper. Nothing else goes back: the workers and calls go on, and versions, instruments and what was given stay. The keeper hears of it in its reasons, and can stop what no longer fits.
+**Going back.** The owner can put something they said in other words, or the goal. That is one `message.said` with `instead_of` ([records](records.md)): the talk goes on from there, and the next prompt has nothing of what was said after it. The keeper at work is ended, and `notes.md` and `notes/` are as they were at the start of the first keeper that heard those words: hx copies them to `sessions/<id>/notes/` at each start of a keeper. Nothing else goes back: the workers and calls go on, and versions, instruments, images, the status and what was given stay. The keeper hears of it in its reasons, and can stop what no longer fits.
 
 ## A page for the owner
 

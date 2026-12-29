@@ -25,7 +25,7 @@ Every goal has a home with one ledger. This file says how the ledger works and w
 | the view is behind, ahead, broken, or of another version | it is brought up to date or made again |
 | a file in `blobs/` is missing or was changed | it is not used, and the check of the whole ledger fails |
 
-**Events of the first version.** Goals that were started before 2026-12-27 also hold events that hx does not write any more, such as `pack.loaded`. They stay in the file, and the view leaves them out.
+**Events of the first version.** Goals that were started before 2026-12-27 also hold events that hx does not write any more, such as `pack.loaded`. They stay in the file, and the view leaves them out. An hx from before `status.said` does the same with that one: it opens the goal and shows no status.
 
 ## The goal
 
@@ -35,6 +35,10 @@ Every goal has a home with one ledger. This file says how the ledger works and w
 | `charter.changed` | `id`, `state`: `active` at the start, `ended` when the owner starts something new | owner |
 | `control.changed` | `control` (`stop`), `active`: the owner stopped the goal, or lets it go on | owner |
 | `supervisor.started`, `supervisor.stopped`, `ledger.repaired` | the runs of the engine, and what was repaired | supervisor |
+
+## The images
+
+What the owner [put among their words](window.md#images) is in the home of the goal as `images/N.EXT`, and the text on record has `[image N]` in its place. There is no field for it: the number leads to the file. The window writes the file before it sends the words, and takes it back when it knows that they did not arrive; the first ones are made together with the goal. The numbers go on through the goal. An image keeps the one that it had in the field, unless another window has taken that meanwhile: then it gets the next one, in the text too. No image is deleted when the owner goes back in the talk.
 
 ## IDs
 
@@ -58,6 +62,7 @@ These ids count for themselves. An id has one spelling only (`t3.2`, never `t03.
 | `instrument.set` | `id`, `name`, `state` (`in_use`, `dropped`), `text` (what it is, or why it is out of use) | `task` (whose worker did it; without one the keeper did, or it is from before 2026-12-27) | runner |
 | `call.changed` | `id`, `instrument` (its name), `set`, `args` (at most 200 characters) | `task` (whose worker called it; without one the keeper did), `version`, `line`, `end` | runner |
 | `keeper.woken` | `id`, `instrument`, `text` (at most 200 characters) | `call` (without one the service said it) | runner |
+| `status.said` | `text` (at most 200 characters): where the goal stands. An empty one takes it away. It has no `id`, because only the last one counts | | runner |
 
 A call without `end` runs. `end` is `ended`, or begins with `failed`, `stopped: ` or `cut off: ` ([calls](instruments.md#calls)). `line` is the last line that it printed, or of its errors when it failed, at most 200 characters. What it printed is in its folder and never in the ledger.
 
@@ -69,15 +74,16 @@ A call without `end` runs. `end` is `ended`, or begins with `failed`, `stopped: 
 {"type":"instrument.set","by":"runner","data":{"id":"o3","name":"bench","state":"in_use","text":"Counts the checks that pass."}}
 {"type":"call.changed","by":"runner","data":{"id":"c7","instrument":"bench","set":"o3","task":"t3","version":"t3.2","args":"--fast","line":"41 of 44 checks pass","end":"ended"}}
 {"type":"keeper.woken","by":"runner","data":{"id":"k1","instrument":"queue","text":"the machine is free"}}
+{"type":"status.said","by":"runner","data":{"text":"41 of 44 checks pass. The dates are next, by about 18:00."}}
 ```
 
 - Every event carries all its required fields, so each can be read alone. An optional field that is absent keeps its value; `null` clears it.
 - An event with `at`, `started_at` or `ended_at` among its own fields is refused: the ledger stamps them.
-- An account is named by hx's own id (`claude-1`), never by the name it has at the vendor.
+- An account is named by hx's own id (`claude-1`), never by the name it has at the vendor or [from the owner](accounts.md#numbers-and-names). The id can be used again after a removal: in an old record it says which number that was, and not who.
 - A text stays in the event, however long it is: it is the owner's or the keeper's own words, and the window reads them all.
 
 ## The view
 
-A record is one row of `state` with the key `keeper:<type>:<id>`, for example `keeper:task.changed:t3`: the fields of each event laid over the row that is there, plus `at`, the time of the last event. A session and a call have `started_at`, from their first event, and `ended_at` too.
+A record is one row of `state` with the key `keeper:<type>:<id>`, for example `keeper:task.changed:t3`: the fields of each event laid over the row that is there, plus `at`, the time of the last event. A session and a call have `started_at`, from their first event, and `ended_at` too. The last `status.said` is the row `status`.
 
 **No version is the best one.** hx does not know what a result means, so it compares none. The history of the instruments is the list of their sets, and the newest set of a name counts; the files of each are in `instruments/<id>/`.

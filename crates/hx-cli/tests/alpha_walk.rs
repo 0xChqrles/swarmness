@@ -245,7 +245,11 @@ impl Window {
             let all = self.sees(&["enter do it", entry]);
             let mut rows = all.lines().map(str::trim);
             let mut rows = rows.by_ref().skip_while(|l| !l.starts_with("Keeper "));
-            let row = rows.position(|l| l.starts_with(entry)).unwrap();
+            let mut row = rows.position(|l| l.starts_with(entry)).unwrap();
+            // It is the last one, also when another row comes before the keys do.
+            if entry.starts_with("Leave") {
+                row += 9;
+            }
             self.types(&"\x1b[B".repeat(row));
             self.types("\r");
             return;
@@ -268,6 +272,11 @@ impl Window {
 
     fn leaves(mut self) {
         self.chooses("Leave, work goes on");
+        let start = Instant::now();
+        while self.hx.try_wait().unwrap().is_none() {
+            assert!(start.elapsed() < LONG, "still open:\n{}", self.text());
+            std::thread::sleep(Duration::from_millis(50));
+        }
         assert!(self.hx.wait().unwrap().success());
     }
 }
@@ -355,6 +364,10 @@ impl Place {
             &story("awake.sh"),
             &place.top().join("tools/systemd-inhibit"),
         );
+        // Nothing may show on the screen of whoever runs the tests. hx finds these as it finds the tools.
+        for shows in ["osascript", "notify-send"] {
+            copy(&story("notify.sh"), &place.top().join("tools").join(shows));
+        }
         copy(&story(name).join("story"), &place.top().join("tools/story"));
         match story(name).join("project") {
             project if project.exists() => copy(&project, &place.project()),
@@ -485,6 +498,21 @@ impl Place {
         ids.lines().map(str::to_string).collect()
     }
 
+    /// The notifications up to now: the last two words of each, the title and the text.
+    fn shown(&self) -> String {
+        fs::read_to_string(self.top().join("tools/shown")).unwrap_or_default()
+    }
+
+    /// Whether a program that has ended was left for the engine to take note of.
+    fn has_zombie(&self) -> bool {
+        let engine = self.processes("_engine").concat();
+        let mut ps = Command::new("/bin/ps");
+        let all = ps.args(["-axo", "ppid=,stat="]).output().unwrap().stdout;
+        let all = String::from_utf8(all).unwrap();
+        let mut all = all.lines().filter_map(|l| l.trim().split_once(' '));
+        all.any(|(parent, state)| parent == engine && state.trim().starts_with('Z'))
+    }
+
     /// Whether the engine keeps the computer from going to sleep.
     fn is_kept_awake(&self) -> bool {
         let engine = self.processes("_engine").concat();
@@ -533,12 +561,12 @@ fn connect(place: &Place, add: &[&str]) -> Window {
     w.sees(&[
         "Which accounts may I use?",
         "signed in without hx",
-        "space turn on now",
+        "space turn on",
         "80 % left",
         "no limit",
     ]);
     w.types(" ");
-    w.sees(&["Claude 1 on", "enter go on", "space turn off now"]);
+    w.sees(&["Claude 1 on", "enter go on", "space turn off"]);
     for account in add {
         let number = if *account == "Claude" { 2 } else { 1 };
         adds(&mut w, account, number);
@@ -561,7 +589,7 @@ fn adds(w: &mut Window, vendor: &str, number: usize) {
     w.types("\r");
     w.sees(&["hx does not see your password.", "asks you to sign in."]);
     w.sees(&[&format!("{vendor} {number} is connected.")]);
-    w.sees(&["space turn off now"]);
+    w.sees(&["space turn off"]);
 }
 
 fn say_goal(w: &mut Window, name: &str) {
@@ -592,6 +620,8 @@ fn port_of(w: &mut Window) -> String {
     w.clicks("Settings");
     let screen = w.sees(&["Open the dashboard http://localhost:"]);
     w.types("\x1b");
+    // What is typed right after it would be read as one key with it.
+    w.sees_no_more("enter do it");
     let after = screen.split("localhost:").nth(1).unwrap();
     after.chars().take_while(char::is_ascii_digit).collect()
 }
@@ -636,6 +666,16 @@ fn a_feature_arrives_as_a_branch() {
     w.sees(&["Sent."]);
     let done = "It is on branch hx/add-an-export-of-the.";
     w.sees(&[done, "Both checks pass."]);
+    // This terminal does not say that the owner looks. What the keeper only said called nobody, and a
+    // program that fails holds up nothing.
+    place.until("a notification", || !place.shown().is_empty());
+    assert_eq!(place.shown(), "hx: shop | There is a result.\n");
+    place.until("its program is gone", || !place.has_zombie());
+    // What came of it can be read here.
+    w.clicks("It is on branch");
+    w.sees(&["t3.1, since the start", "+ echo name,count"]);
+    w.types("\x1b");
+    w.sees(&[done]);
 
     assert_eq!(
         place.results("t1.1"),
@@ -689,8 +729,13 @@ fn a_killed_engine_and_a_second_window_change_nothing() {
 #[test]
 fn a_proof_in_an_empty_folder_arrives_as_a_folder() {
     let place = Place::new("proof");
-    let w = walk(&place, "proof", &["ChatGPT"]);
+    let mut w = walk(&place, "proof", &["ChatGPT"]);
     w.sees(&["It is in the folder shop-prove-that-the-sum-of."]);
+    // The window stands in a folder that was made anew meanwhile.
+    fs::remove_dir(place.project()).unwrap();
+    fs::create_dir(place.project()).unwrap();
+    w.clicks("It is in the folder");
+    w.sees(&["t2.1, since the start 2 files, ", "step-2.txt +"]);
     let folder = place.top().join("shop-prove-that-the-sum-of");
     let step = |n| fs::read_to_string(folder.join(format!("step-{n}.txt"))).unwrap();
     assert!(step(1).contains("n = 2a") && step(2).contains("2(a + b)"));
@@ -704,23 +749,65 @@ fn a_proof_in_an_empty_folder_arrives_as_a_folder() {
     ends_it(&place, w);
 }
 
-/// Its own tool signs it out, and its number is not given again.
+/// The words, the image and the name of the file arrive together, and nothing else does.
+#[test]
+fn a_goal_begins_with_an_image_and_the_name_of_a_file() {
+    let place = Place::new("text");
+    fs::write(place.project().join("first-try.txt"), "x").unwrap();
+    let picture = place.top().join("a sketch.png");
+    fs::write(&picture, "picture").unwrap();
+    let mut w = connect(&place, &[]);
+    let drops = |w: &mut Window| {
+        let path = picture.display().to_string().replace(' ', "\\ ");
+        w.types(&format!("\x1b[200~{path}\x1b[201~"));
+    };
+    drops(&mut w);
+    w.types(", ");
+    drops(&mut w);
+    w.sees(&["[image 1], [image 2]"]);
+    w.types(&"\x7f".repeat("[image 2]".len()));
+    w.types("a story as in @ftry");
+    w.sees(&["enter select", "first-try.txt"]);
+    w.types("\r");
+    w.sees(&["enter start"]);
+    w.types("\r");
+    let said = "[image 1], a story as in @first-try.txt";
+    w.sees(&["Chat", said]);
+    let (_, goal) = place.with_ledger(|l| load_charter(l, GOAL));
+    assert_eq!(goal, said);
+    let kept = fs::read_dir(place.home().join("images")).unwrap();
+    let kept: Vec<_> = kept.map(|e| e.unwrap().path()).collect();
+    assert_eq!(kept, [place.home().join("images/1.png")]);
+    assert_eq!(fs::read(&kept[0]).unwrap(), b"picture");
+    ends_it(&place, w);
+}
+
+/// Its own tool signs it out. The next one takes its number, and its name is there again.
 #[test]
 fn an_account_is_removed() {
     let place = Place::new("text");
     let mut w = connect(&place, &[]);
     w.chooses("Accounts");
-    w.sees(&["space turn off now"]);
+    w.sees(&["space turn off"]);
     adds(&mut w, "Claude", 2);
     let accounts = place.root().join("accounts");
     assert!(accounts.join("claude-2/signed-in").exists());
+    w.types("r");
+    w.sees(&["enter save"]);
+    w.types("work\r");
+    w.sees(&["Claude work", "space turn off"]);
+    let names = place.root().join("names.json");
+    place.until("the name is remembered", || names.exists());
     w.types("x");
-    w.sees(&["Remove Claude 2?", "Keep it", "Remove it"]);
+    w.sees(&["Remove Claude work?", "Keep it", "Remove it"]);
     w.types("\x1b[C\r");
-    w.sees(&["Claude 2 is removed."]);
-    w.sees_no_more("Claude 2 ");
+    w.sees(&["Claude work is removed."]);
+    w.sees_no_more("Claude work ");
     assert!(!accounts.join("claude-2").exists());
-    adds(&mut w, "Claude", 3);
+    adds(&mut w, "Claude", 2);
+    w.sees(&["Claude work"]);
+    let has_address = |file: &Path| fs::read_to_string(file).unwrap().contains("me@");
+    assert!(!has_address(&names) && !has_address(&accounts.join("claude-2.json")));
     w.types("\x1b");
     w.sees(&["What do you want?"]);
     w.chooses("Leave");
@@ -742,6 +829,11 @@ fn a_text_needs_no_instrument() {
     w.types("\r");
     w.sees(&["Keeper: Claude, big, low."]);
     say_goal(&mut w, "text");
+    // The terminal says that the owner looks: nothing calls them.
+    w.types("\x1b[I");
+    let looks = || place.home().join("looked-at").exists();
+    w.sees(&["Chat Workers"]);
+    place.until("the sign of the window", looks);
     w.sees(&[
         "It is in the folder shop-write-a-short-story-about.",
         "tell me what she says",
@@ -750,8 +842,9 @@ fn a_text_needs_no_instrument() {
     w.types("She wants a cat in it.\r");
     let screen = w.sees(&["It is in the folder shop-write-a-short-story-about-2."]);
     assert!(!screen.contains("Last result"), "{screen}");
-    w.clicks("Instruments");
-    w.sees(&["The keeper decides by itself, without one."]);
+    w.clicks("Settings");
+    let screen = w.sees(&["enter do it"]);
+    assert!(!screen.contains("Instruments"), "{screen}");
     let story = |folder: &str| fs::read_to_string(place.top().join(folder).join("story.txt"));
     assert!(!story("shop-write-a-short-story-about")
         .unwrap()
@@ -766,6 +859,9 @@ fn a_text_needs_no_instrument() {
         s.model.as_deref() == Some("big") && s.effort.as_deref() == Some("low")
     };
     assert!(keepers.iter().all(is_chosen), "{keepers:?}");
+    w.types("\x1b[O");
+    place.until("the sign is gone", || !looks());
+    assert_eq!(place.shown(), "");
     ends_it(&place, w);
 }
 
@@ -822,6 +918,7 @@ fn a_call_and_a_queue_wake_the_keeper_and_a_page_shows_it() {
     };
     w.sees(&["An instrument is at work."]);
     assert_eq!(used(), "bench page queue");
+    w.sees(&["Watching queue"]);
     assert!(place.is_kept_awake());
     fs::write(place.top().join("home/machine-is-on"), "").unwrap();
     w.sees(&[
@@ -829,6 +926,7 @@ fn a_call_and_a_queue_wake_the_keeper_and_a_page_shows_it() {
         "Last result, t1.1: 42 steps in 12.5 s",
     ]);
     assert_eq!(used(), "bench page");
+    w.sees_no_more("Watching");
     let result = "42 steps in 12.5 s";
     assert_eq!(place.results("t1.1"), [("o1".into(), result.into())]);
     // Nothing but the page is left: the computer may go to sleep.
@@ -890,6 +988,9 @@ fn a_goal_goes_on_after_a_restart_of_the_computer() {
     w.sees(&["It is in the folder", "Settings Dashboard"]);
     assert_eq!(port_of(&mut w), port);
     assert_eq!(fs::read(place.login_file()).unwrap(), file);
+    // Also an engine that the login has started finds the stand-in.
+    place.until("a notification", || !place.shown().is_empty());
+    assert_eq!(place.shown(), "hx: shop | There is a result.\n");
 
     // What is stopped or over stays so.
     let nothing_starts = || {
@@ -939,12 +1040,14 @@ fn what_goes_wrong_costs_no_work() {
         [("o2".into(), "5 of 6".into())]
     );
 
-    w.clicks("Instruments");
+    w.chooses("Instruments");
     w.sees(&["The number in n, out of 6."]);
     w.types("\r");
     w.sees(&["What changed since ", "+echo \"$n of 6\""]);
     w.types("\x1b");
     w.sees(&["look", "back"]);
+    w.types("\x1b");
+    w.sees(&["enter do it"]);
     w.types("\x1b");
     w.sees(&["tab next page"]);
     ends_it(&place, w);

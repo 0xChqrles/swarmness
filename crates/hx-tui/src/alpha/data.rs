@@ -1,26 +1,40 @@
 //! What the window shows, read from the records of a goal. Nothing here writes.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use chrono::{DateTime, Utc};
-use hx_adapters::accounts::{self, can_start, Account, Want};
+use hx_adapters::accounts::{self, can_start, Account};
 use hx_bench::ask::clock;
 use hx_bench::common::usual;
 use hx_bench::engine::{Disk, RealDisk};
 use hx_bench::goal::find_goal;
+use hx_bench::images;
 use hx_bench::keeper_loop::{who_is_next, DISK_LEFT};
+use hx_bench::notices::are_on;
 use hx_bench::records::{is_engine_running, open_verified_ledger};
-use hx_bench::versions::what_it_starts_from;
+use hx_bench::versions::{git_here, what_it_starts_from};
 use hx_core::keeper::{
-    self, Call, GoalFile, Instrument, InstrumentState, Message, Role, Session, Task, PAGE,
+    self, Call, GoalFile, Instrument, InstrumentState, Message, Role, Session, Status, Task,
+    Version, PAGE,
 };
 use hx_core::Ledger;
 
+use crate::text::is_clean;
+
 /// The most that is shown of the files of an instrument, and of what changed in them.
 const PAPERS_MAX_BYTES: u64 = 256 * 1024;
+
+/// What hx keeps running for an instrument in use.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Service {
+    pub name: String,
+    /// Why it is down.
+    pub trouble: Option<String>,
+}
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct View {
@@ -30,14 +44,21 @@ pub struct View {
     pub others: Vec<Account>,
     /// Who the next keeper is asked to be, as [`accounts::Want::read`] reads it.
     pub keeper: Option<String>,
+    /// The owner has turned the notifications off.
+    pub is_quiet: bool,
     pub home: Option<PathBuf>,
     pub goal: Option<String>,
     /// When the owner put the goal in other words.
     pub goal_at: Option<DateTime<Utc>>,
     pub messages: Vec<Message>,
+    /// The highest number that an image of the goal has, 0 without any.
+    pub last_image: u32,
     /// From when to when the talk went a way that the owner has taken back.
     pub forgotten: Vec<(DateTime<Utc>, DateTime<Utc>)>,
+    /// Where the goal stands, as the keeper said it last.
+    pub status: Option<Status>,
     pub tasks: Vec<Task>,
+    pub versions: Vec<Version>,
     pub sessions: Vec<Session>,
     /// The history of all of them, the newest last.
     pub instruments: Vec<Instrument>,
@@ -48,6 +69,8 @@ pub struct View {
     pub port: Option<u16>,
     /// Why it does not answer there.
     pub page_trouble: Option<String>,
+    /// The services beside the page, also while the goal is stopped.
+    pub services: Vec<Service>,
     pub stopped: bool,
     pub running: bool,
     pub trouble: Option<String>,
@@ -60,14 +83,10 @@ pub fn read(root: &Path, project: &Path) -> io::Result<View> {
         None => View::default(),
     };
     let all = accounts::load(root).map_err(io::Error::other)?;
-    let is_there = |who: &String| {
-        let named = Want::read(who).and_then(|want| want.account);
-        named.is_none_or(|id| all.iter().any(|a| a.id == id))
-    };
     let choice = accounts::keeper_choice(root).map_err(io::Error::other)?;
     let last = view.sessions.iter().rev().find(|s| s.role == Role::Keeper);
-    // Instead of one that was removed any other one serves.
-    view.keeper = who_is_next(last, choice.as_ref()).filter(is_there);
+    view.keeper = who_is_next(last, choice.as_ref());
+    view.is_quiet = !are_on(root);
     (view.accounts, view.others) = all.into_iter().partition(|a| a.selected);
     Ok(view)
 }
@@ -79,11 +98,11 @@ pub fn read_goal(home: &Path) -> io::Result<View> {
     let file: GoalFile = serde_json::from_slice(&fs::read(home.join("goal.json"))?)?;
     view.stopped = home.join("STOP").exists();
     let serves = |o: &&Instrument| can_start(&home.join("instruments").join(&o.id).join("serve"));
-    let in_use = keeper::in_use(&view.instruments);
-    let page = in_use.into_iter().find(|o| o.name == PAGE).filter(serves);
-    view.has_page = page.is_some();
+    let in_use = keeper::in_use(&view.instruments).into_iter();
+    let (page, others): (Vec<_>, Vec<_>) = in_use.filter(serves).partition(|o| o.name == PAGE);
+    view.has_page = !page.is_empty();
     let port = file.ports.get(PAGE).copied();
-    view.port = port.filter(|_| page.is_some() && !view.stopped);
+    view.port = port.filter(|_| view.has_page && !view.stopped);
     view.running = is_engine_running(home);
     let trouble = |file: &str| {
         let said = fs::read_to_string(home.join(file)).unwrap_or_default();
@@ -95,7 +114,14 @@ pub fn read_goal(home: &Path) -> io::Result<View> {
     view.trouble = trouble("log/trouble")
         .filter(|_| !view.running)
         .or(is_full.then_some(full));
-    view.page_trouble = trouble("services/page/trouble");
+    let of = |name: &str| trouble(&format!("services/{name}/trouble"));
+    view.page_trouble = of(PAGE);
+    let services = others.into_iter().map(|o| Service {
+        name: o.name.clone(),
+        trouble: of(&o.name),
+    });
+    view.services = services.collect();
+    view.last_image = images::last(home);
     view.home = Some(home.to_path_buf());
     Ok(view)
 }
@@ -107,7 +133,9 @@ fn records(l: &Ledger) -> hx_core::Result<View> {
         goal_at: talk.goal_at,
         messages: talk.messages,
         forgotten: talk.forgotten,
+        status: keeper::status(l)?,
         tasks: keeper::tasks(l)?,
+        versions: keeper::versions(l)?,
         sessions: keeper::sessions(l)?,
         instruments: keeper::instruments(l)?,
         calls: keeper::calls(l)?,
@@ -176,6 +204,57 @@ fn file_text(file: &Path, left: &mut u64) -> String {
         (Ok(content), _) => content.trim_end().to_string(),
         (Err(_), _) => "It is not a text.".to_string(),
     }
+}
+
+/// The most files of a project that are looked at. PROPOSED.
+pub const MOST_FILES: usize = 100_000;
+
+/// The files of a project by their paths in it, to name them: those that git tracks and new ones,
+/// without what it ignores for the owner. Without git all of them but the hidden ones.
+pub fn files_of(project: &Path, most: usize) -> Vec<String> {
+    let mut git = git_here();
+    // A question changes nothing in the project, and starts no program that its settings name.
+    git.args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"])
+        .arg(project)
+        .args(["ls-files", "-z", "-c", "-o", "--exclude-standard"]);
+    let named = git.output().map(|out| out.stdout).unwrap_or_default();
+    let named = String::from_utf8_lossy(&named);
+    let named = named.split('\0').filter(|name| !name.is_empty());
+    let mut files: Vec<String> = named.map(String::from).collect();
+    if files.is_empty() {
+        files = walk(project, most);
+    }
+    // git names the new ones first, and a folder of them could leave no room for the others.
+    files.sort_by_cached_key(|name| name.matches('/').count());
+    files.truncate(most);
+    // One with such a letter in its name cannot be typed.
+    files.retain(|name| is_clean(name));
+    files.sort_unstable();
+    files.dedup();
+    files
+}
+
+/// Folder by folder, so that those near the top are there when it is too much.
+fn walk(project: &Path, most: usize) -> Vec<String> {
+    let (mut files, mut folders) = (Vec::new(), VecDeque::from([PathBuf::new()]));
+    let mut seen = 0;
+    while let Some(folder) = folders.pop_front() {
+        for entry in fs::read_dir(project.join(&folder)).into_iter().flatten() {
+            seen += 1;
+            if seen > most {
+                return files;
+            }
+            let Ok(entry) = entry else { continue };
+            let name = folder.join(entry.file_name());
+            let is_hidden = entry.file_name().as_encoded_bytes().starts_with(b".");
+            match entry.file_type() {
+                _ if is_hidden => {}
+                Ok(kind) if kind.is_dir() => folders.push_back(name),
+                _ => files.extend(name.to_str().map(String::from)),
+            }
+        }
+    }
+    files
 }
 
 /// Where the work would start, in words, as `start_goal` would start it.

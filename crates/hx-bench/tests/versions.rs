@@ -7,6 +7,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use hx_adapters::activity::Changed;
 use hx_bench::goal::{find_goal, start_goal};
 use hx_bench::versions::{project_of, what_it_starts_from, HandedOver, Kept, Versions};
 use hx_core::keeper::{tasks, versions, GoalFile, GOAL};
@@ -545,4 +546,163 @@ fn a_place_that_is_no_project_and_a_failed_start_leave_nothing() {
     let goals = fs::read_dir(place.root().join("goals")).unwrap();
     let left = goals.flat_map(|g| fs::read_dir(g.unwrap().path()).unwrap());
     assert_eq!(left.count(), 0);
+}
+
+fn same(line: &str) -> Changed {
+    Changed::Same(line.to_string())
+}
+
+fn out(line: &str) -> Changed {
+    Changed::Out(line.to_string())
+}
+
+fn come(line: &str) -> Changed {
+    Changed::In(line.to_string())
+}
+
+/// With git and without: each file with its numbers and its own lines, whatever it is called.
+#[test]
+fn what_a_version_changed_can_be_read() {
+    let long: String = (1..=20).map(|n| format!("{n}\n")).collect();
+    let files = [
+        ("a.txt", long.as_str()),
+        ("b", "it was a file\n"),
+        ("old", "one\ntwo\nthree\nfour\n"),
+        ("z", "-- a\n"),
+    ];
+    let without = Place::new();
+    write(&without.project(), &files);
+    for place in [Place::with_commit(&files), without] {
+        let (_, v) = place.start();
+        let work = place.path("w");
+        v.copy("t0", &work).unwrap();
+        let changed = long.replace("\n2\n", "\ntwo\n").replace("\n19\n", "\n");
+        write(
+            &work,
+            &[("a.txt", &changed), ("z", "++ b"), ("n\new", "é\r\n")],
+        );
+        fs::remove_file(work.join("b")).unwrap();
+        symlink("/etc", work.join("b")).unwrap();
+        fs::rename(work.join("old"), work.join("new name")).unwrap();
+        fs::write(work.join("picture"), b"\0\x01").unwrap();
+        keep(&v, &work, None, "t1.1");
+
+        let all = v.changes("t0", "t1.1").unwrap();
+        let files = all.files.iter().map(|f| {
+            let was = f.was.as_deref();
+            (f.name.as_str(), was, f.numbers)
+        });
+        assert_eq!(
+            files.collect::<Vec<_>>(),
+            [
+                ("a.txt", None, Some((1, 2))),
+                ("b", None, Some((1, 1))),
+                ("n\new", None, Some((1, 0))),
+                ("new name", Some("old"), Some((0, 0))),
+                ("picture", None, None),
+                ("z", None, Some((1, 1))),
+            ]
+        );
+        assert_eq!((all.count, all.come, all.gone), (6, 4, 4));
+        assert_eq!(all.missing(), 0);
+        let lines = |n: usize| all.files[n].lines.as_slice();
+        let mut first = vec![same("1"), out("2"), come("two"), same("3"), same("4")];
+        first.extend([same("5"), Changed::Gap, same("16"), same("17"), same("18")]);
+        first.extend([out("19"), same("20")]);
+        assert_eq!(lines(0), first);
+        assert_eq!(lines(1), [out("it was a file"), come("/etc")]);
+        assert_eq!(lines(2), [come("é\r")]);
+        assert_eq!((lines(3), lines(4)), (&[][..], &[][..]));
+        assert_eq!(lines(5), [out("-- a"), come("++ b")]);
+
+        assert_eq!(v.changes("t1.1", "t1.1").unwrap().count, 0);
+        let said = v.changes("t0", "t9.1").unwrap_err().to_string();
+        assert!(said.contains("hx/t9.1") && !said.contains('\n'), "{said}");
+    }
+}
+
+/// Two files with another name now, for which git writes the same first line.
+#[test]
+fn the_lines_of_a_change_stand_under_their_own_file() {
+    let thirty = |word: &str| -> String { (1..=30).map(|n| format!("{word} {n}\n")).collect() };
+    let (one, two) = (thirty("one"), thirty("two"));
+    let place = Place::with_commit(&[("p b/q", &one), ("p", &two), ("z", "z\n")]);
+    let (_, v) = place.start();
+    let work = place.path("w");
+    v.copy("t0", &work).unwrap();
+    fs::remove_file(work.join("p")).unwrap();
+    fs::remove_dir_all(work.join("p b")).unwrap();
+    let (one, two) = (one + "ONE\n", two + "TWO\n");
+    write(&work, &[("r", &one), ("q b/r", &two), ("z", "new z\n")]);
+    keep(&v, &work, None, "t1.1");
+    let all = v.changes("t0", "t1.1").unwrap();
+    let changed = all.files.iter().map(|f| {
+        let lines = f.lines.iter().filter(|l| !matches!(l, Changed::Same(_)));
+        (f.name.as_str(), f.was.as_deref(), lines.cloned().collect())
+    });
+    let changed: Vec<(&str, Option<&str>, Vec<Changed>)> = changed.collect();
+    assert_eq!(
+        changed,
+        [
+            ("q b/r", Some("p"), vec![come("TWO")]),
+            ("r", Some("p b/q"), vec![come("ONE")]),
+            ("z", None, vec![out("z"), come("new z")]),
+        ]
+    );
+}
+
+#[test]
+fn reading_what_changed_starts_no_program() {
+    let place = Place::with_commit(&[("a", "a\n")]);
+    let (home, v) = place.start();
+    let work = place.path("w");
+    v.copy("t0", &work).unwrap();
+    write(&work, &[("a", "b\n"), (".gitattributes", "* diff=x\n")]);
+    keep(&v, &work, None, "t1.1");
+    // Even where the settings name one.
+    let (repo, ran) = (home.join("versions.git"), place.path("ran"));
+    let program = place.path("program");
+    fs::write(&program, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    write(&repo, &[("info/attributes", "* diff=x\n")]);
+    for setting in ["diff.x.command", "diff.x.textconv", "diff.external"] {
+        git_in(&repo, &["config", setting, program.to_str().unwrap()]);
+    }
+    let all = v.changes("t0", "t1.1").unwrap();
+    assert_eq!(all.files[1].lines, [out("a"), come("b")]);
+    assert!(!ran.exists());
+    // The program is one that git would start.
+    git_in(&repo, &["diff", "--ext-diff", "hx/t0", "hx/t1.1"]);
+    assert!(ran.exists());
+}
+
+#[test]
+fn of_a_large_change_the_beginning_is_read_and_the_rest_counted() {
+    let place = Place::new();
+    let (_, v) = place.start();
+    let work = place.path("w");
+    v.copy("t0", &work).unwrap();
+    let line = "x".repeat(99);
+    let long = format!("{line}\n").repeat(1000);
+    for n in 0..205 {
+        write(&work, &[(&format!("{n:03}"), &long)]);
+    }
+    keep(&v, &work, None, "t1.1");
+    let all = v.changes("t0", "t1.1").unwrap();
+    assert_eq!((all.files.len(), all.count), (200, 205));
+    assert_eq!((all.come, all.gone), (205_000, 0));
+    let shown: Vec<_> = all.files.iter().flat_map(|f| &f.lines).collect();
+    assert!((2_500..2_650).contains(&shown.len()), "{}", shown.len());
+    assert!(shown.iter().all(|l| **l == come(&line)), "none is cut");
+    assert_eq!(all.missing(), 205_000 - shown.len());
+
+    // One line that is longer than all that is read.
+    for n in 0..205 {
+        fs::remove_file(work.join(format!("{n:03}"))).unwrap();
+    }
+    write(&work, &[("one", &"y".repeat(3_000_000))]);
+    keep(&v, &work, None, "t1.2");
+    let all = v.changes("t0", "t1.2").unwrap();
+    assert_eq!((all.files[0].numbers, all.missing()), (Some((1, 0)), 1));
+    assert_eq!(all.files[0].lines, []);
 }

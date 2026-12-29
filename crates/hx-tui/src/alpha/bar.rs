@@ -75,7 +75,6 @@ impl Look {
         match tab {
             _ if !self.is_short || is_front => tab.words(),
             Tab::Workers => "Work",
-            Tab::Instruments => "Instr",
             Tab::Accounts => "Accts",
             Tab::Settings => "Set",
             Tab::Chat => tab.words(),
@@ -124,8 +123,11 @@ pub(super) fn draw(app: &mut App, buf: &mut Buffer, area: Rect, has_side: bool) 
         true => room,
         false => corner(app, buf, top, end),
     };
-    // A question is answered first: they do nothing then.
-    if end + 4 + KEYS_WIDE + 2 > room || matches!(app.front, Front::Asking(_)) {
+    // A question is answered first and a name is ended: they do nothing then. While files are offered
+    // Tab takes one.
+    let is_first = matches!(app.front, Front::Asking(_) | Front::Naming(..));
+    let is_theirs = is_first || !app.names.fit.is_empty();
+    if end + 4 + KEYS_WIDE + 2 > room || is_theirs {
         return false;
     }
     let names = row(top, (top.height - 1) / 2);

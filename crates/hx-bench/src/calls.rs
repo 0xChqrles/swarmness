@@ -284,7 +284,7 @@ fn end_groups(groups: &[u32]) {
     });
 }
 
-fn how_it_ended(status: ExitStatus) -> String {
+pub(crate) fn how_it_ended(status: ExitStatus) -> String {
     use std::os::unix::process::ExitStatusExt;
     match (status.code(), status.signal()) {
         (Some(0), _) => ENDED.to_string(),

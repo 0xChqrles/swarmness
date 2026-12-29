@@ -3,10 +3,10 @@
 //! hx never sees a sign-in. It gives every account its own folder, starts the tool's own login
 //! command there, and asks the tool afterwards whether it worked.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, DirBuilder, File};
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, TimeDelta, Utc};
 use fs2::FileExt;
 use hx_core::keeper::SessionEnd;
+use hx_core::sha256_hex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -28,8 +29,11 @@ use crate::env::{
 };
 use crate::error::{AdapterError, Result};
 use crate::folders::remove_tree_force;
+use crate::setup::share_setup;
+use crate::stream::Billing;
 use crate::types::{
-    LimitWhat, NormalEventKind, ParsedStream, ProviderKind, QuotaProbeRow, OF_OTHERS, PAID_USAGE,
+    LimitWhat, NormalEventKind, ParsedStream, ProviderKind, QuotaProbeRow, OF_MODEL, OF_OTHERS,
+    PAID_UNSAID, PAID_USAGE, UNNAMED,
 };
 
 /// Also the order in which accounts are listed.
@@ -37,12 +41,22 @@ pub const VENDORS: [ProviderKind; 3] =
     [ProviderKind::Claude, ProviderKind::Codex, ProviderKind::Agy];
 
 /// How long an account rests when nobody said when it opens again (PROPOSED).
-const REST: TimeDelta = TimeDelta::minutes(10);
+pub const REST: TimeDelta = TimeDelta::minutes(10);
 
 /// Why an account rests after a session that failed.
 pub const FAILED_LAST: &str = "the last session failed";
 /// Why it is closed after one that used it up.
 pub const LIMIT_REACHED: &str = "limit reached";
+
+/// An account whose vendor bills what comes after the plan counts as used up with so much of a limit
+/// used. PROPOSED.
+pub const PLAN_ENDS: f64 = 0.90;
+/// Why it is closed then.
+pub const STOPPED_EARLY: &str = "little of the plan is left, and what comes after it is billed";
+/// Why it is not used while its tool gives no number.
+pub const NO_NUMBER: &str = "paid usage is on, and it is not known how much is left";
+/// Why it is closed after a session that the plan did not cover.
+pub const BILLED: &str = "usage beyond the plan was billed";
 
 /// How long a tool may take to answer a question about itself, and then to end.
 const ANSWER: Duration = Duration::from_secs(30);
@@ -65,6 +79,10 @@ pub struct Account {
     /// When the owner signed in here last. A session from before then says nothing about it.
     #[serde(default)]
     pub signed_in_at: Option<DateTime<Utc>>,
+    /// When its tool said last that it is signed out: a session of it, or the answer to the question
+    /// that follows. A tool without a connection says so too, so it is asked again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_out_at: Option<DateTime<Utc>>,
     /// The sign-in that the tool has on this computer anyway. hx names no folder to the tool then: to
     /// name the usual one is not the same.
     #[serde(default)]
@@ -77,6 +95,10 @@ pub struct Account {
     pub stop: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removal: Option<Removal>,
+    /// What the owner calls it. `None`: nothing. An empty one was taken away, and is still to be
+    /// forgotten in [`Names`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub limits: Limits,
 }
 
@@ -87,7 +109,7 @@ pub struct Account {
 pub enum Removal {
     /// It is not used any more, and its tool may still be signed in.
     Begun,
-    /// Only its record is left, so that no id is given twice: old goals name accounts by their id.
+    /// Only its record is left. Its number is free, and the next account of the vendor takes it.
     Done,
 }
 
@@ -118,11 +140,17 @@ pub struct Limits {
     /// When the tool was last asked about its limits.
     #[serde(default)]
     pub read_at: Option<DateTime<Utc>>,
-    /// The vendor said then that it would bill usage beyond the plan.
+    /// When a session last said how much is used, on an account with paid usage. A reading that began
+    /// before that is older.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said_at: Option<DateTime<Utc>>,
+    /// The vendor would bill usage beyond the plan. An hx from before does not use the account at all
+    /// then.
     #[serde(default)]
     pub is_paid: bool,
     /// By model as it was named; `""` when none was named. A failure of a session with an effort
-    /// closes only `MODEL@EFFORT`: it may be the effort that the tool did not take.
+    /// closes only `MODEL@EFFORT`: it may be the effort that the tool did not take. One that begins with
+    /// [`OF_MODEL`] is for every model that this name fits.
     pub closed: BTreeMap<String, Closed>,
 }
 
@@ -174,12 +202,25 @@ impl Limits {
         known.max_by(|(_, x), (_, y)| x.used.total_cmp(&y.used))
     }
 
+    /// The limits that count for every model, also after their reset. For Claude any other name is that
+    /// of a single model.
+    fn of_plan(&self, vendor: ProviderKind) -> Vec<Window> {
+        let counts = |name: &str| {
+            vendor != ProviderKind::Claude || [FIVE_HOURS, WEEK].contains(&name_of_window(name))
+        };
+        let named = self.windows.iter().filter(|(name, _)| counts(name));
+        let resets_at = self.resets_at;
+        let fullest = self.used.map(|used| Window { used, resets_at });
+        let fullest = fullest.filter(|_| self.windows.is_empty());
+        named.map(|(_, w)| *w).chain(fullest).collect()
+    }
+
     /// Whether the plan has 5 hours at all. Only a whole answer with a number for the week, and with
     /// nothing else of the plan, says that it has none: a limit by another name could be the 5 hours.
     /// 5 hours without a number, or that are over, are there.
     fn note_plan(&mut self, seen: &[QuotaProbeRow], is_all: bool) {
-        let of_plan =
-            |row: &&QuotaProbeRow| row.window != PAID_USAGE && !row.window.starts_with(OF_OTHERS);
+        let beside = [PAID_USAGE, PAID_UNSAID, OF_OTHERS, OF_MODEL];
+        let of_plan = |row: &&QuotaProbeRow| !beside.iter().any(|b| row.window.starts_with(b));
         let of_plan: Vec<_> = seen.iter().filter(of_plan).collect();
         let is = |row: &QuotaProbeRow, name| name_of_window(&row.window) == name;
         if of_plan.iter().any(|row| is(row, FIVE_HOURS)) {
@@ -214,31 +255,115 @@ pub struct Closed {
     pub why: String,
 }
 
+impl Closed {
+    /// Whether it is about usage that is billed.
+    fn is_billing(&self) -> bool {
+        [STOPPED_EARLY, BILLED].contains(&&*self.why)
+    }
+}
+
 impl Account {
+    /// `Claude work`, when the owner gave it a name.
+    pub fn full_name(&self) -> Option<String> {
+        let name = self.name.as_deref().filter(|name| !name.is_empty())?;
+        Some(format!("{} {name}", shown(self.vendor)))
+    }
+
+    /// Why nothing may run on an account whose vendor bills what comes after the plan, and until when: so
+    /// little of the plan is left, or nobody knows how much. Without the time of a reset the tool is
+    /// asked again after a rest.
+    pub fn outside_plan(&self, now: DateTime<Utc>) -> Option<Closed> {
+        if !self.limits.is_paid {
+            return None;
+        }
+        let rested = self.limits.read_at.map_or(now, |at| at.min(now) + REST);
+        let all = self.limits.of_plan(self.vendor);
+        let full = all.iter().filter(|w| w.used >= PLAN_ENDS && w.holds(now));
+        let (until, why) = match full.map(|w| w.resets_at.unwrap_or(rested)).max() {
+            Some(until) => (until, STOPPED_EARLY),
+            None if all.is_empty() => (rested, NO_NUMBER),
+            None => return None,
+        };
+        let why = why.to_string();
+        Some(Closed { until, why })
+    }
+
+    /// The same for a session with that model, which can be closed alone. Whichever lasts longest, and of
+    /// two that end together the one that was billed.
+    pub fn beyond_plan(&self, model: &str, now: DateTime<Utc>) -> Option<Closed> {
+        // `Big 5` and `claude-big-5`, or only `big`.
+        let plain = |name: &str| {
+            let letters = name.chars().filter(|c| c.is_alphanumeric());
+            letters.collect::<String>().to_lowercase()
+        };
+        let asked = plain(model);
+        let fits = |of: String| !asked.is_empty() && (asked.contains(&of) || of.contains(&asked));
+        let is_for = |name: &str| match name.strip_prefix(OF_MODEL) {
+            Some(of) => fits(plain(of)),
+            None => name == model,
+        };
+        let closed = self.limits.closed.iter();
+        let closed = closed.filter(|(name, c)| is_for(name) && c.until > now && c.is_billing());
+        let closed = closed.map(|(_, c)| c.clone());
+        let all = closed.chain(self.outside_plan(now));
+        all.max_by_key(|c| (c.until, c.why == BILLED))
+    }
+
+    /// Paid usage is on, and nobody knows what is left of the plan.
+    fn is_unknown(&self) -> bool {
+        self.limits.is_paid && self.limits.of_plan(self.vendor).is_empty()
+    }
+
     fn closed(&self, model: &str, now: DateTime<Utc>) -> Option<&Closed> {
         self.limits.closed.get(model).filter(|c| c.until > now)
     }
 
-    /// For a model, and for the effort if one is named: whichever lasts longer.
-    fn closed_for(&self, want: Option<&Want>, now: DateTime<Utc>) -> Option<&Closed> {
+    /// As a whole, for a model, and for the effort if one is named: whichever lasts longest.
+    fn closed_for(&self, want: Option<&Want>, now: DateTime<Utc>) -> Option<Closed> {
         let model = want.and_then(|w| w.model.as_deref()).unwrap_or("");
         let effort = want.and_then(|w| w.effort.as_deref());
         let with_effort = effort.and_then(|e| self.closed(&format!("{model}@{e}"), now));
         self.closed(model, now)
             .into_iter()
             .chain(with_effort)
+            .cloned()
+            .chain(self.beyond_plan(model, now).filter(|c| c.until > now))
             .max_by_key(|c| c.until)
     }
 
-    /// Until when hx does not even ask again whether paid usage is still on.
-    fn paid_until(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        let until = self.limits.read_at? + REST;
-        (self.limits.is_paid && until > now).then_some(until)
+    /// A longer time that is known already stays.
+    fn close(&mut self, model: &str, until: DateTime<Utc>, why: &str, now: DateTime<Utc>) {
+        if self.closed(model, now).is_none_or(|c| c.until < until) {
+            let why = why.to_string();
+            let closed = Closed { until, why };
+            self.limits.closed.insert(model.to_string(), closed);
+        }
     }
 
     /// Whether the tool has to be asked about its limits before a session starts.
     pub fn is_unread(&self, now: DateTime<Utc>) -> bool {
-        self.limits.read_at.is_none_or(|at| at + REST <= now)
+        self.is_older(REST, now)
+    }
+
+    /// Whether the last reading is as old as that. One from the future is not known to be younger: the
+    /// clock was wrong then. Another engine can be a little ahead.
+    pub fn is_older(&self, than: TimeDelta, now: DateTime<Utc>) -> bool {
+        let age = self.limits.read_at.map(|at| now - at);
+        age.is_none_or(|age| age >= than || age < -TimeDelta::minutes(1))
+    }
+
+    /// Whether its tool has to be asked if it is signed in after all.
+    pub fn may_be_back(&self, now: DateTime<Utc>) -> bool {
+        let has_rested = self.signed_out_at.is_none_or(|at| at + REST <= now);
+        !self.signed_in && self.removal.is_none() && has_rested
+    }
+
+    /// Notes what the tool answered then. The owner may have signed in or removed it meanwhile.
+    pub fn note_sign_in(&mut self, is_signed_in: bool, now: DateTime<Utc>) {
+        if self.may_be_back(now) {
+            self.signed_in = is_signed_in;
+            self.signed_out_at = (!is_signed_in).then_some(now);
+        }
     }
 
     fn used(&self, now: DateTime<Utc>) -> f64 {
@@ -309,8 +434,13 @@ impl Want {
     /// Whether one of those accounts is usable, now or when a limit ends. Else nothing changes
     /// before the owner does something.
     pub fn can_be_met(&self, all: &[Account]) -> bool {
-        let is_usable = |a: &Account| a.signed_in && !a.limits.is_paid;
-        all.iter().any(|a| self.fits(&a.id) && is_usable(a))
+        all.iter().any(|a| self.fits(&a.id) && a.signed_in)
+    }
+
+    /// The same, but not when all that could come is a number that a tool may never give.
+    pub fn will_be_met(&self, all: &[Account]) -> bool {
+        let known: Vec<_> = all.iter().filter(|a| !a.is_unknown()).cloned().collect();
+        self.can_be_met(&known)
     }
 }
 
@@ -364,17 +494,10 @@ pub fn pick(
     if signed_in.is_empty() {
         return wait(None, &format!("{} is signed out", first.id));
     }
-    let unpaid: Vec<&Account> = signed_in
-        .iter()
-        .copied()
-        .filter(|a| a.paid_until(now).is_none())
-        .collect();
-    if unpaid.is_empty() {
-        let next = signed_in.iter().filter_map(|a| a.paid_until(now)).min();
-        return wait(next, "paid extra usage is on");
-    }
     let sessions = |a: &Account| running.get(&a.id).copied().unwrap_or_default();
-    let open = unpaid.iter().filter(|a| a.closed_for(want, now).is_none());
+    let open = signed_in
+        .iter()
+        .filter(|a| a.closed_for(want, now).is_none());
     let next = open.min_by(|a, b| {
         sessions(a)
             .cmp(&sessions(b))
@@ -384,9 +507,10 @@ pub fn pick(
     if let Some(next) = next {
         return Pick::Use(next.id.clone());
     }
-    let closed = unpaid.iter().filter_map(|a| a.closed_for(want, now));
+    let closed = signed_in.iter().filter_map(|a| a.closed_for(want, now));
     let next = closed.min_by_key(|c| c.until);
-    wait(next.map(|c| c.until), next.map_or("", |c| &c.why))
+    let until = next.as_ref().map(|c| c.until);
+    wait(until, next.as_ref().map_or("", |c| &c.why))
 }
 
 type Windows = BTreeMap<String, Window>;
@@ -421,23 +545,139 @@ fn windows(seen: &[QuotaProbeRow], now: DateTime<Utc>) -> (Windows, Windows) {
     (own, others)
 }
 
-/// Notes what the tool answered when it was asked about its limits.
+/// Notes what the tool answered when it was asked about its limits, `now` being when it was asked.
 pub fn note_limits(a: &mut Account, answer: &[QuotaProbeRow], now: DateTime<Utc>) {
-    a.limits.read_at = Some(now);
-    a.limits.is_paid = answer.iter().any(|row| row.window == PAID_USAGE);
+    let says = |what: &str| answer.iter().any(|row| row.window == what);
+    // What a session said meanwhile is newer. A time far ahead is that of a clock that was wrong.
+    let is_meanwhile = |at: DateTime<Utc>| at > now && at < now + TimeDelta::minutes(1);
+    let is_late = a.limits.said_at.is_some_and(is_meanwhile);
+    let is_paid = says(PAID_USAGE) || (a.limits.is_paid && (is_late || says(PAID_UNSAID)));
+    a.limits.is_paid = is_paid;
     a.limits.note_plan(answer, true);
-    let (own, others) = windows(answer, now);
+    let mut answer = answer.to_vec();
+    if is_paid {
+        // A limit that the tool names now is not over, whatever this clock says.
+        let resets = answer.iter_mut().map(|row| &mut row.resets_at);
+        resets.for_each(|at| *at = at.filter(|at| *at > now));
+    }
+    let (mut own, others) = windows(&answer, now);
     if !others.is_empty() {
         a.limits.others = others;
     }
+    a.note_models(&answer, now);
+    if is_late {
+        for (name, said) in &a.limits.windows {
+            let read = own.entry(name.clone()).or_insert(*said);
+            if said.used > read.used {
+                *read = *said;
+            }
+        }
+    }
+    // One without a number can be as good as used up.
+    let lacks = |row: &QuotaProbeRow| {
+        let name = name_of_window(&row.window);
+        let counts =
+            a.vendor != ProviderKind::Claude || [FIVE_HOURS, WEEK, UNNAMED].contains(&name);
+        let is_limit = ![PAID_USAGE, PAID_UNSAID].contains(&name) && !name.starts_with(OF_MODEL);
+        row.used_fraction.is_none() && counts && is_limit
+    };
+    let is_unknown = own.is_empty() || answer.iter().any(lacks);
+    if is_paid && is_unknown && own.values().all(|w| w.used < PLAN_ENDS) {
+        return note_no_answer(a, now);
+    }
     a.limits.note(own, true, now);
+    if is_late {
+        return;
+    }
+    let is_first = a.limits.read_at.replace(now).is_none();
+    // Only now it is known that a session was billed because the plan was used up, and not its model.
+    let full = a.outside_plan(now).filter(|_| is_first);
+    if let Some(full) = full {
+        let billed = a.limits.closed.values_mut().filter(|c| c.why == BILLED);
+        billed.for_each(|c| c.until = c.until.min(full.until));
+    }
+}
+
+impl Account {
+    /// Closes the models whose own limit is as good as used up, where what comes after it is billed.
+    fn note_models(&mut self, answer: &[QuotaProbeRow], now: DateTime<Utc>) {
+        let is_paid = self.limits.is_paid;
+        // With paid usage off they are used to their end.
+        let stays = |name: &String, c: &mut Closed| {
+            !name.starts_with(OF_MODEL) && (is_paid || c.why != STOPPED_EARLY)
+        };
+        self.limits.closed.retain(stays);
+        let is_full = |row: &&QuotaProbeRow| row.used_fraction.is_some_and(|u| u >= PLAN_ENDS);
+        let full = answer.iter().filter(is_full).filter(|_| is_paid);
+        for row in full.filter(|row| row.window.starts_with(OF_MODEL)) {
+            let until = row.resets_at.unwrap_or(now + REST);
+            self.close(&row.window, until, STOPPED_EARLY, now);
+        }
+    }
+}
+
+/// Notes that the tool gave no number. Where usage beyond the plan is billed an old one does not count
+/// any more then: nobody knows what is left.
+pub fn note_no_answer(a: &mut Account, now: DateTime<Utc>) {
+    if a.limits.is_paid && a.is_unread(now) {
+        a.limits.windows.clear();
+        (a.limits.used, a.limits.resets_at) = (None, None);
+        a.limits.read_at = Some(now);
+    }
+}
+
+/// Notes what a line of a session says about usage that is billed, and `true` when that session has to
+/// end: it is billed already, or the limit of its model is as good as used up. What it says about the
+/// whole plan is noted like a reading ([`Account::outside_plan`]).
+pub fn note_billing(a: &mut Account, model: &str, said: &Billing, now: DateTime<Utc>) -> bool {
+    a.limits.is_paid |= said.is_on;
+    if !a.limits.is_paid {
+        return false;
+    }
+    // One line does not name every limit, and a plan that is used up need not be in it: the tool is
+    // asked before anything else starts.
+    if said.is_used || a.is_unknown() {
+        a.limits.read_at = None;
+    }
+    a.limits.said_at = Some(now);
+    let is_of_plan = |row: &&QuotaProbeRow| [FIVE_HOURS, WEEK].contains(&&*row.window);
+    let of_plan: Vec<_> = said.limits.iter().filter(is_of_plan).cloned().collect();
+    a.limits.note(windows(&of_plan, now).0, false, now);
+
+    let is_full = |row: &&QuotaProbeRow| row.used_fraction.is_some_and(|used| used >= PLAN_ENDS);
+    let full = said.limits.iter().filter(is_full);
+    let is_over = full.clone().any(|row| !is_of_plan(&row));
+    if !said.is_used && !is_over {
+        return false;
+    }
+    let known = a.limits.windows.values();
+    let known_full = known.clone().filter(|w| w.used >= PLAN_ENDS);
+    let mut resets: Vec<_> = full.filter_map(|row| row.resets_at).collect();
+    resets.extend(known_full.filter_map(|w| w.resets_at));
+    if resets.is_empty() {
+        // What is billed although there is room is not in the plan: then the last reset that is known.
+        resets.extend(said.limits.iter().filter_map(|row| row.resets_at));
+        resets.extend(known.filter_map(|w| w.resets_at));
+    }
+    let until = resets.into_iter().max().filter(|t| *t > now);
+    let until = until.unwrap_or(now + REST);
+    if said.is_used {
+        // Whatever closed it before: the sessions of every goal end by this word.
+        let before = a.closed(model, now).map(|c| c.until);
+        let until = before.map_or(until, |before| before.max(until));
+        let why = BILLED.to_string();
+        let closed = Closed { until, why };
+        a.limits.closed.insert(model.to_string(), closed);
+    } else {
+        a.close(model, until, STOPPED_EARLY, now);
+    }
+    true
 }
 
 /// What a session that ended says about its account. `model` as it was named, `""` for none.
 pub fn after(
     a: &mut Account,
     model: &str,
-    started: DateTime<Utc>,
     end: SessionEnd,
     resets_at: Option<DateTime<Utc>>,
     seen: &[QuotaProbeRow],
@@ -445,7 +685,10 @@ pub fn after(
 ) {
     a.limits.note_plan(seen, false);
     let (windows, _) = windows(seen, now);
-    a.limits.note(windows.clone(), false, now);
+    // With paid usage each line was noted when it came: here it could take the place of a newer reading.
+    if !a.limits.is_paid {
+        a.limits.note(windows.clone(), false, now);
+    }
 
     a.limits.closed.retain(|_, c| c.until > now);
     let why = match end {
@@ -453,7 +696,7 @@ pub fn after(
         SessionEnd::Throttle => "too many requests",
         SessionEnd::Failed => FAILED_LAST,
         SessionEnd::SignedOut => {
-            a.signed_in &= a.signed_in_at.is_some_and(|at| started < at);
+            (a.signed_in, a.signed_out_at) = (false, Some(now));
             return;
         }
         SessionEnd::Ended
@@ -471,14 +714,8 @@ pub fn after(
         _ => full.or(resets_at),
     };
     let reset = reset.filter(|t| end == SessionEnd::Limit && *t > now);
-    let closed = Closed {
-        until: reset.unwrap_or(now + REST),
-        why: why.to_string(),
-    };
     // Another session on this account may know better how long it lasts.
-    if a.closed(model, now).is_none_or(|c| c.until < closed.until) {
-        a.limits.closed.insert(model.to_string(), closed);
-    }
+    a.close(model, reset.unwrap_or(now + REST), why, now);
 }
 
 /// How a session ended, when its limit resets, and the tool's own words.
@@ -648,8 +885,34 @@ pub fn shown(vendor: ProviderKind) -> &'static str {
 pub struct Connecting {
     pub login: Command,
     account: Account,
+    /// Not to an account that is there.
+    is_new: bool,
     tool: PathBuf,
     root: PathBuf,
+    held: Held,
+}
+
+/// While somebody holds a number no new account gets it. It is free again however they end.
+struct Held(File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // As in [`locked`]: closing it is not enough.
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
+/// `None` when somebody else holds it. Several can only when all of them share it.
+fn hold(root: &Path, id: &str, is_shared: bool) -> Result<Option<Held>> {
+    let file = File::create(root.join("accounts").join(format!(".{id}.lock")))?;
+    let held = match is_shared {
+        true => FileExt::try_lock_shared(&file),
+        false => FileExt::try_lock_exclusive(&file),
+    };
+    match held {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        held => Ok(held.map(|()| Some(Held(file)))?),
+    }
 }
 
 /// Notes the sign-ins that the tools have on this computer anyway, one at most for each tool, so that the
@@ -675,24 +938,38 @@ pub fn find_present(root: &Path) -> Result<()> {
         let known = load(root)?;
         for vendor in found {
             if !known.iter().any(|a| a.vendor == vendor && a.already_here) {
-                write_account(root, &present(unused_id(root, vendor), vendor))?;
+                let (id, _held) = free_number(root, vendor, |id| {
+                    // An hx from before that is signing in there holds nothing.
+                    !account_folder(root, id).exists()
+                })?;
+                write_account(root, &present(id, vendor))?;
             }
         }
         Ok(())
     })
 }
 
-fn present(id: String, vendor: ProviderKind) -> Account {
+fn new_account(id: String, vendor: ProviderKind) -> Account {
     Account {
         id,
         vendor,
         signed_in: true,
         signed_in_at: None,
-        already_here: true,
-        selected: false,
+        signed_out_at: None,
+        already_here: false,
+        selected: true,
         stop: false,
         removal: None,
+        name: None,
         limits: Limits::default(),
+    }
+}
+
+fn present(id: String, vendor: ProviderKind) -> Account {
+    Account {
+        already_here: true,
+        selected: false,
+        ..new_account(id, vendor)
     }
 }
 
@@ -715,14 +992,31 @@ pub fn select(root: &Path, id: &str, selected: bool, stop: bool) -> Result<()> {
     })
 }
 
+/// What the owner calls an account from now on. An empty name gives its number back.
+pub fn rename(root: &Path, id: &str, name: &str) -> Result<()> {
+    locked(root, || {
+        let account = Account {
+            name: Some(name.to_string()),
+            ..present_account(root, id)?
+        };
+        write_account(root, &account)?;
+        // Its tool may not say whose it is before it is removed. A name is given all the same when it
+        // cannot be remembered.
+        let _ = change_remembered(root, id, |one| one.name = name.to_string());
+        Ok(())
+    })
+}
+
 /// Signs an account out with its own tool and forgets it. Before that it is taken out of use, and what
 /// runs on it ends in every goal; `is_at_work` says whether something still does. When a step fails
 /// the account stays out of use, and the next call begins again.
 pub fn remove(root: &Path, id: &str, is_at_work: impl Fn() -> bool) -> Result<()> {
     let plain = |words: &str| AdapterError::Plain(words.to_string());
     let own = account_folder(root, id);
-    let account = locked(root, || {
+    let (account, _held) = locked(root, || {
         let account = read_account(root, id)?;
+        // Two windows may remove it, and the slower one must not find another account there.
+        let held = hold(root, id, true)?;
         if account.already_here {
             return Err(plain(
                 "The sign-in of this computer can be turned off, not removed.",
@@ -742,16 +1036,17 @@ pub fn remove(root: &Path, id: &str, is_at_work: impl Fn() -> bool) -> Result<()
             ..account
         };
         write_account(root, &account)?;
-        let is_it = |who: &str| Want::read(who).is_some_and(|w| w.account.as_deref() == Some(id));
-        let keeper = keeper_choice(root)?.and_then(|choice| choice.who);
-        if keeper.is_some_and(|who| is_it(&who)) {
-            let anyone = KeeperChoice {
-                who: None,
+        let keeper = keeper_choice(root)?.and_then(|choice| Want::read(&choice.who?));
+        if let Some(mut want) = keeper.filter(|w| w.account.as_deref() == Some(id)) {
+            // Another account of the same vendor can be that keeper, and no other one.
+            want.account = None;
+            let choice = KeeperChoice {
+                who: Some(want.words()),
                 at: Utc::now(),
             };
-            write_json(&root.join("keeper.json"), &anyone)?;
+            write_json(&root.join("keeper.json"), &choice)?;
         }
-        Ok(account)
+        Ok((account, held))
     })?;
     if account.removal == Some(Removal::Done) {
         return Ok(());
@@ -776,10 +1071,16 @@ pub fn remove(root: &Path, id: &str, is_at_work: impl Fn() -> bool) -> Result<()
     let left = Account {
         signed_in_at: None,
         removal: Some(Removal::Done),
+        name: None,
         limits: Limits::default(),
         ..account
     };
-    locked(root, || write_account(root, &left))
+    locked(root, || {
+        write_account(root, &left)?;
+        // Another account can have the number from now on.
+        let _ = change_remembered(root, id, |one| one.id.clear());
+        Ok(())
+    })
 }
 
 /// `true` when the tool is signed out: it says so afterwards, and either its logout went well or its
@@ -805,29 +1106,32 @@ fn sign_out(root: &Path, account: &Account) -> Result<bool> {
 /// A call is the owner's yes. `id` is an account that is there; without one a new account is made.
 pub fn connect(root: &Path, vendor: ProviderKind, id: Option<&str>) -> Result<Connecting> {
     let tool = installed(vendor)?;
-    let id = match id {
+    let is_new = id.is_none();
+    let (id, already_here, held) = match id {
         Some(id) if !is_account_of(vendor, id) => {
             return Err(AdapterError::InvalidConfig(format!(
                 "{id} is not an account of {vendor}"
             )))
         }
-        Some(id) => id.to_string(),
-        None => new_id(root, vendor),
-    };
-    let already_here = match read_account(root, &id) {
-        Ok(_) => present_account(root, &id)?.already_here,
-        Err(_) => false,
+        Some(id) => {
+            let already_here = match read_account(root, id) {
+                Ok(_) => present_account(root, id)?.already_here,
+                Err(_) => false,
+            };
+            let held = locked(root, || hold(root, id, false))?.ok_or_else(|| {
+                let words = "Another window is at this account. Try again in a moment.";
+                AdapterError::Plain(words.to_string())
+            })?;
+            (id.to_string(), already_here, held)
+        }
+        None => {
+            let (id, held) = free_number(root, vendor, |id| clear_left(root, vendor, id))?;
+            (id, false, held)
+        }
     };
     let account = Account {
-        id,
-        vendor,
-        signed_in: true,
-        signed_in_at: None,
         already_here,
-        selected: true,
-        stop: false,
-        removal: None,
-        limits: Limits::default(),
+        ..new_account(id, vendor)
     };
     let folder = account_folder(root, &account.id);
     make_folder(&folder)?;
@@ -850,8 +1154,10 @@ pub fn connect(root: &Path, vendor: ProviderKind, id: Option<&str>) -> Result<Co
     Ok(Connecting {
         login,
         account,
+        is_new,
         tool,
         root: root.to_path_buf(),
+        held,
     })
 }
 
@@ -978,21 +1284,34 @@ fn read_models(
         .collect()
 }
 
-/// The first number without an account.
-fn new_id(root: &Path, vendor: ProviderKind) -> String {
-    let is_free = |id: &String| !account_folder(root, id).with_extension("json").exists();
-    let mut ids = (1..).map(|number| format!("{vendor}-{number}"));
-    ids.find(is_free).unwrap_or_default()
+/// The lowest number that no account has and nobody holds, if it is also free by `is_free`.
+fn free_number(
+    root: &Path,
+    vendor: ProviderKind,
+    is_free: impl Fn(&str) -> bool,
+) -> Result<(String, Held)> {
+    make_folder(&root.join("accounts"))?;
+    let mut number = 1;
+    loop {
+        let id = format!("{vendor}-{number}");
+        // Held first: what is read then stays as it is.
+        let held = hold(root, &id, false)?;
+        let has_record = account_folder(root, &id).with_extension("json").exists();
+        let is_gone = || read_account(root, &id).is_ok_and(|a| a.removal == Some(Removal::Done));
+        if let Some(held) = held.filter(|_| (!has_record || is_gone()) && is_free(&id)) {
+            return Ok((id, held));
+        }
+        number += 1;
+    }
 }
 
-/// The first number that no sign-in under way has taken either: that one has a folder already.
-fn unused_id(root: &Path, vendor: ProviderKind) -> String {
-    let is_free = |id: &String| {
-        let folder = account_folder(root, id);
-        !folder.exists() && !folder.with_extension("json").exists()
-    };
-    let mut ids = (1..).map(|number| format!("{vendor}-{number}"));
-    ids.find(is_free).unwrap_or_default()
+/// Deletes the folder that a sign-in which was broken off has left at a number without an account.
+/// Somebody can be signed in there after all. `false`: it cannot be cleared.
+fn clear_left(root: &Path, vendor: ProviderKind, id: &str) -> bool {
+    let folder = account_folder(root, id);
+    let account = new_account(id.to_string(), vendor);
+    !folder.exists()
+        || sign_out(root, &account).unwrap_or(false) && remove_tree_force(&folder).is_ok()
 }
 
 impl Connecting {
@@ -1000,25 +1319,34 @@ impl Connecting {
     pub fn finish(self) -> Result<Account> {
         let Self {
             account,
+            is_new,
             tool,
             root,
+            held: _held,
             ..
         } = self;
         if !is_signed_in(&tool, &account, &root)? {
+            if is_new {
+                // Else the next one clears it.
+                let _ = remove_tree_force(&account_folder(&root, &account.id));
+            }
             return Err(AdapterError::Plain(
                 "The sign-in did not finish. Enter tries again.".to_string(),
             ));
         }
         let id = account.id.clone();
         let done = locked(&root, || {
-            // A new sign-in does not open a limit again.
-            let limits = match read_account(&root, &account.id) {
-                Ok(_) => present_account(&root, &account.id)?.limits,
-                Err(_) => Limits::default(),
+            let before = match read_account(&root, &account.id) {
+                // The one that had this number before.
+                Ok(a) if is_new && a.removal == Some(Removal::Done) => None,
+                Ok(_) => Some(present_account(&root, &account.id)?),
+                Err(_) => None,
             };
             let account = Account {
                 signed_in_at: Some(Utc::now()),
-                limits,
+                name: before.as_ref().and_then(|a| a.name.clone()),
+                // A new sign-in does not open a limit again.
+                limits: before.map(|a| a.limits).unwrap_or_default(),
                 ..account
             };
             write_account(&root, &account)?;
@@ -1048,15 +1376,24 @@ fn ask_status(tool: &Path, account: &Account, root: &Path) -> Result<Output> {
     ask_tool(&mut status, account, &account_folder(root, &account.id))
 }
 
-/// The address that this account is signed in with, as its tool says it. The window shows it to the
-/// owner; it is written nowhere.
-pub fn address(root: &Path, account: &Account) -> Result<Option<String>> {
+/// Who is signed in, as the tool says it. The window shows the address to the owner; it is written
+/// nowhere.
+pub struct Whose {
+    pub address: String,
+    /// Its id, if the tool names one: an address can have a plan of its own and one of a company.
+    organization: Option<String>,
+}
+
+pub fn whose(root: &Path, account: &Account) -> Result<Option<Whose>> {
     let tool = installed(account.vendor)?;
-    Ok(match account.vendor {
+    let text = |said: &Value| said.as_str().map(str::to_string);
+    let mut organization = None;
+    let address = match account.vendor {
         ProviderKind::Claude => {
             let answer = ask_status(&tool, account, root)?;
             let answer: Value = serde_json::from_slice(&answer.stdout)?;
-            answer["email"].as_str().map(str::to_string)
+            organization = text(&answer["orgId"]);
+            text(&answer["email"])
         }
         ProviderKind::Codex => {
             let mut ask = Command::new(tool);
@@ -1064,8 +1401,7 @@ pub fn address(root: &Path, account: &Account) -> Result<Option<String>> {
             as_account(&mut ask, account, &account_folder(root, &account.id))?;
             let request = json!({"method": "account/read", "params": {"refreshToken": false}});
             let answer = ask_app_server(&mut ask, request, ANSWER, END)?;
-            let address = &answer["result"]["account"]["email"];
-            address.as_str().map(str::to_string)
+            text(&answer["result"]["account"]["email"])
         }
         ProviderKind::Agy => {
             let answer = ask_status(&tool, account, root)?;
@@ -1076,15 +1412,115 @@ pub fn address(root: &Path, account: &Account) -> Result<Option<String>> {
                     .to_string()
             })
         }
+    };
+    Ok(address.map(|address| Whose {
+        address,
+        organization,
+    }))
+}
+
+/// `names.json`: what the owner called the accounts, for when one of them is connected again.
+#[derive(Default, Serialize, Deserialize)]
+struct Names {
+    /// Made once for this computer.
+    salt: String,
+    names: BTreeSet<Remembered>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct Remembered {
+    /// The fingerprint of who is signed in. Two accounts can have the same one.
+    print: String,
+    /// The account that has the name. Empty: it was removed.
+    id: String,
+    name: String,
+}
+
+/// Under the lock of [`locked`]. A file that cannot be understood is begun anew: the accounts that are
+/// there write their names again.
+fn change_names(root: &Path, change: impl FnOnce(&mut Names) -> Result<()>) -> Result<()> {
+    let file = root.join("names.json");
+    let mut known: Names = match fs::read(&file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Names::default(),
+        read => serde_json::from_slice(&read?).unwrap_or_default(),
+    };
+    if known.salt.is_empty() {
+        let mut random = [0; 32];
+        File::open("/dev/urandom")?.read_exact(&mut random)?;
+        known.salt = sha256_hex(&random);
+    }
+    let before = known.names.clone();
+    change(&mut known)?;
+    match known.names == before {
+        true => Ok(()),
+        false => write_json(&file, &known),
+    }
+}
+
+/// Changes what is remembered of the account `id`, if something is.
+fn change_remembered(root: &Path, id: &str, how: impl Fn(&mut Remembered)) -> Result<()> {
+    change_names(root, |known| {
+        let all = std::mem::take(&mut known.names).into_iter();
+        let all = all.map(|mut one| {
+            if one.id == id {
+                how(&mut one);
+            }
+            one
+        });
+        known.names = all.filter(|one| !one.name.is_empty()).collect();
+        Ok(())
+    })
+}
+
+/// Remembers the name of an account, or forgets the one that was taken away, now that its tool has
+/// said whose it is. After a sign-in, `is_new`, one without a name gets back the one that it had. So
+/// does one that lost it: an hx from before drops the name when it notes something.
+pub fn remember_name(root: &Path, of: &Account, whose: &Whose, is_new: bool) -> Result<()> {
+    // It is never removed, and keeps its name on record.
+    if of.already_here {
+        return Ok(());
+    }
+    locked(root, || {
+        let mut account = read_account(root, &of.id)?;
+        // Another one may have the number by now.
+        if account.signed_in_at != of.signed_in_at {
+            return Ok(());
+        }
+        change_names(root, |known| {
+            let vendor = of.vendor.as_str();
+            let who = json!([known.salt, vendor, whose.address, whose.organization]);
+            let print = sha256_hex(who.to_string().as_bytes());
+            let is_its = |one: &&Remembered| {
+                one.print == print && (one.id == of.id || is_new && one.id.is_empty())
+            };
+            // Its own stands behind one of an account that is gone.
+            let before = known.names.iter().rfind(is_its).cloned();
+            known.names.retain(|one| one.id != of.id);
+            if let Some(before) = &before {
+                known.names.remove(before);
+            }
+            let name = account.name.clone().or(before.map(|before| before.name));
+            let name = name.filter(|name| !name.is_empty());
+            if account.name != name {
+                account.name = name.clone();
+                write_account(root, &account)?;
+            }
+            let id = of.id.clone();
+            known
+                .names
+                .extend(name.map(|name| Remembered { print, id, name }));
+            Ok(())
+        })
     })
 }
 
 /// Asks the tool how much of this account is used, and notes it.
 pub fn read_limits(root: &Path, account: &Account) -> Result<()> {
     let tools = RealTools { root: root.into() };
+    let now = Utc::now();
     let answer = tools.adapter(account, None)?.probe_quota()?;
-    let mut note = |a: &mut Account| note_limits(a, &answer, Utc::now());
-    tools.change(&account.id, &mut note).map(|_| ())
+    let mut note = |a: &mut Account| note_limits(a, &answer, now);
+    tools.change_of(account, &mut note).map(|_| ())
 }
 
 /// The exit code first. The answer can name the owner: it goes into no message. Only Claude also answers in JSON.
@@ -1093,12 +1529,16 @@ fn says_signed_in(answer: &Output) -> bool {
     answer.status.success() && json.is_none_or(|j| j["loggedIn"] != false)
 }
 
-/// `HX_TOOL_DIR` replaces the search, for the tests.
 pub fn tool_path(vendor: ProviderKind) -> Option<PathBuf> {
+    find_program(vendor.as_str())
+}
+
+/// `HX_TOOL_DIR` replaces the search, for the tests.
+pub fn find_program(name: &str) -> Option<PathBuf> {
     let folders = env::var_os("HX_TOOL_DIR").unwrap_or_else(|| search_path().into());
     env::split_paths(&folders)
         .filter(|folder| folder.is_absolute())
-        .map(|folder| folder.join(vendor.as_str()))
+        .map(|folder| folder.join(name))
         .find(|tool| can_start(tool))
 }
 
@@ -1236,16 +1676,36 @@ fn make_folder(folder: &Path) -> Result<()> {
 
 /// The only seam that the tests of the loop replace.
 pub trait Tools: Send + Sync {
+    /// Every account on record, also those that are off or gone.
+    fn all(&self) -> Result<Vec<Account>>;
     /// Those that the owner selected.
-    fn accounts(&self) -> Result<Vec<Account>>;
+    fn accounts(&self) -> Result<Vec<Account>> {
+        let mut all = self.all()?;
+        all.retain(|a| a.selected && a.removal != Some(Removal::Done));
+        Ok(all)
+    }
     /// The ids of those on which nothing may run any more.
-    fn to_stop(&self) -> Result<Vec<String>>;
+    fn to_stop(&self) -> Result<Vec<String>> {
+        let all = self.all()?.into_iter();
+        Ok(all.filter(|a| a.stop).map(|a| a.id).collect())
+    }
     fn keeper_choice(&self) -> Result<Option<KeeperChoice>>;
     fn adapter(&self, a: &Account, effort: Option<&str>) -> Result<Box<dyn Adapter>>;
     /// What its tool offers. It can take half a minute to say it.
     fn models(&self, a: &Account) -> Result<Vec<Model>>;
+    /// What its tool says about its sign-in: no model call.
+    fn is_signed_in(&self, a: &Account) -> Result<bool>;
     /// Changes what is on record of an account, and returns it as it is then.
     fn change(&self, id: &str, how: &mut dyn FnMut(&mut Account)) -> Result<Account>;
+    /// The same with what was asked or begun on `of`: nothing changes when the owner has signed in there
+    /// since. It can be another account with the same number.
+    fn change_of(&self, of: &Account, how: &mut dyn FnMut(&mut Account)) -> Result<Account> {
+        self.change(&of.id, &mut |a| {
+            if a.signed_in_at == of.signed_in_at {
+                how(a);
+            }
+        })
+    }
 }
 
 pub struct RealTools {
@@ -1253,15 +1713,8 @@ pub struct RealTools {
 }
 
 impl Tools for RealTools {
-    fn accounts(&self) -> Result<Vec<Account>> {
-        let mut all = load(&self.root)?;
-        all.retain(|a| a.selected);
-        Ok(all)
-    }
-
-    fn to_stop(&self) -> Result<Vec<String>> {
-        let all = on_record(&self.root)?.into_iter();
-        Ok(all.filter(|a| a.stop).map(|a| a.id).collect())
+    fn all(&self) -> Result<Vec<Account>> {
+        on_record(&self.root)
     }
 
     fn keeper_choice(&self) -> Result<Option<KeeperChoice>> {
@@ -1288,7 +1741,11 @@ impl Tools for RealTools {
         let signed_in = a.signed_in;
         let effort = effort.map(str::to_string);
         let env_config = owner_env()?;
-        let extra_env = account_env(a, &folder, Path::new(&env_config.home));
+        let home = Path::new(&env_config.home);
+        if !a.already_here {
+            share_setup(a.vendor, home, &folder);
+        }
+        let extra_env = account_env(a, &folder, home);
         Ok(match a.vendor {
             ProviderKind::Claude => Box::new(ClaudeAdapter::new(ClaudeAdapterConfig {
                 binary_path,
@@ -1331,6 +1788,10 @@ impl Tools for RealTools {
 
     fn models(&self, a: &Account) -> Result<Vec<Model>> {
         models(&self.root, a)
+    }
+
+    fn is_signed_in(&self, a: &Account) -> Result<bool> {
+        is_signed_in(&installed(a.vendor)?, a, &self.root)
     }
 
     fn change(&self, id: &str, how: &mut dyn FnMut(&mut Account)) -> Result<Account> {

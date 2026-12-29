@@ -3,7 +3,7 @@
 A harness for one person, on a Mac or on Linux. In the folder of a project you type `hx`, say what you want, and leave. One agent, the keeper, talks with you, gives the work to others, builds the instruments it needs (something that measures, a queue, a watch, a page for you), and hands over the result as a new branch, or as a folder beside a project without git.
 
 - **Any goal**: a feature, a proof, a book, a faster kernel. `hx` knows none of them. It gives capable models a few basic tools and gets out of the way.
-- **Your own accounts**: Claude, ChatGPT and Antigravity, several of each if you have them, through the vendors' official programs. No API key and no paid extra usage.
+- **Your own accounts**: Claude, ChatGPT and Antigravity, several of each if you have them, through the vendors' official programs. No API key, and hx never switches on paid extra usage.
 - **It goes on by itself** until the goal is met, you stop it, or something blocks the work.
 
 It is an early version, made for its owner.
@@ -20,9 +20,10 @@ cargo install --path crates/hx-bench --bin hx-ask-goal
 Both programs must end up in the same folder. Then, in the folder of a project, type `hx`. Its own files go to `~/.hx`, or to `$HX_ROOT`.
 
 - Agents work under your own user with full access: they can read, change and delete anything you can, and the network is open. Nothing asks you first. They work in copies of your project, and the result comes as a new branch.
-- Switch off paid extra usage in the settings of each account first: hx cannot do that for you.
-- Once you have said what you want, the window has parts: Chat, Workers, Instruments, Accounts, Settings. Tab goes to the next one, or press it with the mouse. The chat shows what the keeper says and does, and Ctrl+O shows all of it; beside it, or under it in a narrow window, are the workers and how much of each account is left.
-- `Accounts` says which accounts hx may use, also during work. `Keeper`, in the settings, says who the keeper is: the account, the model and the effort. Both count for every project.
+- Where paid extra usage is on for an account, as it can be for one of a company, hx says so and stops at 10 % left of the plan until that starts again. That is no guarantee: an answer that is under way can still pass the limit and be billed. Only the switch at the vendor is sure, and hx cannot turn it for you. Where it is off there is nothing to do.
+- Once you have said what you want, the window has parts: Chat, Workers, Accounts, Settings. Tab goes to the next one, or press it with the mouse. The chat shows what the keeper says and does, and Ctrl+O shows all of it; beside it, or under it in a narrow window, are the workers and how much of each account is left.
+- `Accounts` says which accounts hx may use, also during work. `r` gives one a name, such as "Claude work", and it is remembered when you remove the account and connect it again. `Keeper`, in the settings, says who the keeper is: the account, the model and the effort. Both count for every project.
+- Ctrl+V puts an image that you copied among your words, and so does dropping an image file on the window. `@` and a few letters offer the files of the project.
 - The work goes on without the window. The computer does not go to sleep by itself while something is at work or planned. `Stop` in the settings ends both.
 - Esc stops the keeper until you write again. Esc twice goes back to something you said, the goal too, and you say it in other words: the keeper forgets what came after it, and the workers and their work stay. Shift and Enter is a new line where the terminal can tell it from Enter, else Ctrl+J.
 - The work also goes on when you log in again. For that, hx writes one file when you open it on an open goal: `~/Library/LaunchAgents/dev.swarmness.hx.plist` on a Mac, and on Linux `~/.config/systemd/user/dev.swarmness.hx.service` with a link to it in `default.target.wants/` beside it. It starts the goals that are open and not stopped, and nothing else. Delete the file, and the link, when you remove hx; while you use hx, it comes back the next time you open a goal. With `$HX_ROOT` set, hx writes no such file.
@@ -44,3 +45,5 @@ What the vendors' terms say about such use, and what they leave open, is in [doc
 | [docs/decisions.md](docs/decisions.md) | what was decided, and why |
 | [AGENTS.md](AGENTS.md) | for whoever works on the code |
 | [docs/FOUNDING_ISSUE.md](docs/FOUNDING_ISSUE.md), [docs/EVIDENCE.md](docs/EVIDENCE.md) | a record of the first design, a measuring service, which was dropped |
+
+The code is under the [MIT license](LICENSE).

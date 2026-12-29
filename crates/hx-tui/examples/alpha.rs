@@ -6,15 +6,20 @@
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
+use std::sync::Arc;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use hx_adapters::accounts::{Account, Closed, Limits, Model, Removal, Window, FIVE_HOURS, WEEK};
+use hx_adapters::activity::Changed;
 use hx_adapters::ProviderKind;
+use hx_bench::images::Image;
+use hx_bench::versions::{ChangedFile, Changes};
 use hx_core::keeper::{Instrument, SessionEnd, SessionState, TaskState, GOAL};
 use hx_core::{record_charter, Ledger};
 use hx_tui::alpha::data::{papers, read_goal, View};
-use hx_tui::alpha::App;
+use hx_tui::alpha::{App, Do};
+use hx_tui::Copied;
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use serde_json::{json, Value};
@@ -48,6 +53,11 @@ impl Home {
         let data = json!({"id": id, "who": who, "text": text, "result": result,
             "branch": result.map(|_| "hx/csv-export")});
         self.add("message.said", by, data);
+    }
+
+    /// Where the goal stands, in the words of the keeper.
+    pub fn status(&mut self, text: &str) {
+        self.add("status.said", "runner", json!({"text": text}));
     }
 
     pub fn task(&mut self, id: &str, state: &str, text: &str) {
@@ -111,6 +121,12 @@ impl Home {
         }
     }
 
+    /// Puts an instrument in use that hx keeps running.
+    pub fn service(&mut self, id: &str, name: &str) {
+        self.files(id, &[("serve", "#!/bin/sh\n")]);
+        self.instrument(id, name, "in_use", "Looks for what is new.");
+    }
+
     /// Puts a page in use, at port 4711.
     pub fn page(&mut self, id: &str) {
         let file = json!({"project": "shop", "ports": {"page": 4711}});
@@ -152,10 +168,12 @@ pub fn account(id: &str, used: Option<f64>) -> Account {
         vendor,
         signed_in: true,
         signed_in_at: None,
+        signed_out_at: None,
         already_here: false,
         selected: true,
         stop: false,
         removal: None,
+        name: None,
         limits,
     }
 }
@@ -212,6 +230,11 @@ pub fn off(a: Account) -> Account {
     }
 }
 
+pub fn named(mut a: Account, name: &str) -> Account {
+    a.name = Some(name.to_string());
+    a
+}
+
 /// So many of the eight, where the fourth one is off.
 pub fn some_off(n: usize) -> (Vec<Account>, Vec<Account>) {
     let mut all = eight();
@@ -253,11 +276,16 @@ pub fn closed(mut a: Account, until: DateTime<Utc>) -> Account {
     a
 }
 
-/// The vendor has just said that it would bill more than the plan.
+/// The vendor bills what comes after the plan.
 pub fn paid(mut a: Account) -> Account {
     a.limits.is_paid = true;
     a.limits.read_at = Some(Utc::now());
     a
+}
+
+/// One of those with 8 % left of its 5 hours.
+pub fn stopped_early(id: &str) -> Account {
+    paid(with_times(account(id, Some(0.92))))
 }
 
 /// The sessions have ended before their tasks were done.
@@ -338,11 +366,85 @@ pub fn press(app: &mut App, codes: &[KeyCode]) {
     }
 }
 
+/// Types this, which ends with a part of the name of a file, and the files come.
+pub fn names(a: &mut App, typed: &str) {
+    let files = [
+        "README.md",
+        "app/orders.py",
+        "app/orders_page.html",
+        "app/prices.py",
+        "checks/orders/dates.txt",
+        "checks/orders/prices.txt",
+        "docs/how-people-order-and-what-they-see-of-it-on-the-page-of-their-account.md",
+        "old/order.py",
+        "notes.md",
+    ];
+    a.composer.insert(typed);
+    assert!(a.wants_files());
+    a.show_files(files.map(String::from).to_vec());
+    // As the loop does before the next key.
+    let mut term = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+    term.draw(|f| a.draw(f)).expect("draw");
+}
+
 const GOAL_WORDS: &str = "Let people download their orders as a CSV file";
 const INSTRUMENT_WORDS: &str =
     "Counts the checks that pass: the button is on the orders page, the \
     file opens in a spreadsheet, and every order is in it once.\nIt cannot see whether the button \
     is easy to find.";
+
+const STATUS_WORDS: &str =
+    "The export works and holds every order. What is left are the dates, which \
+    come out the wrong way round, and the empty list. Then I look at the old pages once more and \
+    give it to you, this evening if nothing else breaks on the way.";
+
+/// What a version changed: a file with another name, one that is no text, one that was changed and a
+/// new one.
+pub fn changes() -> Changes {
+    let file = |name: &str, numbers, lines: &[&str]| ChangedFile {
+        name: name.to_string(),
+        was: None,
+        numbers,
+        lines: lines.iter().map(|l| changed(l)).collect(),
+    };
+    let talk = [
+        " # The talk",
+        " ",
+        "-Good evening.",
+        "-First the ropes.",
+        "+The wind came at four.",
+        " Then the storm.",
+        "@",
+        "-Thank you.",
+        "+Now you know why I count the knots.",
+    ];
+    let moved = ChangedFile {
+        was: Some("ropes.md".to_string()),
+        ..file("left-out/ropes.md", Some((0, 0)), &[])
+    };
+    Changes {
+        files: vec![
+            moved,
+            file("sea.jpg", None, &[]),
+            file("talk.md", Some((2, 3)), &talk),
+            file("times.md", Some((1, 0)), &["+storm: 9 minutes"]),
+        ],
+        count: 4,
+        come: 3,
+        gone: 3,
+    }
+}
+
+fn changed(line: &str) -> Changed {
+    let (sign, rest) = line.split_at(1);
+    let rest = rest.to_string();
+    match sign {
+        "+" => Changed::In(rest),
+        "-" => Changed::Out(rest),
+        "@" => Changed::Gap,
+        _ => Changed::Same(rest),
+    }
+}
 
 fn at_work() -> Home {
     let mut h = Home::new(GOAL_WORDS);
@@ -447,6 +549,9 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     let mut a = app(no_goal(one()));
     a.composer.insert(GOAL_WORDS);
     all.push(("goal-typed", a));
+    let mut a = app(no_goal(one()));
+    names(&mut a, "Make @order");
+    all.push(("goal-names", a));
 
     let mut h = Home::new("Show that every even number above two is a sum of two primes");
     h.session("w1", None, "claude-1");
@@ -461,6 +566,40 @@ pub fn scenes() -> Vec<(&'static str, App)> {
         checker can confirm one by one.";
     h.message("n1", "keeper", words, None);
     all.push(("talk", app(h.view())));
+    let mut a = app(h.view());
+    a.paste("The whole one. It starts from what I drew here: ");
+    a.pasted(Ok(Copied::Image(Image {
+        kind: "png".to_string(),
+        bytes: Arc::default(),
+    })));
+    a.paste(", the lower half.");
+    all.push(("image", a));
+    let mut a = app(h.view());
+    names(&mut a, "The bound is in @o");
+    press(&mut a, &[KeyCode::Down]);
+    all.push(("names", a));
+    // The keeper that was picked cannot serve, and something is typed already.
+    let mut view = h.view();
+    view.sessions[0].state = SessionState::Ended;
+    view.sessions[0].end = Some(SessionEnd::SignedOut);
+    view.sessions[0].ended_at = Some(Utc::now());
+    view.keeper = Some("codex/big-6".to_string());
+    view.accounts[1].signed_in = false;
+    let mut a = app(view);
+    a.composer.insert("The whole one.");
+    all.push(("keeper-out", a));
+
+    // Where it stands, short and new, and as long and old as one can be.
+    let mut h = at_work();
+    h.status("41 of 44 checks pass. The dates are next, then the empty list, by about 18:00.");
+    let mut view = h.view();
+    view.status.as_mut().expect("a status").at = ago(0, 12);
+    all.push(("status", app(view)));
+    h.status(&STATUS_WORDS.chars().take(200).collect::<String>());
+    h.service("o2", "queue");
+    let mut view = h.view();
+    view.status.as_mut().expect("a status").at = ago(26, 0);
+    all.push(("status-long", app(view)));
 
     let mut h = at_work();
     all.push(("work", app(h.view())));
@@ -470,8 +609,20 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     let mut a = app(h.view());
     press(&mut a, &[KeyCode::BackTab, KeyCode::Down]);
     all.push(("settings", a));
+    // The tools of the keeper and of a worker get no answer.
+    let mut lost = at_work();
+    let retry =
+        json!({"type": "system", "subtype": "api_retry", "attempt": 54, "error": "unknown"});
+    lost.session("w4", None, "claude-1");
+    let begun = says("a", "I look at both.", 2_000, 0);
+    lost.stream("w4", &[begun, retry.clone()]);
+    lost.stream("w2", &[retry]);
+    all.push(("retrying", app(lost.view())));
+    let mut a = app(lost.view());
+    press(&mut a, &[KeyCode::Tab]);
+    all.push(("retrying-worker", a));
     let mut a = app(h.view());
-    press(&mut a, &[KeyCode::Tab; 3]);
+    press(&mut a, &[KeyCode::Tab; 2]);
     press(&mut a, &[KeyCode::Char(' ')]);
     all.push(("leaving", a));
     // Every state that an account can be in, during work.
@@ -485,15 +636,14 @@ pub fn scenes() -> Vec<(&'static str, App)> {
         out.clone(),
     ];
     view.accounts[3].id = "codex-2".to_string();
-    view.others = vec![paid(account("agy-1", None)), here("agy-2")];
-    view.others[0].selected = false;
+    view.others = vec![off(account("agy-1", None)), here("agy-2")];
     let mut going = off(account("agy-3", None));
     (going.signed_in, going.removal) = (false, Some(Removal::Begun));
     view.others.push(going);
     let addresses = ["me@home.example", "me@work.example"].into_iter().cycle();
     let of = |view: &View, keys: &[KeyCode]| {
         let mut a = app(view.clone());
-        press(&mut a, &[KeyCode::Tab; 3]);
+        press(&mut a, &[KeyCode::Tab; 2]);
         press(&mut a, keys);
         for (account, address) in a.to_ask().iter().zip(addresses.clone()) {
             a.show_address(&account.id, Some(address.to_string()));
@@ -505,7 +655,7 @@ pub fn scenes() -> Vec<(&'static str, App)> {
         ("accounts-full", 1),
         ("accounts-unnamed", 2),
         ("accounts-out", 3),
-        ("accounts-paid", 4),
+        ("accounts-off", 4),
         ("accounts-here", 5),
         ("accounts-going", 6),
         ("accounts-add", 7),
@@ -517,9 +667,9 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     let mut out_on = account("claude-2", None);
     out_on.signed_in = false;
     odd.accounts = vec![unnamed(account("claude-1", Some(0.78))), out_on];
-    odd.others = vec![off(paid(account("codex-1", None))), here("agy-1")];
+    odd.others = vec![off(account("codex-1", None)), here("agy-1")];
     let mut a = app(odd);
-    press(&mut a, &[KeyCode::Tab; 3]);
+    press(&mut a, &[KeyCode::Tab; 2]);
     let asked = a.to_ask();
     let said = asked.iter().zip(addresses.clone());
     for (account, address) in said.filter(|(a, _)| a.id != "agy-1") {
@@ -544,6 +694,14 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     let keys = [KeyCode::Right, KeyCode::Char('x')];
     all.push(("accounts-remove", of(&view, &keys)));
     all.push(("accounts-turn-off", of(&view, &[KeyCode::Char(' ')])));
+    // The owner gave them names, two of them the same one and one as long as it can be.
+    let names = ["work", "", "home", "work", "café du port"];
+    for (account, name) in view.accounts.iter_mut().zip(names) {
+        *account = named(account.clone(), name);
+    }
+    all.push(("accounts-named", of(&view, &[])));
+    all.push(("accounts-naming", of(&view, &[KeyCode::Char('r')])));
+    all.push(("work-named", app(view.clone())));
     h.session("w4", None, "claude-1");
     h.stream("w4", &steps());
     all.push(("folded", app(h.view())));
@@ -624,18 +782,32 @@ pub fn scenes() -> Vec<(&'static str, App)> {
         "Counts the checks that pass, the empty list once.",
     );
     all.push(("two", app(h.view())));
+    // In the settings, after the keeper, Stop and the dashboard.
+    let history = [
+        KeyCode::BackTab,
+        KeyCode::Down,
+        KeyCode::Down,
+        KeyCode::Down,
+        KeyCode::Enter,
+    ];
     let mut a = app(h.view());
-    press(&mut a, &[KeyCode::Tab; 2]);
+    press(&mut a, &history);
     all.push(("history", a));
     h.files("o1", &[("run", "#!/bin/sh\nfor c in checks/*; do\n")]);
     h.files("o4", &[("run", "#!/bin/sh\nfor c in checks/[a-z]*; do\n")]);
     let view = h.view();
     let words = papers(h.dir.path(), &view.instruments, "o4").expect("papers");
     let mut a = app(view);
-    press(&mut a, &[KeyCode::Tab; 2]);
+    press(&mut a, &history);
     press(&mut a, &[KeyCode::Enter]);
     a.show_papers(words);
     all.push(("papers", a));
+    h.service("o5", "queue");
+    h.service("o6", "feed");
+    all.push(("watching", app(h.view())));
+    let mut view = h.view();
+    view.services[1].trouble = Some("The queue failed, exit code 1. I start it again.".to_string());
+    all.push(("watching-down", app(view)));
     let mut view = cut_off(h.view());
     (view.stopped, view.port) = (true, None);
     all.push(("stopped", app(view)));
@@ -647,8 +819,28 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     view.accounts = vec![out];
     all.push(("signed-out", app(view)));
     let mut view = cut_off(h.view());
-    view.accounts = vec![paid(account("claude-1", None))];
+    view.accounts = vec![stopped_early("claude-1")];
     all.push(("paid", app(view)));
+    // One is used inside its plan, the next one has come to the end of that, and of the third one
+    // nobody knows how much is left.
+    let mut view = h.view();
+    view.accounts = vec![
+        paid(with_times(account("claude-1", Some(0.61)))),
+        stopped_early("claude-2"),
+        paid(account("codex-1", None)),
+        with_times(account("codex-2", Some(0.3))),
+    ];
+    all.push(("work-paid", app(view.clone())));
+    for (name, right) in [
+        ("accounts-paid", 0),
+        ("accounts-stopped", 1),
+        ("accounts-no-number", 2),
+    ] {
+        let mut a = app(view.clone());
+        press(&mut a, &[KeyCode::Tab; 2]);
+        press(&mut a, &vec![KeyCode::Right; right]);
+        all.push((name, a));
+    }
     let mut view = h.view();
     view.trouble = Some("Less than 1 GB is free. I go on when there is room.".to_string());
     all.push(("trouble", app(view)));
@@ -662,6 +854,25 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     h.message("n1", "keeper", words, Some("t1.1"));
     h.session_ended("w1", "keeper", "claude-1", json!({}));
     all.push(("given", app(h.view())));
+    // In the settings, after the keeper, Stop and the dashboard.
+    let result = |read: Option<Changes>| {
+        let mut a = app(h.view());
+        press(&mut a, &[KeyCode::BackTab]);
+        press(&mut a, &[KeyCode::Down; 3]);
+        let act = a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        if let (Some(Do::ReadChanges(of)), Some(read)) = (act, read) {
+            a.show_changes(&of, Ok(read));
+        }
+        a
+    };
+    all.push(("result-opening", result(None)));
+    all.push(("result", result(Some(changes()))));
+    let large = Changes {
+        count: 257,
+        come: 9_310,
+        ..changes()
+    };
+    all.push(("result-large", result(Some(large))));
     let mut a = app(h.view());
     let words = "I could not copy the project: the disk is full. Nothing was changed.";
     a.say(words.to_string(), false);

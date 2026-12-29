@@ -7,11 +7,13 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use hx_adapters::activity::Changed;
 use hx_core::keeper::START;
 
 use crate::common::{usual, BenchError, Result, ScratchDir};
@@ -20,6 +22,9 @@ use crate::common::{usual, BenchError, Result, ScratchDir};
 const NAMES_MAX: usize = 100;
 /// The most of a worker's words that the owner's list of commits shows.
 const SUBJECT_MAX_CHARS: usize = 70;
+/// The most that is read of the lines between two versions, and the most files that are named.
+const CHANGES_MAX_BYTES: u64 = 256 * 1024;
+const FILES_MAX: usize = 200;
 
 pub struct Versions {
     home: PathBuf,
@@ -45,6 +50,27 @@ pub struct Start {
 pub enum HandedOver {
     Branch(String),
     Folder(PathBuf),
+}
+
+/// What changed from one version to another.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Changes {
+    /// The first of the files, with their lines as far as those were read.
+    pub files: Vec<ChangedFile>,
+    /// How many files there are, and how many lines came and went in all of them.
+    pub count: usize,
+    pub come: usize,
+    pub gone: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChangedFile {
+    pub name: String,
+    /// Its name before, when it has another one now.
+    pub was: Option<String>,
+    /// How many lines came and went. `None`: it is no text.
+    pub numbers: Option<(usize, usize)>,
+    pub lines: Vec<Changed>,
 }
 
 impl Versions {
@@ -178,6 +204,38 @@ impl Versions {
         unreachable!("there is always a next number")
     }
 
+    /// What changed from version `from` to version `to`.
+    pub fn changes(&self, from: &str, to: &str) -> Result<Changes> {
+        let diff = |shape: &[&str]| {
+            let mut git = self.git();
+            // The window can stand in a folder that is gone, and git starts in none of those.
+            git.current_dir(&self.home)
+                .args(["diff-tree", "-r", "-M", "--no-color"])
+                // An attribute can name a program that shows a file.
+                .args(["--no-ext-diff", "--no-textconv"])
+                .args(shape)
+                .args([tag(from), tag(to)]);
+            git
+        };
+        let mut changes = Changes::default();
+        read_out(&mut diff(&["--numstat", "-z"]), |out| {
+            changes.read_files(out).map(|()| false)
+        })?;
+        read_out(&mut diff(&["-p"]), |out| {
+            let mut patch = Vec::new();
+            out.take(CHANGES_MAX_BYTES).read_to_end(&mut patch)?;
+            let is_cut = patch.len() as u64 == CHANGES_MAX_BYTES;
+            if is_cut {
+                // Half a line would look like a whole one.
+                let end = patch.iter().rposition(|b| *b == b'\n');
+                patch.truncate(end.unwrap_or(0));
+            }
+            changes.read_lines(&patch);
+            Ok(is_cut)
+        })?;
+        Ok(changes)
+    }
+
     fn files(&self) -> PathBuf {
         self.home.join("versions.git")
     }
@@ -257,6 +315,89 @@ impl Versions {
         let commit = text(run(self.git().args(args))?);
         self.ask(&["update-ref", &tag(id), &commit])?;
         Ok(commit)
+    }
+}
+
+impl Changes {
+    /// How many of the lines that came or went are in no file here.
+    pub fn missing(&self) -> usize {
+        let lines = self.files.iter().flat_map(|f| &f.lines);
+        let shown = lines.filter(|l| matches!(l, Changed::In(_) | Changed::Out(_)));
+        (self.come + self.gone).saturating_sub(shown.count())
+    }
+
+    /// Reads `COME\tGONE\tNAME\0` for each file, and `COME\tGONE\t\0WAS\0NAME\0` for one that has
+    /// another name now.
+    fn read_files(&mut self, out: &mut impl BufRead) -> io::Result<()> {
+        let mut next = || -> io::Result<String> {
+            let mut entry = Vec::new();
+            out.read_until(0, &mut entry)?;
+            entry.pop_if(|b| *b == 0);
+            Ok(text(entry))
+        };
+        loop {
+            let entry = next()?;
+            let mut parts = entry.splitn(3, '\t');
+            let (Some(come), Some(gone), Some(name)) = (parts.next(), parts.next(), parts.next())
+            else {
+                return Ok(());
+            };
+            let (was, name) = match name {
+                "" => (Some(next()?), next()?),
+                name => (None, name.to_string()),
+            };
+            // Of a file that is no text git says `-`.
+            let numbers = come.parse().ok().zip(gone.parse().ok());
+            let (come, gone) = numbers.unwrap_or_default();
+            self.count += 1;
+            self.come += come;
+            self.gone += gone;
+            if self.files.len() < FILES_MAX {
+                self.files.push(ChangedFile {
+                    name,
+                    was,
+                    numbers,
+                    lines: Vec::new(),
+                });
+            }
+        }
+    }
+
+    /// Reads the lines of the files, which stand in the same order.
+    fn read_lines(&mut self, patch: &[u8]) {
+        let mut files = self.files.iter_mut();
+        let mut file = None;
+        let (mut head, mut is_head, mut is_gone) = (&b""[..], true, false);
+        for line in patch.split(|b| *b == b'\n') {
+            if line.starts_with(b"diff --git ") {
+                // A file that became a link stands there twice: it goes, and then it comes. The same
+                // line alone says nothing: `p` to `q b/r` and `p b/q` to `r` have it too.
+                if line != head || !is_gone {
+                    file = files.next();
+                }
+                (head, is_head, is_gone) = (line, true, false);
+                continue;
+            }
+            is_gone |= is_head && line.starts_with(b"deleted file mode ");
+            let Some(file) = &mut file else { return };
+            let Some((sign, rest)) = line.split_first() else {
+                continue;
+            };
+            let rest = || String::from_utf8_lossy(rest).into_owned();
+            file.lines.push(match sign {
+                b'@' if is_head => {
+                    is_head = false;
+                    continue;
+                }
+                b'@' => Changed::Gap,
+                _ if is_head => continue,
+                b'-' => Changed::Out(rest()),
+                b'+' => Changed::In(rest()),
+                b' ' => Changed::Same(rest()),
+                // "\ No newline at end of file"
+                _ => continue,
+            });
+        }
     }
 }
 
@@ -412,19 +553,26 @@ fn tag(id: &str) -> String {
     format!("refs/tags/hx/{id}")
 }
 
-/// The one way in which hx starts git: without the owner's settings, which could leave files out
-/// (`work/` in an ignore file for all projects) or start programs, and without hooks.
-fn git() -> Command {
+/// git for a repository that somebody else made. The terminal of the owner may name another one in its
+/// variables, and for an object that is missing git would start a program that the settings name.
+pub fn git_here() -> Command {
     let mut git = Command::new(usual("/usr/bin/git"));
     for (name, _) in std::env::vars_os() {
         if name.as_bytes().starts_with(b"GIT_") {
             git.env_remove(name);
         }
     }
+    git.env("GIT_NO_LAZY_FETCH", "1").stdin(Stdio::null());
+    git
+}
+
+/// The one way in which hx starts git for its own work: without the owner's settings, which could
+/// leave files out (`work/` in an ignore file for all projects) or start programs, and without hooks.
+fn git() -> Command {
+    let mut git = git_here();
     git.env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null());
+        .env("LC_ALL", "C");
     for setting in [
         // Both have a default place that is read without any setting.
         "core.excludesFile=/dev/null",
@@ -463,6 +611,26 @@ fn run_raw(command: &mut Command) -> Result<Vec<u8>> {
         return Err(said_by(&out));
     }
     Ok(out.stdout)
+}
+
+/// Reads what a command prints while it comes. `read` says whether that is enough: the command is
+/// stopped then.
+fn read_out(
+    command: &mut Command,
+    read: impl FnOnce(&mut BufReader<ChildStdout>) -> io::Result<bool>,
+) -> Result<()> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn()?;
+    let out = child.stdout.take().expect("it has a pipe");
+    let is_enough = read(&mut BufReader::new(out));
+    if !matches!(is_enough, Ok(false)) {
+        let _ = child.kill();
+    }
+    let ended = child.wait_with_output()?;
+    if !is_enough? && !ended.status.success() {
+        return Err(said_by(&ended));
+    }
+    Ok(())
 }
 
 /// The one line that says what went wrong; git writes advice after it.
