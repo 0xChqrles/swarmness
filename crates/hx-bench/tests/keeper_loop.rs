@@ -4366,6 +4366,14 @@ fn the_keeper_sees_at_each_start_how_much_an_hour_each_account_has() {
     has(&r, "claude-1", 0.0, 7 * 24);
     let look = r.asks(&keeper, &["look"]);
     assert!(of(&look, "claude-1").contains(": 0.60 % an hour"), "{look}");
+    // hx does not use the last 10 % where more is billed: those are not to be shared out.
+    has(&r, "claude-1", 0.88, 20);
+    for (is_paid, rate) in [(false, ": 0.60 % an hour"), (true, ": 0.10 % an hour")] {
+        r.tools.accounts.lock().unwrap()[0].limits.is_paid = is_paid;
+        let look = r.asks(&keeper, &["look"]);
+        assert!(of(&look, "claude-1").contains(rate), "{look}");
+    }
+    r.tools.accounts.lock().unwrap()[0].limits.is_paid = false;
     // Close to the reset it is no more than what is left.
     has(&r, "claude-1", 0.4, 0);
     let look = r.asks(&keeper, &["look"]);
