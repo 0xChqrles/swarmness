@@ -1495,6 +1495,14 @@ fn a_session_starts_also_when_nothing_can_be_linked() {
     assert!(own.join("prompts").is_file());
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
 
+    // The same further down: not even an empty folder is made out there.
+    write(&home.join(".gemini/config/rules/hum.md"), "la");
+    let deep = sign_in(root, ProviderKind::Agy, None);
+    let link = root.join("accounts").join(&deep.id).join(".gemini");
+    std::os::unix::fs::symlink(&outside, link).unwrap();
+    assert!(real.adapter(&deep, None).is_ok());
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+
     // The sign-in of this computer has it all already.
     let present = Account {
         already_here: true,

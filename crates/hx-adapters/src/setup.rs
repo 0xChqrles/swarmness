@@ -94,9 +94,11 @@ fn share(theirs: &Path, own: &Path) {
             let Some(folder) = own.parent() else {
                 return;
             };
-            let _ = fs::create_dir_all(folder);
-            // A folder that is a link itself leads out of the account, perhaps to the owner's own.
-            if folder.canonicalize().is_ok_and(|real| real == folder) {
+            // A folder that is a link itself leads out of the account, perhaps to the owner's own:
+            // nothing is made in there, also no folder.
+            let there = folder.ancestors().find(|folder| folder.exists());
+            if there.is_some_and(|f| f.canonicalize().is_ok_and(|real| real == f)) {
+                let _ = fs::create_dir_all(folder);
                 let _ = symlink(theirs, own);
             }
         }
