@@ -512,6 +512,9 @@ fn claude_says_how_full_the_plan_is() {
             true,
         ),
         (r#""disabled_reason":"""#, true),
+        // The vendor could not find out: it may be billed.
+        (r#""disabled_reason":"unknown""#, true),
+        (r#""disabled_reason":"fetch_error""#, true),
     ] {
         let report = report(true).replace(on, &format!("{on},{more}"));
         let rows = parse_claude_usage(&report, at(0)).unwrap();

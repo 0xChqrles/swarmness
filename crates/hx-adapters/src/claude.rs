@@ -820,8 +820,10 @@ pub fn parse_claude_usage(stream: &str, now: DateTime<Utc>) -> Result<Vec<QuotaP
     }
     let extra = &limits["extra_usage"];
     let why_not = extra["disabled_reason"].as_str().unwrap_or_default();
-    // Switched on, but the vendor lets nothing be spent at the moment.
-    let is_shut = !why_not.trim().is_empty() || extra["spend_limit_reached"] == true;
+    // Switched on, but the vendor lets nothing be spent at the moment. With the last two of these it only
+    // says that it could not find out.
+    let is_no_reason = ["", "unknown", "fetch_error"].contains(&why_not.trim());
+    let is_shut = !is_no_reason || extra["spend_limit_reached"] == true;
     let is_paid = extra["is_enabled"].as_bool().map(|is_on| is_on && !is_shut);
     if is_paid == Some(true) {
         rows.push(QuotaProbeRow::paid_usage("claude", now));
