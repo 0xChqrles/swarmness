@@ -28,7 +28,7 @@ The owner: "when you delete claude 1, then claude 2 stays claude 2, to not confu
 What names the number then means the new account:
 
 - A task that waits for `claude-1`, or a keeper that named itself so, goes on with it. In an old talk the sessions of the one before have its name too.
-- Nothing that was known of the one before counts: no limit, no closed model, no name, no address. A session that began before the owner signed in, and an answer that was asked for before, say nothing about it. An engine that is at work asks its tool at once.
+- Nothing that was known of the one before counts: no limit, no closed model, no name, no address. A session that began before the owner signed in, and an answer that was asked for before, say nothing about it, and a start that is under way for the one before does not go on. `signed_in_at` tells the two apart, and not which time is later: a pass of the engine can have begun before the sign-in. An engine that is at work asks its tool at once.
 - Its folder has the same path. On a Mac `claude` may keep a sign-in in the keychain by that path, and an account is only removed when its tool says that it is signed out.
 - An hx from before takes no number again, and reads the new record like any other.
 

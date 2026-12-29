@@ -634,7 +634,7 @@ impl KeeperLoop {
             };
             let is_new = asked.as_ref().is_ok_and(|rows| rows.iter().any(says_it));
             let noted = asked.and_then(|answer| {
-                tools.change(&account.id, &mut |a| note_limits(a, &answer, now))
+                tools.change_of(&account, &mut |a| note_limits(a, &answer, now))
             });
             let is_old = match is_new && noted.is_ok() {
                 true => "",

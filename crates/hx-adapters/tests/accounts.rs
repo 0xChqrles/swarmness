@@ -568,7 +568,7 @@ fn an_end_closes_the_account_for_the_model_that_was_named() {
         (SignedOut, None, &[], None),
     ] {
         let mut a = account("claude-1", None);
-        after(&mut a, "big", at(-9), end, resets_at, seen, at(0));
+        after(&mut a, "big", end, resets_at, seen, at(0));
         assert_eq!(
             a.limits.closed.get("big").map(|c| c.until),
             until,
@@ -581,19 +581,15 @@ fn an_end_closes_the_account_for_the_model_that_was_named() {
     // Sessions beside each other: one that ends well, or later with less to say, opens nothing.
     let mut a = closed(account("claude-1", None), "big", at(90));
     a = closed(a, "old", at(-5));
-    after(&mut a, "big", at(-9), Ended, None, &[], at(0));
-    after(&mut a, "big", at(-9), Throttle, None, &[], at(0));
+    after(&mut a, "big", Ended, None, &[], at(0));
+    after(&mut a, "big", Throttle, None, &[], at(0));
     assert_eq!(a.limits.closed.keys().collect::<Vec<_>>(), ["big"]);
     assert_eq!(a.limits.closed["big"].until, at(90));
 
-    // A session from before the last sign-in says nothing about it.
-    a.signed_in_at = Some(at(-5));
-    after(&mut a, "big", at(-9), SignedOut, None, &[], at(0));
-    assert!(a.signed_in);
-    after(&mut a, "big", at(-4), SignedOut, None, &[], at(0));
+    after(&mut a, "big", SignedOut, None, &[], at(0));
     assert!(!a.signed_in);
     // No other session makes it usable again.
-    after(&mut a, "big", at(-9), Ended, None, &[], at(0));
+    after(&mut a, "big", Ended, None, &[], at(0));
     assert!(!a.signed_in);
 
     // Its tool does, when it is asked after a rest. A no counts for as long again.
@@ -617,7 +613,7 @@ fn in_agy_a_limit_lasts_as_long_as_the_tool_says() {
     for (id, until) in [("agy-1", at(60)), ("claude-1", at(9000))] {
         let mut a = account(id, None);
         let end = SessionEnd::Limit;
-        after(&mut a, "other-x", at(-9), end, Some(at(60)), &full, at(0));
+        after(&mut a, "other-x", end, Some(at(60)), &full, at(0));
         assert_eq!(a.limits.closed["other-x"].until, until, "{id}");
     }
 }
@@ -625,7 +621,7 @@ fn in_agy_a_limit_lasts_as_long_as_the_tool_says() {
 #[test]
 fn the_used_part_is_that_of_the_fullest_window() {
     let mut a = account("claude-1", Some(0.3));
-    after(&mut a, "", at(-9), SessionEnd::Ended, None, &[], at(0));
+    after(&mut a, "", SessionEnd::Ended, None, &[], at(0));
     assert_eq!(a.limits.used, Some(0.3), "no reading, no change");
 
     let seen = [
@@ -636,7 +632,7 @@ fn the_used_part_is_that_of_the_fullest_window() {
         row("week", None, Some(at(900))),
         row("old", Some(1.0), Some(at(-1))),
     ];
-    after(&mut a, "", at(-9), SessionEnd::Ended, None, &seen, at(0));
+    after(&mut a, "", SessionEnd::Ended, None, &seen, at(0));
     assert_eq!(
         (a.limits.used, a.limits.resets_at),
         (Some(0.6), Some(at(900)))
@@ -679,10 +675,10 @@ fn every_limit_is_kept_by_its_name() {
 
     // A session that heard of one limit says nothing about the other.
     let seen = [row("session", Some(0.8), Some(at(45)))];
-    after(&mut a, "", at(-9), SessionEnd::Ended, None, &seen, at(1));
+    after(&mut a, "", SessionEnd::Ended, None, &seen, at(1));
     assert_eq!(known(&a, 1), is(80, 30));
     let seen = [row("weekly_all", Some(0.31), Some(at(90)))];
-    after(&mut a, "", at(-9), SessionEnd::Ended, None, &seen, at(1));
+    after(&mut a, "", SessionEnd::Ended, None, &seen, at(1));
     assert_eq!(known(&a, 1), is(80, 31));
     // An hx from before reads the fullest where it always was.
     assert_eq!(a.limits.used, Some(0.8));
@@ -791,7 +787,7 @@ fn a_plan_without_5_hours_is_known_from_a_whole_answer() {
     // What one session heard is a part, and an answer without any limit changes nothing.
     let mut a = account("claude-1", None);
     let end = |a: &mut Account, seen: &[QuotaProbeRow]| {
-        after(a, "", at(-9), SessionEnd::Ended, None, seen, at(0));
+        after(a, "", SessionEnd::Ended, None, seen, at(0));
     };
     end(&mut a, &[row("week", Some(0.2), None)]);
     assert!(!a.limits.no_five_hours);
@@ -1702,23 +1698,23 @@ fn a_new_account_gets_the_lowest_number_that_is_free() {
 /// What was asked or begun before the owner signed in is about whoever had the number then.
 #[test]
 fn what_is_late_says_nothing_about_the_next_account_with_that_number() {
-    let mut a = account("claude-1", None);
-    a.signed_in_at = Some(at(10));
-    let before = a.clone();
+    tools();
+    let _there = ALL_THERE.read();
+    let root = TempDir::new().unwrap();
+    let real = RealTools {
+        root: root.path().into(),
+    };
+    let before = sign_in(root.path(), ProviderKind::Claude, None);
+    let now = sign_in(root.path(), ProviderKind::Claude, Some("claude-1"));
     let full = [row("five_hour", Some(1.0), Some(at(90)))];
-    for end in [SessionEnd::Limit, SessionEnd::Failed, SessionEnd::SignedOut] {
-        after(&mut a, "", at(9), end, Some(at(90)), &full, at(11));
-        assert_eq!(a, before, "{end:?}");
-    }
-    let asked = at(10) - TimeDelta::seconds(20);
-    note_limits(&mut a, &full, asked);
-    assert_eq!(a, before);
-    // A time far ahead is that of a clock that was wrong.
-    note_limits(&mut a, &full, at(0));
-    assert_eq!(a.limits.used, Some(1.0));
-    let mut a = before;
-    after(&mut a, "", at(10), SessionEnd::Limit, None, &full, at(11));
-    assert_eq!(a.limits.closed[""].until, at(90));
+    // However the time of the sign-in and that of the question stand to each other.
+    let note = &mut |a: &mut Account| {
+        note_limits(a, &full, at(0));
+        after(a, "", SessionEnd::SignedOut, None, &full, at(0));
+    };
+    assert_eq!(real.change_of(&before, note).unwrap(), now);
+    let now = real.change_of(&now, note).unwrap();
+    assert!(!now.signed_in && now.limits.used == Some(1.0));
 }
 
 #[test]
@@ -2254,8 +2250,7 @@ fn a_session_of_each_tool_has_full_access() {
 
         seen.quota_samples.extend(adapter.probe_quota().unwrap());
         let note = &mut |a: &mut Account| {
-            let began = handle.started_at;
-            after(a, "", began, end.0, end.1, &seen.quota_samples, Utc::now());
+            after(a, "", end.0, end.1, &seen.quota_samples, Utc::now());
         };
         let account = real.change(&account.id, note).unwrap();
         assert_eq!(account.limits.used, Some(0.25), "{vendor}");

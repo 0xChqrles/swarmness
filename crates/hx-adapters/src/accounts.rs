@@ -550,10 +550,6 @@ pub fn note_limits(a: &mut Account, answer: &[QuotaProbeRow], now: DateTime<Utc>
     let says = |what: &str| answer.iter().any(|row| row.window == what);
     // What a session said meanwhile is newer. A time far ahead is that of a clock that was wrong.
     let is_meanwhile = |at: DateTime<Utc>| at > now && at < now + TimeDelta::minutes(1);
-    // It is about whoever had this number before.
-    if a.signed_in_at.is_some_and(is_meanwhile) {
-        return;
-    }
     let is_late = a.limits.said_at.is_some_and(is_meanwhile);
     let is_paid = says(PAID_USAGE) || (a.limits.is_paid && (is_late || says(PAID_UNSAID)));
     a.limits.is_paid = is_paid;
@@ -682,16 +678,11 @@ pub fn note_billing(a: &mut Account, model: &str, said: &Billing, now: DateTime<
 pub fn after(
     a: &mut Account,
     model: &str,
-    started: DateTime<Utc>,
     end: SessionEnd,
     resets_at: Option<DateTime<Utc>>,
     seen: &[QuotaProbeRow],
     now: DateTime<Utc>,
 ) {
-    // It began before the owner signed in, and may be of whoever had this number before.
-    if a.signed_in_at.is_some_and(|at| started < at && at <= now) {
-        return;
-    }
     a.limits.note_plan(seen, false);
     let (windows, _) = windows(seen, now);
     // With paid usage each line was noted when it came: here it could take the place of a newer reading.
@@ -1497,7 +1488,7 @@ pub fn read_limits(root: &Path, account: &Account) -> Result<()> {
     let now = Utc::now();
     let answer = tools.adapter(account, None)?.probe_quota()?;
     let mut note = |a: &mut Account| note_limits(a, &answer, now);
-    tools.change(&account.id, &mut note).map(|_| ())
+    tools.change_of(account, &mut note).map(|_| ())
 }
 
 /// The exit code first. The answer can name the owner: it goes into no message. Only Claude also answers in JSON.
@@ -1674,6 +1665,15 @@ pub trait Tools: Send + Sync {
     fn is_signed_in(&self, a: &Account) -> Result<bool>;
     /// Changes what is on record of an account, and returns it as it is then.
     fn change(&self, id: &str, how: &mut dyn FnMut(&mut Account)) -> Result<Account>;
+    /// The same with what was asked or begun on `of`: nothing changes when the owner has signed in there
+    /// since. It can be another account with the same number.
+    fn change_of(&self, of: &Account, how: &mut dyn FnMut(&mut Account)) -> Result<Account> {
+        self.change(&of.id, &mut |a| {
+            if a.signed_in_at == of.signed_in_at {
+                how(a);
+            }
+        })
+    }
 }
 
 pub struct RealTools {
