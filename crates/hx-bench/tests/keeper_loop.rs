@@ -3822,6 +3822,13 @@ fn the_owner_is_called_for_an_answer_and_a_result_and_for_nothing_else() {
     assert_eq!(r.shown(), [RESULT]);
     r.pass(5);
     assert_eq!(r.shown(), [""; 0]);
+    // The keeper knows what each of the two does.
+    let prompt = r.home.join("sessions").join(&keeper.id).join("prompt.md");
+    let prompt = fs::read_to_string(prompt).unwrap();
+    for ask in ["`./ask say \"...\"`", "`./ask give ID \"...\"`"] {
+        let line = prompt.lines().find(|line| line.starts_with(ask)).unwrap();
+        assert!(line.contains("with a notification"), "{line}");
+    }
 }
 
 #[test]
