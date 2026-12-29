@@ -14,7 +14,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use hx_adapters::accounts::{
     address, after, choose_keeper, connect, find_present, how_it_ended, keeper_choice, load,
     models, note_limits, percent_left, pick, read_limits, remove, select, Account, Closed,
-    KeeperChoice, Limits, Pick, RealTools, Tools, Want, FIVE_HOURS, VENDORS, WEEK,
+    KeeperChoice, Limits, Pick, RealTools, Removal, Tools, Want, FIVE_HOURS, VENDORS, WEEK,
 };
 use hx_adapters::adapter::run_command_with_timeout;
 use hx_adapters::agy::parse_agy_usage_json;
@@ -43,6 +43,7 @@ fn account(id: &str, used: Option<f64>) -> Account {
         vendor,
         signed_in: true,
         signed_in_at: None,
+        signed_out_at: None,
         already_here: false,
         selected: true,
         stop: false,
@@ -313,9 +314,22 @@ fn an_end_closes_the_account_for_the_model_that_was_named() {
     assert!(a.signed_in);
     after(&mut a, "big", at(-4), SignedOut, None, &[], at(0));
     assert!(!a.signed_in);
-    // Only a finished sign-in makes it usable again.
+    // No other session makes it usable again.
     after(&mut a, "big", at(-9), Ended, None, &[], at(0));
     assert!(!a.signed_in);
+
+    // Its tool does, when it is asked after a rest. A no counts for as long again.
+    assert!(!a.may_be_back(at(9)) && a.may_be_back(at(10)));
+    a.note_sign_in(true, at(9));
+    assert!(!a.signed_in);
+    a.note_sign_in(false, at(10));
+    assert!(!a.signed_in && !a.may_be_back(at(19)));
+    let mut leaving = a.clone();
+    leaving.removal = Some(Removal::Begun);
+    leaving.note_sign_in(true, at(20));
+    assert!(!leaving.signed_in, "it is being removed");
+    a.note_sign_in(true, at(20));
+    assert!(a.signed_in && !a.may_be_back(at(90)));
 }
 
 /// Else a model of another vendor would stay closed until the limit of Gemini starts again.
@@ -1144,6 +1158,11 @@ fn an_account_is_connected_by_the_tools_own_login() {
     };
     let out = tools.change(&first.id, sign_out).unwrap();
     assert_eq!(tools.accounts().unwrap()[0], out);
+    // What its tool says now is asked anew.
+    let sign_in_file = root.join("accounts/claude-1/signed-in");
+    assert!(tools.is_signed_in(&out).unwrap());
+    fs::remove_file(sign_in_file).unwrap();
+    assert!(!tools.is_signed_in(&out).unwrap());
     let again = sign_in(root, ProviderKind::Claude, Some("claude-1"));
     assert!(again.signed_in && again.signed_in_at > first.signed_in_at);
     assert_eq!(again.limits, out.limits);

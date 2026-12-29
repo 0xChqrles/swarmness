@@ -1165,11 +1165,13 @@ fn settings(app: &mut App, buf: &mut Buffer, page: Rect, chosen: Item) {
 fn keeper_words(v: &View) -> String {
     match v.keeper.as_deref().and_then(Want::read) {
         None => "any account, with its usual model".to_string(),
-        Some(want) => {
-            let parts = [Some(who_words(&want)), want.model, want.effort];
-            parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
-        }
+        Some(want) => want_words(want),
     }
+}
+
+pub(super) fn want_words(want: Want) -> String {
+    let parts = [Some(who_words(&want)), want.model, want.effort];
+    parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
 fn who_words(want: &Want) -> String {

@@ -1816,6 +1816,7 @@ mod tests {
             vendor: hx_adapters::ProviderKind::Claude,
             signed_in: true,
             signed_in_at: None,
+            signed_out_at: None,
             already_here: false,
             selected,
             stop: false,

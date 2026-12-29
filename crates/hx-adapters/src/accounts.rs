@@ -65,6 +65,10 @@ pub struct Account {
     /// When the owner signed in here last. A session from before then says nothing about it.
     #[serde(default)]
     pub signed_in_at: Option<DateTime<Utc>>,
+    /// When its tool said last that it is signed out: a session of it, or the answer to the question
+    /// that follows. A tool without a connection says so too, so it is asked again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_out_at: Option<DateTime<Utc>>,
     /// The sign-in that the tool has on this computer anyway. hx names no folder to the tool then: to
     /// name the usual one is not the same.
     #[serde(default)]
@@ -239,6 +243,20 @@ impl Account {
     /// Whether the tool has to be asked about its limits before a session starts.
     pub fn is_unread(&self, now: DateTime<Utc>) -> bool {
         self.limits.read_at.is_none_or(|at| at + REST <= now)
+    }
+
+    /// Whether its tool has to be asked if it is signed in after all.
+    pub fn may_be_back(&self, now: DateTime<Utc>) -> bool {
+        let has_rested = self.signed_out_at.is_none_or(|at| at + REST <= now);
+        !self.signed_in && self.removal.is_none() && has_rested
+    }
+
+    /// Notes what the tool answered then. The owner may have signed in or removed it meanwhile.
+    pub fn note_sign_in(&mut self, is_signed_in: bool, now: DateTime<Utc>) {
+        if self.may_be_back(now) {
+            self.signed_in = is_signed_in;
+            self.signed_out_at = (!is_signed_in).then_some(now);
+        }
     }
 
     fn used(&self, now: DateTime<Utc>) -> f64 {
@@ -453,7 +471,9 @@ pub fn after(
         SessionEnd::Throttle => "too many requests",
         SessionEnd::Failed => FAILED_LAST,
         SessionEnd::SignedOut => {
-            a.signed_in &= a.signed_in_at.is_some_and(|at| started < at);
+            if a.signed_in_at.is_none_or(|at| started >= at) {
+                (a.signed_in, a.signed_out_at) = (false, Some(now));
+            }
             return;
         }
         SessionEnd::Ended
@@ -688,6 +708,7 @@ fn present(id: String, vendor: ProviderKind) -> Account {
         vendor,
         signed_in: true,
         signed_in_at: None,
+        signed_out_at: None,
         already_here: true,
         selected: false,
         stop: false,
@@ -823,6 +844,7 @@ pub fn connect(root: &Path, vendor: ProviderKind, id: Option<&str>) -> Result<Co
         vendor,
         signed_in: true,
         signed_in_at: None,
+        signed_out_at: None,
         already_here,
         selected: true,
         stop: false,
@@ -1244,6 +1266,8 @@ pub trait Tools: Send + Sync {
     fn adapter(&self, a: &Account, effort: Option<&str>) -> Result<Box<dyn Adapter>>;
     /// What its tool offers. It can take half a minute to say it.
     fn models(&self, a: &Account) -> Result<Vec<Model>>;
+    /// What its tool says about its sign-in: no model call.
+    fn is_signed_in(&self, a: &Account) -> Result<bool>;
     /// Changes what is on record of an account, and returns it as it is then.
     fn change(&self, id: &str, how: &mut dyn FnMut(&mut Account)) -> Result<Account>;
 }
@@ -1331,6 +1355,10 @@ impl Tools for RealTools {
 
     fn models(&self, a: &Account) -> Result<Vec<Model>> {
         models(&self.root, a)
+    }
+
+    fn is_signed_in(&self, a: &Account) -> Result<bool> {
+        is_signed_in(&installed(a.vendor)?, a, &self.root)
     }
 
     fn change(&self, id: &str, how: &mut dyn FnMut(&mut Account)) -> Result<Account> {

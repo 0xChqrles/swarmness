@@ -3082,6 +3082,25 @@ fn a_task_that_never_began_and_a_dashboard_that_is_down_say_why() {
     assert!(narrow[0].contains("Dashboard"), "{}", narrow[0]);
 }
 
+/// The owner chose one keeper and another one answers: they read it, and why.
+#[test]
+fn a_keeper_that_stands_in_says_for_whom() {
+    let mut h = at_rest();
+    let who = json!({"stands_in_for": "agy/big-6", "stands_in_why": "agy-1 is signed out"});
+    h.session("w3", None, "codex-1");
+    h.stream("w3", &[says("a", "I go on.", 10, 0)]);
+    let line = "ChatGPT 1 stands in for Antigravity, big-6: Antigravity 1 is signed out.";
+    assert!(!words(&mut app(h.view())).contains("stands in"));
+    let mut data = json!({"id": "w3", "role": "keeper", "account": "codex-1", "tool_version": "1",
+        "state": "started"});
+    for (field, value) in who.as_object().unwrap() {
+        data[field] = value.clone();
+    }
+    h.add("session.changed", "runner", data);
+    let talk = words(&mut app(h.view()));
+    assert_eq!(talk.matches(line).count(), 1, "{talk}");
+}
+
 /// One plain line where another model answered, and nothing elsewhere.
 #[test]
 fn another_model_is_said_where_it_answered() {
