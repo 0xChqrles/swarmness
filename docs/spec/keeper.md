@@ -25,6 +25,12 @@ A session has its folder `sessions/<id>/` with the prompt, the process group and
 
 **After a crash** no session is taken over. A process group is ended if its leader has the start time that was noted. The work in its folder is kept as a version, the session ends as `lost`, and its task is open. A call without an end is ended as `cut off: hx broke off` and not started again. The services are ended and start again.
 
+## What the keeper is told of the talk
+
+A keeper starts fresh each time, so its prompt has the goal and the talk. **The goal and what the owner said are always whole.** Of the keeper's own messages the last 10 are whole. The 50 before those are cut to their first 300 characters, with `…`: "yes, do that" needs what it answers. Older ones are left out, and one line says how many (all three PROPOSED). A line of a long message is set in, so that it cannot be read as the next message.
+
+When something is cut or left out, the whole talk is in `talk.md` in the keeper's folder, and the prompt says so. hx writes that file anew from the ledger at each start of a keeper, so what the owner [took back](#the-owner) is in neither place. When nothing is cut there is no such file.
+
 ## What wakes the keeper
 
 There is one keeper at a time. It is woken for what has happened since the start of its last session that ended by itself, and all reasons are in one line:

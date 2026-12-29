@@ -45,7 +45,7 @@ use crate::common::{
 };
 use crate::engine::Engine;
 use crate::instrument::{copy_folder, instrument_dir};
-use crate::keeper_prompt::{keeper_prompt, worker_prompt};
+use crate::keeper_prompt::{keeper_prompt, talk_to_read, worker_prompt};
 use crate::leftovers::end_leftovers;
 use crate::records::Records;
 use crate::services::Service;
@@ -888,16 +888,16 @@ impl KeeperLoop {
             fs::write(folder.join("notes.md"), "")?;
         }
         let talk = talk(ledger)?;
+        let (said, whole) = talk_to_read(&talk.goal, &talk.messages);
+        // Anew each time: what the owner took back is not in it any more.
+        remove(&folder.join("talk.md"))?;
+        if let Some(whole) = whole {
+            fs::write(folder.join("talk.md"), whole)?;
+        }
         let since = session.why.as_deref().unwrap_or_default();
         let project = &self.config.project;
         let accounts = self.how_they_stand(&self.config.tools.accounts()?, now);
-        Ok(keeper_prompt(
-            &talk.goal,
-            project,
-            &talk.messages,
-            since,
-            &accounts,
-        ))
+        Ok(keeper_prompt(&talk.goal, project, &said, since, &accounts))
     }
 
     /// Ends every call and every session, with what the sessions left running, and puts the tasks

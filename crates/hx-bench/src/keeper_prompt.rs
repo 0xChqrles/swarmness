@@ -10,28 +10,72 @@ const KEEPER_HONESTY: &str = "Do not fake numbers or help anyone look better tha
 /// The same for a worker.
 const WORKER_HONESTY: &str = "Do not fake numbers or make anything look better than it is.";
 
-/// `messages` are all of them, `since` is what has happened since the last session, and `accounts` is
-/// how each of them stands.
-pub fn keeper_prompt(
-    goal: &str,
-    project: &Path,
-    messages: &[Message],
-    since: &str,
-    accounts: &str,
-) -> String {
-    let project = project.display();
+/// So many of the keeper's own messages, the last ones, are whole in its prompt. PROPOSED.
+const WHOLE: usize = 10;
+/// Of so many before those the beginning is there, and older ones are left out. PROPOSED.
+const CUT: usize = 50;
+/// How many characters such a beginning has. PROPOSED.
+const BEGINNING: usize = 300;
+
+/// The talk for the prompt of the keeper, and all of it for `talk.md` when the prompt has less. What
+/// the owner said is always whole: it counts as much as the goal.
+pub fn talk_to_read(goal: &str, messages: &[Message]) -> (String, Option<String>) {
+    let mut whole = format!("The goal: {goal}\n\n");
     let mut said = String::new();
+    let mut is_cut = false;
+    let mut later = messages.iter().filter(|m| m.who == Who::Keeper).count();
+    let left_out = later.saturating_sub(WHOLE + CUT);
     for m in messages {
-        let who = match m.who {
-            Who::Owner => "owner",
-            Who::Keeper => "you",
-        };
-        // Set in, so that a line of a long message cannot be read as the next message.
-        said += &format!("{who}: {}\n", m.text.replace('\n', "\n  "));
+        whole += &line_of(m.who, &m.text);
+        if m.who == Who::Keeper {
+            later -= 1;
+            if later >= WHOLE + CUT {
+                continue;
+            }
+            let end = m.text.char_indices().nth(BEGINNING);
+            if let Some((end, _)) = end.filter(|_| later >= WHOLE) {
+                is_cut = true;
+                said += &line_of(m.who, &format!("{}…", &m.text[..end]));
+                continue;
+            }
+        }
+        said += &line_of(m.who, &m.text);
     }
     if !said.is_empty() {
         said.push('\n');
     }
+    if !is_cut && left_out == 0 {
+        return (said, None);
+    }
+    let left_out = match left_out {
+        0 => String::new(),
+        n => format!(", with {n} from the start left out"),
+    };
+    let note = format!(
+        "Older messages of yours are cut at `…`{left_out}: the whole talk is in `talk.md`, in this folder.\n"
+    );
+    (note + &said, Some(whole))
+}
+
+fn line_of(who: Who, text: &str) -> String {
+    let who = match who {
+        Who::Owner => "owner",
+        Who::Keeper => "you",
+    };
+    // Set in, so that a line of a long message cannot be read as the next message.
+    format!("{who}: {}\n", text.replace('\n', "\n  "))
+}
+
+/// `said` is the talk of [`talk_to_read`], `since` is what has happened since the last session, and
+/// `accounts` is how each of them stands.
+pub fn keeper_prompt(
+    goal: &str,
+    project: &Path,
+    said: &str,
+    since: &str,
+    accounts: &str,
+) -> String {
+    let project = project.display();
     format!(
         r#"You are the keeper of one goal. You act for the owner, and they trust you with it: you decide, unless they ask to decide something themselves. Their words come first, and what they say later counts just as much.
 
