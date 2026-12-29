@@ -3970,6 +3970,31 @@ fn a_task_that_never_began_and_a_dashboard_that_is_down_say_why() {
     assert!(narrow[0].contains("Dashboard"), "{}", narrow[0]);
 }
 
+/// In the narrowest windows it stands nowhere else.
+#[test]
+fn the_settings_say_why_the_dashboard_is_down_in_every_window() {
+    let mut h = at_rest();
+    h.page("o1");
+    h.message("n1", "keeper", "Take it.", Some("t1.1"));
+    let mut v = h.view();
+    let trouble = "Another program uses the address of the page, http://localhost:4711.";
+    v.page_trouble = Some(trouble.to_string());
+    for size in [(40, 12), (45, 12), (60, 13), (60, 14), (80, 12), (60, 20)] {
+        let mut a = app(v.clone());
+        press(&mut a, &[KeyCode::BackTab]);
+        assert!(page(&mut a, size).contains(trouble), "{size:?}");
+        // The chosen row stays in sight, also above a long message, and a press takes the one it is on.
+        press(&mut a, &[KeyCode::Down; 7]);
+        a.say(
+            "No browser opens here. It is at http://localhost:4711.".to_string(),
+            false,
+        );
+        let all = rows(&mut a, size);
+        let last = place_of(&all, "Leave, work goes on");
+        assert_eq!(click_at(&mut a, last), Some(Do::Leave), "{size:?}");
+    }
+}
+
 /// Nobody answers in the place of the keeper that was picked: the prompt is blocked, says why, and leads to
 /// the page where another one is picked. What was typed stays.
 #[test]
