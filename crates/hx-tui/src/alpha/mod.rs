@@ -143,25 +143,17 @@ enum Front {
 enum Tab {
     Chat,
     Workers,
-    Instruments,
     Accounts,
     Settings,
 }
 
-const TABS: [Tab; 5] = [
-    Tab::Chat,
-    Tab::Workers,
-    Tab::Instruments,
-    Tab::Accounts,
-    Tab::Settings,
-];
+const TABS: [Tab; 4] = [Tab::Chat, Tab::Workers, Tab::Accounts, Tab::Settings];
 
 impl Tab {
     fn words(self) -> &'static str {
         match self {
             Self::Chat => "Chat",
             Self::Workers => "Workers",
-            Self::Instruments => "Instruments",
             Self::Accounts => "Accounts",
             Self::Settings => "Settings",
         }
@@ -192,6 +184,8 @@ enum At {
     Page(u16),
     /// Where the page will be: a press asks the keeper for one.
     NoPage,
+    /// The services that are watched: a press opens the history of the instruments.
+    Watching,
     /// Text that can be marked and copied.
     Text,
 }
@@ -237,6 +231,7 @@ enum Item {
     GoOn,
     Page,
     NoPage,
+    Instruments,
     Accounts,
     Keeper,
     SomethingNew,
@@ -252,6 +247,7 @@ impl Item {
             Self::GoOn => "Go on",
             Self::Page => "Open the dashboard",
             Self::NoPage => "Ask for a dashboard",
+            Self::Instruments => "Instruments",
             Self::Accounts => "Accounts",
             Self::Keeper => "Keeper",
             Self::SomethingNew => "End this, start something new",
@@ -672,8 +668,9 @@ impl App {
         match self.front {
             _ if self.at_accounts.is_some() => Tab::Accounts,
             Front::Workers => Tab::Workers,
-            Front::History(_) | Front::Papers(..) => Tab::Instruments,
-            Front::Settings(_) | Front::Keeper(..) => Tab::Settings,
+            Front::Settings(_) | Front::Keeper(..) | Front::History(_) | Front::Papers(..) => {
+                Tab::Settings
+            }
             _ => Tab::Chat,
         }
     }
@@ -689,7 +686,6 @@ impl App {
         self.front = match tab {
             Tab::Chat => Front::Nothing,
             Tab::Workers => Front::Workers,
-            Tab::Instruments => Front::History(0),
             Tab::Accounts => {
                 self.at_accounts = Some(By::Owner);
                 self.choose_tile(None);
@@ -697,6 +693,12 @@ impl App {
             }
             Tab::Settings => Front::Settings(self.settings()[0]),
         };
+    }
+
+    /// The history of the instruments is a page of the settings.
+    fn open_history(&mut self) {
+        self.open(Tab::Settings);
+        self.front = Front::History(0);
     }
 
     /// The part after this one, or before it.
@@ -868,6 +870,7 @@ impl App {
                     }
                     At::Page(port) => return Some(Do::OpenPage(port)),
                     At::NoPage => self.ask_for_page(),
+                    At::Watching => self.open_history(),
                     At::Text => self.mark = Some((place(), place())),
                 }
             }
@@ -990,6 +993,9 @@ impl App {
             items.push(Item::Page);
         } else if self.can_ask_for_page() {
             items.push(Item::NoPage);
+        }
+        if !self.view.instruments.is_empty() {
+            items.push(Item::Instruments);
         }
         items.push(Item::SomethingNew);
         items.push(if self.view.stopped {
@@ -1393,7 +1399,7 @@ impl App {
         match code {
             KeyCode::Up => self.front = Front::History(chosen.saturating_sub(1)),
             KeyCode::Down => self.front = Front::History((chosen + 1).min(last)),
-            KeyCode::Esc => self.front = Front::Nothing,
+            KeyCode::Esc => self.front = Front::Settings(Item::Instruments),
             KeyCode::Enter => {
                 let it = self.view.instruments.iter().rev().nth(chosen)?;
                 return Some(Do::Read(it.id.clone()));
@@ -1418,6 +1424,10 @@ impl App {
             Item::Page => self.view.port.map(Do::OpenPage),
             Item::NoPage => {
                 self.ask_for_page();
+                None
+            }
+            Item::Instruments => {
+                self.open_history();
                 None
             }
             Item::Accounts => {

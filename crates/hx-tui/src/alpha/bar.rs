@@ -75,7 +75,6 @@ impl Look {
         match tab {
             _ if !self.is_short || is_front => tab.words(),
             Tab::Workers => "Work",
-            Tab::Instruments => "Instr",
             Tab::Accounts => "Accts",
             Tab::Settings => "Set",
             Tab::Chat => tab.words(),

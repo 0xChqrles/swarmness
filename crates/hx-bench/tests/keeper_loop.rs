@@ -3957,6 +3957,9 @@ fn a_service_that_ends_is_started_again_after_ten_seconds() {
     while !r.asks(&keeper, &["look", "page"]).contains(ended) {
         assert!(start.elapsed() < StdDuration::from_secs(30));
     }
+    // One that ends well is not down.
+    let trouble = r.service_dir("page").join("trouble");
+    assert!(!trouble.exists());
     r.clock.advance_secs(11);
     assert_eq!(r.service_says("page", "hello"), "it is up");
 
@@ -3978,12 +3981,17 @@ fn a_service_that_ends_is_started_again_after_ten_seconds() {
     assert_eq!(count(), 1);
     let look = r.asks(&keeper, &["look", "page"]);
     assert!(look.contains(": has ended\nbroken\n"), "{look}");
+    // The window hears of one that breaks, until it is taken out of use.
+    let words = "The page failed, exit code 1. I start it again.";
+    assert_eq!(fs::read_to_string(&trouble).unwrap(), words);
+    assert!(look.contains(words), "{look}");
     r.clock.advance_secs(11);
     r.until("it has started again", |_| count() == 2);
 
     r.asks(&keeper, &["instrument", "page", "--drop", "Enough."]);
     r.pass(2);
     assert_eq!(count(), 2);
+    assert!(!trouble.exists());
 }
 
 #[test]

@@ -14,6 +14,7 @@ use hx_adapters::accounts::can_start;
 use hx_adapters::stop_process_group;
 use hx_core::keeper::{instruments_in_use, GoalFile, Instrument};
 
+use crate::calls::how_it_ended;
 use crate::common::{atomic_write_bytes, atomic_write_json, plain, Result};
 use crate::instrument::{begin, instrument_dir, last_bytes, program, shorten, MOST_OUTPUT};
 use crate::keeper_loop::{
@@ -189,15 +190,12 @@ impl KeeperLoop {
             return Ok(None);
         };
         let desk = service_desk(records, &set.name);
-        let state = match fs::read_to_string(desk.join("trouble")) {
-            Ok(trouble) => trouble,
-            Err(_) => format!(
-                "its serve, {}: {state}",
-                address(port_of(records, &set.name)?)
-            ),
-        };
+        let trouble = fs::read_to_string(desk.join("trouble"));
+        let trouble = trouble.map_or(String::new(), |words| format!("{words}\n"));
+        let address = address(port_of(records, &set.name)?);
         let printed = last_bytes(&desk.join("out"));
-        Ok(Some(format!("{state}\n{printed}").trim_end().to_string()))
+        let words = format!("{trouble}its serve, {address}: {state}\n{printed}");
+        Ok(Some(words.trim_end().to_string()))
     }
 }
 
@@ -212,11 +210,16 @@ impl Service {
         mono: StdDuration,
     ) -> Result<()> {
         if let Some(child) = &mut self.serve {
-            if child.try_wait()?.is_none() {
+            let Some(status) = child.try_wait()? else {
                 return Ok(());
-            }
+            };
             self.end_now();
             self.again_at = Some(mono + AGAIN_AFTER);
+            // One that ends well may only have to look now and then.
+            if !status.success() {
+                let words = format!("The {name} {}. I start it again.", how_it_ended(status));
+                atomic_write_bytes(&self.desk.join("trouble"), words.as_bytes())?;
+            }
         }
         let file = instrument_dir(records, &self.set).join("serve");
         let is_due = self.again_at.is_none_or(|at| at <= mono);

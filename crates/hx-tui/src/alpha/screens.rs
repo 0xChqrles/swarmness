@@ -19,7 +19,7 @@ use ratatui::text::{Line, Span};
 
 use super::bar::{self, Page};
 use super::chat::{self, lasted, many, marked};
-use super::data::View;
+use super::data::{Service, View};
 use super::tiles;
 use super::{place_of, App, At, Front, Item, KeeperRow, Tab, KEEPER_ROWS};
 use crate::fx;
@@ -354,12 +354,50 @@ fn no_instrument(v: &View) -> Option<String> {
     if !in_use(&v.instruments).is_empty() {
         return None;
     }
-    let why = v
-        .instruments
-        .last()
-        .map(|o| format!(" {}.", short(first_line(&o.text))));
-    let why = why.unwrap_or_default();
-    Some(format!("The keeper decides by itself, without one.{why}"))
+    let why = short(first_line(&v.instruments.last()?.text));
+    Some(format!("The keeper decides by itself, without one. {why}."))
+}
+
+/// The services that run now beside the page, those that are down first.
+fn watched(v: &View) -> Vec<&Service> {
+    if v.stopped || !v.running {
+        return Vec::new();
+    }
+    let mut all: Vec<&Service> = v.services.iter().collect();
+    all.sort_by_key(|s| s.trouble.is_none());
+    all
+}
+
+/// `Watching  queue is down, feed and 2 more`, and whether one is down. `None`: there is none.
+fn watching(v: &View, wide: usize, tone: Color) -> Option<(Line<'static>, bool)> {
+    let all = watched(v);
+    let is_down = all.first()?.trouble.is_some();
+    let head = "Watching  ";
+    let room = wide.saturating_sub(width(head));
+    let state = |s: &Service| s.trouble.as_ref().map_or("", |_| " is down");
+    let rest = |n: usize| match all.len() - n {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    let long = |n: usize| {
+        let names = all[..n].iter().map(|s| width(&s.name) + width(state(s)));
+        names.sum::<usize>() + 2 * (n - 1) + width(&rest(n))
+    };
+    let shown = (1..=all.len()).rev().find(|n| long(*n) <= room);
+    let shown = shown.unwrap_or(1);
+    let mut line = Line::styled(head, ink(theme::FAINT));
+    for (i, s) in all[..shown].iter().enumerate() {
+        if i > 0 {
+            line.push_span(Span::styled(", ", ink(tone)));
+        }
+        // Only a name that is alone there can be too long.
+        let left = (room + width(&s.name)).saturating_sub(long(shown));
+        let words = format!("{}{}", cut(&s.name, left), state(s));
+        let tone = s.trouble.as_ref().map_or(tone, |_| theme::STOP);
+        line.push_span(Span::styled(words, ink(tone)));
+    }
+    line.push_span(Span::styled(rest(shown), ink(tone)));
+    Some((line, is_down))
 }
 
 /// One entry of the history, without its name.
@@ -608,7 +646,7 @@ fn parts(app: &mut App, buf: &mut Buffer, area: Rect) {
     match (app.tab(), app.front.clone()) {
         (_, Front::Papers(..)) => papers(app, buf, column(body, 3, area.width - 6)),
         (_, Front::Keeper(row, want)) => keeper(app, buf, page, row, want.as_ref()),
-        (Tab::Instruments, Front::History(chosen)) => history(app, buf, page, chosen),
+        (_, Front::History(chosen)) => history(app, buf, page, chosen),
         (Tab::Settings, Front::Settings(chosen)) => settings(app, buf, page, chosen),
         (Tab::Accounts, _) => {
             // A high bar takes one line more than the two that the page leaves free.
@@ -661,11 +699,14 @@ fn talk(app: &mut App, buf: &mut Buffer, area: Rect, has_side: bool, names_tab: 
         room = level(room, 0, room.height.saturating_sub(high));
     }
     let most = usize::from(room.height / 2).max(1);
-    let lines = standing_lines(app, usize::from(room.width), most, has_side);
+    let (lines, watching) = standing_lines(app, usize::from(room.width), most, has_side);
     let gap = air(room);
     let high = lines.len() as u16;
     let at = level(room, room.height.saturating_sub(high + gap), high);
     draw_lines(buf, at, &lines);
+    if let Some(y) = watching {
+        app.places.push((row(at, y as u16), At::Watching));
+    }
     said(
         app,
         buf,
@@ -730,8 +771,13 @@ fn mark(buf: &mut Buffer, area: Rect, skip: usize, from: (usize, u16), to: (usiz
 }
 
 /// How the goal stands, in at most `most` lines: the sentence is the last to go. Without a sidebar
-/// the tasks and the last result stand here.
-fn standing_lines(app: &App, wide: usize, most: usize, has_side: bool) -> Vec<Line<'static>> {
+/// the tasks, what is watched and the last result stand here. Also which line says what is watched.
+fn standing_lines(
+    app: &App,
+    wide: usize,
+    most: usize,
+    has_side: bool,
+) -> (Vec<Line<'static>>, Option<usize>) {
     let v = &app.view;
     let standing = standing(v, app.now);
     let tone = match standing.mood {
@@ -749,6 +795,7 @@ fn standing_lines(app: &App, wide: usize, most: usize, has_side: bool) -> Vec<Li
         Some((turns, tone)) => marked(&format!("{turns} "), ink(tone), flow(&words, wide - 2)),
         None => flow(&words, wide),
     };
+    let mut watched_at = None;
     if !has_side {
         let faint = ink(theme::FAINT);
         let mut under: Vec<Line> = Vec::new();
@@ -769,11 +816,19 @@ fn standing_lines(app: &App, wide: usize, most: usize, has_side: bool) -> Vec<Li
             }
         }
         let left = most.saturating_sub(lines.len() + under.len());
+        // It is the first to go, but not while one is down.
+        let watching = watching(v, wide, theme::FAINT);
+        let watching = watching.filter(|(_, is_down)| *is_down || open_tasks(v).len() < left);
+        let left = left.saturating_sub(watching.iter().count());
         lines.extend(task_lines(app, wide, left));
+        if let Some((watching, _)) = watching {
+            watched_at = Some(lines.len()).filter(|at| *at < most);
+            lines.push(watching);
+        }
         lines.extend(under);
     }
     lines.truncate(most);
-    lines
+    (lines, watched_at)
 }
 
 /// Since when the keeper is at it, and what that has cost so far.
@@ -874,8 +929,8 @@ fn task_lines(app: &App, wide: usize, most: usize) -> Vec<Line<'static>> {
     lines
 }
 
-/// Beside the talk: the dashboard, who is at work and on what, how much of the accounts is left, the
-/// last result.
+/// Beside the talk: the dashboard, who is at work and on what, what is watched, how much of the
+/// accounts is left, the last result.
 fn sidebar(app: &mut App, buf: &mut Buffer, whole: Rect) {
     let area = column(whole, 3, whole.width - 5);
     let wide = usize::from(area.width);
@@ -922,13 +977,21 @@ fn sidebar(app: &mut App, buf: &mut Buffer, whole: Rect) {
         .sum();
     let with_tasks = with_tasks.max(1);
     let least = with_tasks.min(SOME_TASKS);
-    let others = lines.len() + 2 + result.as_ref().map_or(0, |r| r.len() + 1);
+    let watching = watching(v, wide, theme::MUTE);
+    let is_down = watching.as_ref().is_some_and(|(_, is_down)| *is_down);
+    let mut others = lines.len() + 2 + result.as_ref().map_or(0, |r| r.len() + 1);
+    others += if is_down { 2 } else { 0 };
     let room = usize::from(area.height);
 
     // The dashboard is the first that gives way: it gets smaller until all of the rest is in sight.
     let page = Page::of(app);
     let most = room.saturating_sub(1 + others + least);
     let accounts = tiles::beside(app, wide, most, false).len();
+    // What is watched is the second, but not while one is down.
+    let above = if page.is_some() { 2 } else { 1 };
+    let has_room = above + others + with_tasks + accounts + 2 <= room;
+    let watching = watching.filter(|_| is_down || has_room);
+    others += if watching.is_some() && !is_down { 2 } else { 0 };
     // Under the lowest square the keeper has one line, and what that saves is the air above it.
     let is_short = lines[0].0.width() + 2 + lines[1].0.width() <= wide;
     let saves = |high: u16| u16::from(is_short && high == bar::SQUARE[1]);
@@ -996,6 +1059,10 @@ fn sidebar(app: &mut App, buf: &mut Buffer, whole: Rect) {
         }
     }
     lines.push((Line::default(), None));
+    if let Some((watching, _)) = watching {
+        lines.push((watching, Some(At::Watching)));
+        lines.push((Line::default(), None));
+    }
 
     lines.extend(used.into_iter().map(|line| (line, Some(tiles::OPENS))));
     if let Some(rows) = result {
@@ -1188,6 +1255,7 @@ fn settings(app: &mut App, buf: &mut Buffer, page: Rect, chosen: Item) {
             Item::Keeper => keeper_words(&app.view),
             Item::Page => app.view.port.map(address).unwrap_or_default(),
             Item::NoPage => "a web page that the keeper builds for you".to_string(),
+            Item::Instruments => "what the keeper built, and what changed".to_string(),
             _ => String::new(),
         };
         let left = inside.width.saturating_sub(width(words) as u16 + 3);
@@ -1502,10 +1570,8 @@ fn sure(app: &mut App, buf: &mut Buffer, room: Rect, of: &str, goes: bool) -> Re
 
 fn history(app: &App, buf: &mut Buffer, page: Rect, chosen: usize) {
     let mut keys = vec![("↑ ↓", "choose"), ("enter", "look"), ("esc", "back")];
-    match app.view.instruments.len() {
-        0 => drop(keys.drain(..2)),
-        1 => drop(keys.remove(0)),
-        _ => {}
+    if app.view.instruments.len() == 1 {
+        keys.remove(0);
     }
     let room = footer(app, buf, page, &keys);
     let title = app.instruments_word();
@@ -1513,6 +1579,9 @@ fn history(app: &App, buf: &mut Buffer, page: Rect, chosen: usize) {
     let mut now = Text::new(page);
     if let Some(words) = no_instrument(&app.view) {
         now.say(&words, ink(theme::FAINT));
+    }
+    for trouble in watched(&app.view).iter().filter_map(|s| s.trouble.as_ref()) {
+        now.say(trouble, ink(theme::STOP));
     }
     now.draw(buf, level(room, 1, room.height), 0);
     let list = level(room, 1 + now.height() + air(room), room.height);
