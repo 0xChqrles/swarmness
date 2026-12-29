@@ -1608,6 +1608,35 @@ fn esc_closes_the_list_of_files_and_nothing_else() {
     assert_eq!(esc(&mut a), Some(Do::Interrupt));
 }
 
+/// Whatever was in front meanwhile, the next Enter sends the words as they are.
+#[test]
+fn a_list_of_files_that_was_closed_stays_closed_behind_another_page() {
+    let look = || Some(Do::Say("Look at @ord".to_string()));
+    let mut a = app(at_rest().view());
+    names(&mut a, "Look at @ord");
+    esc(&mut a);
+    for code in [KeyCode::Tab, KeyCode::BackTab] {
+        press(&mut a, &[code]);
+        words(&mut a);
+    }
+    assert_eq!(enter(&mut a), look());
+    // What did not arrive comes back while the owner looks at the workers.
+    press(&mut a, &[KeyCode::Tab]);
+    words(&mut a);
+    a.end(Some("No answer yet.".to_string()));
+    words(&mut a);
+    press(&mut a, &[KeyCode::BackTab]);
+    assert_eq!(enter(&mut a), look());
+    // One that is open is there again.
+    a.end(None);
+    a.composer.insert("@ord");
+    assert!(words(&mut a).contains("old/order.py"));
+    click(&mut a, "Workers");
+    assert!(!words(&mut a).contains("old/order.py"));
+    click(&mut a, "Chat");
+    assert!(words(&mut a).contains("old/order.py"));
+}
+
 #[test]
 fn without_a_file_that_fits_the_keys_do_what_they_do_else() {
     for typed in ["me@order", "@", "@nothing", "@old/order.py", "@order "] {

@@ -18,6 +18,8 @@ pub(super) struct Names {
     read_at: Option<DateTime<Utc>>,
     /// Where the `@` stands, and what is typed after it.
     word: Option<(usize, String)>,
+    /// Another page is in front of the field.
+    is_hidden: bool,
     /// The `@` whose list the owner has closed.
     closed: Option<usize>,
     /// What is offered for it, the best first.
@@ -37,20 +39,22 @@ impl Names {
         self.offer();
     }
 
-    /// Offers what fits this word. `None`: the cursor stands behind no `@`.
-    pub(super) fn follow(&mut self, word: Option<(usize, String)>) {
-        if word == self.word {
+    /// Offers what fits this word. `None`: the cursor stands behind no `@`. While it is hidden nothing
+    /// is offered, and what was closed stays closed.
+    pub(super) fn follow(&mut self, word: Option<(usize, String)>, is_hidden: bool) {
+        if word == self.word && is_hidden == self.is_hidden {
             return;
         }
         let at = word.as_ref().map(|(at, _)| *at);
         self.closed = self.closed.filter(|closed| Some(*closed) == at);
-        self.word = word;
+        (self.word, self.is_hidden) = (word, is_hidden);
         self.chosen = Cursor::default();
         self.offer();
     }
 
     fn offer(&mut self) {
-        let word = self.word.as_ref().filter(|w| self.closed != Some(w.0));
+        let is_open = |w: &&(usize, String)| !self.is_hidden && self.closed != Some(w.0);
+        let word = self.word.as_ref().filter(is_open);
         self.fit = word.map_or(Vec::new(), |(_, typed)| best(&self.files, typed));
         self.chosen.follow(&self.fit);
     }

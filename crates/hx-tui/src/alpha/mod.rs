@@ -581,17 +581,16 @@ impl App {
 
     /// Whether the files of the project have to be read now: the owner begins to name one.
     pub fn wants_files(&mut self) -> bool {
-        self.at_word().is_some() && self.names.wants(self.now)
+        let is_typed = self.is_field_in_front() && self.composer.at_word().is_some();
+        is_typed && self.names.wants(self.now)
     }
 
     pub fn show_files(&mut self, files: Vec<String>) {
         self.names.take_in(files, self.now);
     }
 
-    /// What is typed after an `@`, while the field is in front.
-    fn at_word(&self) -> Option<(usize, String)> {
-        let is_in_front = self.front == Front::Nothing && self.has_field();
-        self.composer.at_word().filter(|_| is_in_front)
+    fn is_field_in_front(&self) -> bool {
+        self.front == Front::Nothing && self.has_field()
     }
 
     /// The keys of the list of files, while there is one.
@@ -616,7 +615,7 @@ impl App {
 
     fn take_name(&mut self, name: &str) {
         self.composer.fill_at_word(name);
-        self.names.follow(None);
+        self.names.follow(None, false);
     }
 
     /// The accounts in sight whose tools have to be asked now. They count as asked then.
@@ -1074,7 +1073,8 @@ impl App {
         if self.note_ends.is_some_and(|t| t <= self.now) {
             (self.note, self.note_ends) = (None, None);
         }
-        self.names.follow(self.at_word());
+        let is_hidden = !self.is_field_in_front();
+        self.names.follow(self.composer.at_word(), is_hidden);
         let does = self.offered().filter(|_| self.front == Front::Nothing);
         if does != self.in_sight.0 {
             self.in_sight = (does, self.now);
@@ -1287,7 +1287,7 @@ impl App {
     /// was copied: some terminals say so in this way.
     pub fn paste(&mut self, text: &str) -> Option<Do> {
         self.go_to_field();
-        if self.front != Front::Nothing || !self.has_field() {
+        if !self.is_field_in_front() {
             return None;
         }
         if text.is_empty() {
