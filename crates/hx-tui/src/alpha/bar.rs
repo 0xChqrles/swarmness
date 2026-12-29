@@ -123,8 +123,10 @@ pub(super) fn draw(app: &mut App, buf: &mut Buffer, area: Rect, has_side: bool) 
         true => room,
         false => corner(app, buf, top, end),
     };
-    // A question is answered first: they do nothing then. While files are offered Tab takes one.
-    let is_theirs = matches!(app.front, Front::Asking(_)) || !app.names.fit.is_empty();
+    // A question is answered first and a name is ended: they do nothing then. While files are offered
+    // Tab takes one.
+    let is_first = matches!(app.front, Front::Asking(_) | Front::Naming(..));
+    let is_theirs = is_first || !app.names.fit.is_empty();
     if end + 4 + KEYS_WIDE + 2 > room || is_theirs {
         return false;
     }

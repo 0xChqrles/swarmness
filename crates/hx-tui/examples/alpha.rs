@@ -173,6 +173,7 @@ pub fn account(id: &str, used: Option<f64>) -> Account {
         selected: true,
         stop: false,
         removal: None,
+        name: None,
         limits,
     }
 }
@@ -227,6 +228,11 @@ pub fn off(a: Account) -> Account {
         selected: false,
         ..a
     }
+}
+
+pub fn named(mut a: Account, name: &str) -> Account {
+    a.name = Some(name.to_string());
+    a
 }
 
 /// So many of the eight, where the fourth one is off.
@@ -688,6 +694,14 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     let keys = [KeyCode::Right, KeyCode::Char('x')];
     all.push(("accounts-remove", of(&view, &keys)));
     all.push(("accounts-turn-off", of(&view, &[KeyCode::Char(' ')])));
+    // The owner gave them names, two of them the same one and one as long as it can be.
+    let names = ["work", "", "home", "work", "café du port"];
+    for (account, name) in view.accounts.iter_mut().zip(names) {
+        *account = named(account.clone(), name);
+    }
+    all.push(("accounts-named", of(&view, &[])));
+    all.push(("accounts-naming", of(&view, &[KeyCode::Char('r')])));
+    all.push(("work-named", app(view.clone())));
     h.session("w4", None, "claude-1");
     h.stream("w4", &steps());
     all.push(("folded", app(h.view())));

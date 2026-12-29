@@ -79,7 +79,7 @@ A call without `end` runs. `end` is `ended`, or begins with `failed`, `stopped: 
 
 - Every event carries all its required fields, so each can be read alone. An optional field that is absent keeps its value; `null` clears it.
 - An event with `at`, `started_at` or `ended_at` among its own fields is refused: the ledger stamps them.
-- An account is named by hx's own id (`claude-1`), never by the name it has at the vendor.
+- An account is named by hx's own id (`claude-1`), never by the name it has at the vendor or [from the owner](accounts.md#numbers-and-names). The id can be used again after a removal: in an old record it says which number that was, and not who.
 - A text stays in the event, however long it is: it is the owner's or the keeper's own words, and the window reads them all.
 
 ## The view

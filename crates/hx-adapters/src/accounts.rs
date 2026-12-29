@@ -3,10 +3,10 @@
 //! hx never sees a sign-in. It gives every account its own folder, starts the tool's own login
 //! command there, and asks the tool afterwards whether it worked.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, DirBuilder, File};
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, TimeDelta, Utc};
 use fs2::FileExt;
 use hx_core::keeper::SessionEnd;
+use hx_core::sha256_hex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -94,6 +95,10 @@ pub struct Account {
     pub stop: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removal: Option<Removal>,
+    /// What the owner calls it. `None`: nothing. An empty one was taken away, and is still to be
+    /// forgotten in [`Names`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub limits: Limits,
 }
 
@@ -104,7 +109,7 @@ pub struct Account {
 pub enum Removal {
     /// It is not used any more, and its tool may still be signed in.
     Begun,
-    /// Only its record is left, so that no id is given twice: old goals name accounts by their id.
+    /// Only its record is left. Its number is free, and the next account of the vendor takes it.
     Done,
 }
 
@@ -258,6 +263,12 @@ impl Closed {
 }
 
 impl Account {
+    /// `Claude work`, when the owner gave it a name.
+    pub fn full_name(&self) -> Option<String> {
+        let name = self.name.as_deref().filter(|name| !name.is_empty())?;
+        Some(format!("{} {name}", shown(self.vendor)))
+    }
+
     /// Why nothing may run on an account whose vendor bills what comes after the plan, and until when: so
     /// little of the plan is left, or nobody knows how much. Without the time of a reset the tool is
     /// asked again after a rest.
@@ -667,7 +678,6 @@ pub fn note_billing(a: &mut Account, model: &str, said: &Billing, now: DateTime<
 pub fn after(
     a: &mut Account,
     model: &str,
-    started: DateTime<Utc>,
     end: SessionEnd,
     resets_at: Option<DateTime<Utc>>,
     seen: &[QuotaProbeRow],
@@ -686,9 +696,7 @@ pub fn after(
         SessionEnd::Throttle => "too many requests",
         SessionEnd::Failed => FAILED_LAST,
         SessionEnd::SignedOut => {
-            if a.signed_in_at.is_none_or(|at| started >= at) {
-                (a.signed_in, a.signed_out_at) = (false, Some(now));
-            }
+            (a.signed_in, a.signed_out_at) = (false, Some(now));
             return;
         }
         SessionEnd::Ended
@@ -877,8 +885,34 @@ pub fn shown(vendor: ProviderKind) -> &'static str {
 pub struct Connecting {
     pub login: Command,
     account: Account,
+    /// Not to an account that is there.
+    is_new: bool,
     tool: PathBuf,
     root: PathBuf,
+    held: Held,
+}
+
+/// While somebody holds a number no new account gets it. It is free again however they end.
+struct Held(File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // As in [`locked`]: closing it is not enough.
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
+/// `None` when somebody else holds it. Several can only when all of them share it.
+fn hold(root: &Path, id: &str, is_shared: bool) -> Result<Option<Held>> {
+    let file = File::create(root.join("accounts").join(format!(".{id}.lock")))?;
+    let held = match is_shared {
+        true => FileExt::try_lock_shared(&file),
+        false => FileExt::try_lock_exclusive(&file),
+    };
+    match held {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        held => Ok(held.map(|()| Some(Held(file)))?),
+    }
 }
 
 /// Notes the sign-ins that the tools have on this computer anyway, one at most for each tool, so that the
@@ -904,25 +938,38 @@ pub fn find_present(root: &Path) -> Result<()> {
         let known = load(root)?;
         for vendor in found {
             if !known.iter().any(|a| a.vendor == vendor && a.already_here) {
-                write_account(root, &present(unused_id(root, vendor), vendor))?;
+                let (id, _held) = free_number(root, vendor, |id| {
+                    // An hx from before that is signing in there holds nothing.
+                    !account_folder(root, id).exists()
+                })?;
+                write_account(root, &present(id, vendor))?;
             }
         }
         Ok(())
     })
 }
 
-fn present(id: String, vendor: ProviderKind) -> Account {
+fn new_account(id: String, vendor: ProviderKind) -> Account {
     Account {
         id,
         vendor,
         signed_in: true,
         signed_in_at: None,
         signed_out_at: None,
-        already_here: true,
-        selected: false,
+        already_here: false,
+        selected: true,
         stop: false,
         removal: None,
+        name: None,
         limits: Limits::default(),
+    }
+}
+
+fn present(id: String, vendor: ProviderKind) -> Account {
+    Account {
+        already_here: true,
+        selected: false,
+        ..new_account(id, vendor)
     }
 }
 
@@ -945,14 +992,31 @@ pub fn select(root: &Path, id: &str, selected: bool, stop: bool) -> Result<()> {
     })
 }
 
+/// What the owner calls an account from now on. An empty name gives its number back.
+pub fn rename(root: &Path, id: &str, name: &str) -> Result<()> {
+    locked(root, || {
+        let account = Account {
+            name: Some(name.to_string()),
+            ..present_account(root, id)?
+        };
+        write_account(root, &account)?;
+        // Its tool may not say whose it is before it is removed. A name is given all the same when it
+        // cannot be remembered.
+        let _ = change_remembered(root, id, |one| one.name = name.to_string());
+        Ok(())
+    })
+}
+
 /// Signs an account out with its own tool and forgets it. Before that it is taken out of use, and what
 /// runs on it ends in every goal; `is_at_work` says whether something still does. When a step fails
 /// the account stays out of use, and the next call begins again.
 pub fn remove(root: &Path, id: &str, is_at_work: impl Fn() -> bool) -> Result<()> {
     let plain = |words: &str| AdapterError::Plain(words.to_string());
     let own = account_folder(root, id);
-    let account = locked(root, || {
+    let (account, _held) = locked(root, || {
         let account = read_account(root, id)?;
+        // Two windows may remove it, and the slower one must not find another account there.
+        let held = hold(root, id, true)?;
         if account.already_here {
             return Err(plain(
                 "The sign-in of this computer can be turned off, not removed.",
@@ -982,7 +1046,7 @@ pub fn remove(root: &Path, id: &str, is_at_work: impl Fn() -> bool) -> Result<()
             };
             write_json(&root.join("keeper.json"), &choice)?;
         }
-        Ok(account)
+        Ok((account, held))
     })?;
     if account.removal == Some(Removal::Done) {
         return Ok(());
@@ -1007,10 +1071,16 @@ pub fn remove(root: &Path, id: &str, is_at_work: impl Fn() -> bool) -> Result<()
     let left = Account {
         signed_in_at: None,
         removal: Some(Removal::Done),
+        name: None,
         limits: Limits::default(),
         ..account
     };
-    locked(root, || write_account(root, &left))
+    locked(root, || {
+        write_account(root, &left)?;
+        // Another account can have the number from now on.
+        let _ = change_remembered(root, id, |one| one.id.clear());
+        Ok(())
+    })
 }
 
 /// `true` when the tool is signed out: it says so afterwards, and either its logout went well or its
@@ -1036,30 +1106,32 @@ fn sign_out(root: &Path, account: &Account) -> Result<bool> {
 /// A call is the owner's yes. `id` is an account that is there; without one a new account is made.
 pub fn connect(root: &Path, vendor: ProviderKind, id: Option<&str>) -> Result<Connecting> {
     let tool = installed(vendor)?;
-    let id = match id {
+    let is_new = id.is_none();
+    let (id, already_here, held) = match id {
         Some(id) if !is_account_of(vendor, id) => {
             return Err(AdapterError::InvalidConfig(format!(
                 "{id} is not an account of {vendor}"
             )))
         }
-        Some(id) => id.to_string(),
-        None => new_id(root, vendor),
-    };
-    let already_here = match read_account(root, &id) {
-        Ok(_) => present_account(root, &id)?.already_here,
-        Err(_) => false,
+        Some(id) => {
+            let already_here = match read_account(root, id) {
+                Ok(_) => present_account(root, id)?.already_here,
+                Err(_) => false,
+            };
+            let held = locked(root, || hold(root, id, false))?.ok_or_else(|| {
+                let words = "Another window is at this account. Try again in a moment.";
+                AdapterError::Plain(words.to_string())
+            })?;
+            (id.to_string(), already_here, held)
+        }
+        None => {
+            let (id, held) = free_number(root, vendor, |id| clear_left(root, vendor, id))?;
+            (id, false, held)
+        }
     };
     let account = Account {
-        id,
-        vendor,
-        signed_in: true,
-        signed_in_at: None,
-        signed_out_at: None,
         already_here,
-        selected: true,
-        stop: false,
-        removal: None,
-        limits: Limits::default(),
+        ..new_account(id, vendor)
     };
     let folder = account_folder(root, &account.id);
     make_folder(&folder)?;
@@ -1082,8 +1154,10 @@ pub fn connect(root: &Path, vendor: ProviderKind, id: Option<&str>) -> Result<Co
     Ok(Connecting {
         login,
         account,
+        is_new,
         tool,
         root: root.to_path_buf(),
+        held,
     })
 }
 
@@ -1210,21 +1284,34 @@ fn read_models(
         .collect()
 }
 
-/// The first number without an account.
-fn new_id(root: &Path, vendor: ProviderKind) -> String {
-    let is_free = |id: &String| !account_folder(root, id).with_extension("json").exists();
-    let mut ids = (1..).map(|number| format!("{vendor}-{number}"));
-    ids.find(is_free).unwrap_or_default()
+/// The lowest number that no account has and nobody holds, if it is also free by `is_free`.
+fn free_number(
+    root: &Path,
+    vendor: ProviderKind,
+    is_free: impl Fn(&str) -> bool,
+) -> Result<(String, Held)> {
+    make_folder(&root.join("accounts"))?;
+    let mut number = 1;
+    loop {
+        let id = format!("{vendor}-{number}");
+        // Held first: what is read then stays as it is.
+        let held = hold(root, &id, false)?;
+        let has_record = account_folder(root, &id).with_extension("json").exists();
+        let is_gone = || read_account(root, &id).is_ok_and(|a| a.removal == Some(Removal::Done));
+        if let Some(held) = held.filter(|_| (!has_record || is_gone()) && is_free(&id)) {
+            return Ok((id, held));
+        }
+        number += 1;
+    }
 }
 
-/// The first number that no sign-in under way has taken either: that one has a folder already.
-fn unused_id(root: &Path, vendor: ProviderKind) -> String {
-    let is_free = |id: &String| {
-        let folder = account_folder(root, id);
-        !folder.exists() && !folder.with_extension("json").exists()
-    };
-    let mut ids = (1..).map(|number| format!("{vendor}-{number}"));
-    ids.find(is_free).unwrap_or_default()
+/// Deletes the folder that a sign-in which was broken off has left at a number without an account.
+/// Somebody can be signed in there after all. `false`: it cannot be cleared.
+fn clear_left(root: &Path, vendor: ProviderKind, id: &str) -> bool {
+    let folder = account_folder(root, id);
+    let account = new_account(id.to_string(), vendor);
+    !folder.exists()
+        || sign_out(root, &account).unwrap_or(false) && remove_tree_force(&folder).is_ok()
 }
 
 impl Connecting {
@@ -1232,25 +1319,34 @@ impl Connecting {
     pub fn finish(self) -> Result<Account> {
         let Self {
             account,
+            is_new,
             tool,
             root,
+            held: _held,
             ..
         } = self;
         if !is_signed_in(&tool, &account, &root)? {
+            if is_new {
+                // Else the next one clears it.
+                let _ = remove_tree_force(&account_folder(&root, &account.id));
+            }
             return Err(AdapterError::Plain(
                 "The sign-in did not finish. Enter tries again.".to_string(),
             ));
         }
         let id = account.id.clone();
         let done = locked(&root, || {
-            // A new sign-in does not open a limit again.
-            let limits = match read_account(&root, &account.id) {
-                Ok(_) => present_account(&root, &account.id)?.limits,
-                Err(_) => Limits::default(),
+            let before = match read_account(&root, &account.id) {
+                // The one that had this number before.
+                Ok(a) if is_new && a.removal == Some(Removal::Done) => None,
+                Ok(_) => Some(present_account(&root, &account.id)?),
+                Err(_) => None,
             };
             let account = Account {
                 signed_in_at: Some(Utc::now()),
-                limits,
+                name: before.as_ref().and_then(|a| a.name.clone()),
+                // A new sign-in does not open a limit again.
+                limits: before.map(|a| a.limits).unwrap_or_default(),
                 ..account
             };
             write_account(&root, &account)?;
@@ -1280,15 +1376,24 @@ fn ask_status(tool: &Path, account: &Account, root: &Path) -> Result<Output> {
     ask_tool(&mut status, account, &account_folder(root, &account.id))
 }
 
-/// The address that this account is signed in with, as its tool says it. The window shows it to the
-/// owner; it is written nowhere.
-pub fn address(root: &Path, account: &Account) -> Result<Option<String>> {
+/// Who is signed in, as the tool says it. The window shows the address to the owner; it is written
+/// nowhere.
+pub struct Whose {
+    pub address: String,
+    /// Its id, if the tool names one: an address can have a plan of its own and one of a company.
+    organization: Option<String>,
+}
+
+pub fn whose(root: &Path, account: &Account) -> Result<Option<Whose>> {
     let tool = installed(account.vendor)?;
-    Ok(match account.vendor {
+    let text = |said: &Value| said.as_str().map(str::to_string);
+    let mut organization = None;
+    let address = match account.vendor {
         ProviderKind::Claude => {
             let answer = ask_status(&tool, account, root)?;
             let answer: Value = serde_json::from_slice(&answer.stdout)?;
-            answer["email"].as_str().map(str::to_string)
+            organization = text(&answer["orgId"]);
+            text(&answer["email"])
         }
         ProviderKind::Codex => {
             let mut ask = Command::new(tool);
@@ -1296,8 +1401,7 @@ pub fn address(root: &Path, account: &Account) -> Result<Option<String>> {
             as_account(&mut ask, account, &account_folder(root, &account.id))?;
             let request = json!({"method": "account/read", "params": {"refreshToken": false}});
             let answer = ask_app_server(&mut ask, request, ANSWER, END)?;
-            let address = &answer["result"]["account"]["email"];
-            address.as_str().map(str::to_string)
+            text(&answer["result"]["account"]["email"])
         }
         ProviderKind::Agy => {
             let answer = ask_status(&tool, account, root)?;
@@ -1308,6 +1412,105 @@ pub fn address(root: &Path, account: &Account) -> Result<Option<String>> {
                     .to_string()
             })
         }
+    };
+    Ok(address.map(|address| Whose {
+        address,
+        organization,
+    }))
+}
+
+/// `names.json`: what the owner called the accounts, for when one of them is connected again.
+#[derive(Default, Serialize, Deserialize)]
+struct Names {
+    /// Made once for this computer.
+    salt: String,
+    names: BTreeSet<Remembered>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct Remembered {
+    /// The fingerprint of who is signed in. Two accounts can have the same one.
+    print: String,
+    /// The account that has the name. Empty: it was removed.
+    id: String,
+    name: String,
+}
+
+/// Under the lock of [`locked`]. A file that cannot be understood is begun anew: the accounts that are
+/// there write their names again.
+fn change_names(root: &Path, change: impl FnOnce(&mut Names) -> Result<()>) -> Result<()> {
+    let file = root.join("names.json");
+    let mut known: Names = match fs::read(&file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Names::default(),
+        read => serde_json::from_slice(&read?).unwrap_or_default(),
+    };
+    if known.salt.is_empty() {
+        let mut random = [0; 32];
+        File::open("/dev/urandom")?.read_exact(&mut random)?;
+        known.salt = sha256_hex(&random);
+    }
+    let before = known.names.clone();
+    change(&mut known)?;
+    match known.names == before {
+        true => Ok(()),
+        false => write_json(&file, &known),
+    }
+}
+
+/// Changes what is remembered of the account `id`, if something is.
+fn change_remembered(root: &Path, id: &str, how: impl Fn(&mut Remembered)) -> Result<()> {
+    change_names(root, |known| {
+        let all = std::mem::take(&mut known.names).into_iter();
+        let all = all.map(|mut one| {
+            if one.id == id {
+                how(&mut one);
+            }
+            one
+        });
+        known.names = all.filter(|one| !one.name.is_empty()).collect();
+        Ok(())
+    })
+}
+
+/// Remembers the name of an account, or forgets the one that was taken away, now that its tool has
+/// said whose it is. After a sign-in, `is_new`, one without a name gets back the one that it had. So
+/// does one that lost it: an hx from before drops the name when it notes something.
+pub fn remember_name(root: &Path, of: &Account, whose: &Whose, is_new: bool) -> Result<()> {
+    // It is never removed, and keeps its name on record.
+    if of.already_here {
+        return Ok(());
+    }
+    locked(root, || {
+        let mut account = read_account(root, &of.id)?;
+        // Another one may have the number by now.
+        if account.signed_in_at != of.signed_in_at {
+            return Ok(());
+        }
+        change_names(root, |known| {
+            let vendor = of.vendor.as_str();
+            let who = json!([known.salt, vendor, whose.address, whose.organization]);
+            let print = sha256_hex(who.to_string().as_bytes());
+            let is_its = |one: &&Remembered| {
+                one.print == print && (one.id == of.id || is_new && one.id.is_empty())
+            };
+            // Its own stands behind one of an account that is gone.
+            let before = known.names.iter().rfind(is_its).cloned();
+            known.names.retain(|one| one.id != of.id);
+            if let Some(before) = &before {
+                known.names.remove(before);
+            }
+            let name = account.name.clone().or(before.map(|before| before.name));
+            let name = name.filter(|name| !name.is_empty());
+            if account.name != name {
+                account.name = name.clone();
+                write_account(root, &account)?;
+            }
+            let id = of.id.clone();
+            known
+                .names
+                .extend(name.map(|name| Remembered { print, id, name }));
+            Ok(())
+        })
     })
 }
 
@@ -1317,7 +1520,7 @@ pub fn read_limits(root: &Path, account: &Account) -> Result<()> {
     let now = Utc::now();
     let answer = tools.adapter(account, None)?.probe_quota()?;
     let mut note = |a: &mut Account| note_limits(a, &answer, now);
-    tools.change(&account.id, &mut note).map(|_| ())
+    tools.change_of(account, &mut note).map(|_| ())
 }
 
 /// The exit code first. The answer can name the owner: it goes into no message. Only Claude also answers in JSON.
@@ -1494,6 +1697,15 @@ pub trait Tools: Send + Sync {
     fn is_signed_in(&self, a: &Account) -> Result<bool>;
     /// Changes what is on record of an account, and returns it as it is then.
     fn change(&self, id: &str, how: &mut dyn FnMut(&mut Account)) -> Result<Account>;
+    /// The same with what was asked or begun on `of`: nothing changes when the owner has signed in there
+    /// since. It can be another account with the same number.
+    fn change_of(&self, of: &Account, how: &mut dyn FnMut(&mut Account)) -> Result<Account> {
+        self.change(&of.id, &mut |a| {
+            if a.signed_in_at == of.signed_in_at {
+                how(a);
+            }
+        })
+    }
 }
 
 pub struct RealTools {

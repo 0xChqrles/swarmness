@@ -12,10 +12,10 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use hx_adapters::accounts::{
-    address, after, choose_keeper, connect, find_present, how_it_ended, keeper_choice, load,
-    models, note_billing, note_limits, note_no_answer, percent_left, pick, read_limits, remove,
-    select, Account, Closed, KeeperChoice, Limits, Pick, RealTools, Removal, Tools, Want, BILLED,
-    FIVE_HOURS, NO_NUMBER, STOPPED_EARLY, VENDORS, WEEK,
+    after, choose_keeper, connect, find_present, how_it_ended, keeper_choice, load, models,
+    note_billing, note_limits, note_no_answer, percent_left, pick, read_limits, remember_name,
+    remove, rename, select, whose, Account, Closed, Connecting, KeeperChoice, Limits, Pick,
+    RealTools, Removal, Tools, Want, BILLED, FIVE_HOURS, NO_NUMBER, STOPPED_EARLY, VENDORS, WEEK,
 };
 use hx_adapters::adapter::run_command_with_timeout;
 use hx_adapters::agy::parse_agy_usage_json;
@@ -51,6 +51,7 @@ fn account(id: &str, used: Option<f64>) -> Account {
         selected: true,
         stop: false,
         removal: None,
+        name: None,
         limits: Limits {
             used,
             ..Default::default()
@@ -501,6 +502,27 @@ fn claude_says_how_full_the_plan_is() {
     );
     let rows = parse_claude_usage(&report(true), at(0)).unwrap();
     assert_eq!(rows[2].window, PAID_USAGE);
+    // Switched on, and nothing can be spent at the moment: that is a clear no.
+    let on = r#""is_enabled":true"#;
+    for (more, is_paid) in [
+        (r#""disabled_reason":"out_of_credits""#, false),
+        (r#""spend_limit_reached":true"#, false),
+        (
+            r#""disabled_reason":null,"spend_limit_reached":false"#,
+            true,
+        ),
+        (r#""disabled_reason":"""#, true),
+        // The vendor could not find out: it may be billed.
+        (r#""disabled_reason":"unknown""#, true),
+        (r#""disabled_reason":"fetch_error""#, true),
+    ] {
+        let report = report(true).replace(on, &format!("{on},{more}"));
+        let rows = parse_claude_usage(&report, at(0)).unwrap();
+        assert_eq!(rows.len(), if is_paid { 3 } else { 2 }, "{more}");
+        let mut a = paid("claude-1", &[], -20);
+        note_limits(&mut a, &rows, at(0));
+        assert_eq!(a.limits.is_paid, is_paid, "{more}");
+    }
     assert!(parse_claude_usage("no report\n", at(0)).is_err());
 
     // An answer without limits is no answer, and a real one after it counts.
@@ -549,7 +571,7 @@ fn an_end_closes_the_account_for_the_model_that_was_named() {
         (SignedOut, None, &[], None),
     ] {
         let mut a = account("claude-1", None);
-        after(&mut a, "big", at(-9), end, resets_at, seen, at(0));
+        after(&mut a, "big", end, resets_at, seen, at(0));
         assert_eq!(
             a.limits.closed.get("big").map(|c| c.until),
             until,
@@ -562,19 +584,15 @@ fn an_end_closes_the_account_for_the_model_that_was_named() {
     // Sessions beside each other: one that ends well, or later with less to say, opens nothing.
     let mut a = closed(account("claude-1", None), "big", at(90));
     a = closed(a, "old", at(-5));
-    after(&mut a, "big", at(-9), Ended, None, &[], at(0));
-    after(&mut a, "big", at(-9), Throttle, None, &[], at(0));
+    after(&mut a, "big", Ended, None, &[], at(0));
+    after(&mut a, "big", Throttle, None, &[], at(0));
     assert_eq!(a.limits.closed.keys().collect::<Vec<_>>(), ["big"]);
     assert_eq!(a.limits.closed["big"].until, at(90));
 
-    // A session from before the last sign-in says nothing about it.
-    a.signed_in_at = Some(at(-5));
-    after(&mut a, "big", at(-9), SignedOut, None, &[], at(0));
-    assert!(a.signed_in);
-    after(&mut a, "big", at(-4), SignedOut, None, &[], at(0));
+    after(&mut a, "big", SignedOut, None, &[], at(0));
     assert!(!a.signed_in);
     // No other session makes it usable again.
-    after(&mut a, "big", at(-9), Ended, None, &[], at(0));
+    after(&mut a, "big", Ended, None, &[], at(0));
     assert!(!a.signed_in);
 
     // Its tool does, when it is asked after a rest. A no counts for as long again.
@@ -598,7 +616,7 @@ fn in_agy_a_limit_lasts_as_long_as_the_tool_says() {
     for (id, until) in [("agy-1", at(60)), ("claude-1", at(9000))] {
         let mut a = account(id, None);
         let end = SessionEnd::Limit;
-        after(&mut a, "other-x", at(-9), end, Some(at(60)), &full, at(0));
+        after(&mut a, "other-x", end, Some(at(60)), &full, at(0));
         assert_eq!(a.limits.closed["other-x"].until, until, "{id}");
     }
 }
@@ -606,7 +624,7 @@ fn in_agy_a_limit_lasts_as_long_as_the_tool_says() {
 #[test]
 fn the_used_part_is_that_of_the_fullest_window() {
     let mut a = account("claude-1", Some(0.3));
-    after(&mut a, "", at(-9), SessionEnd::Ended, None, &[], at(0));
+    after(&mut a, "", SessionEnd::Ended, None, &[], at(0));
     assert_eq!(a.limits.used, Some(0.3), "no reading, no change");
 
     let seen = [
@@ -617,7 +635,7 @@ fn the_used_part_is_that_of_the_fullest_window() {
         row("week", None, Some(at(900))),
         row("old", Some(1.0), Some(at(-1))),
     ];
-    after(&mut a, "", at(-9), SessionEnd::Ended, None, &seen, at(0));
+    after(&mut a, "", SessionEnd::Ended, None, &seen, at(0));
     assert_eq!(
         (a.limits.used, a.limits.resets_at),
         (Some(0.6), Some(at(900)))
@@ -660,10 +678,10 @@ fn every_limit_is_kept_by_its_name() {
 
     // A session that heard of one limit says nothing about the other.
     let seen = [row("session", Some(0.8), Some(at(45)))];
-    after(&mut a, "", at(-9), SessionEnd::Ended, None, &seen, at(1));
+    after(&mut a, "", SessionEnd::Ended, None, &seen, at(1));
     assert_eq!(known(&a, 1), is(80, 30));
     let seen = [row("weekly_all", Some(0.31), Some(at(90)))];
-    after(&mut a, "", at(-9), SessionEnd::Ended, None, &seen, at(1));
+    after(&mut a, "", SessionEnd::Ended, None, &seen, at(1));
     assert_eq!(known(&a, 1), is(80, 31));
     // An hx from before reads the fullest where it always was.
     assert_eq!(a.limits.used, Some(0.8));
@@ -772,7 +790,7 @@ fn a_plan_without_5_hours_is_known_from_a_whole_answer() {
     // What one session heard is a part, and an answer without any limit changes nothing.
     let mut a = account("claude-1", None);
     let end = |a: &mut Account, seen: &[QuotaProbeRow]| {
-        after(a, "", at(-9), SessionEnd::Ended, None, seen, at(0));
+        after(a, "", SessionEnd::Ended, None, seen, at(0));
     };
     end(&mut a, &[row("week", Some(0.2), None)]);
     assert!(!a.limits.no_five_hours);
@@ -1349,7 +1367,8 @@ case "$*" in
   login|"login --device-auth"|"auth login") env > "$own/login"; echo "$*" > "$own/login-args"; echo yes > "$own/signed-in" ;;
   logout|"auth logout") env > "$own/../../logout"; pwd >> "$own/../../logout"
      test -f "$own/stuck" && exit 1; rm -f "$own/signed-in" ;;
-  "{status}") echo '{answer}'; test -f "$own/signed-in" ;;
+  "{status}") if test -f "$own/organization"; then echo '{answer}' | sed "s/}}/, \"orgId\": \"$(cat "$own/organization")\"}}/"
+     else echo '{answer}'; fi; test -f "$own/signed-in" ;;
   app-server) while read -r line; do case "$line" in
      *'"initialize"'*) hello="$line"; echo '{{"id":0,"result":{{}}}}' ;;
      *account/read*) echo '{{"id":1,"result":{{"account":{{"type":"chatgpt","email":"a@codex.example"}}}}}}'; exit ;;
@@ -1503,6 +1522,15 @@ fn the_sign_in_of_this_mac_is_taken_as_it_is() {
         .map(|a| (a.id.as_str(), a.already_here))
         .collect();
     assert_eq!(all, [("claude-1", false), ("claude-2", true)]);
+
+    // The number of one that was removed is free for it too.
+    let root = TempDir::new().unwrap();
+    let root = root.path();
+    sign_in(root, ProviderKind::Claude, None);
+    remove(root, "claude-1", || false).unwrap();
+    find_present(root).unwrap();
+    let all = load(root).unwrap();
+    assert!(all.len() == 1 && all[0].id == "claude-1" && all[0].already_here);
 }
 
 #[test]
@@ -1579,13 +1607,299 @@ fn an_account_is_signed_out_and_forgotten() {
         assert_eq!(said, "That account was removed.");
         assert!(!own.exists());
         assert_eq!(load(root).unwrap().len(), 1);
-        // Its number is not given again.
-        assert_eq!(sign_in(root, vendor, None).id, format!("{vendor}-3"));
+        // Its number is free.
+        assert_eq!(sign_in(root, vendor, None).id, id);
         remove(root, &id, || false).unwrap();
         assert!(remove(root, "claude-9", || false).is_err());
         assert!(remove(root, "../outside", || false).is_err());
         assert!(outside.join("kept").exists());
     }
+}
+
+/// The lowest number without an account is taken, and the others keep theirs.
+#[test]
+fn a_new_account_gets_the_lowest_number_that_is_free() {
+    tools();
+    let _there = ALL_THERE.read();
+    let root = TempDir::new().unwrap();
+    let root = root.path();
+    let vendor = ProviderKind::Claude;
+    let ids = || {
+        let all = load(root).unwrap().into_iter();
+        all.map(|a| a.id).collect::<Vec<_>>()
+    };
+    let is_there = |id: &str| root.join("accounts").join(id).exists();
+    let new = || connect(root, vendor, None).unwrap();
+    let finish = |mut under_way: Connecting| {
+        assert!(under_way.login.status().unwrap().success());
+        under_way.finish()
+    };
+    for _ in 0..3 {
+        sign_in(root, vendor, None);
+    }
+    let tools = RealTools { root: root.into() };
+    let used = &mut |a: &mut Account| *a = closed(a.clone(), "", at(90));
+    tools.change("claude-1", used).unwrap();
+    rename(root, "claude-1", "work").unwrap();
+    remove(root, "claude-1", || false).unwrap();
+    assert_eq!(ids(), ["claude-2", "claude-3"]);
+
+    // A sign-in that is broken off leaves the number as free as it was.
+    let said = new().finish().unwrap_err().to_string();
+    assert_eq!(said, "The sign-in did not finish. Enter tries again.");
+    assert!(!is_there("claude-1"));
+    // Two windows at the same moment: each has a number of its own.
+    let (one, two) = (new(), new());
+    assert_eq!(finish(two).unwrap().id, "claude-4");
+    // Nothing of the one before is left on it.
+    let one = finish(one).unwrap();
+    assert_eq!((one.id.as_str(), &one.name), ("claude-1", &None));
+    assert_eq!(one.limits, Limits::default());
+    assert!(one.selected && !one.stop && one.removal.is_none());
+    assert_eq!(ids(), ["claude-1", "claude-2", "claude-3", "claude-4"]);
+
+    // One that is only being removed has its number still.
+    let stuck = root.join("accounts/claude-2/stuck");
+    fs::write(&stuck, "").unwrap();
+    assert!(remove(root, "claude-2", || false).is_err());
+    assert_eq!(sign_in(root, vendor, None).id, "claude-5");
+    fs::remove_file(&stuck).unwrap();
+    // So has one where the owner signs in again meanwhile, until that is over.
+    let late = connect(root, vendor, Some("claude-3")).unwrap();
+    assert!(connect(root, vendor, Some("claude-3")).is_err());
+    remove(root, "claude-2", || false).unwrap();
+    remove(root, "claude-3", || false).unwrap();
+    assert_eq!(sign_in(root, vendor, None).id, "claude-2");
+    assert_eq!(sign_in(root, vendor, None).id, "claude-6");
+    fs::create_dir(root.join("accounts/claude-3")).unwrap();
+    assert!(finish(late).is_err());
+    assert!(!is_there("claude-3"));
+
+    // The window was killed during a sign-in that came to its end: nobody is signed in there when the
+    // number is used again.
+    let mut killed = new();
+    assert!(killed.login.status().unwrap().success());
+    drop(killed);
+    assert!(is_there("claude-3/signed-in"));
+    let next = new();
+    assert!(!is_there("claude-3/signed-in"));
+    assert!(next.finish().is_err());
+    // The slower one of two windows that remove an account finds no other one there.
+    let looks = Cell::new(0);
+    let is_at_work = || {
+        looks.set(looks.get() + 1);
+        if looks.get() == 1 {
+            remove(root, "claude-1", || false).unwrap();
+            assert_eq!(sign_in(root, vendor, None).id, "claude-3");
+        }
+        false
+    };
+    remove(root, "claude-1", is_at_work).unwrap();
+    assert_eq!(sign_in(root, vendor, None).id, "claude-1");
+}
+
+/// What was asked or begun before the owner signed in is about whoever had the number then.
+#[test]
+fn what_is_late_says_nothing_about_the_next_account_with_that_number() {
+    tools();
+    let _there = ALL_THERE.read();
+    let root = TempDir::new().unwrap();
+    let real = RealTools {
+        root: root.path().into(),
+    };
+    let before = sign_in(root.path(), ProviderKind::Claude, None);
+    let now = sign_in(root.path(), ProviderKind::Claude, Some("claude-1"));
+    let full = [row("five_hour", Some(1.0), Some(at(90)))];
+    // However the time of the sign-in and that of the question stand to each other.
+    let note = &mut |a: &mut Account| {
+        note_limits(a, &full, at(0));
+        after(a, "", SessionEnd::SignedOut, None, &full, at(0));
+    };
+    assert_eq!(real.change_of(&before, note).unwrap(), now);
+    let now = real.change_of(&now, note).unwrap();
+    assert!(!now.signed_in && now.limits.used == Some(1.0));
+}
+
+#[test]
+fn a_name_comes_back_with_the_account() {
+    tools();
+    let _there = ALL_THERE.read();
+    for vendor in VENDORS {
+        let root = TempDir::new().unwrap();
+        let root = root.path();
+        let names = || fs::read_to_string(root.join("names.json")).unwrap_or_default();
+        let name = |a: &Account| {
+            let all = load(root).unwrap();
+            all.iter().find(|b| b.id == a.id).unwrap().full_name()
+        };
+        // As the window does it once the tool has said whose it is.
+        let asks = |a: &Account, is_new| {
+            let who = whose(root, a).unwrap().unwrap();
+            remember_name(root, a, &who, is_new).unwrap();
+        };
+        let shown = |own: &str| Some(format!("{} {own}", hx_adapters::accounts::shown(vendor)));
+
+        // One that never had a name is not remembered.
+        let first = sign_in(root, vendor, None);
+        asks(&first, true);
+        assert_eq!((name(&first), names()), (None, String::new()));
+        rename(root, &first.id, "work").unwrap();
+        assert_eq!(name(&first), shown("work"));
+        asks(&first, false);
+        // No address stands there, nor its plain hash.
+        assert!(names().contains("work") && !names().contains("example"));
+        let plain = hx_core::sha256_hex(format!("a@{vendor}.example").as_bytes());
+        assert!(!names().contains(&plain));
+        // An hx from before drops it when it notes something.
+        let tools = RealTools { root: root.into() };
+        tools.change(&first.id, &mut |a| a.name = None).unwrap();
+        asks(&first, false);
+        assert_eq!(name(&first), shown("work"));
+        // To sign in again keeps it.
+        let first = sign_in(root, vendor, Some(&first.id));
+        assert_eq!(name(&first), shown("work"));
+
+        // It comes back, whichever number the account has then, and not before the tool has answered.
+        let other = sign_in(root, vendor, None);
+        remove(root, &first.id, || false).unwrap();
+        remove(root, &other.id, || false).unwrap();
+        let taken = connect(root, vendor, None).unwrap();
+        let again = sign_in(root, vendor, None);
+        drop(taken);
+        assert_eq!((again.id.as_str(), name(&again)), (&*other.id, None));
+        // Nor to one that is there without a name since long.
+        asks(&again, false);
+        assert_eq!(name(&again), None);
+        asks(&again, true);
+        assert_eq!(name(&again), shown("work"));
+
+        // What was asked about the one before says nothing, and neither does another plan.
+        let next = sign_in(root, vendor, Some(&again.id));
+        rename(root, &next.id, "home").unwrap();
+        let before = names();
+        asks(&again, false);
+        assert_eq!(names(), before);
+        asks(&next, false);
+        assert!(names().contains("home") && !names().contains("work"));
+
+        // One that was taken away is forgotten.
+        rename(root, &next.id, "").unwrap();
+        assert_eq!(name(&next), None);
+        asks(&next, false);
+        assert!(!names().contains("home"));
+        remove(root, &next.id, || false).unwrap();
+        let last = sign_in(root, vendor, None);
+        asks(&last, true);
+        assert_eq!(name(&last), None);
+    }
+}
+
+/// The tool of `codex` names no organization: here all its accounts look the same.
+fn names_its_owner(root: &Path, id: &str, is_new: bool) -> Option<String> {
+    let find = || load(root).unwrap().into_iter().find(|a| a.id == id);
+    let account = find().unwrap();
+    let who = whose(root, &account).unwrap().unwrap();
+    remember_name(root, &account, &who, is_new).unwrap();
+    find().unwrap().name
+}
+
+/// The number and the name that the next account gets.
+fn connects(root: &Path) -> (String, Option<String>) {
+    let id = sign_in(root, ProviderKind::Codex, None).id;
+    let name = names_its_owner(root, &id, true);
+    (id, name)
+}
+
+#[test]
+fn two_accounts_that_look_the_same_keep_their_own_names() {
+    tools();
+    let _there = ALL_THERE.read();
+    let root = TempDir::new().unwrap();
+    let root = root.path();
+    assert_eq!(connects(root), ("codex-1".to_string(), None));
+    rename(root, "codex-1", "home").unwrap();
+    names_its_owner(root, "codex-1", false);
+    // The name of one that is there is not given to another one.
+    assert_eq!(connects(root), ("codex-2".to_string(), None));
+    rename(root, "codex-2", "work").unwrap();
+    for id in ["codex-2", "codex-1"] {
+        names_its_owner(root, id, false);
+    }
+    remove(root, "codex-2", || false).unwrap();
+    names_its_owner(root, "codex-1", false);
+    let work = Some("work".to_string());
+    assert_eq!(connects(root), ("codex-2".to_string(), work));
+}
+
+/// The tool may not say whose it is any more before the account is removed.
+#[test]
+fn a_name_that_was_changed_or_taken_away_does_not_come_back() {
+    tools();
+    let _there = ALL_THERE.read();
+    let root = TempDir::new().unwrap();
+    let root = root.path();
+    connects(root);
+    rename(root, "codex-1", "work").unwrap();
+    names_its_owner(root, "codex-1", false);
+    for (name, back) in [("home", Some("home".to_string())), ("", None)] {
+        rename(root, "codex-1", name).unwrap();
+        remove(root, "codex-1", || false).unwrap();
+        assert_eq!(connects(root), ("codex-1".to_string(), back));
+    }
+    // What is remembered of the one that had the number before stays as it is.
+    rename(root, "codex-1", "work").unwrap();
+    names_its_owner(root, "codex-1", false);
+    remove(root, "codex-1", || false).unwrap();
+    sign_in(root, ProviderKind::Codex, None);
+    rename(root, "codex-1", "other").unwrap();
+    let names = fs::read_to_string(root.join("names.json")).unwrap();
+    assert!(names.contains("work") && !names.contains("other"));
+}
+
+#[test]
+fn names_that_cannot_be_read_are_begun_anew() {
+    tools();
+    let _there = ALL_THERE.read();
+    let root = TempDir::new().unwrap();
+    let root = root.path();
+    connects(root);
+    rename(root, "codex-1", "work").unwrap();
+    for broken in ["", r#"{"names":[]}"#] {
+        fs::write(root.join("names.json"), broken).unwrap();
+        names_its_owner(root, "codex-1", false);
+        let names = fs::read_to_string(root.join("names.json")).unwrap();
+        assert!(names.contains("work"));
+    }
+}
+
+/// One address can have a plan of its own and one of a company.
+#[test]
+fn an_account_of_a_company_has_a_name_of_its_own() {
+    tools();
+    let _there = ALL_THERE.read();
+    let root = TempDir::new().unwrap();
+    let root = root.path();
+    let vendor = ProviderKind::Claude;
+    let signs_in = |organization: &str| {
+        let a = sign_in(root, vendor, None);
+        let own = root.join("accounts").join(&a.id);
+        fs::write(own.join("organization"), organization).unwrap();
+        a
+    };
+    let asks = |a: &Account| {
+        let who = whose(root, a).unwrap().unwrap();
+        assert_eq!(who.address, "a@claude.example");
+        remember_name(root, a, &who, true).unwrap();
+        let all = load(root).unwrap();
+        all.iter().find(|b| b.id == a.id).unwrap().full_name()
+    };
+    let work = signs_in("o-1");
+    rename(root, &work.id, "work").unwrap();
+    asks(&work);
+    remove(root, &work.id, || false).unwrap();
+    let own = signs_in("o-2");
+    assert_eq!(asks(&own), None);
+    assert_eq!(asks(&signs_in("o-1")).as_deref(), Some("Claude work"));
 }
 
 /// The usual folders of a tool and of an account, below the home and below the folder of the account;
@@ -1905,7 +2219,8 @@ fn a_tool_says_whose_account_it_is() {
     for vendor in VENDORS {
         let account = sign_in(root, vendor, None);
         let expected = format!("a@{vendor}.example");
-        assert_eq!(address(root, &account).unwrap(), Some(expected));
+        let said = whose(root, &account).unwrap();
+        assert_eq!(said.map(|who| who.address), Some(expected));
         // It is not selected, and asked all the same.
         select(root, &account.id, false, true).unwrap();
         let own = root.join("accounts").join(&account.id);
@@ -2016,8 +2331,7 @@ fn a_session_of_each_tool_has_full_access() {
 
         seen.quota_samples.extend(adapter.probe_quota().unwrap());
         let note = &mut |a: &mut Account| {
-            let began = handle.started_at;
-            after(a, "", began, end.0, end.1, &seen.quota_samples, Utc::now());
+            after(a, "", end.0, end.1, &seen.quota_samples, Utc::now());
         };
         let account = real.change(&account.id, note).unwrap();
         assert_eq!(account.limits.used, Some(0.25), "{vendor}");

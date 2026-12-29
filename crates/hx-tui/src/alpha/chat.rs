@@ -20,7 +20,7 @@ use ratatui::text::{Line, Span};
 
 use super::data::View;
 use super::prose::prose;
-use super::screens::{account_name, first_line, tone_of_id, what_was_set};
+use super::screens::{first_line, tone_of_id, what_was_set};
 use crate::kit::ink;
 use crate::text::{clean, count, cut, fold, wrap};
 use crate::theme;
@@ -1004,7 +1004,7 @@ impl Page<'_> {
     }
 
     fn over(&self, session: &Session, tokens: Tokens) -> Vec<Line<'static>> {
-        let name = account_name(&session.account);
+        let name = self.view.name_of(&session.account);
         let took = session.ended_at.map(|end| end - session.started_at);
         let took = took.map_or(String::new(), |t| format!(" for {}", lasted(t)));
         let mut words = format!("{name} worked{took}");
@@ -1024,7 +1024,7 @@ impl Page<'_> {
 
     fn worker(&self, task: &Task, session: Option<&Session>) -> Vec<Line<'static>> {
         let (account, tone) = match session {
-            Some(s) => (account_name(&s.account), tone_of_id(&s.account)),
+            Some(s) => (self.view.name_of(&s.account), tone_of_id(&s.account)),
             None => (String::new(), theme::FAINT),
         };
         let (did, words) = match task.state {

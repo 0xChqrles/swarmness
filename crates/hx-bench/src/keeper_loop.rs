@@ -125,6 +125,8 @@ pub(crate) struct KeeperLoop {
 
 pub(crate) struct Live {
     pub(crate) session: Session,
+    /// As it was when the session was started.
+    account: Account,
     adapter: Box<dyn Adapter>,
     handle: SessionHandle,
     /// Its own work folder, which holds `ask`, `outbox/` and `inbox/`.
@@ -145,6 +147,8 @@ pub(crate) struct Live {
 
 #[derive(Default)]
 struct Readings {
+    /// When the owner signed in there: another account can have the number since.
+    of: Option<DateTime<Utc>>,
     /// When the last one began, by the date and by the clock that never goes back.
     began: Option<(DateTime<Utc>, StdDuration)>,
     /// The last one on record, and how many have begun since.
@@ -454,6 +458,13 @@ impl KeeperLoop {
                 continue;
             }
             let last = self.readings.entry(account.id.clone()).or_default();
+            if last.of != account.signed_in_at {
+                let of = account.signed_in_at;
+                *last = Readings {
+                    of,
+                    ..Readings::default()
+                };
+            }
             if last.known != account.limits.read_at {
                 (last.known, last.in_vain) = (account.limits.read_at, 0);
             }
@@ -519,7 +530,7 @@ impl KeeperLoop {
             let is_new = ANSWERS.to_std().is_ok_and(|most| began.elapsed() < most);
             // What cannot be read or noted is read again.
             if let Some(answer) = answer.ok().filter(|_| is_new) {
-                let _ = tools.change(&account.id, &mut |a| note_limits(a, &answer, now));
+                let _ = tools.change_of(&account, &mut |a| note_limits(a, &answer, now));
             }
         });
     }
@@ -582,12 +593,14 @@ impl KeeperLoop {
         });
         let mut seen = parsed.quota_samples.clone();
         seen.extend(answer.clone().unwrap_or_default());
-        let started = live.handle.started_at;
-        let noted = self.config.tools.change(&session.account, &mut |account| {
-            // The answer came after all that the session said.
+        let tools = &self.config.tools;
+        let billed = tools.change(&session.account, &mut |account| {
             for said in &billing {
                 note_billing(account, session.model.as_deref().unwrap_or(""), said, now);
             }
+        });
+        // The answer came after all that the session said.
+        let noted = tools.change_of(&live.account, &mut |account| {
             if let Some(answer) = &answer {
                 note_limits(account, answer, now);
             }
@@ -597,9 +610,9 @@ impl KeeperLoop {
                 Over::Plan(_) => SessionEnd::Stopped,
                 _ => end,
             };
-            after(account, &closes, started, end, resets_at, &seen, now);
+            after(account, &closes, end, resets_at, &seen, now);
         });
-        if let Err(e) = noted {
+        if let Err(e) = billed.and(noted) {
             words.push(format!("the limits of its account could not be saved: {e}"));
         }
         let said = last_words(&parsed);
@@ -903,13 +916,16 @@ impl KeeperLoop {
         now: DateTime<Utc>,
         mono: StdDuration,
     ) -> Result<bool> {
-        let launched = match self.launch(records, &mut session, task.as_ref(), now) {
+        let account = self.config.tools.change(&session.account, &mut |account| {
+            account.limits.last_start = Some(now);
+        })?;
+        let launched = match self.launch(records, &mut session, task.as_ref(), &account, now) {
             Ok(Some(launched)) => launched,
             // Too little of the plan is left: the task has not failed, and the next pass takes another
             // account.
             Ok(None) => return Ok(false),
             Err(e) => {
-                self.note_failed_start(records, session, plain(e), now)?;
+                self.note_failed_start(records, session, &account, plain(e), now)?;
                 if let Some(task) = task {
                     let id = task.id.clone();
                     if self.put_back(records, task)? {
@@ -934,6 +950,7 @@ impl KeeperLoop {
         let (adapter, handle, folder) = launched;
         let live = Live {
             session,
+            account,
             adapter,
             handle,
             folder,
@@ -953,15 +970,16 @@ impl KeeperLoop {
         &self,
         records: &mut Records,
         mut session: Session,
+        account: &Account,
         words: String,
         now: DateTime<Utc>,
     ) -> Result<()> {
         session.state = SessionState::Ended;
         session.end = Some(SessionEnd::Failed);
         session.words = Some(words);
-        self.config.tools.change(&session.account, &mut |account| {
+        self.config.tools.change_of(account, &mut |account| {
             let closes = what_it_closes(&session, SessionEnd::Failed);
-            after(account, &closes, now, SessionEnd::Failed, None, &[], now);
+            after(account, &closes, SessionEnd::Failed, None, &[], now);
         })?;
         record(records, "session.changed", &session)
     }
@@ -972,6 +990,7 @@ impl KeeperLoop {
         records: &Records,
         session: &mut Session,
         task: Option<&Task>,
+        account: &Account,
         now: DateTime<Utc>,
     ) -> Result<Option<Launched>> {
         let tools = &self.config.tools;
@@ -980,10 +999,7 @@ impl KeeperLoop {
         let folder = self.config.work.join(task.map_or("keeper", |t| &t.id));
         fs::create_dir_all(&folder)?;
 
-        let mut account = tools.change(&session.account, &mut |account| {
-            account.limits.last_start = Some(now);
-        })?;
-        let adapter = tools.adapter(&account, session.effort.as_deref())?;
+        let adapter = tools.adapter(account, session.effort.as_deref())?;
         let checked = adapter.preflight();
         session.tool_version = checked.tool_version.unwrap_or(session.tool_version.clone());
         if !checked.ok {
@@ -991,15 +1007,16 @@ impl KeeperLoop {
             let words = checked.detail.or(reason).unwrap_or_default();
             return Err(refused(&words));
         }
+        let mut read = account.clone();
         if account.is_unread(now) {
             let answer = adapter.probe_quota();
-            account = tools.change(&session.account, &mut |account| match &answer {
+            read = tools.change_of(account, &mut |account| match &answer {
                 Ok(answer) => note_limits(account, answer, now),
                 Err(_) => note_no_answer(account, now),
             })?;
         }
         let model = session.model.as_deref().unwrap_or("");
-        if account.beyond_plan(model, now).is_some() {
+        if read.beyond_plan(model, now).is_some() {
             return Ok(None);
         }
 
@@ -1020,8 +1037,10 @@ impl KeeperLoop {
         };
         ask::prepare(&folder, &self.config.ask_program)?;
         fs::write(dir.join("prompt.md"), prompt)?;
-        // The owner may have taken it away meanwhile: nothing starts on it then.
-        if !tools.accounts()?.iter().any(|a| a.id == account.id) {
+        // The owner may have taken it away meanwhile, and connected another one that has its number now:
+        // nothing starts on it then.
+        let is_it = |a: &Account| a.id == account.id && a.signed_in_at == account.signed_in_at;
+        if !tools.accounts()?.iter().any(is_it) {
             return Ok(None);
         }
         let mut handle = adapter.start(&LegStartSpec {

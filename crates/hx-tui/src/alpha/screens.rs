@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::slice::from_ref;
 
 use chrono::{DateTime, Utc};
-use hx_adapters::accounts::{percent_left, pick, shown, usual_effort, Account, Pick, Want};
+use hx_adapters::accounts::{percent_left, pick, place, shown, usual_effort, Account, Pick, Want};
 use hx_adapters::accounts::{
     BILLED, FAILED_LAST, LIMIT_REACHED, NO_NUMBER, PLAN_ENDS, STOPPED_EARLY, VENDORS,
 };
@@ -165,7 +165,7 @@ fn keeper_out(v: &View, now: DateTime<Utc>) -> Option<Standing> {
     if v.accounts.is_empty() || keeper_at_work(v).is_some() {
         return None;
     }
-    let who = who_words(&want);
+    let who = who_words(v, &want);
     let picked = pick(&v.accounts, &BTreeMap::new(), Some(&want), now);
     let (why, asks) = if !want.can_be_met(&v.accounts) {
         let asks = "Enter picks another keeper. Or bring it back under Accounts.";
@@ -238,7 +238,7 @@ fn about_billing(
     };
     let is_it = |a: &&Account| pick(from_ref(*a), &BTreeMap::new(), want, now) == *picked;
     let account = v.accounts.iter().find(is_it)?;
-    let name = account_name(&account.id);
+    let name = name_of(account);
     let at = clock((*until)?, now);
     Some(match why.as_str() {
         STOPPED_EARLY => format!("{name} stopped{}", until_when(account, &at, now)),
@@ -272,7 +272,7 @@ pub(super) fn until_when(a: &Account, at: &str, now: DateTime<Utc>) -> String {
 /// What only the owner can change about these accounts.
 fn for_the_owner(all: &[&Account]) -> Option<Standing> {
     let out = all.iter().find(|a| !a.signed_in)?;
-    let says = format!("{} is signed out.", account_name(&out.id));
+    let says = format!("{} is signed out.", name_of(out));
     let sign_in = Offers::SignIn(out.id.clone());
     Some(blocked(says, "Enter signs in.", Some(sign_in)))
 }
@@ -294,7 +294,7 @@ fn no_named_account(v: &View) -> Option<Standing> {
 fn out_of_reach(v: &View, want: &Want) -> Standing {
     let named = v.accounts.iter().filter(|a| want.fits(&a.id));
     for_the_owner(&named.collect::<Vec<_>>()).unwrap_or_else(|| {
-        let name = who_words(want);
+        let name = who_words(v, want);
         // One that is being removed cannot be turned on.
         let mut others = v.others.iter().filter(|a| a.removal.is_none());
         if others.any(|a| want.fits(&a.id)) {
@@ -489,7 +489,7 @@ fn failed_last(v: &View, until: DateTime<Utc>) -> Option<String> {
     let its = |s: &&Session| s.account == *id && s.end == Some(SessionEnd::Failed);
     let words = v.sessions.iter().rev().find(its)?.words.as_deref();
     let words = short(words.unwrap_or("it gave no reason"));
-    let name = account_name(id);
+    let name = v.name_of(id);
     Some(format!("The last session of {name} failed: {words}."))
 }
 
@@ -533,8 +533,21 @@ fn next_time(v: &View, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     asked.into_iter().chain(opens).filter(|t| *t > now).min()
 }
 
+impl View {
+    /// What the owner reads for this id: `ChatGPT work`, or its number when it has no name or is gone.
+    pub(super) fn name_of(&self, id: &str) -> String {
+        let mut all = self.accounts.iter().chain(&self.others);
+        all.find(|a| a.id == id)
+            .map_or_else(|| numbered(id), name_of)
+    }
+}
+
+pub(super) fn name_of(a: &Account) -> String {
+    a.full_name().unwrap_or_else(|| numbered(&a.id))
+}
+
 /// `codex-1` is ChatGPT 1.
-pub(super) fn account_name(id: &str) -> String {
+pub(super) fn numbered(id: &str) -> String {
     let (tool, number) = id.split_once('-').unwrap_or((id, ""));
     let vendor = VENDORS.into_iter().find(|v| v.as_str() == tool);
     let name = vendor.map_or(tool, |v| shown(v));
@@ -1004,7 +1017,7 @@ fn standing_lines(
         });
         let first = under.len();
         for a in &v.accounts {
-            let Some(mut one) = tiles::in_short(app, a) else {
+            let Some(mut one) = tiles::in_short(app, a, wide) else {
                 continue;
             };
             match under[first..].last_mut() {
@@ -1118,7 +1131,7 @@ fn task_lines(app: &App, wide: usize, most: usize) -> Vec<Line<'static>> {
         // Who is on it stands at the right, where there is room.
         let session = worker_of(&app.view, task).filter(|_| wide >= 56);
         let name = session
-            .map(|s| account_name(&s.account))
+            .map(|s| app.view.name_of(&s.account))
             .unwrap_or_default();
         let left = wide - 2 - width(&name) - 2 * usize::from(!name.is_empty());
         let first = cut(first_line(&task.text), left);
@@ -1164,7 +1177,7 @@ fn sidebar(app: &mut App, buf: &mut Buffer, whole: Rect) -> bool {
                 .map(|e| format!(" {e}"))
                 .unwrap_or_default();
             Line::from(vec![
-                Span::styled(account_name(&s.account), bold(tone_of_id(&s.account))),
+                Span::styled(v.name_of(&s.account), bold(tone_of_id(&s.account))),
                 Span::styled(format!("{model}{effort}"), ink(theme::MUTE)),
             ])
         }
@@ -1271,7 +1284,7 @@ fn sidebar(app: &mut App, buf: &mut Buffer, whole: Rect) -> bool {
         ));
         if let Some(session) = session {
             let does = chat::doing(v, &app.streams, session);
-            let name = account_name(&session.account);
+            let name = v.name_of(&session.account);
             let does = does.map_or(name.clone(), |does| format!("{name} · {does}"));
             let does = format!("  {}", cut(&does, wide - 2));
             lines.push((Line::styled(does, ink(theme::FAINT)), Some(its)));
@@ -1428,7 +1441,7 @@ fn who_is_on(app: &App, buf: &mut Buffer, area: Rect, task: &Task) -> u16 {
         line(buf, area, 0, &words, ink(theme::FAINT));
         return 1;
     };
-    let name = account_name(&session.account);
+    let name = app.view.name_of(&session.account);
     let model = [&session.model, &session.effort].into_iter().flatten();
     let model: String = model.map(|m| format!("  {m}")).collect();
     let does = match is_live(session) && app.view.running {
@@ -1517,14 +1530,21 @@ fn keeper_words(v: &View) -> String {
     match v.keeper.as_deref().and_then(Want::read) {
         None => "any account, with its usual model".to_string(),
         Some(want) => {
-            let parts = [Some(who_words(&want)), want.model, want.effort];
+            let parts = [Some(who_words(v, &want)), want.model, want.effort];
             parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
         }
     }
 }
 
-fn who_words(want: &Want) -> String {
-    account_name(want.account.as_deref().unwrap_or(want.vendor.as_str()))
+/// Of accounts with the same name the number says which one it is.
+fn who_words(v: &View, want: &Want) -> String {
+    let id = want.account.as_deref().unwrap_or(want.vendor.as_str());
+    let name = v.name_of(id);
+    let mut others = v.accounts.iter().chain(&v.others).filter(|a| a.id != id);
+    match place(id) {
+        Some((_, number)) if others.any(|a| name_of(a) == name) => format!("{name} ({number})"),
+        _ => name,
+    }
 }
 
 fn keeper(app: &App, buf: &mut Buffer, page: Rect, chosen: KeeperRow, want: Option<&Want>) {
@@ -1587,7 +1607,7 @@ fn keeper_row(app: &App, row: KeeperRow, want: Option<&Want>) -> (&'static str, 
     let usual = || USUAL.to_string();
     match (row, want) {
         (KeeperRow::Account, None) => ("Account  ", "Any account".to_string(), true),
-        (KeeperRow::Account, Some(want)) => ("Account  ", who_words(want), true),
+        (KeeperRow::Account, Some(want)) => ("Account  ", who_words(&app.view, want), true),
         (KeeperRow::Model, None) => ("Model    ", usual(), false),
         (KeeperRow::Model, Some(want)) => {
             let its = app.models_of(want).into_iter().flatten();

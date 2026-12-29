@@ -561,12 +561,12 @@ fn connect(place: &Place, add: &[&str]) -> Window {
     w.sees(&[
         "Which accounts may I use?",
         "signed in without hx",
-        "space turn on now",
+        "space turn on",
         "80 % left",
         "no limit",
     ]);
     w.types(" ");
-    w.sees(&["Claude 1 on", "enter go on", "space turn off now"]);
+    w.sees(&["Claude 1 on", "enter go on", "space turn off"]);
     for account in add {
         let number = if *account == "Claude" { 2 } else { 1 };
         adds(&mut w, account, number);
@@ -589,7 +589,7 @@ fn adds(w: &mut Window, vendor: &str, number: usize) {
     w.types("\r");
     w.sees(&["hx does not see your password.", "asks you to sign in."]);
     w.sees(&[&format!("{vendor} {number} is connected.")]);
-    w.sees(&["space turn off now"]);
+    w.sees(&["space turn off"]);
 }
 
 fn say_goal(w: &mut Window, name: &str) {
@@ -782,23 +782,32 @@ fn a_goal_begins_with_an_image_and_the_name_of_a_file() {
     ends_it(&place, w);
 }
 
-/// Its own tool signs it out, and its number is not given again.
+/// Its own tool signs it out. The next one takes its number, and its name is there again.
 #[test]
 fn an_account_is_removed() {
     let place = Place::new("text");
     let mut w = connect(&place, &[]);
     w.chooses("Accounts");
-    w.sees(&["space turn off now"]);
+    w.sees(&["space turn off"]);
     adds(&mut w, "Claude", 2);
     let accounts = place.root().join("accounts");
     assert!(accounts.join("claude-2/signed-in").exists());
+    w.types("r");
+    w.sees(&["enter save"]);
+    w.types("work\r");
+    w.sees(&["Claude work", "space turn off"]);
+    let names = place.root().join("names.json");
+    place.until("the name is remembered", || names.exists());
     w.types("x");
-    w.sees(&["Remove Claude 2?", "Keep it", "Remove it"]);
+    w.sees(&["Remove Claude work?", "Keep it", "Remove it"]);
     w.types("\x1b[C\r");
-    w.sees(&["Claude 2 is removed."]);
-    w.sees_no_more("Claude 2 ");
+    w.sees(&["Claude work is removed."]);
+    w.sees_no_more("Claude work ");
     assert!(!accounts.join("claude-2").exists());
-    adds(&mut w, "Claude", 3);
+    adds(&mut w, "Claude", 2);
+    w.sees(&["Claude work"]);
+    let has_address = |file: &Path| fs::read_to_string(file).unwrap().contains("me@");
+    assert!(!has_address(&names) && !has_address(&accounts.join("claude-2.json")));
     w.types("\x1b");
     w.sees(&["What do you want?"]);
     w.chooses("Leave");

@@ -153,7 +153,7 @@ Seen with the real tools in the night of 2026-12-26. After a session that ended 
 
 | | Asked with | Paid usage is on when |
 |---|---|---|
-| Claude | `claude -p "/usage" --output-format stream-json --verbose`, field `usage_report.rate_limits`. A limit with a `scope` is for one model (`scope.model.display_name`) and does not count for the account: with paid usage on, it closes that model. A report without a list of limits is no answer | `extra_usage.is_enabled` |
+| Claude | `claude -p "/usage" --output-format stream-json --verbose`, field `usage_report.rate_limits`. A limit with a `scope` is for one model (`scope.model.display_name`) and does not count for the account: with paid usage on, it closes that model. A report without a list of limits is no answer | `extra_usage.is_enabled`, unless `extra_usage` also has a `disabled_reason` that is a text, or `spend_limit_reached: true`: then nothing can be spent, and it counts as off. The reasons `unknown` and `fetch_error` do not count: with them the vendor could not find out (their names are from memory). These two were seen in what the tool keeps of the same answer. Whether `/usage` prints them was not tried; without them nothing changes |
 | Codex | `account/rateLimits/read` of its app server | `credits.hasCredits` |
 | Antigravity | `agy usage --json` | it does not say |
 
@@ -186,7 +186,7 @@ What hx does when it is on is in [accounts](accounts.md#paid-usage). On an accou
 
 A plan without a 5-hour limit is told by what is missing: no `session` from Claude, only one limit, of 7 days, from Codex, no such bucket from Antigravity. That is how hx reads these answers; none was seen from a real account of such a plan. How that is noted is in [accounts](accounts.md#which-account-serves). When Codex gives a limit neither a name nor a length, which one it is was a guess, and nothing is said about the 5 hours.
 
-`agy login --status` prints the owner's address: hx shows it to the owner and stores it nowhere ([accounts](accounts.md)).
+`agy login --status` prints the owner's address: hx shows it to the owner and stores it nowhere, only [a fingerprint](accounts.md#numbers-and-names) with a name that the owner gave.
 
 ## What a session does
 

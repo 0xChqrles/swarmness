@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration as StdDuration, Instant};
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, TimeDelta, Utc};
 use hx_adapters::accounts::{
     usual_effort, Account, KeeperChoice, Limits, Model, Tools, Window, BILLED, FIVE_HOURS,
     NO_NUMBER, STOPPED_EARLY, WEEK,
@@ -182,6 +182,8 @@ struct FakeTools {
     back: Mutex<Vec<String>>,
     /// The owner takes this account away while a session of it is being started.
     taken_at_start: Mutex<Option<String>>,
+    /// They connect another one in its place meanwhile, and it has the same number.
+    is_swapped_at_start: AtomicBool,
     clock: Arc<TestClock>,
 }
 
@@ -198,6 +200,9 @@ impl Tools for FakeTools {
         *self.effort.lock().unwrap() = effort.map(str::to_string);
         if self.taken_at_start.lock().unwrap().as_ref() == Some(&a.id) {
             self.change(&a.id, &mut |a| a.selected = false)?;
+        }
+        if self.is_swapped_at_start.swap(false, Ordering::SeqCst) {
+            self.change(&a.id, &mut |a| a.signed_in_at = Some(self.clock.now()))?;
         }
         let row = |window: &str, used_fraction| QuotaProbeRow {
             provider: a.vendor.to_string(),
@@ -328,6 +333,7 @@ impl Rig {
             selected: true,
             stop: false,
             removal: None,
+            name: None,
             limits: Limits::default(),
         };
         let tools = Arc::new(FakeTools {
@@ -339,6 +345,7 @@ impl Rig {
             is_slow: Mutex::default(),
             back: Mutex::default(),
             taken_at_start: Mutex::default(),
+            is_swapped_at_start: AtomicBool::default(),
             accounts: Mutex::new(accounts.iter().map(account).collect()),
             clock: clock.clone(),
         });
@@ -1336,6 +1343,22 @@ fn a_session_from_before_the_sign_in_does_not_sign_the_account_out_again() {
     let again = r.worker("t2").or(r.worker("t1")).unwrap();
     r.end_as(&again, signed_out());
     assert!(!r.tools.accounts().unwrap()[0].signed_in);
+}
+
+/// A pass takes half a minute when a tool is slow, and the owner signs in meanwhile: after the time that
+/// the pass goes by.
+#[test]
+fn a_session_from_before_the_sign_in_says_nothing_in_a_slow_pass_either() {
+    for end in [signed_out(), broken()] {
+        let mut r = Rig::new(&["claude-1"]);
+        r.open(&[&["First."]]);
+        let first = r.worker("t1").unwrap();
+        let signed_in_at = r.clock.now() + TimeDelta::seconds(5);
+        r.tools.accounts.lock().unwrap()[0].signed_in_at = Some(signed_in_at);
+        r.end_as(&first, end);
+        let account = &r.tools.accounts().unwrap()[0];
+        assert!(account.signed_in && account.limits.closed.is_empty());
+    }
 }
 
 /// The tool of a computer that slept, or was offline, said that it is signed out. Nobody answers in the
@@ -4208,6 +4231,81 @@ fn without_a_reading_for_ten_minutes_nothing_runs_on_paid_usage() {
     let count = r.tools.reads.count.load(Ordering::SeqCst);
     r.pass(8);
     assert_eq!(r.tools.reads.count.load(Ordering::SeqCst), count);
+}
+
+/// Another account can have the number since, and nothing is known of its paid usage yet.
+#[test]
+fn an_account_that_has_the_number_of_another_is_asked_at_once() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tools.reads.fail.store(true, Ordering::SeqCst);
+    r.tick();
+    r.reads();
+    let count = |r: &Rig| r.tools.reads.count.load(Ordering::SeqCst);
+    let before = count(&r);
+    r.pass(2);
+    assert_eq!(count(&r), before, "not again for ten minutes");
+    r.tools.accounts.lock().unwrap()[0].signed_in_at = Some(r.clock.now());
+    r.reads();
+}
+
+/// The first answer about a new account counts, also in a pass that began before the owner signed in.
+#[test]
+fn a_new_account_whose_plan_is_used_up_is_not_started_on() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tools.paid.lock().unwrap().push("claude-1".to_string());
+    r.uses(1.0);
+    let signed_in_at = r.clock.now() + TimeDelta::seconds(2);
+    r.tools.accounts.lock().unwrap()[0].signed_in_at = Some(signed_in_at);
+    r.tick();
+    assert_eq!(r.live(), []);
+    assert!(r.tools.accounts().unwrap()[0].limits.is_paid);
+}
+
+/// What was asked about the one before says nothing about it.
+#[test]
+fn nothing_starts_on_another_account_that_got_the_number_meanwhile() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tools.paid.lock().unwrap().push("claude-1".to_string());
+    r.uses(0.5);
+    r.tools.is_swapped_at_start.store(true, Ordering::SeqCst);
+    r.tick();
+    assert_eq!(r.sessions(), []);
+    assert_eq!(r.tools.accounts().unwrap()[0].limits.read_at, None);
+    r.tick();
+    assert_eq!(r.live().len(), 1);
+    assert!(r.tools.accounts().unwrap()[0].limits.is_paid);
+}
+
+/// The owner may speak of "Claude work", and a task takes the id.
+#[test]
+fn the_keeper_reads_what_the_owner_calls_an_account() {
+    let mut r = Rig::new(&["claude-1", "claude-2", "codex-1"]);
+    {
+        let mut all = r.tools.accounts.lock().unwrap();
+        all[1].name = Some("work".to_string());
+        // The owner has taken this one away.
+        all[2].name = Some(String::new());
+    }
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let prompt = r.prompt(&keeper);
+    let look = r.asks(&keeper, &["look"]);
+    for said in [prompt, look] {
+        assert!(
+            said.contains("\n  claude-2 \"Claude work\"  not known"),
+            "{said}"
+        );
+        assert!(said.contains("\n  claude-1  not known"), "{said}");
+        assert!(said.contains("\n  codex-1  not known"), "{said}");
+    }
+    r.asks(&keeper, &["task", "First.", "--model", "claude-2"]);
+    assert_eq!(r.worker("t1").unwrap().account, "claude-2");
+    r.tools.accounts.lock().unwrap()[1].signed_in = false;
+    let look = r.asks(&keeper, &["look"]);
+    assert!(
+        look.contains("claude-2 \"Claude work\"  signed out"),
+        "{look}"
+    );
 }
 
 /// The record is shared: what one engine has read ends the sessions of all. So it does on an account
