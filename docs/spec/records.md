@@ -36,6 +36,10 @@ Every goal has a home with one ledger. This file says how the ledger works and w
 | `control.changed` | `control` (`stop`), `active`: the owner stopped the goal, or lets it go on | owner |
 | `supervisor.started`, `supervisor.stopped`, `ledger.repaired` | the runs of the engine, and what was repaired | supervisor |
 
+## The images
+
+What the owner [put among their words](window.md#images) is in the home of the goal as `images/N.EXT`, and the text on record has `[image N]` in its place. There is no field for it: the number leads to the file. The window writes the file before it sends the words, and takes it back when it knows that they did not arrive; the first ones are made together with the goal. The numbers go on through the goal. An image keeps the one that it had in the field, unless another window has taken that meanwhile: then it gets the next one, in the text too. No image is deleted when the owner goes back in the talk.
+
 ## IDs
 
 | Form | Record | Form | Record |

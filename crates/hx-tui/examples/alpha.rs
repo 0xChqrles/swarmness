@@ -6,17 +6,20 @@
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
+use std::sync::Arc;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use hx_adapters::accounts::{Account, Closed, Limits, Model, Removal, Window, FIVE_HOURS, WEEK};
 use hx_adapters::activity::Changed;
 use hx_adapters::ProviderKind;
+use hx_bench::images::Image;
 use hx_bench::versions::{ChangedFile, Changes};
 use hx_core::keeper::{Instrument, SessionEnd, SessionState, TaskState, GOAL};
 use hx_core::{record_charter, Ledger};
 use hx_tui::alpha::data::{papers, read_goal, View};
 use hx_tui::alpha::{App, Do};
+use hx_tui::Copied;
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use serde_json::{json, Value};
@@ -352,6 +355,27 @@ pub fn press(app: &mut App, codes: &[KeyCode]) {
     }
 }
 
+/// Types this, which ends with a part of the name of a file, and the files come.
+pub fn names(a: &mut App, typed: &str) {
+    let files = [
+        "README.md",
+        "app/orders.py",
+        "app/orders_page.html",
+        "app/prices.py",
+        "checks/orders/dates.txt",
+        "checks/orders/prices.txt",
+        "docs/how-people-order-and-what-they-see-of-it-on-the-page-of-their-account.md",
+        "old/order.py",
+        "notes.md",
+    ];
+    a.composer.insert(typed);
+    assert!(a.wants_files());
+    a.show_files(files.map(String::from).to_vec());
+    // As the loop does before the next key.
+    let mut term = Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+    term.draw(|f| a.draw(f)).expect("draw");
+}
+
 const GOAL_WORDS: &str = "Let people download their orders as a CSV file";
 const INSTRUMENT_WORDS: &str =
     "Counts the checks that pass: the button is on the orders page, the \
@@ -514,6 +538,9 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     let mut a = app(no_goal(one()));
     a.composer.insert(GOAL_WORDS);
     all.push(("goal-typed", a));
+    let mut a = app(no_goal(one()));
+    names(&mut a, "Make @order");
+    all.push(("goal-names", a));
 
     let mut h = Home::new("Show that every even number above two is a sum of two primes");
     h.session("w1", None, "claude-1");
@@ -528,6 +555,18 @@ pub fn scenes() -> Vec<(&'static str, App)> {
         checker can confirm one by one.";
     h.message("n1", "keeper", words, None);
     all.push(("talk", app(h.view())));
+    let mut a = app(h.view());
+    a.paste("The whole one. It starts from what I drew here: ");
+    a.pasted(Ok(Copied::Image(Image {
+        kind: "png".to_string(),
+        bytes: Arc::default(),
+    })));
+    a.paste(", the lower half.");
+    all.push(("image", a));
+    let mut a = app(h.view());
+    names(&mut a, "The bound is in @o");
+    press(&mut a, &[KeyCode::Down]);
+    all.push(("names", a));
     // The keeper that was picked cannot serve, and something is typed already.
     let mut view = h.view();
     view.sessions[0].state = SessionState::Ended;

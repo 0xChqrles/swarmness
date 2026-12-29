@@ -8,6 +8,7 @@ pub mod common;
 pub mod control;
 pub mod engine;
 pub mod goal;
+pub mod images;
 mod instrument;
 pub mod keeper_loop;
 pub mod keeper_prompt;

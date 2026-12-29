@@ -60,6 +60,16 @@ An account with a folder of its own does not see what the owner has set up in th
 
 None of this was tried with a real account: not that each tool reads the links, nor how it reads a relative import. Read on 2026-12-29.
 
+## Images
+
+hx names an [image of the owner](window.md#images) by its path, and the agent opens it with a tool of its own. That each can is documented; hx has tried it with none of them. Read on 2026-12-29.
+
+| Tool | What is documented |
+|---|---|
+| `claude` | Its `Read` returns PNG, JPEG, GIF and WebP files as pictures, up to 128 MB, and may make a large one smaller ([V](https://code.claude.com/docs/en/tools-reference#read-images)) |
+| `codex` | Its tool `view_image` takes the path of an image file ([source](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/tools/handlers/view_image_spec.rs)). It is on unless the owner sets `features.view_image = false` ([V](https://developers.openai.com/codex/codex-manual.md)) |
+| `agy` | Its `read_file` reads images, where the model takes that format ([changelog](https://github.com/google-antigravity/antigravity-cli/blob/main/CHANGELOG.md), 1.6.1). The formats are not listed |
+
 ## Reading the stream
 
 All three become the same five events: `text`, `tool`, `usage`, `limit` and `end`. A line that no rule knows is counted and stops nothing.

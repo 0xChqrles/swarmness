@@ -61,6 +61,17 @@ pub fn cut(text: &str, max: usize) -> String {
     out
 }
 
+/// The end of a line in at most `max` cells, with an ellipsis before it when something was left out:
+/// of a path the end says most.
+pub fn cut_start(line: &str, max: usize) -> String {
+    if width(line) <= max {
+        return line.to_string();
+    }
+    let ends = line.char_indices().map(|(at, _)| &line[at..]);
+    let end = ends.skip(1).find(|end| width(end) < max);
+    format!("…{}", end.unwrap_or_default())
+}
+
 /// Breaks text into lines of at most `max` cells, on spaces where it can.
 pub fn wrap(text: &str, max: usize) -> Vec<String> {
     let max = max.max(1);
@@ -144,6 +155,8 @@ mod tests {
         assert_eq!(width(&cut("日本語テスト", 8)), 7);
         assert_eq!(cut("abc", 3), "abc");
         assert_eq!(cut("abc", 0), "");
+        assert_eq!(cut_start("abc", 3), "abc");
+        assert_eq!(cut_start("ab/日本.rs", 7), "…本.rs");
         for max in 1..20 {
             for line in wrap("un deux 日本語 anticonstitutionnellement\n  - trois", max) {
                 assert!(width(&line) <= max.max(2), "{line:?} at {max}");

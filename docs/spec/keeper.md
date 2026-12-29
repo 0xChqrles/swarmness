@@ -31,6 +31,8 @@ A keeper starts fresh each time, so its prompt has the goal and the talk. **The 
 
 When something is cut or left out, the whole talk is in `talk.md` in the keeper's folder, and the prompt says so. hx writes that file anew from the ledger at each start of a keeper, so what the owner [took back](#the-owner) is in neither place. When nothing is cut there is no such file.
 
+**Files and images.** `@src/main.txt` in the owner's words is [a file of the project](window.md#names-of-files), and nothing is said about it. Where the owner's words name an image that [is there](records.md#the-images), one sentence after the talk says that `[image N]` is the file N in that folder, with its whole path. The same sentence stands under [what the owner wrote meanwhile](#what-the-owner-wrote-meanwhile). The keeper opens the file with its own tool ([which can](tools.md#images)), and gives a worker the path.
+
 After the talk stands its last [status](#requests), if there is one, with how long ago it said that. It is asked to keep it true whenever something important changes, and told that often only the first 90 characters or so are in sight.
 
 ## What an earlier goal left
@@ -100,7 +102,7 @@ The owner's decisions are written to the ledger, with or without an engine, and 
 
 **Stopping it.** The owner can end the keeper's session and nothing else (`interrupt` of the control requests; it ends as `interrupted`). Then no reason of [What wakes the keeper](#what-wakes-the-keeper) starts a keeper before the owner has written. The workers, the calls and the open tasks go on.
 
-**Going back.** The owner can put something they said in other words, or the goal. That is one `message.said` with `instead_of` ([records](records.md)): the talk goes on from there, and the next prompt has nothing of what was said after it. The keeper at work is ended, and `notes.md` and `notes/` are as they were at the start of the first keeper that heard those words: hx copies them to `sessions/<id>/notes/` at each start of a keeper. Nothing else goes back: the workers and calls go on, and versions, instruments, the status and what was given stay. The keeper hears of it in its reasons, and can stop what no longer fits.
+**Going back.** The owner can put something they said in other words, or the goal. That is one `message.said` with `instead_of` ([records](records.md)): the talk goes on from there, and the next prompt has nothing of what was said after it. The keeper at work is ended, and `notes.md` and `notes/` are as they were at the start of the first keeper that heard those words: hx copies them to `sessions/<id>/notes/` at each start of a keeper. Nothing else goes back: the workers and calls go on, and versions, instruments, images, the status and what was given stay. The keeper hears of it in its reasons, and can stop what no longer fits.
 
 ## A page for the owner
 
