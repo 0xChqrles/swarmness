@@ -14,17 +14,20 @@ use std::process::Command;
 use chrono::{Local, TimeDelta, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use example::{
-    account, app, closed, cut_off, did, does, here, models, more, paid, press, says, scenes, Home,
+    account, app, changes, closed, cut_off, did, does, here, models, more, paid, press, says,
+    scenes, Home,
 };
 use hx_adapters::accounts::{Account, Closed, Removal, Window, FAILED_LAST, FIVE_HOURS, WEEK};
+use hx_adapters::activity::Changed;
 use hx_adapters::ProviderKind;
 use hx_bench::ask::clock;
 use hx_bench::notices;
+use hx_bench::versions::Changes;
 use hx_core::keeper::{SessionState, Status};
 use hx_tui::alpha::data::{papers, read_goal, start_line, View};
 use hx_tui::alpha::screens::{screen_of, sentence, Screen};
-use hx_tui::alpha::{App, Do};
-use hx_tui::theme::{heat_ink, FAINT, INK, RAISED, STOP};
+use hx_tui::alpha::{App, Between, Do};
+use hx_tui::theme::{heat_ink, FAINT, IN, INK, OUT, RAISED, STOP};
 use hx_tui::{is_clean, Depth};
 use ratatui::backend::TestBackend;
 use ratatui::style::Modifier;
@@ -432,7 +435,8 @@ fn every_scene_draws_at_every_size() {
 fn each_screen_says_what_the_specification_says() {
     let mut said: BTreeMap<&str, String> = BTreeMap::new();
     for (name, mut app) in scenes() {
-        let text = match name.starts_with("accounts") {
+        let is_page = name.starts_with("accounts") || name.starts_with("result");
+        let text = match is_page {
             true => page(&mut app, (80, 24)),
             false => words(&mut app),
         };
@@ -594,6 +598,15 @@ fn each_screen_says_what_the_specification_says() {
             "Not in use any more: It counted one list twice. bench ",
         ),
         ("papers", "What changed since "),
+        ("result-opening", "t1.1, since the start One moment esc back"),
+        (
+            "result",
+            "t1.1, since the start 4 files, +3 −3 ropes.md → left-out/ropes.md sea.jpg not text \
+             talk.md +2 −3 times.md +1 −0 talk.md # The talk",
+        ),
+        ("result", " Then the storm. ⋯ - Thank you."),
+        ("result-large", "257 files, +9310 −3 ropes.md"),
+        ("result-large", "times.md +1 −0 and 253 more talk.md"),
         ("given", "It is on branch hx/csv-export."),
         ("paid", "Paid extra usage is on for Claude 1."),
         ("stopped", "Stopped. Enter goes on."),
@@ -1007,6 +1020,21 @@ fn the_status_moves_no_press_to_another_line() {
     assert_eq!(click_at(&mut a, (x, y)), None);
     let said = page(&mut a, (80, 24));
     assert!(said.contains("Instrument feed"), "{said}");
+
+    // The last result and the version that was given lie under it too.
+    h.task("t1", "ended", "Write it.");
+    h.version("t1.1");
+    h.message("n1", "keeper", "Here it is.", Some("t1.1"));
+    h.call("c1", Some("t1.1"), Some("ended"), "Good.");
+    let opens = Some(Do::ReadChanges(Between {
+        since: "t0".to_string(),
+        version: "t1.1".to_string(),
+    }));
+    for words in ["Last result, t1.1", "It is on branch"] {
+        let mut a = app(h.view());
+        let at = place_of(&rows(&mut a, (80, 24)), words);
+        assert_eq!(click_at(&mut a, at), opens, "{words}");
+    }
 }
 
 /// In little room the dashboard goes first, then what is watched, then the status, which is cut
@@ -1189,6 +1217,110 @@ fn the_history_shows_the_files_and_what_changed() {
     assert_eq!(enter(&mut a), Some(Do::Read("o5".into())));
     press(&mut a, &[KeyCode::Esc; 2]);
     assert!(words(&mut a).contains("› Do it"));
+}
+
+/// From the chat, the settings and the workers, and Esc leads back there.
+#[test]
+fn a_result_is_read_from_where_it_is_named() {
+    let mut h = at_rest();
+    let none = settings_words(&h);
+    assert!(!none.contains("Read the last result"), "{none}");
+    h.task("t1", "ended", "Write it.");
+    h.task("t2", "ended", "Look at it.");
+    h.version("t1.1");
+    h.message("n1", "keeper", "Here it is.", Some("t1.1"));
+    let of = |since: &str, version: &str| Between {
+        since: since.to_string(),
+        version: version.to_string(),
+    };
+    let opens = Some(Do::ReadChanges(of("t0", "t1.1")));
+
+    // The sentence names the version that was given, and the result of a call its own.
+    let mut a = app(h.view());
+    assert_eq!(click(&mut a, "It is on branch"), opens);
+    assert!(words(&mut a).contains("t1.1, since the start One moment"));
+    // What was read for another page does not stand here.
+    a.show_changes(&of("t0", "t9.1"), Err("Not this.".to_string()));
+    assert!(words(&mut a).contains("One moment"));
+    let mut evil = changes();
+    evil.files[2].name = "a\u{1b}[31m\nb".to_string();
+    evil.files[2].lines[2] = Changed::Out("gone\u{1b}[2J\u{202e}".to_string());
+    a.show_changes(&of("t0", "t1.1"), Ok(evil));
+    let said = page(&mut a, (80, 24));
+    let all = "a[31m b +2 −3 times.md +1 −0 a[31m b # The talk - gone[2J - First the ropes. +";
+    assert!(said.contains(all), "{said}");
+    let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    term.draw(|f| a.draw(f)).unwrap();
+    let buf = term.backend().buffer();
+    let tone = |sign: &str| {
+        let row = (0..24).find(|y| buf[(3, *y)].symbol() == sign).unwrap();
+        buf[(3, row)].fg
+    };
+    assert_eq!((tone("+"), tone("-")), (IN, OUT), "as in the talk");
+    let mut large = changes();
+    large.come = 9_310;
+    a.show_changes(&of("t0", "t1.1"), Ok(large));
+    words(&mut a);
+    press(&mut a, &[KeyCode::End]);
+    assert!(page(&mut a, (80, 24))
+        .ends_with("storm: 9 minutes Not shown: 9307 more changed lines. esc back"));
+    a.show_changes(&of("t0", "t1.1"), Ok(Changes::default()));
+    assert!(words(&mut a).contains("t1.1, since the start Nothing changed."));
+    press(&mut a, &[KeyCode::Esc]);
+    assert!(words(&mut a).contains("● Here it is."));
+    // It is too late now.
+    a.show_changes(&of("t0", "t1.1"), Err("Too late.".to_string()));
+    assert!(!words(&mut a).contains("Too late."));
+
+    assert_eq!(choose(&mut a, "Read the last result"), opens);
+    a.show_changes(
+        &of("t0", "t1.1"),
+        Err("I could not read it: no.".to_string()),
+    );
+    assert!(words(&mut a).contains("I could not read it: no."));
+    press(&mut a, &[KeyCode::Esc]);
+    let said = words(&mut a);
+    assert!(said.contains("Read the last result t1.1, on branch hx/csv-export"));
+    assert_eq!(enter(&mut a), opens, "it is still chosen");
+    a.paste("Thanks");
+    assert_eq!(a.composer.text(), "Thanks", "typing talks to the keeper");
+
+    // The last version of a task, since the one that it began with.
+    let mut v = h.view();
+    v.versions.push(hx_core::keeper::Version {
+        id: "t2.1".to_string(),
+        task: "t2".to_string(),
+        from: Some("t1.1".to_string()),
+        ..v.versions[1].clone()
+    });
+    let mut a = app(v.clone());
+    press(&mut a, &[KeyCode::Tab]);
+    let second = Some(Do::ReadChanges(of("t1.1", "t2.1")));
+    assert!(words(&mut a).contains("enter result"));
+    assert_eq!(enter(&mut a), second);
+    assert!(words(&mut a).contains("t2.1, since t1.1"));
+    press(&mut a, &[KeyCode::Esc]);
+    assert_eq!(click(&mut a, "t1 Write"), None, "one press chooses");
+    assert_eq!(click(&mut a, "t1 Write"), opens);
+    v.versions.clear();
+    let mut a = app(v);
+    press(&mut a, &[KeyCode::Tab]);
+    assert!(!words(&mut a).contains("enter result"));
+    assert_eq!(enter(&mut a), None);
+
+    // Beside the talk and under it, the result of a call.
+    h.call("c1", Some("t2.1"), Some("ended"), "Good.");
+    let of_call = Some(Do::ReadChanges(of("t0", "t2.1")));
+    assert_eq!(click(&mut app(h.view()), "Last result"), of_call);
+    let mut a = app(h.view());
+    let place = place_of(&rows(&mut a, (120, 36)), "Last result");
+    assert_eq!(click_at(&mut a, place), of_call);
+}
+
+fn settings_words(h: &Home) -> String {
+    let mut a = app(h.view());
+    press(&mut a, &[KeyCode::BackTab]);
+    words(&mut a)
 }
 
 #[test]

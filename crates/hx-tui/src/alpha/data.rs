@@ -16,7 +16,8 @@ use hx_bench::notices::are_on;
 use hx_bench::records::{is_engine_running, open_verified_ledger};
 use hx_bench::versions::what_it_starts_from;
 use hx_core::keeper::{
-    self, Call, GoalFile, Instrument, InstrumentState, Message, Role, Session, Status, Task, PAGE,
+    self, Call, GoalFile, Instrument, InstrumentState, Message, Role, Session, Status, Task,
+    Version, PAGE,
 };
 use hx_core::Ledger;
 
@@ -51,6 +52,7 @@ pub struct View {
     /// Where the goal stands, as the keeper said it last.
     pub status: Option<Status>,
     pub tasks: Vec<Task>,
+    pub versions: Vec<Version>,
     pub sessions: Vec<Session>,
     /// The history of all of them, the newest last.
     pub instruments: Vec<Instrument>,
@@ -126,6 +128,7 @@ fn records(l: &Ledger) -> hx_core::Result<View> {
         forgotten: talk.forgotten,
         status: keeper::status(l)?,
         tasks: keeper::tasks(l)?,
+        versions: keeper::versions(l)?,
         sessions: keeper::sessions(l)?,
         instruments: keeper::instruments(l)?,
         calls: keeper::calls(l)?,

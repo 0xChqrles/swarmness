@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::mem::take;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
@@ -32,7 +33,8 @@ use hx_bench::control::{send_owner_command, OwnerCommand, OwnerDecision};
 use hx_bench::goal::{is_at_work, start_goal};
 use hx_bench::notices::{self, end_look, note_look};
 use hx_bench::services::address;
-use hx_core::keeper::{Role, TaskState, Who, GOAL};
+use hx_bench::versions::{Changes, Versions};
+use hx_core::keeper::{Role, TaskState, Who, GOAL, START};
 use ratatui::layout::{Position, Rect};
 use ratatui::text::Line;
 use ratatui::Frame;
@@ -76,6 +78,13 @@ pub struct Window {
     pub ensure_running: Box<dyn Fn(&Path) -> io::Result<()>>,
 }
 
+/// A version, and the one that it is held against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Between {
+    pub since: String,
+    pub version: String,
+}
+
 /// What the owner has decided, for the loop to carry out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Do {
@@ -107,6 +116,8 @@ pub enum Do {
     GoOn,
     /// Reads the files of an instrument.
     Read(String),
+    /// Reads what changed between two versions.
+    ReadChanges(Between),
     OpenPage(u16),
     /// Whether a notification may call the owner, in every project.
     Notify(bool),
@@ -135,6 +146,9 @@ enum Front {
     History(usize),
     /// The files of the chosen one.
     Papers(String, usize),
+    /// What changed between two versions, or why it cannot be read, and what stood in front before.
+    /// `None` while it is being read.
+    Changes(Between, Option<Rc<Result<Changes, String>>>, Box<Front>),
     /// The tasks, and what their workers do.
     Workers,
     /// What can be set and done, and what is chosen in it.
@@ -189,6 +203,8 @@ enum At {
     NoPage,
     /// The services that are watched: a press opens the history of the instruments.
     Watching,
+    /// What names a version: a press shows what changed in it.
+    Result(Between),
     /// Text that can be marked and copied.
     Text,
 }
@@ -234,6 +250,7 @@ enum Item {
     GoOn,
     Page,
     NoPage,
+    Result,
     Instruments,
     Notifications,
     Accounts,
@@ -251,6 +268,7 @@ impl Item {
             Self::GoOn => "Go on",
             Self::Page => "Open the dashboard",
             Self::NoPage => "Ask for a dashboard",
+            Self::Result => "Read the last result",
             Self::Instruments => "Instruments",
             Self::Notifications => "Notifications",
             Self::Accounts => "Accounts",
@@ -486,6 +504,7 @@ impl App {
             Front::Workers
                 | Front::History(_)
                 | Front::Papers(..)
+                | Front::Changes(..)
                 | Front::Settings(_)
                 | Front::Back(_)
                 | Front::Sure(..)
@@ -519,6 +538,15 @@ impl App {
         if let Front::History(chosen) = self.front {
             self.front = Front::Papers(words, chosen);
             self.scroll = Scroll::default();
+        }
+    }
+
+    /// What changed, unless the owner looks at something else by now.
+    pub fn show_changes(&mut self, of: &Between, read: Result<Changes, String>) {
+        if let Front::Changes(now, there, _) = &mut self.front {
+            if now == of {
+                *there = Some(Rc::new(read));
+            }
         }
     }
 
@@ -679,7 +707,12 @@ impl App {
     }
 
     fn tab(&self) -> Tab {
-        match self.front {
+        // What changed belongs to where it was opened.
+        let front = match &self.front {
+            Front::Changes(_, _, before) => before,
+            front => front,
+        };
+        match front {
             _ if self.at_accounts.is_some() => Tab::Accounts,
             Front::Workers => Tab::Workers,
             Front::Settings(_) | Front::Keeper(..) | Front::History(_) | Front::Papers(..) => {
@@ -713,6 +746,23 @@ impl App {
     fn open_history(&mut self) {
         self.open(Tab::Settings);
         self.front = Front::History(0);
+    }
+
+    fn open_changes(&mut self, of: Between) -> Option<Do> {
+        let before = std::mem::replace(&mut self.front, Front::Nothing);
+        self.front = Front::Changes(of.clone(), None, Box::new(before));
+        self.scroll = Scroll::default();
+        Some(Do::ReadChanges(of))
+    }
+
+    /// The last version that a task left, and the one that its work began with.
+    fn left_by(&self, task: &str) -> Option<Between> {
+        let mut all = self.view.versions.iter().rev();
+        let last = all.find(|v| v.task == task)?;
+        Some(Between {
+            since: last.from.clone().unwrap_or(START.to_string()),
+            version: last.id.clone(),
+        })
     }
 
     /// The part after this one, or before it.
@@ -831,6 +881,10 @@ impl App {
                 match hit.map(|(_, what)| what.clone())? {
                     At::Tab(tab) => self.open(tab),
                     At::Task(id) => {
+                        let is_again = self.front == Front::Workers && self.task.id() == Some(&id);
+                        if let Some(of) = self.left_by(&id).filter(|_| is_again) {
+                            return self.open_changes(of);
+                        }
                         if self.front != Front::Workers {
                             self.open(Tab::Workers);
                         }
@@ -885,6 +939,7 @@ impl App {
                     At::Page(port) => return Some(Do::OpenPage(port)),
                     At::NoPage => self.ask_for_page(),
                     At::Watching => self.open_history(),
+                    At::Result(of) => return self.open_changes(of),
                     At::Text => self.mark = Some((place(), place())),
                 }
             }
@@ -1007,6 +1062,9 @@ impl App {
             items.push(Item::Page);
         } else if self.can_ask_for_page() {
             items.push(Item::NoPage);
+        }
+        if screens::given(&self.view).is_some() {
+            items.push(Item::Result);
         }
         if !self.view.instruments.is_empty() {
             items.push(Item::Instruments);
@@ -1179,7 +1237,11 @@ impl App {
     fn go_to_field(&mut self) {
         let is_read = matches!(
             self.front,
-            Front::Workers | Front::History(_) | Front::Papers(..) | Front::Settings(_)
+            Front::Workers
+                | Front::History(_)
+                | Front::Papers(..)
+                | Front::Changes(..)
+                | Front::Settings(_)
         );
         if is_read {
             self.open(Tab::Chat);
@@ -1234,9 +1296,11 @@ impl App {
         let looks_back = match self.front {
             Front::Back(_) | Front::Sure(..) => true,
             Front::Nothing => is_esc && self.has_talk(),
-            Front::Workers | Front::History(_) | Front::Papers(..) | Front::Settings(_) => {
-                !is_enter
-            }
+            Front::Workers
+            | Front::History(_)
+            | Front::Papers(..)
+            | Front::Changes(..)
+            | Front::Settings(_) => !is_enter,
             _ => false,
         };
         let is_switch =
@@ -1263,10 +1327,7 @@ impl App {
             return None;
         }
         match self.front.clone() {
-            Front::Workers => {
-                self.workers_key(key.code);
-                None
-            }
+            Front::Workers => self.workers_key(key.code),
             Front::Settings(chosen) => self.settings_key(key.code, chosen),
             Front::Menu(chosen) => self.menu_key(key.code, chosen),
             Front::Asking(question) => self.question_key(key.code, question),
@@ -1277,6 +1338,15 @@ impl App {
             Front::Papers(_, chosen) => {
                 if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
                     self.front = Front::History(chosen);
+                    self.scroll = Scroll::default();
+                } else {
+                    self.scroll_key(key.code);
+                }
+                None
+            }
+            Front::Changes(_, _, before) => {
+                if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
+                    self.front = *before;
                     self.scroll = Scroll::default();
                 } else {
                     self.scroll_key(key.code);
@@ -1356,15 +1426,23 @@ impl App {
         None
     }
 
-    fn workers_key(&mut self, code: KeyCode) {
+    fn workers_key(&mut self, code: KeyCode) -> Option<Do> {
         let ids = self.follow_tasks();
         match code {
             KeyCode::Up => self.task.step(&ids, -1),
             KeyCode::Down => self.task.step(&ids, 1),
-            KeyCode::Esc => return self.open(Tab::Chat),
-            _ => return self.tail_key(code),
+            KeyCode::Enter => {
+                let of = self.left_by(self.task.id()?)?;
+                return self.open_changes(of);
+            }
+            KeyCode::Esc => self.open(Tab::Chat),
+            _ => {
+                self.tail_key(code);
+                return None;
+            }
         }
         self.tail = Tail::default();
+        None
     }
 
     fn settings_key(&mut self, code: KeyCode, chosen: Item) -> Option<Do> {
@@ -1440,6 +1518,10 @@ impl App {
             Item::NoPage => {
                 self.ask_for_page();
                 None
+            }
+            Item::Result => {
+                let (of, _) = screens::given(&self.view)?;
+                self.open_changes(of)
             }
             Item::Instruments => {
                 self.open_history();
@@ -1771,6 +1853,7 @@ enum News {
     Removed(String, Result<(), String>, io::Result<View>),
     /// No program here took these words for the owner to paste.
     NotCopied(String),
+    Changes(Between, Result<Changes, String>),
     /// Nothing here could open the page at this port.
     NoBrowser(u16),
 }
@@ -1885,6 +1968,16 @@ pub fn run_window(w: Window) -> io::Result<()> {
                     if !desktop::open(&address(port)) {
                         let _ = tell.send(News::NoBrowser(port));
                     }
+                });
+            }
+            // The same: a large change takes a while, and the owner can write on.
+            Some(Do::ReadChanges(of)) => {
+                let (tell, home) = (outside.tell.clone(), app.view.home.clone());
+                std::thread::spawn(move || {
+                    let versions = Versions::open(&home.unwrap_or_default());
+                    let read = versions.changes(&of.since, &of.version);
+                    let read = read.map_err(|e| format!("I could not read it: {}.", last_line(&e)));
+                    let _ = tell.send(News::Changes(of, read));
                 });
             }
             Some(Do::AskModels) => outside.ask_models(&mut app),
@@ -2053,6 +2146,7 @@ impl Outside {
                                 Shift held.";
                     app.say(said.to_string(), true);
                 }
+                News::Changes(of, read) => app.show_changes(&of, read),
                 News::NoBrowser(port) => {
                     let page = address(port);
                     app.say(format!("No browser opens here. It is at {page}."), false);
@@ -2260,6 +2354,7 @@ fn carry_out(root: &Path, project: &Path, view: &View, act: Do) -> Result<Outcom
         | Do::Copy(_)
         | Do::OpenPage(_)
         | Do::Notify(_)
+        | Do::ReadChanges(_)
         | Do::Keeper(_)
         | Do::Start(_) => Ok(Outcome::Seen),
     }

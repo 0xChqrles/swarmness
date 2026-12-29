@@ -10,11 +10,13 @@ use std::os::unix::fs::PermissionsExt;
 use chrono::{DateTime, TimeDelta, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use hx_adapters::accounts::{Account, Closed, Limits, Model, Removal, Window, FIVE_HOURS, WEEK};
+use hx_adapters::activity::Changed;
 use hx_adapters::ProviderKind;
+use hx_bench::versions::{ChangedFile, Changes};
 use hx_core::keeper::{Instrument, SessionEnd, SessionState, TaskState, GOAL};
 use hx_core::{record_charter, Ledger};
 use hx_tui::alpha::data::{papers, read_goal, View};
-use hx_tui::alpha::App;
+use hx_tui::alpha::{App, Do};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use serde_json::{json, Value};
@@ -360,6 +362,54 @@ const STATUS_WORDS: &str =
     "The export works and holds every order. What is left are the dates, which \
     come out the wrong way round, and the empty list. Then I look at the old pages once more and \
     give it to you, this evening if nothing else breaks on the way.";
+
+/// What a version changed: a file with another name, one that is no text, one that was changed and a
+/// new one.
+pub fn changes() -> Changes {
+    let file = |name: &str, numbers, lines: &[&str]| ChangedFile {
+        name: name.to_string(),
+        was: None,
+        numbers,
+        lines: lines.iter().map(|l| changed(l)).collect(),
+    };
+    let talk = [
+        " # The talk",
+        " ",
+        "-Good evening.",
+        "-First the ropes.",
+        "+The wind came at four.",
+        " Then the storm.",
+        "@",
+        "-Thank you.",
+        "+Now you know why I count the knots.",
+    ];
+    let moved = ChangedFile {
+        was: Some("ropes.md".to_string()),
+        ..file("left-out/ropes.md", Some((0, 0)), &[])
+    };
+    Changes {
+        files: vec![
+            moved,
+            file("sea.jpg", None, &[]),
+            file("talk.md", Some((2, 3)), &talk),
+            file("times.md", Some((1, 0)), &["+storm: 9 minutes"]),
+        ],
+        count: 4,
+        come: 3,
+        gone: 3,
+    }
+}
+
+fn changed(line: &str) -> Changed {
+    let (sign, rest) = line.split_at(1);
+    let rest = rest.to_string();
+    match sign {
+        "+" => Changed::In(rest),
+        "-" => Changed::Out(rest),
+        "@" => Changed::Gap,
+        _ => Changed::Same(rest),
+    }
+}
 
 fn at_work() -> Home {
     let mut h = Home::new(GOAL_WORDS);
@@ -727,6 +777,25 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     h.message("n1", "keeper", words, Some("t1.1"));
     h.session_ended("w1", "keeper", "claude-1", json!({}));
     all.push(("given", app(h.view())));
+    // In the settings, after the keeper, Stop and the dashboard.
+    let result = |read: Option<Changes>| {
+        let mut a = app(h.view());
+        press(&mut a, &[KeyCode::BackTab]);
+        press(&mut a, &[KeyCode::Down; 3]);
+        let act = a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        if let (Some(Do::ReadChanges(of)), Some(read)) = (act, read) {
+            a.show_changes(&of, Ok(read));
+        }
+        a
+    };
+    all.push(("result-opening", result(None)));
+    all.push(("result", result(Some(changes()))));
+    let large = Changes {
+        count: 257,
+        come: 9_310,
+        ..changes()
+    };
+    all.push(("result-large", result(Some(large))));
     let mut a = app(h.view());
     let words = "I could not copy the project: the disk is full. Nothing was changed.";
     a.say(words.to_string(), false);

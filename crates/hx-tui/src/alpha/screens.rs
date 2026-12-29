@@ -8,9 +8,10 @@ use hx_adapters::accounts::{FAILED_LAST, LIMIT_REACHED, VENDORS};
 use hx_adapters::ProviderKind;
 use hx_bench::ask::{ago, clock};
 use hx_bench::services::address;
+use hx_bench::versions::Changes;
 use hx_core::keeper::{
     in_use, Call, Instrument, InstrumentState, Message, Role, Session, SessionEnd, SessionState,
-    Task, TaskState, Who, ENDED, FAILED, GOAL,
+    Task, TaskState, Who, ENDED, FAILED, GOAL, START,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -21,13 +22,13 @@ use super::bar::{self, Page};
 use super::chat::{self, lasted, many, marked};
 use super::data::{Service, View};
 use super::tiles;
-use super::{place_of, App, At, Front, Item, KeeperRow, Tab, KEEPER_ROWS};
+use super::{place_of, App, At, Between, Front, Item, KeeperRow, Tab, KEEPER_ROWS};
 use crate::fx;
 use crate::kit::{
     self, bold, clear, column, editor, hint, ink, inset, level, lift, line, paragraph, right, row,
     scrollbar, spans,
 };
-use crate::text::{clean, count, cut, width, wrap};
+use crate::text::{clean, count, cut, fold, width, wrap};
 use crate::theme;
 
 /// Smallest window that still shows something useful, as for `hx tui`.
@@ -94,6 +95,8 @@ pub(super) struct Standing {
     asks: &'static str,
     mood: Mood,
     pub(super) offers: Option<Offers>,
+    /// The version that it names.
+    names: Option<Between>,
 }
 
 /// The first row of the table in the specification that applies.
@@ -124,7 +127,10 @@ pub(super) fn standing(v: &View, now: DateTime<Utc>) -> Standing {
         return plain(says, "");
     }
     match given(v) {
-        Some(place) => plain(format!("It is {place}."), ""),
+        Some((of, place)) => Standing {
+            names: Some(of),
+            ..plain(format!("It is {place}."), "")
+        },
         None => plain("No agent is at work.".to_string(), "Tell me how to go on."),
     }
 }
@@ -135,6 +141,7 @@ fn plain(says: String, asks: &'static str) -> Standing {
         asks,
         mood: Mood::Plain,
         offers: None,
+        names: None,
     }
 }
 
@@ -144,6 +151,7 @@ fn blocked(says: String, asks: &'static str, offers: Option<Offers>) -> Standing
         asks,
         mood: Mood::Blocked,
         offers,
+        names: None,
     }
 }
 
@@ -315,7 +323,7 @@ fn last_word(v: &View, who: Who) -> Option<&Message> {
 
 /// `Last result, t3.2: 41 of 44 checks pass`, word for word: hx does not know what it means. A call
 /// that was given no version is not shown.
-fn last_result(v: &View) -> Option<String> {
+fn last_result(v: &View) -> Option<(Between, String)> {
     let by_itself = |c: &&Call| {
         let end = c.end.as_deref();
         end.is_some_and(|end| end == ENDED || end.starts_with(FAILED))
@@ -323,7 +331,8 @@ fn last_result(v: &View) -> Option<String> {
     let of_versions = v.calls.iter().filter(|c| c.version.is_some());
     let last = of_versions.filter(by_itself).max_by_key(|c| c.ended_at)?;
     let version = last.version.as_deref()?;
-    Some(format!("Last result, {version}: {}", last.result()))
+    let words = format!("Last result, {version}: {}", last.result());
+    Some((since_start(version), words))
 }
 
 pub(super) fn first_line(text: &str) -> &str {
@@ -339,14 +348,22 @@ fn short(line: &str) -> String {
     }
 }
 
-/// Where the version is that the keeper gave last.
-fn given(v: &View) -> Option<String> {
+fn since_start(version: &str) -> Between {
+    Between {
+        since: START.to_string(),
+        version: version.to_string(),
+    }
+}
+
+/// The version that the keeper gave last, and where it is.
+pub(super) fn given(v: &View) -> Option<(Between, String)> {
     let given = v.messages.iter().rev().find(|m| m.result.is_some())?;
+    let of = since_start(given.result.as_deref()?);
     if let Some(branch) = &given.branch {
-        return Some(format!("on branch {branch}"));
+        return Some((of, format!("on branch {branch}")));
     }
     let folder = given.folder.as_ref()?.file_name()?.to_string_lossy();
-    Some(format!("in the folder {folder}"))
+    Some((of, format!("in the folder {folder}")))
 }
 
 /// `None` while one is in use: the history says the rest.
@@ -605,14 +622,14 @@ fn air(room: Rect) -> u16 {
 }
 
 /// The middle of a page, which scrolls when it does not fit.
-fn scrolled(app: &mut App, buf: &mut Buffer, area: Rect, text: &Text) {
-    let at = app.scroll.fit(text.lines.len(), area.height);
-    text.draw(buf, area, at);
+fn scrolled(app: &mut App, buf: &mut Buffer, area: Rect, lines: &[Line<'static>]) {
+    let at = app.scroll.fit(lines.len(), area.height);
+    draw_lines(buf, area, &lines[at..]);
     let with_gap = Rect {
         width: area.width + 1,
         ..area
     };
-    scrollbar(buf, with_gap, at, text.lines.len());
+    scrollbar(buf, with_gap, at, lines.len());
 }
 
 fn goal(app: &mut App, buf: &mut Buffer, page: Rect) {
@@ -637,7 +654,8 @@ fn goal(app: &mut App, buf: &mut Buffer, page: Rect) {
 
 /// The parts as tabs at the top, and under them the one in front.
 fn parts(app: &mut App, buf: &mut Buffer, area: Rect) {
-    let has_side = app.tab() == Tab::Chat && area.width >= WITH_SIDE;
+    let is_read = matches!(app.front, Front::Changes(..));
+    let has_side = app.tab() == Tab::Chat && area.width >= WITH_SIDE && !is_read;
     let names_tab = bar::draw(app, buf, area, has_side);
     let above = level(area, 0, area.height - u16::from(area.height >= 20));
     let body = level(above, bar::end(area), above.height);
@@ -645,6 +663,7 @@ fn parts(app: &mut App, buf: &mut Buffer, area: Rect) {
     let page = column(body, 3, (area.width - 6).min(WIDEST));
     match (app.tab(), app.front.clone()) {
         (_, Front::Papers(..)) => papers(app, buf, column(body, 3, area.width - 6)),
+        (_, Front::Changes(..)) => changes(app, buf, column(body, 3, area.width - 6)),
         (_, Front::Keeper(row, want)) => keeper(app, buf, page, row, want.as_ref()),
         (_, Front::History(chosen)) => history(app, buf, page, chosen),
         (Tab::Settings, Front::Settings(chosen)) => settings(app, buf, page, chosen),
@@ -709,14 +728,15 @@ fn talk(app: &mut App, buf: &mut Buffer, area: Rect, beside: Beside, names_tab: 
         room = level(room, 0, room.height.saturating_sub(high));
     }
     let most = usize::from(room.height / 2).max(1);
-    let (lines, watching) = standing_lines(app, usize::from(room.width), most, beside);
+    let (lines, places) = standing_lines(app, usize::from(room.width), most, beside);
     let gap = air(room);
     let high = lines.len() as u16;
     let at = level(room, room.height.saturating_sub(high + gap), high);
     draw_lines(buf, at, &lines);
-    if let Some(y) = watching {
-        app.places.push((row(at, y as u16), At::Watching));
-    }
+    let places = places
+        .into_iter()
+        .map(|(y, what)| (row(at, y as u16), what));
+    app.places.extend(places);
     said(
         app,
         buf,
@@ -821,13 +841,13 @@ fn status_beside(app: &App, wide: usize, most: usize) -> Vec<Line<'static>> {
 
 /// How the goal stands, in at most `most` lines: the sentence is the last to go. Without a sidebar
 /// the tasks, what is watched and the last result stand here, and the status above all of it, also
-/// when the sidebar had no room for it. Also which line says what is watched.
+/// when the sidebar had no room for it. Also which lines can be pressed.
 fn standing_lines(
     app: &App,
     wide: usize,
     most: usize,
     beside: Beside,
-) -> (Vec<Line<'static>>, Option<usize>) {
+) -> (Vec<Line<'static>>, Vec<(usize, At)>) {
     let v = &app.view;
     let standing = standing(v, app.now);
     let tone = match standing.mood {
@@ -845,7 +865,9 @@ fn standing_lines(
         Some((turns, tone)) => marked(&format!("{turns} "), ink(tone), flow(&words, wide - 2)),
         None => flow(&words, wide),
     };
-    let mut watched_at = None;
+    let named = standing.names.into_iter();
+    let named = named.flat_map(|of| (0..lines.len()).map(move |y| (y, At::Result(of.clone()))));
+    let mut places: Vec<(usize, At)> = named.collect();
     let above = |tasks: usize, left: usize| {
         let mut forms = [2, 1].map(|n| status_above(app, wide, n)).into_iter();
         let form = forms.find(|rows| tasks + rows.len() <= left);
@@ -859,9 +881,10 @@ fn standing_lines(
     } else {
         let faint = ink(theme::FAINT);
         let mut under: Vec<Line> = Vec::new();
-        if let Some(result) = last_result(v) {
+        let result = last_result(v).map(|(of, result)| {
             under.push(Line::styled(cut(&result, wide), faint));
-        }
+            of
+        });
         let first = under.len();
         for a in &v.accounts {
             let Some(mut one) = tiles::in_short(app, a) else {
@@ -888,14 +911,18 @@ fn standing_lines(
         let left = left - usize::from(watching.is_some() && !is_down);
         lines.extend(task_lines(app, wide, left));
         if let Some((watching, _)) = watching {
-            watched_at = Some(status.len() + lines.len()).filter(|at| *at < most);
+            places.push((lines.len(), At::Watching));
             lines.push(watching);
         }
+        places.extend(result.map(|of| (lines.len(), At::Result(of))));
         lines.extend(under);
     }
+    // They all stand under the status.
+    let first = status.len();
     status.append(&mut lines);
     status.truncate(most);
-    (status, watched_at)
+    let places = places.into_iter().map(|(y, at)| (y + first, at));
+    (status, places.filter(|(y, _)| *y < most).collect())
 }
 
 /// Since when the keeper is at it, and what that has cost so far.
@@ -1032,10 +1059,10 @@ fn sidebar(app: &mut App, buf: &mut Buffer, whole: Rect) -> bool {
     }
     lines.push((Line::default(), None));
 
-    let result = last_result(v).map(|r| {
-        let mut rows = wrap(&r, wide);
+    let result = last_result(v).map(|(of, words)| {
+        let mut rows = wrap(&words, wide);
         rows.truncate(4);
-        rows
+        (of, rows)
     });
     let tasks = open_tasks(v);
     let with_tasks: usize = tasks
@@ -1046,7 +1073,7 @@ fn sidebar(app: &mut App, buf: &mut Buffer, whole: Rect) -> bool {
     let least = with_tasks.min(SOME_TASKS);
     let watching = watching(v, wide, theme::MUTE);
     let is_down = watching.as_ref().is_some_and(|(_, is_down)| *is_down);
-    let mut others = lines.len() + 2 + result.as_ref().map_or(0, |r| r.len() + 1);
+    let mut others = lines.len() + 2 + result.as_ref().map_or(0, |(_, r)| r.len() + 1);
     others += if is_down { 2 } else { 0 };
     let room = usize::from(area.height);
 
@@ -1140,10 +1167,15 @@ fn sidebar(app: &mut App, buf: &mut Buffer, whole: Rect) -> bool {
     }
 
     lines.extend(used.into_iter().map(|line| (line, Some(tiles::OPENS))));
-    if let Some(rows) = result {
+    if let Some((of, rows)) = result {
         lines.push((Line::default(), None));
-        let rows = rows.into_iter();
-        lines.extend(rows.map(|r| (Line::styled(r, ink(theme::MUTE)), None)));
+        let its = |r| {
+            (
+                Line::styled(r, ink(theme::MUTE)),
+                Some(At::Result(of.clone())),
+            )
+        };
+        lines.extend(rows.into_iter().map(its));
     }
 
     let drawn: Vec<Line> = lines.iter().map(|(l, _)| l.clone()).collect();
@@ -1203,6 +1235,8 @@ fn workers(app: &mut App, buf: &mut Buffer, body: Rect) {
     let mut keys = vec![("↑ ↓", "choose"), ("page up", "scroll"), ("esc", "back")];
     if ids.is_empty() {
         keys.drain(..2);
+    } else if app.left_by(&ids[app.task.index()]).is_some() {
+        keys.insert(1, ("enter", "result"));
     }
     let room = footer(app, buf, area, &keys);
     if ids.is_empty() {
@@ -1331,6 +1365,9 @@ fn settings(app: &mut App, buf: &mut Buffer, page: Rect, chosen: Item) {
             Item::Keeper => keeper_words(&app.view),
             Item::Page => app.view.port.map(address).unwrap_or_default(),
             Item::NoPage => "a web page that the keeper builds for you".to_string(),
+            Item::Result => given(&app.view)
+                .map(|(of, place)| format!("{}, {place}", of.version))
+                .unwrap_or_default(),
             Item::Instruments => "what the keeper built, and what changed".to_string(),
             Item::Notifications => if app.view.is_quiet { "off" } else { "on" }.to_string(),
             _ => String::new(),
@@ -1690,9 +1727,78 @@ fn papers(app: &mut App, buf: &mut Buffer, page: Rect) {
     let Front::Papers(words, _) = &app.front else {
         return;
     };
-    let mut text = Text::new(page);
-    text.say(words, ink(theme::INK));
-    scrolled(app, buf, room, &text);
+    let rows = wrap(words, usize::from(page.width)).into_iter();
+    let lines: Vec<Line> = rows.map(|r| Line::styled(r, ink(theme::INK))).collect();
+    scrolled(app, buf, room, &lines);
+}
+
+/// What a version changed: the files first, and then their lines.
+fn changes(app: &mut App, buf: &mut Buffer, page: Rect) {
+    let room = footer(app, buf, page, &[("esc", "back")]);
+    let Front::Changes(of, read, _) = &app.front else {
+        return;
+    };
+    let wide = usize::from(page.width);
+    let faint = ink(theme::FAINT);
+    let since = match of.since.as_str() {
+        START => "the start",
+        since => since,
+    };
+    let mut head = vec![(format!("{}, since {since}", of.version), bold(theme::INK))];
+    let mut lines = Vec::new();
+    match read.as_deref() {
+        None => lines.push(Line::styled("One moment", faint)),
+        Some(Err(why)) => lines.extend(flow(&[(why.clone(), ink(theme::STOP))], wide)),
+        Some(Ok(all)) if all.count == 0 => lines.push(Line::styled("Nothing changed.", faint)),
+        Some(Ok(all)) => {
+            let (files, come, gone) = (count(all.count, "file"), all.come, all.gone);
+            head.push((format!("  {files}, +{come} −{gone}"), faint));
+            lines = changed_files(all, wide);
+        }
+    }
+    let mut all = flow(&head, wide);
+    all.push(Line::default());
+    all.append(&mut lines);
+    scrolled(app, buf, room, &all);
+}
+
+fn changed_files(all: &Changes, wide: usize) -> Vec<Line<'static>> {
+    let faint = ink(theme::FAINT);
+    let mut lines = Vec::new();
+    for file in &all.files {
+        let behind = match file.numbers {
+            None => Span::styled("  not text", faint),
+            // It only has another name, or other rights.
+            Some((0, 0)) => Span::raw(""),
+            Some((come, gone)) => chat::numbers(come, gone),
+        };
+        let name = match &file.was {
+            Some(was) => format!("{was} → {}", file.name),
+            None => file.name.clone(),
+        };
+        let name = fold(
+            &name.replace('\n', " "),
+            wide.saturating_sub(behind.width()),
+        );
+        lines.extend(name.into_iter().map(|r| Line::styled(r, ink(theme::INK))));
+        lines.last_mut().expect("a name").push_span(behind);
+    }
+    let more = all.count - all.files.len();
+    if more > 0 {
+        lines.push(Line::styled(format!("and {more} more"), faint));
+    }
+    for file in all.files.iter().filter(|f| !f.lines.is_empty()) {
+        lines.push(Line::default());
+        let name = fold(&file.name.replace('\n', " "), wide);
+        lines.extend(name.into_iter().map(|r| Line::styled(r, bold(theme::INK))));
+        lines.extend(file.lines.iter().flat_map(|l| chat::changed(l, wide, true)));
+    }
+    let missing = all.missing();
+    if missing > 0 {
+        let words = format!("Not shown: {}.", count(missing, "more changed line"));
+        lines.extend([Line::default(), Line::styled(words, faint)]);
+    }
+    lines
 }
 
 /// A few entries in front of the screen. Returns where each entry is.
