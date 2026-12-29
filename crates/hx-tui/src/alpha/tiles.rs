@@ -29,11 +29,8 @@ const CHOSEN: Color = Color::Rgb(236, 236, 242);
 const ON_CHOSEN: Color = Color::Rgb(12, 12, 14);
 /// The fewest lines from one tile to the next.
 const LEAST: u16 = 6;
-/// The two things to know before hx uses an account.
-const NOTES: [&str; 2] = [
-    "Switch off paid usage at the vendor.",
-    "Agents have full access to this computer.",
-];
+/// What to know before hx uses an account.
+const NOTE: &str = "Agents have full access to this computer.";
 const HERE: &str = "signed in without hx";
 /// The sign of something to add.
 const PLUS: [&str; 5] = [
@@ -304,7 +301,7 @@ fn also(app: &App, a: &Account, form: &Form, room: u16) -> Vec<(String, Style)> 
         says.push((STAYS.to_string(), quiet));
     }
     if !a.selected && !is_leaving(app, a) {
-        says.extend(NOTES.map(|note| (note.to_string(), quiet)));
+        says.push((NOTE.to_string(), quiet));
     }
     if !says.is_empty() {
         let name = format!("{}:", account_name(&a.id));
@@ -1001,12 +998,9 @@ impl Tile<'_> {
     }
 }
 
-/// The two things to know, where the free tile has room for them.
+/// What to know, where the free tile has room for it.
 fn notes_in(at: Rect) -> Vec<String> {
-    let lines = NOTES
-        .iter()
-        .flat_map(|note| wrap(note, usize::from(at.width.max(6) - 5)));
-    let lines: Vec<String> = lines.collect();
+    let lines = wrap(NOTE, usize::from(at.width.max(6) - 5));
     match usize::from(at.height) >= 12 + lines.len() {
         true => lines,
         false => Vec::new(),
@@ -1160,9 +1154,7 @@ pub(super) fn accounts(app: &mut App, buf: &mut Buffer, area: Rect) {
         let (whole, inside) = form.areas(layout.place);
         let says = match all.get(tile) {
             Some(a) => also(app, a, form, inside.width),
-            None if notes_in(whole).is_empty() => NOTES
-                .map(|note| (note.to_string(), ink(theme::QUIET)))
-                .to_vec(),
+            None if notes_in(whole).is_empty() => vec![(NOTE.to_string(), ink(theme::QUIET))],
             None => Vec::new(),
         };
         let says = says.into_iter().enumerate();
@@ -1318,8 +1310,7 @@ fn vendors(app: &mut App, buf: &mut Buffer, area: Rect) {
         under = level(under, 4, under.height);
     }
     let words = [
-        "Switch off paid usage at the vendor, if you can. hx stops at 10 % left, but more can be billed.",
-        NOTES[1],
+        NOTE,
         "",
         "hx does not see your password.",
         "You can add several, one for work and one of your own.",
@@ -1327,13 +1318,7 @@ fn vendors(app: &mut App, buf: &mut Buffer, area: Rect) {
     let at = column(under, 3, area.width - 6);
     let lines: Vec<(String, Color)> = words
         .iter()
-        .zip([
-            theme::SOFT,
-            theme::SOFT,
-            theme::QUIET,
-            theme::QUIET,
-            theme::QUIET,
-        ])
+        .zip([theme::SOFT, theme::QUIET, theme::QUIET, theme::QUIET])
         .flat_map(|(w, tone)| wrap(w, at.width.into()).into_iter().map(move |w| (w, tone)))
         .collect();
     let has_air = lines.len() <= usize::from(at.height);
@@ -1627,7 +1612,6 @@ pub(super) fn has_used_up(app: &App) -> bool {
     let is_closed = |a: &Account| {
         let closed = a.limits.closed.get("");
         closed.is_some_and(|c| c.until > app.now && c.why == LIMIT_REACHED)
-            || a.outside_plan(app.now).is_some()
     };
     let mut all = app.view.accounts.iter();
     all.any(|a| is_over(a) || is_closed(a))

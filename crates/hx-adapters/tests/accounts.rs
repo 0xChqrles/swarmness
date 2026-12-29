@@ -501,6 +501,24 @@ fn claude_says_how_full_the_plan_is() {
     );
     let rows = parse_claude_usage(&report(true), at(0)).unwrap();
     assert_eq!(rows[2].window, PAID_USAGE);
+    // Switched on, and nothing can be spent at the moment: that is a clear no.
+    let on = r#""is_enabled":true"#;
+    for (more, is_paid) in [
+        (r#""disabled_reason":"out_of_credits""#, false),
+        (r#""spend_limit_reached":true"#, false),
+        (
+            r#""disabled_reason":null,"spend_limit_reached":false"#,
+            true,
+        ),
+        (r#""disabled_reason":"""#, true),
+    ] {
+        let report = report(true).replace(on, &format!("{on},{more}"));
+        let rows = parse_claude_usage(&report, at(0)).unwrap();
+        assert_eq!(rows.len(), if is_paid { 3 } else { 2 }, "{more}");
+        let mut a = paid("claude-1", &[], -20);
+        note_limits(&mut a, &rows, at(0));
+        assert_eq!(a.limits.is_paid, is_paid, "{more}");
+    }
     assert!(parse_claude_usage("no report\n", at(0)).is_err());
 
     // An answer without limits is no answer, and a real one after it counts.

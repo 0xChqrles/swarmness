@@ -520,8 +520,7 @@ fn each_screen_says_what_the_specification_says() {
         ("accounts-none", "Which accounts may I use? "),
         (
             "accounts-none",
-            "Claude ChatGPT Antigravity enter sign in Switch off paid usage at the vendor, if you can. hx \
-             stops at 10 % left, but more can be billed. Agents have full access to this computer. hx does not see your password. You \
+            "Claude ChatGPT Antigravity enter sign in Agents have full access to this computer. hx does not see your password. You \
              can add several, one for work and one of your own. arrows choose enter opens its \
              sign-in tab menu",
         ),
@@ -537,8 +536,7 @@ fn each_screen_says_what_the_specification_says() {
         ),
         (
             "accounts-first",
-            "Can be turned off, not removed. Switch off paid usage at the vendor. Agents have \
-             full access to this computer.",
+            "Can be turned off, not removed. Agents have full access to this computer.",
         ),
         ("accounts", "Claude 1 on ChatGPT 1 paused"),
         ("accounts", "ChatGPT 1 paused "),
@@ -604,7 +602,7 @@ fn each_screen_says_what_the_specification_says() {
         ),
         (
             "accounts-add",
-            "Switch off paid usage at the vendor. Agents have full access to this computer.",
+            "Agents have full access to this computer.",
         ),
         ("accounts-add", "Add an account "),
         (
@@ -2143,7 +2141,7 @@ fn an_account_is_added_and_then_enter_goes_on() {
     assert_eq!(key(&mut a, KeyCode::Char('a')), None);
     let said = words(&mut a);
     assert!(said.contains("Add an account"), "{said}");
-    assert!(said.contains("Switch off paid usage at the vendor."));
+    assert!(said.contains("Agents have full access to this computer."));
     assert_eq!(enter(&mut a), sign_in(ProviderKind::Claude, None));
     press(&mut a, &[KeyCode::Down]);
     assert_eq!(enter(&mut a), sign_in(vendor, None));
@@ -2805,10 +2803,7 @@ fn all_that_is_said_about_an_account_can_be_reached() {
     });
     choose(&mut a, "Accounts");
     all.insert("one-model", a);
-    let notes = [
-        "Switch off paid usage at the vendor.",
-        "Agents have full access to this computer.",
-    ];
+    let note = "Agents have full access to this computer.";
     for (name, says) in [
         (
             "accounts-odd",
@@ -2817,7 +2812,7 @@ fn all_that_is_said_about_an_account_can_be_reached() {
         ("accounts-full", vec!["Used up until", "me@work.example"]),
         ("accounts-unnamed", vec!["22 % left", "not known which"]),
         ("accounts-out", vec!["Signed out", "sign in"]),
-        ("accounts-off", notes.to_vec()),
+        ("accounts-off", vec![note]),
         (
             "accounts-paid",
             vec!["Paid usage is on. I stop at 10 % left."],
@@ -2828,10 +2823,10 @@ fn all_that_is_said_about_an_account_can_be_reached() {
         ),
         (
             "accounts-here",
-            [&["Can be turned off, not removed."], &notes[..]].concat(),
+            vec!["Can be turned off, not removed.", note],
         ),
         ("accounts-going", vec!["Not removed yet", "x tries again."]),
-        ("accounts-add", notes.to_vec()),
+        ("accounts-add", vec![note]),
         (
             "one-model",
             vec![
@@ -3981,6 +3976,12 @@ fn the_tabs_stand_in_every_window() {
     let bar = |name| rows(&mut scene(name), (160, 44))[1].clone();
     assert!(bar("work-many").contains("Workers  2 ") && bar("work-many").contains("Accounts  ! "));
     assert!(!bar("given").contains("Workers  0") && !bar("given").contains('!'));
+    // Nor for an account that only stops before its vendor bills, or that gives no number.
+    let mut view = at_rest().view();
+    let unknown = example::paid(account("codex-1", None));
+    view.accounts = vec![stopped_early("claude-1"), unknown];
+    let quiet = rows(&mut app(view), (160, 44))[1].clone();
+    assert!(!quiet.contains('!'), "{quiet}");
     // A session ended at the limit before the number of the account says so.
     assert!(bar("used-up").contains("Accounts  ! "));
     // Nothing is written over the light, and there is air between it and the accounts.

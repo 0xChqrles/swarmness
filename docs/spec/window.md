@@ -58,7 +58,7 @@ The files are those that `git ls-files` names, tracked and new, without what git
 
 The owner: "it's very basic and minimalist for now, which is cool but it can be a bit more user friendly and beautiful".
 
-`Chat`, `Workers`, `Accounts` and `Settings` stand at the top as small tiles, and each can be pressed on all of its lines. The one in front is raised, its name is white, and a light from blue to pink lies under it, the same on every part. A number on `Workers` says how many are at work, on a ground that slowly changes meanwhile, and `!` on `Accounts` that a limit of an account that is on is used up, by its number or because a session ended at it. Where nothing goes on there is no sign.
+`Chat`, `Workers`, `Accounts` and `Settings` stand at the top as small tiles, and each can be pressed on all of its lines. The one in front is raised, its name is white, and a light from blue to pink lies under it, the same on every part. A number on `Workers` says how many are at work, on a ground that slowly changes meanwhile, and `!` on `Accounts` that a limit of an account that is on is used up, by its number or because a session ended at it. An account that only stops before its vendor bills has none. Where nothing goes on there is no sign.
 
 After the tabs stand the keys, "tab next" and "shift+tab previous", where there is room; elsewhere the line at the foot of the chat says "tab next page". It is never in both places, and nowhere while a question is open or [files are offered](#names-of-files): they do nothing then, or something else. No letter and no digit changes the part: they go to the keeper.
 
@@ -106,7 +106,7 @@ The owner: "it's now important to make sure we understand in a ms if 10% means 1
 
 It begins with the name of the account.
 
-There, on an account that is off and where one is added, stand the two things to know before hx may use it: "Switch off paid usage at the vendor." and "Agents have full access to this computer." Where there is no account yet, the first is "Switch off paid usage at the vendor, if you can. hx stops at 10 % left, but more can be billed."
+There, on an account that is off and where one is added, stands what to know before hx may use it: "Agents have full access to this computer." Nothing is said about paid usage where the vendor does not say that it is on.
 
 **Room.** The tiles stand in three columns, in two under 76 and in one under 50 cells, and are as large as there is room for (all sizes PROPOSED). Where one line is over it is air between the tabs and the tiles. The chosen tile names the key that removes it only where that costs no air; the line of keys names it anyway. In less room the bar of the 5 hours has two lines, and one in a low window, where the number is plain, then the address, the agents and the times go to the line under the keys, and then the page scrolls with the chosen tile in sight. That line scrolls with the wheel and Page Down. Without colours a switch is `[on  █]` or `[█ off]`, what is left of a bar is thick and what is gone is thin, and the chosen name or answer is turned around.
 

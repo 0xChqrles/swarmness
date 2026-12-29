@@ -153,7 +153,7 @@ Seen with the real tools in the night of 2026-12-26. After a session that ended 
 
 | | Asked with | Paid usage is on when |
 |---|---|---|
-| Claude | `claude -p "/usage" --output-format stream-json --verbose`, field `usage_report.rate_limits`. A limit with a `scope` is for one model (`scope.model.display_name`) and does not count for the account: with paid usage on, it closes that model. A report without a list of limits is no answer | `extra_usage.is_enabled` |
+| Claude | `claude -p "/usage" --output-format stream-json --verbose`, field `usage_report.rate_limits`. A limit with a `scope` is for one model (`scope.model.display_name`) and does not count for the account: with paid usage on, it closes that model. A report without a list of limits is no answer | `extra_usage.is_enabled`, unless `extra_usage` also has a `disabled_reason` that is a text, or `spend_limit_reached: true`: then nothing can be spent, and it counts as off. These two were seen in what the tool keeps of the same answer. Whether `/usage` prints them was not tried; without them nothing changes |
 | Codex | `account/rateLimits/read` of its app server | `credits.hasCredits` |
 | Antigravity | `agy usage --json` | it does not say |
 
