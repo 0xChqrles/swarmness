@@ -196,6 +196,8 @@ fn a_session_never_gets_an_api_key() {
     assert!(env.contains_key("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"));
     // No limit on the time that it waits for its helpers.
     assert_eq!(env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"], "0");
+    // It is billed also while the plan has room.
+    assert_eq!(env["CLAUDE_CODE_DISABLE_FAST_MODE"], "1");
 
     let extra_env = BTreeMap::from([("OPENAI_API_KEY".to_string(), "placeholder".to_string())]);
     macro_rules! is_refused {

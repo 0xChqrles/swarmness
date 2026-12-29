@@ -15,10 +15,12 @@ use std::sync::Arc;
 use chrono::{Local, TimeDelta, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use example::{
-    account, app, changes, closed, cut_off, did, does, here, models, more, names, paid, press,
-    says, scenes, Home,
+    account, app, changes, closed, cut_off, did, does, here, models, more, names, press, says,
+    scenes, stopped_early, Home,
 };
-use hx_adapters::accounts::{Account, Closed, Removal, Window, FAILED_LAST, FIVE_HOURS, WEEK};
+use hx_adapters::accounts::{
+    Account, Closed, Removal, Window, BILLED, FAILED_LAST, FIVE_HOURS, STOPPED_EARLY, WEEK,
+};
 use hx_adapters::activity::Changed;
 use hx_adapters::ProviderKind;
 use hx_bench::ask::clock;
@@ -214,7 +216,7 @@ fn the_first_row_that_applies_is_said() {
     h.message("n1", "keeper", "I would take this one.", Some("t1.1"));
     h.session("w1", Some("t1"), "claude-1");
     let mut v = h.view();
-    v.accounts = vec![account("claude-1", None), paid(account("codex-1", None))];
+    v.accounts = vec![account("claude-1", None), stopped_early("codex-1")];
     v.accounts[0].signed_in = false;
     v.trouble = Some("Less than 1 GB is free. I go on when there is room.".to_string());
     v.stopped = true;
@@ -233,9 +235,23 @@ fn the_first_row_that_applies_is_said() {
     none_on.others = take(&mut none_on.accounts);
     let says = "No account is on. Turn one on, or add one, under Accounts.";
     assert_eq!(sentence(&none_on, now), says);
-    let is_paid = "Paid extra usage is on for ChatGPT 1. Switch it off in its settings; I check \
-        again.";
-    assert_eq!(sentence(&v, now), is_paid);
+    let resets_at = v.accounts[0].limits.windows[FIVE_HOURS].resets_at.unwrap();
+    let stopped = format!(
+        "ChatGPT 1 stopped at 10 % left until {}, so that nothing is billed. I go on then.",
+        clock(resets_at, now)
+    );
+    assert_eq!(sentence(&v, now), stopped);
+    let limits = &mut v.accounts[0].limits;
+    (limits.used, limits.windows) = (None, BTreeMap::new());
+    let unknown =
+        "Paid usage is on for ChatGPT 1, and it does not say how much is left. I ask again at ";
+    assert!(sentence(&v, now).starts_with(unknown));
+    v.accounts[0].limits.is_paid = false;
+    let (until, why) = (now + TimeDelta::minutes(30), BILLED.to_string());
+    let shut = Closed { until, why };
+    v.accounts[0].limits.closed.insert(String::new(), shut);
+    let billed = "ChatGPT 1 was billed beyond the plan, so I stopped it until ";
+    assert!(sentence(&v, now).starts_with(billed));
 
     let until = now + TimeDelta::minutes(30);
     let later = now + TimeDelta::hours(50);
@@ -254,7 +270,7 @@ fn the_first_row_that_applies_is_said() {
 
     // While one account is open the work goes on, whatever is wrong with the others.
     v.calls.clear();
-    v.accounts = vec![out, paid(account("codex-1", None)), account("agy-1", None)];
+    v.accounts = vec![out, stopped_early("codex-1"), account("agy-1", None)];
     assert_eq!(sentence(&v, now), "I go on in a moment.");
 }
 
@@ -293,9 +309,10 @@ fn a_task_that_waits_for_the_owner_is_said() {
     let says = "ChatGPT is off. Turn it on under Accounts, or tell me how to go on.";
     assert_eq!(sentence(&not_on, now), says);
 
+    // One that stopped before it is billed comes back by itself.
     let mut costs = with(v.clone(), "codex");
-    costs.accounts[1] = paid(account("codex-1", None));
-    assert!(sentence(&costs, now).starts_with("Paid extra usage is on for ChatGPT 1."));
+    costs.accounts[1] = stopped_early("codex-1");
+    assert!(sentence(&costs, now).starts_with("I go on at "));
 
     // Another task can start, or an agent runs.
     h.task("t2", "open", "Go on.");
@@ -448,8 +465,8 @@ fn each_screen_says_what_the_specification_says() {
         ("accounts-none", "Which accounts may I use? "),
         (
             "accounts-none",
-            "Claude ChatGPT Antigravity enter sign in Before you sign in, switch off paid usage at \
-             the vendor. Agents have full access to this computer. hx does not see your password. You \
+            "Claude ChatGPT Antigravity enter sign in Switch off paid usage first, if you can. hx stops \
+             in time, but one answer can pass the limit. Agents have full access to this computer. hx does not see your password. You \
              can add several, one for work and one of your own. arrows choose enter opens its \
              sign-in tab menu",
         ),
@@ -465,7 +482,7 @@ fn each_screen_says_what_the_specification_says() {
         ),
         (
             "accounts-first",
-            "Can be turned off, not removed. Switch off paid usage at the vendor. Agents have \
+            "Can be turned off, not removed. Switch off paid usage, if you can. Agents have \
              full access to this computer.",
         ),
         ("accounts", "Claude 1 on ChatGPT 1 paused"),
@@ -488,8 +505,8 @@ fn each_screen_says_what_the_specification_says() {
         ("accounts-odd", "Week 80 % left Week 67 % left"),
         (
             "accounts-odd",
-            "ChatGPT 2 paused Antigravity 1 off Antigravity 2 off Signed out Paid usage is on 5 \
-             hours not known yet Sign in to use it. Switch it off in the",
+            "ChatGPT 2 paused Antigravity 1 off Antigravity 2 off Signed out 5 hours not known yet 5 \
+             hours not known yet Sign in to use it.",
         ),
         (
             "accounts-odd",
@@ -509,7 +526,14 @@ fn each_screen_says_what_the_specification_says() {
         ("accounts-many", "no limit"),
         ("accounts-full", "me@work.example."),
         ("accounts-unnamed", "It is not known which limit that is. "),
-        ("accounts-out", "Signed out Paid usage is on"),
+        ("accounts-out", "Signed out 5 hours"),
+        ("accounts-paid", "1 worker at work Stopped until "),
+        ("accounts-paid", "Claude 1: Paid usage is on. I stop at 10 % left."),
+        ("accounts-stopped", "Claude 2: Stopped at 10 % left until "),
+        (
+            "accounts-no-number",
+            "ChatGPT 1: Paid usage is on and what is left is unknown. I ask at ",
+        ),
         (
             "accounts-out",
             "enter sign in space turn off now x remove a add esc back",
@@ -524,7 +548,7 @@ fn each_screen_says_what_the_specification_says() {
         ),
         (
             "accounts-add",
-            "Switch off paid usage at the vendor. Agents have full access to this computer.",
+            "Switch off paid usage, if you can. Agents have full access to this computer.",
         ),
         ("accounts-add", "Add an account "),
         (
@@ -610,7 +634,7 @@ fn each_screen_says_what_the_specification_says() {
         ("result-large", "257 files, +9310 −3 ropes.md"),
         ("result-large", "times.md +1 −0 and 253 more talk.md"),
         ("given", "It is on branch hx/csv-export."),
-        ("paid", "Paid extra usage is on for Claude 1."),
+        ("paid", "Claude 1 stopped at 10 % left until "),
         ("stopped", "Stopped. Enter goes on."),
         ("signed-out", "ChatGPT 1 is signed out. Enter signs in."),
         (
@@ -2063,7 +2087,7 @@ fn an_account_is_added_and_then_enter_goes_on() {
     assert_eq!(key(&mut a, KeyCode::Char('a')), None);
     let said = words(&mut a);
     assert!(said.contains("Add an account"), "{said}");
-    assert!(said.contains("Switch off paid usage at the vendor."));
+    assert!(said.contains("Switch off paid usage, if you can."));
     assert_eq!(enter(&mut a), sign_in(ProviderKind::Claude, None));
     press(&mut a, &[KeyCode::Down]);
     assert_eq!(enter(&mut a), sign_in(vendor, None));
@@ -2726,7 +2750,7 @@ fn all_that_is_said_about_an_account_can_be_reached() {
     choose(&mut a, "Accounts");
     all.insert("one-model", a);
     let notes = [
-        "Switch off paid usage at the vendor.",
+        "Switch off paid usage, if you can.",
         "Agents have full access to this computer.",
     ];
     for (name, says) in [
@@ -2737,9 +2761,14 @@ fn all_that_is_said_about_an_account_can_be_reached() {
         ("accounts-full", vec!["Used up until", "me@work.example"]),
         ("accounts-unnamed", vec!["22 % left", "not known which"]),
         ("accounts-out", vec!["Signed out", "sign in"]),
+        ("accounts-off", notes.to_vec()),
         (
             "accounts-paid",
-            [&["Paid usage is on", "Switch it off in the"], &notes[..]].concat(),
+            vec!["Paid usage is on. I stop at 10 % left."],
+        ),
+        (
+            "accounts-stopped",
+            vec!["Stopped at 10 % left until", "so that nothing is billed."],
         ),
         (
             "accounts-here",
@@ -2904,10 +2933,19 @@ fn the_sidebar_has_a_bar_for_each_limit() {
     );
 
     let (_, _, text) = side("work-odd", (160, 44));
-    let odd = "ChatGPT 1 5h or week 22 % left ChatGPT 2 signed out Antigravity 1 paid usage is on \
-               Antigravity 2 off";
+    let odd = "ChatGPT 1 5h or week 22 % left ChatGPT 2 signed out Antigravity 1 off \
+               5 hours not known Week not known Antigravity 2 off";
     assert!(text.contains(odd), "{text}");
     assert!(!text.contains("Antigravity 3"), "it is on its way out");
+    // One that hx stopped before it is billed has one quiet word, and only then.
+    let (_, _, text) = side("work-paid", (160, 44));
+    for beside in [
+        "Claude 1 5 hours",
+        "Claude 2 stopped 5 hours",
+        "ChatGPT 2 5 hours",
+    ] {
+        assert!(text.contains(beside), "{text}");
+    }
     // Where there is little room, one account on a line.
     let (_, _, text) = side("work-eight", (120, 30));
     let low = "Left Claude 1 5h 39 % week 80 % Claude 2 week 47 % Claude 3 5h 56 % week 8 % \
@@ -3425,6 +3463,13 @@ fn what_was_done_between_two_messages_is_one_line() {
     let done = "● One is on it. ● Worked for 0s, 3.0k tokens, 1 command ⎿ The account is used up.";
     let said = words(&mut app(h.view()));
     assert!(said.contains(done), "{said}");
+    let mut v = h.view();
+    v.sessions.last_mut().unwrap().words = Some(STOPPED_EARLY.to_string());
+    let said = words(&mut app(v));
+    assert!(
+        said.contains(&format!("⎿ I stopped it: {STOPPED_EARLY}.")),
+        "{said}"
+    );
 
     // The owner asked, before it or while it was at work, and it answered without `./ask say`.
     h.message("n2", "owner", "And now?", None);
@@ -4149,13 +4194,10 @@ fn without_the_keeper_that_was_picked_nothing_is_sent() {
     is_off.others = vec![example::off(is_off.accounts.remove(1))];
     let mut gone = v.clone();
     gone.accounts.pop();
-    let mut billed = v.clone();
-    billed.accounts[1] = paid(account("agy-1", None));
     for (v, why) in [
         (&signed_out, "Antigravity 1 is signed out."),
         (&is_off, "Antigravity is off."),
         (&gone, "Antigravity is not connected."),
-        (&billed, "Paid extra usage is on for Antigravity 1."),
     ] {
         assert_eq!(sentence(v, now), out(why, back));
     }
@@ -4165,6 +4207,10 @@ fn without_the_keeper_that_was_picked_nothing_is_sent() {
     for (why, says) in [
         ("limit reached", "Antigravity is used up until "),
         ("the last session failed", "I try again at "),
+        (
+            BILLED,
+            "Antigravity 1 was billed beyond the plan, so I stopped it",
+        ),
     ] {
         let why = why.to_string();
         let closed = Closed { until, why };

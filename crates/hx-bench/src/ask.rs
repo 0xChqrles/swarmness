@@ -12,7 +12,7 @@ use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Local, Utc};
 use hx_adapters::accounts::{
-    note_limits, percent_left, pick, Account, Model, Pick, Want, Window, FIVE_HOURS,
+    note_limits, percent_left, pick, Account, Model, Pick, Want, Window, FIVE_HOURS, PLAN_ENDS,
 };
 use hx_adapters::types::{QuotaProbeRow, OF_OTHERS};
 use hx_adapters::AdapterError;
@@ -1219,10 +1219,12 @@ fn account_lines(account: &Account, at_work: usize, now: DateTime<Utc>) -> Strin
     if !account.signed_in {
         return format!("  {id}  signed out\n");
     }
-    if limits.is_paid {
-        return format!("  {id}  not used: paid extra usage is on\n");
-    }
-    let closed = limits.closed.iter().filter(|(_, c)| c.until > now);
+    let outside = account.outside_plan(now).map(|c| (String::new(), c));
+    let closed = limits
+        .closed
+        .iter()
+        .chain(outside.iter().map(|(m, c)| (m, c)));
+    let closed = closed.filter(|(_, c)| c.until > now);
     let mut lines = String::new();
     let mut is_closed = false;
     for (model, c) in closed {
@@ -1253,11 +1255,18 @@ fn account_lines(account: &Account, at_work: usize, now: DateTime<Utc>) -> Strin
         true => "; no 5-hour limit",
         false => "",
     };
+    let paid = match limits.is_paid {
+        true => format!(
+            "; paid usage is on: hx stops at {} % left",
+            percent_left(PLAN_ENDS)
+        ),
+        false => String::new(),
+    };
     let at_work = match at_work {
         0 => String::new(),
         n => format!("; {n} at work"),
     };
-    format!("  {id}  {left}{none}{at_work}\n{lines}")
+    format!("  {id}  {left}{none}{paid}{at_work}\n{lines}")
 }
 
 /// `60 % left of 5 hours, resets 14:00; 80 % left of the week, resets 2 Jan 14:00: 0.55 % an hour`. The

@@ -29,6 +29,7 @@ use crate::env::{
 use crate::error::{AdapterError, Result};
 use crate::folders::remove_tree_force;
 use crate::setup::share_setup;
+use crate::stream::Billing;
 use crate::types::{
     LimitWhat, NormalEventKind, ParsedStream, ProviderKind, QuotaProbeRow, OF_OTHERS, PAID_USAGE,
 };
@@ -44,6 +45,16 @@ const REST: TimeDelta = TimeDelta::minutes(10);
 pub const FAILED_LAST: &str = "the last session failed";
 /// Why it is closed after one that used it up.
 pub const LIMIT_REACHED: &str = "limit reached";
+
+/// An account whose vendor bills what comes after the plan counts as used up with so much of a limit
+/// used. PROPOSED.
+pub const PLAN_ENDS: f64 = 0.90;
+/// Why it is closed then.
+pub const STOPPED_EARLY: &str = "little of the plan is left, and what comes after it is billed";
+/// Why it is not used while its tool gives no number.
+pub const NO_NUMBER: &str = "paid usage is on, and it is not known how much is left";
+/// Why it is closed after a session that the plan did not cover.
+pub const BILLED: &str = "usage beyond the plan was billed";
 
 /// How long a tool may take to answer a question about itself, and then to end.
 const ANSWER: Duration = Duration::from_secs(30);
@@ -123,7 +134,8 @@ pub struct Limits {
     /// When the tool was last asked about its limits.
     #[serde(default)]
     pub read_at: Option<DateTime<Utc>>,
-    /// The vendor said then that it would bill usage beyond the plan.
+    /// The vendor would bill usage beyond the plan. An hx from before does not use the account at all
+    /// then.
     #[serde(default)]
     pub is_paid: bool,
     /// By model as it was named; `""` when none was named. A failure of a session with an effort
@@ -179,6 +191,19 @@ impl Limits {
         known.max_by(|(_, x), (_, y)| x.used.total_cmp(&y.used))
     }
 
+    /// The limits that count for every model, also after their reset. For Claude any other name is that
+    /// of a single model.
+    fn of_plan(&self, vendor: ProviderKind) -> Vec<Window> {
+        let counts = |name: &str| {
+            vendor != ProviderKind::Claude || [FIVE_HOURS, WEEK].contains(&name_of_window(name))
+        };
+        let named = self.windows.iter().filter(|(name, _)| counts(name));
+        let resets_at = self.resets_at;
+        let fullest = self.used.map(|used| Window { used, resets_at });
+        let fullest = fullest.filter(|_| self.windows.is_empty());
+        named.map(|(_, w)| *w).chain(fullest).collect()
+    }
+
     /// Whether the plan has 5 hours at all. Only a whole answer with a number for the week, and with
     /// nothing else of the plan, says that it has none: a limit by another name could be the 5 hours.
     /// 5 hours without a number, or that are over, are there.
@@ -220,25 +245,49 @@ pub struct Closed {
 }
 
 impl Account {
+    /// Why nothing may run on an account whose vendor bills what comes after the plan, and until when: so
+    /// little of the plan is left, or nobody knows how much. Without the time of a reset the tool is
+    /// asked again after a rest.
+    pub fn outside_plan(&self, now: DateTime<Utc>) -> Option<Closed> {
+        if !self.limits.is_paid {
+            return None;
+        }
+        let rested = self.limits.read_at.map_or(now, |at| at + REST);
+        let all = self.limits.of_plan(self.vendor);
+        let full = all.iter().filter(|w| w.used >= PLAN_ENDS && w.holds(now));
+        let (until, why) = match full.map(|w| w.resets_at.unwrap_or(rested)).max() {
+            Some(until) => (until, STOPPED_EARLY),
+            None if all.is_empty() => (rested, NO_NUMBER),
+            None => return None,
+        };
+        let why = why.to_string();
+        Some(Closed { until, why })
+    }
+
     fn closed(&self, model: &str, now: DateTime<Utc>) -> Option<&Closed> {
         self.limits.closed.get(model).filter(|c| c.until > now)
     }
 
-    /// For a model, and for the effort if one is named: whichever lasts longer.
-    fn closed_for(&self, want: Option<&Want>, now: DateTime<Utc>) -> Option<&Closed> {
+    /// As a whole, for a model, and for the effort if one is named: whichever lasts longest.
+    fn closed_for(&self, want: Option<&Want>, now: DateTime<Utc>) -> Option<Closed> {
         let model = want.and_then(|w| w.model.as_deref()).unwrap_or("");
         let effort = want.and_then(|w| w.effort.as_deref());
         let with_effort = effort.and_then(|e| self.closed(&format!("{model}@{e}"), now));
         self.closed(model, now)
             .into_iter()
             .chain(with_effort)
+            .cloned()
+            .chain(self.outside_plan(now).filter(|c| c.until > now))
             .max_by_key(|c| c.until)
     }
 
-    /// Until when hx does not even ask again whether paid usage is still on.
-    fn paid_until(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        let until = self.limits.read_at? + REST;
-        (self.limits.is_paid && until > now).then_some(until)
+    /// A longer time that is known already stays.
+    fn close(&mut self, model: &str, until: DateTime<Utc>, why: &str, now: DateTime<Utc>) {
+        if self.closed(model, now).is_none_or(|c| c.until < until) {
+            let why = why.to_string();
+            let closed = Closed { until, why };
+            self.limits.closed.insert(model.to_string(), closed);
+        }
     }
 
     /// Whether the tool has to be asked about its limits before a session starts.
@@ -328,8 +377,7 @@ impl Want {
     /// Whether one of those accounts is usable, now or when a limit ends. Else nothing changes
     /// before the owner does something.
     pub fn can_be_met(&self, all: &[Account]) -> bool {
-        let is_usable = |a: &Account| a.signed_in && !a.limits.is_paid;
-        all.iter().any(|a| self.fits(&a.id) && is_usable(a))
+        all.iter().any(|a| self.fits(&a.id) && a.signed_in)
     }
 }
 
@@ -383,17 +431,10 @@ pub fn pick(
     if signed_in.is_empty() {
         return wait(None, &format!("{} is signed out", first.id));
     }
-    let unpaid: Vec<&Account> = signed_in
-        .iter()
-        .copied()
-        .filter(|a| a.paid_until(now).is_none())
-        .collect();
-    if unpaid.is_empty() {
-        let next = signed_in.iter().filter_map(|a| a.paid_until(now)).min();
-        return wait(next, "paid extra usage is on");
-    }
     let sessions = |a: &Account| running.get(&a.id).copied().unwrap_or_default();
-    let open = unpaid.iter().filter(|a| a.closed_for(want, now).is_none());
+    let open = signed_in
+        .iter()
+        .filter(|a| a.closed_for(want, now).is_none());
     let next = open.min_by(|a, b| {
         sessions(a)
             .cmp(&sessions(b))
@@ -403,9 +444,10 @@ pub fn pick(
     if let Some(next) = next {
         return Pick::Use(next.id.clone());
     }
-    let closed = unpaid.iter().filter_map(|a| a.closed_for(want, now));
+    let closed = signed_in.iter().filter_map(|a| a.closed_for(want, now));
     let next = closed.min_by_key(|c| c.until);
-    wait(next.map(|c| c.until), next.map_or("", |c| &c.why))
+    let until = next.as_ref().map(|c| c.until);
+    wait(until, next.as_ref().map_or("", |c| &c.why))
 }
 
 type Windows = BTreeMap<String, Window>;
@@ -442,14 +484,57 @@ fn windows(seen: &[QuotaProbeRow], now: DateTime<Utc>) -> (Windows, Windows) {
 
 /// Notes what the tool answered when it was asked about its limits.
 pub fn note_limits(a: &mut Account, answer: &[QuotaProbeRow], now: DateTime<Utc>) {
-    a.limits.read_at = Some(now);
     a.limits.is_paid = answer.iter().any(|row| row.window == PAID_USAGE);
     a.limits.note_plan(answer, true);
     let (own, others) = windows(answer, now);
     if !others.is_empty() {
         a.limits.others = others;
     }
+    if a.limits.is_paid && own.is_empty() {
+        return note_no_answer(a, now);
+    }
+    a.limits.read_at = Some(now);
     a.limits.note(own, true, now);
+}
+
+/// Notes that the tool gave no number. Where usage beyond the plan is billed an old one does not count
+/// any more then: nobody knows what is left.
+pub fn note_no_answer(a: &mut Account, now: DateTime<Utc>) {
+    if a.limits.is_paid && a.is_unread(now) {
+        a.limits.windows.clear();
+        (a.limits.used, a.limits.resets_at) = (None, None);
+        a.limits.read_at = Some(now);
+    }
+}
+
+/// Notes what a line of a session says about usage that is billed, and `true` when that session has to
+/// end: it is billed already, or the limit of its model is as good as used up. What it says about the
+/// whole plan is noted like a reading ([`Account::outside_plan`]).
+pub fn note_billing(a: &mut Account, model: &str, said: &Billing, now: DateTime<Utc>) -> bool {
+    a.limits.is_paid |= said.is_on;
+    if !a.limits.is_paid {
+        return false;
+    }
+    let is_of_plan = |row: &&QuotaProbeRow| [FIVE_HOURS, WEEK].contains(&&*row.window);
+    let of_plan: Vec<_> = said.limits.iter().filter(is_of_plan).cloned().collect();
+    a.limits.note(windows(&of_plan, now).0, false, now);
+
+    let is_full = |row: &&QuotaProbeRow| row.used_fraction.is_some_and(|used| used >= PLAN_ENDS);
+    let mut full = said.limits.iter().filter(is_full).peekable();
+    let is_over = full.clone().any(|row| !is_of_plan(&row));
+    if !said.is_used && !is_over {
+        return false;
+    }
+    // What is billed although there is room is not in the plan: then the last reset that is known.
+    let has_room = full.peek().is_none();
+    let all = said.limits.iter().filter(|_| has_room);
+    let known = a.limits.windows.values().filter(|_| has_room);
+    let resets = full.chain(all).filter_map(|row| row.resets_at);
+    let resets = resets.chain(known.filter_map(|w| w.resets_at));
+    let until = resets.max().filter(|t| *t > now).unwrap_or(now + REST);
+    let why = if said.is_used { BILLED } else { STOPPED_EARLY };
+    a.close(model, until, why, now);
+    true
 }
 
 /// What a session that ended says about its account. `model` as it was named, `""` for none.
@@ -492,14 +577,8 @@ pub fn after(
         _ => full.or(resets_at),
     };
     let reset = reset.filter(|t| end == SessionEnd::Limit && *t > now);
-    let closed = Closed {
-        until: reset.unwrap_or(now + REST),
-        why: why.to_string(),
-    };
     // Another session on this account may know better how long it lasts.
-    if a.closed(model, now).is_none_or(|c| c.until < closed.until) {
-        a.limits.closed.insert(model.to_string(), closed);
-    }
+    a.close(model, reset.unwrap_or(now + REST), why, now);
 }
 
 /// How a session ended, when its limit resets, and the tool's own words.
@@ -1264,10 +1343,19 @@ fn make_folder(folder: &Path) -> Result<()> {
 
 /// The only seam that the tests of the loop replace.
 pub trait Tools: Send + Sync {
+    /// Every account on record, also those that are off or gone.
+    fn all(&self) -> Result<Vec<Account>>;
     /// Those that the owner selected.
-    fn accounts(&self) -> Result<Vec<Account>>;
+    fn accounts(&self) -> Result<Vec<Account>> {
+        let mut all = self.all()?;
+        all.retain(|a| a.selected && a.removal != Some(Removal::Done));
+        Ok(all)
+    }
     /// The ids of those on which nothing may run any more.
-    fn to_stop(&self) -> Result<Vec<String>>;
+    fn to_stop(&self) -> Result<Vec<String>> {
+        let all = self.all()?.into_iter();
+        Ok(all.filter(|a| a.stop).map(|a| a.id).collect())
+    }
     fn keeper_choice(&self) -> Result<Option<KeeperChoice>>;
     fn adapter(&self, a: &Account, effort: Option<&str>) -> Result<Box<dyn Adapter>>;
     /// What its tool offers. It can take half a minute to say it.
@@ -1283,15 +1371,8 @@ pub struct RealTools {
 }
 
 impl Tools for RealTools {
-    fn accounts(&self) -> Result<Vec<Account>> {
-        let mut all = load(&self.root)?;
-        all.retain(|a| a.selected);
-        Ok(all)
-    }
-
-    fn to_stop(&self) -> Result<Vec<String>> {
-        let all = on_record(&self.root)?.into_iter();
-        Ok(all.filter(|a| a.stop).map(|a| a.id).collect())
+    fn all(&self) -> Result<Vec<Account>> {
+        on_record(&self.root)
     }
 
     fn keeper_choice(&self) -> Result<Option<KeeperChoice>> {

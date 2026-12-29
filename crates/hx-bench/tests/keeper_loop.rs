@@ -11,13 +11,14 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Utc};
 use hx_adapters::accounts::{
-    usual_effort, Account, KeeperChoice, Limits, Model, Tools, Window, FIVE_HOURS, WEEK,
+    usual_effort, Account, KeeperChoice, Limits, Model, Tools, Window, BILLED, FIVE_HOURS,
+    NO_NUMBER, STOPPED_EARLY, WEEK,
 };
 use hx_adapters::adapter::Adapter;
 use hx_adapters::clock::{Clock, TestClock};
@@ -56,7 +57,18 @@ struct Player {
     vendor: ProviderKind,
     /// What the vendor says when it is asked about the limits.
     limits: Vec<QuotaProbeRow>,
+    reads: Arc<Reads>,
     clock: Arc<TestClock>,
+}
+
+/// The questions to the tools about their limits.
+#[derive(Default)]
+struct Reads {
+    count: AtomicUsize,
+    /// None gives an answer.
+    fail: AtomicBool,
+    /// While a test holds it, none is answered.
+    is_slow: Mutex<()>,
 }
 
 fn end_file(handle: &SessionHandle) -> PathBuf {
@@ -73,7 +85,12 @@ impl Adapter for Player {
     }
 
     fn probe_quota(&self) -> Result<Vec<QuotaProbeRow>, AdapterError> {
-        Ok(self.limits.clone())
+        let _waits = self.reads.is_slow.lock().unwrap();
+        self.reads.count.fetch_add(1, Ordering::SeqCst);
+        match self.reads.fail.load(Ordering::SeqCst) {
+            true => Err(AdapterError::ProbeFailed("no answer".to_string())),
+            false => Ok(self.limits.clone()),
+        }
     }
 
     fn start(&self, spec: &LegStartSpec) -> Result<SessionHandle, AdapterError> {
@@ -135,6 +152,7 @@ struct FakeTools {
     paid: Mutex<Vec<String>>,
     /// How much of the 5 hours is used, for an account whose tool says it.
     used: Mutex<BTreeMap<String, f64>>,
+    reads: Arc<Reads>,
     accounts: Mutex<Vec<Account>>,
     choice: Mutex<Option<KeeperChoice>>,
     /// What the last adapter was made with.
@@ -149,15 +167,8 @@ struct FakeTools {
 }
 
 impl Tools for FakeTools {
-    fn accounts(&self) -> Result<Vec<Account>, AdapterError> {
-        let mut all = self.accounts.lock().unwrap().clone();
-        all.retain(|a| a.selected);
-        Ok(all)
-    }
-
-    fn to_stop(&self) -> Result<Vec<String>, AdapterError> {
-        let all = self.accounts.lock().unwrap().clone().into_iter();
-        Ok(all.filter(|a| a.stop).map(|a| a.id).collect())
+    fn all(&self) -> Result<Vec<Account>, AdapterError> {
+        Ok(self.accounts.lock().unwrap().clone())
     }
 
     fn keeper_choice(&self) -> Result<Option<KeeperChoice>, AdapterError> {
@@ -185,6 +196,7 @@ impl Tools for FakeTools {
         Ok(Box::new(Player {
             vendor: a.vendor,
             limits: paid.into_iter().chain(used).collect(),
+            reads: self.reads.clone(),
             clock: self.clock.clone(),
         }))
     }
@@ -302,6 +314,7 @@ impl Rig {
         let tools = Arc::new(FakeTools {
             paid: Mutex::default(),
             used: Mutex::default(),
+            reads: Arc::default(),
             choice: Mutex::default(),
             effort: Mutex::default(),
             is_slow: Mutex::default(),
@@ -1260,13 +1273,11 @@ fn a_task_for_a_model_without_an_account_waits_and_others_go_on() {
 /// Such a task waits for the owner, who may be asleep: the keeper can choose another account.
 #[test]
 fn the_keeper_hears_of_a_task_whose_account_is_out_of_use() {
-    let mut r = Rig::new(&["claude-1", "claude-2", "agy-1"]);
-    r.tools.paid.lock().unwrap().push("agy-1".to_string());
+    let mut r = Rig::new(&["claude-1", "claude-2"]);
     r.open(&[&["First.", "--model", "claude-2"]]);
     let worker = r.worker("t1").unwrap();
     r.end_as(&worker, signed_out());
     assert_eq!(r.task("t1").state, TaskState::Open);
-    // The first pass finds that agy-1 would cost more.
     r.tick();
     let keeper = r.keeper().unwrap();
     assert_eq!(keeper.why.as_deref(), Some(NOTHING));
@@ -1274,12 +1285,6 @@ fn the_keeper_hears_of_a_task_whose_account_is_out_of_use() {
     let waits = "open\n  t1  waits for claude-2 (claude-2 is signed out): First.";
     assert!(look.contains(waits), "{look}");
 
-    // With paid usage it is the same, and the keeper hears it at once.
-    let second = ["task", "Second.", "--from", "t0", "--model", "agy"];
-    let said = r.asks(&keeper, &second);
-    let waits = "t2 is open, from t0; it waits for agy until ";
-    assert!(said.starts_with(waits), "{said}");
-    assert!(said.ends_with(" (paid extra usage is on)"), "{said}");
     // It has heard: once is enough, until something else happens.
     r.end(&keeper, "");
     r.pass(30);
@@ -4051,33 +4056,220 @@ fn the_computer_stays_awake_until_the_owner_was_told_that_nobody_is_the_keeper()
 
 // --- the accounts ---------------------------------------------------------------------------------
 
-#[test]
-fn an_account_with_paid_usage_starts_nothing() {
-    let mut r = Rig::new(&["claude-1", "claude-2"]);
+/// Usage beyond the plan is on for claude-1, and its tool says how much of the 5 hours is used.
+fn paid_rig(used: f64) -> Rig {
+    let r = Rig::new(&["claude-1", "claude-2"]);
     r.tools.paid.lock().unwrap().push("claude-1".to_string());
-    r.tick();
-    assert_eq!(r.live(), []);
-    let all = r.tools.accounts().unwrap();
-    assert!(all[0].limits.is_paid);
-    // The next pass takes the other one, and nothing has failed.
+    r.uses(used);
+    r
+}
+
+impl Rig {
+    fn uses(&self, used: f64) {
+        let mut all = self.tools.used.lock().unwrap();
+        all.insert("claude-1".to_string(), used);
+    }
+
+    fn limits(&self) -> Limits {
+        self.tools.all().unwrap()[0].limits.clone()
+    }
+
+    /// Waits for the reading that is due while the account is at work.
+    fn reads(&mut self) {
+        let count = |r: &Self| r.tools.reads.count.load(Ordering::SeqCst);
+        let before = count(self);
+        self.tick();
+        self.until("it is read", |r| count(r) > before);
+    }
+}
+
+#[test]
+fn an_account_with_paid_usage_works_inside_its_plan() {
+    let mut r = paid_rig(0.5);
     r.tick();
     let keeper = r.keeper().unwrap();
-    assert_eq!(
-        (keeper.id.as_str(), keeper.account.as_str()),
-        ("w1", "claude-2")
-    );
+    assert_eq!(keeper.account, "claude-1");
+    r.asks(&keeper, &["task", "First.", "--model", "claude-1"]);
+    let worker = r.worker("t1").unwrap();
+    write(&r.folder(&worker).join("project"), "n", "5\n");
     let look = r.asks(&keeper, &["look"]);
-    assert!(
-        look.contains("claude-1  not used: paid extra usage is on"),
-        "{look}"
+    let says = "claude-1  50 % left of 5 hours; paid usage is on: hx stops at 10 % left; 2 at work";
+    assert!(look.contains(says), "{look}");
+
+    // Its limits are read again every two minutes, and hx goes on while its tool thinks.
+    let reads = r.tools.reads.clone();
+    let slow = reads.is_slow.lock().unwrap();
+    let before = reads.count.load(Ordering::SeqCst);
+    r.uses(0.9);
+    r.clock.advance_mins(2);
+    r.tick();
+    assert!(r.asks(&keeper, &["say", "I go on."]).starts_with("said"));
+    r.pass(3);
+    assert_eq!(r.live().len(), 2);
+    drop(slow);
+    r.until("both have ended", |r| r.worker("t1").is_none());
+    // One reading in all that time, and one before the next keeper started elsewhere.
+    assert_eq!(reads.count.load(Ordering::SeqCst), before + 2);
+
+    // The work is kept, and another account goes on.
+    let ended = r.sessions();
+    for session in &ended[..2] {
+        assert_eq!(session.end, Some(SessionEnd::Limit));
+        assert_eq!(session.words.as_deref(), Some(STOPPED_EARLY));
+    }
+    assert_eq!(r.version("t1.1").task, "t1");
+    assert_eq!(r.task("t1").state, TaskState::Open);
+    assert!(r.limits().closed.is_empty());
+    r.until("another one is the keeper", |r| r.keeper().is_some());
+    let keeper = r.keeper().unwrap();
+    assert_eq!(keeper.account, "claude-2");
+    let look = r.asks(&keeper, &["look"]);
+    let closed = format!(": {STOPPED_EARLY}\n");
+    assert!(look.contains("claude-1  closed until ") && look.contains(&closed));
+    // It comes back by itself: nobody is called to repair it.
+    let said = r.asks(
+        &keeper,
+        &["task", "More.", "--from", "t0", "--model", "claude-1"],
     );
-    r.asks(&keeper, &["task", "First."]);
-    assert_eq!(r.worker("t1").unwrap().account, "claude-2");
-    // Switched off: hx sees it by itself.
-    r.tools.paid.lock().unwrap().clear();
+    assert!(said.ends_with(&format!(" ({STOPPED_EARLY})")), "{said}");
+    r.end(&keeper, "");
+    r.pass(3);
+    assert_eq!(r.live(), []);
+    r.uses(0.1);
     r.pass(11);
-    r.asks(&keeper, &["task", "Second.", "--from", "t0"]);
-    assert_eq!(r.worker("t2").unwrap().account, "claude-1");
+    assert_eq!(r.worker("t1").unwrap().account, "claude-1");
+}
+
+/// The first start asks the tool, and nothing has failed when the plan is as good as used up.
+#[test]
+fn an_account_at_the_end_of_its_plan_starts_nothing() {
+    for used in [Some(0.93), None] {
+        let mut r = paid_rig(0.93);
+        if used.is_none() {
+            r.tools.used.lock().unwrap().clear();
+        }
+        r.tick();
+        assert_eq!(r.live(), []);
+        r.tick();
+        let keeper = r.keeper().unwrap();
+        assert_eq!((&*keeper.id, &*keeper.account), ("w1", "claude-2"));
+        let why = used.map_or(NO_NUMBER, |_| STOPPED_EARLY);
+        assert!(r.asks(&keeper, &["look"]).contains(why));
+        // When the owner switches it off, the plan is used to its end.
+        r.tools.paid.lock().unwrap().clear();
+        r.pass(11);
+        r.asks(&keeper, &["task", "First."]);
+        assert_eq!(r.worker("t1").unwrap().account, "claude-1");
+    }
+}
+
+#[test]
+fn without_a_reading_for_ten_minutes_nothing_runs_on_paid_usage() {
+    let mut r = paid_rig(0.5);
+    r.tick();
+    assert_eq!(r.keeper().unwrap().account, "claude-1");
+    r.tools.reads.fail.store(true, Ordering::SeqCst);
+    for _ in 0..4 {
+        r.clock.advance_mins(2);
+        r.reads();
+    }
+    assert_eq!(r.keeper().unwrap().id, "w1", "the last number is still new");
+    r.clock.advance_mins(2);
+    r.reads();
+    r.until("it has ended", |r| r.sessions()[0].end.is_some());
+    let first = &r.sessions()[0];
+    assert_eq!(first.end, Some(SessionEnd::Limit));
+    assert_eq!(first.words.as_deref(), Some(NO_NUMBER));
+    r.until("another one is the keeper", |r| r.keeper().is_some());
+    assert_eq!(r.keeper().unwrap().account, "claude-2");
+    // An account without paid usage is not asked again and again.
+    let count = r.tools.reads.count.load(Ordering::SeqCst);
+    r.pass(9);
+    assert_eq!(r.tools.reads.count.load(Ordering::SeqCst), count);
+}
+
+/// The record is shared: what one engine has read ends the sessions of all. So it does on an account
+/// that is off and lets its agents finish.
+#[test]
+fn what_one_goal_reads_of_paid_usage_counts_for_every_goal() {
+    let mut r = paid_rig(0.5);
+    r.tick();
+    let mut other = r.beside("garden");
+    // The other account is as busy.
+    r.tools.accounts.lock().unwrap()[1].signed_in = false;
+    other.tick();
+    assert_eq!(other.keeper().unwrap().account, "claude-1");
+    r.tools.accounts.lock().unwrap()[0].selected = false;
+    r.uses(0.95);
+    r.clock.advance_mins(2);
+    r.until("it is read", |r| r.keeper().is_none());
+    assert!(other.keeper().is_some());
+    other.tick();
+    assert_eq!(other.sessions()[0].end, Some(SessionEnd::Limit));
+}
+
+/// The stream of a session is faster than a question to its tool.
+#[test]
+fn a_session_that_says_that_it_is_billed_ends_at_once() {
+    let line = |changes: Value| {
+        let mut info = json!({"status": "allowed_warning", "rateLimitType": "five_hour",
+            "utilization": 0.91, "overageStatus": "allowed", "isUsingOverage": false,
+            "overageEnabled": true});
+        let fields = info.as_object_mut().unwrap();
+        fields.extend(changes.as_object().unwrap().clone());
+        format!(
+            "{}\n",
+            json!({"type": "rate_limit_event", "rate_limit_info": info})
+        )
+    };
+    let start = || {
+        let mut r = Rig::new(&["claude-1"]);
+        r.open(&[
+            &["First.", "--model", "claude/big"],
+            &["Second.", "--model", "claude/old"],
+        ]);
+        let both = ["t1", "t2"].map(|t| r.worker(t).unwrap());
+        let resets_at = (r.clock.now() + Duration::minutes(90)).timestamp();
+        (r, both, resets_at)
+    };
+    // The vendor refuses extra usage: the plan is used to its end.
+    let (mut r, [first, _], resets_at) = start();
+    let refused = json!({"overageStatus": "rejected", "resetsAt": resets_at});
+    r.prints(&first, &line(refused));
+    r.tick();
+    assert_eq!(r.live().len(), 2);
+    assert!(!r.limits().is_paid);
+    // It would bill, which nobody knew: everything on that account ends.
+    r.prints(&first, &line(json!({"resetsAt": resets_at})));
+    r.tick();
+    assert_eq!(r.live(), []);
+    for task in ["t1", "t2"] {
+        assert_eq!(r.ends(task), [("claude-1".to_string(), SessionEnd::Limit)]);
+    }
+    r.pass(80);
+    assert_eq!(r.live(), []);
+    r.pass(11);
+    assert!(r.worker("t1").is_some());
+
+    drop(r);
+
+    // It is billed already: this one ends, and its model rests. The plan has room for the others.
+    let (mut r, [first, second], resets_at) = start();
+    let billed = json!({"isUsingOverage": true, "status": "allowed", "utilization": 0.2,
+        "resetsAt": resets_at});
+    r.prints(&first, &line(billed.clone()));
+    r.tick();
+    assert_eq!(r.live(), std::slice::from_ref(&second));
+    assert_eq!(r.sessions()[1].words.as_deref(), Some(BILLED));
+    let closed = r.limits().closed;
+    assert_eq!(closed.keys().collect::<Vec<_>>(), ["big"]);
+    assert_eq!(closed["big"].until.timestamp(), resets_at);
+
+    // One that has ended by itself has done its work, and closes its model all the same.
+    r.prints(&second, &line(billed));
+    r.end(&second, "Done.");
+    assert_eq!(r.task("t2").state, TaskState::Ended);
+    assert_eq!(r.limits().closed["old"].why, BILLED);
 }
 
 /// The keeper reads of each limit what the owner sees in the window.

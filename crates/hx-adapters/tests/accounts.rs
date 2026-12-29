@@ -13,13 +13,15 @@ use std::sync::{Arc, OnceLock, RwLock};
 use chrono::{DateTime, TimeDelta, Utc};
 use hx_adapters::accounts::{
     address, after, choose_keeper, connect, find_present, how_it_ended, keeper_choice, load,
-    models, note_limits, percent_left, pick, read_limits, remove, select, Account, Closed,
-    KeeperChoice, Limits, Pick, RealTools, Removal, Tools, Want, FIVE_HOURS, VENDORS, WEEK,
+    models, note_billing, note_limits, note_no_answer, percent_left, pick, read_limits, remove,
+    select, Account, Closed, KeeperChoice, Limits, Pick, RealTools, Removal, Tools, Want, BILLED,
+    FIVE_HOURS, NO_NUMBER, STOPPED_EARLY, VENDORS, WEEK,
 };
 use hx_adapters::adapter::run_command_with_timeout;
 use hx_adapters::agy::parse_agy_usage_json;
 use hx_adapters::claude::parse_claude_usage;
 use hx_adapters::codex::{parse_codex_rate_limits_response, CodexAdapter, CodexAdapterConfig};
+use hx_adapters::stream::Billing;
 use hx_adapters::{
     is_forbidden_api_key_var, parse_agy_stream, parse_claude_stream, parse_codex_stream, Adapter,
     NormalEventKind, ParsedStream, ProviderKind, QuotaProbeRow, TestClock, PAID_USAGE,
@@ -192,25 +194,176 @@ fn a_closed_account_waits_until_it_opens() {
     );
 }
 
+/// The tool of an account whose vendor bills what comes after the plan was asked then.
+fn paid(id: &str, limits: &[QuotaProbeRow], minutes: i64) -> Account {
+    let mut a = account(id, None);
+    let answer = [&[row(PAID_USAGE, None, None)], limits].concat();
+    note_limits(&mut a, &answer, at(minutes));
+    assert!(a.limits.is_paid);
+    a
+}
+
 #[test]
-fn an_account_that_would_cost_more_is_not_used() {
-    let paid = |mut a: Account, minutes| {
-        note_limits(&mut a, &[row(PAID_USAGE, None, None)], at(minutes));
-        a
-    };
-    let one = [paid(account("claude-1", None), -4)];
-    assert!(one[0].limits.is_paid && !one[0].is_unread(at(0)));
+fn an_account_that_could_cost_more_is_used_inside_its_plan() {
+    for vendor in ["claude", "codex"] {
+        let id = format!("{vendor}-1");
+        let with = |five: f64, week: f64| {
+            let five = row("five_hour", Some(five), Some(at(60)));
+            [paid(
+                &id,
+                &[five, row("week", Some(week), Some(at(900)))],
+                -1,
+            )]
+        };
+        assert_eq!(choose(&with(0.89, 0.89), &[], None), used(&id));
+        // Whichever limit it is, for every model, until that one starts again.
+        for named in [None, want(&id), want(&format!("{id}/big@high"))] {
+            let stopped = |minutes| waits(Some(at(minutes)), STOPPED_EARLY);
+            assert_eq!(choose(&with(0.90, 0.1), &[], named.clone()), stopped(60));
+            assert_eq!(choose(&with(0.1, 0.95), &[], named.clone()), stopped(900));
+            assert_eq!(choose(&with(0.92, 0.9), &[], named), stopped(900));
+        }
+        let mut again = with(0.95, 0.1);
+        again[0]
+            .limits
+            .windows
+            .get_mut("five_hour")
+            .unwrap()
+            .resets_at = Some(at(0));
+        assert_eq!(choose(&again, &[], None), used(&id), "it has begun again");
+        // Another account goes on, and the owner has nothing to repair.
+        let pair = [with(0.95, 0.1)[0].clone(), account("agy-1", Some(0.99))];
+        assert_eq!(choose(&pair, &[], None), used("agy-1"));
+        assert!(want(&id).unwrap().can_be_met(&pair));
+        // Without that switch a plan is used to its end.
+        let mut free = with(0.99, 0.99);
+        free[0].limits.is_paid = false;
+        assert_eq!(choose(&free, &[], None), used(&id));
+    }
+    // An hx from before noted only the fullest.
+    let mut old = account("claude-1", Some(0.93));
+    (old.limits.is_paid, old.limits.resets_at) = (true, Some(at(30)));
     assert_eq!(
-        choose(&one, &[], None),
-        waits(Some(at(6)), "paid extra usage is on")
+        choose(&[old], &[], None),
+        waits(Some(at(30)), STOPPED_EARLY)
     );
-    // Ten minutes later the tool is asked again, and only its answer opens the account.
-    let mut old = [paid(account("claude-1", None), -10)];
+    // A limit of a single model says nothing about the others.
+    let one = [
+        row("week", Some(0.2), None),
+        row("seven_day_opus", Some(0.97), None),
+    ];
+    assert_eq!(
+        choose(&[paid("claude-1", &one, -1)], &[], None),
+        used("claude-1")
+    );
+}
+
+#[test]
+fn without_a_number_nobody_knows_what_is_left_of_the_plan() {
+    let one = [paid("claude-1", &[], -4)];
+    assert!(!one[0].is_unread(at(0)));
+    assert_eq!(choose(&one, &[], None), waits(Some(at(6)), NO_NUMBER));
+    // Ten minutes later the tool is asked again.
+    let mut old = [paid("claude-1", &[], -10)];
     assert!(old[0].is_unread(at(0)));
     assert_eq!(choose(&old, &[], None), used("claude-1"));
     note_limits(&mut old[0], &[row("week", Some(0.5), None)], at(0));
     assert!(!old[0].limits.is_paid);
     assert_eq!(old[0].limits.used, Some(0.5));
+
+    // A number counts for ten minutes, whether the tool says nothing or no number.
+    let week = [row("week", Some(0.5), Some(at(900)))];
+    let silent: [fn(&mut Account, DateTime<Utc>); 2] = [note_no_answer, |a, now| {
+        note_limits(a, &[row(PAID_USAGE, None, None)], now)
+    }];
+    for asks in silent {
+        let mut a = paid("claude-1", &week, 0);
+        asks(&mut a, at(9));
+        assert_eq!(a.outside_plan(at(9)), None);
+        asks(&mut a, at(10));
+        let closed = a.outside_plan(at(10)).unwrap();
+        assert_eq!((closed.until, &*closed.why), (at(20), NO_NUMBER));
+    }
+    // Elsewhere the last number stays.
+    let mut a = account("claude-1", Some(0.5));
+    note_no_answer(&mut a, at(500));
+    assert_eq!(a.limits.used, Some(0.5));
+}
+
+// --- what a session says about usage that is billed ----------------------------------------------
+
+/// The line of Claude, as it was seen, with other fields.
+fn billing(changes: serde_json::Value) -> serde_json::Value {
+    let mut info = json!({"status": "allowed_warning", "resetsAt": at(60).timestamp(),
+        "rateLimitType": "five_hour", "utilization": 0.91, "overageStatus": "rejected",
+        "overageDisabledReason": "org_level_disabled_until", "isUsingOverage": false,
+        "unifiedWindows": {
+            "five_hour": {"utilization": 0.91, "resetsAt": at(60).timestamp(),
+                "status": "allowed_warning"},
+            "seven_day": {"utilization": 0.11, "resetsAt": at(900).timestamp(),
+                "status": "allowed"}},
+        "overageEnabled": true});
+    let info_map = info.as_object_mut().unwrap();
+    info_map.extend(changes.as_object().unwrap().clone());
+    json!({"type": "rate_limit_event", "rate_limit_info": info})
+}
+
+#[test]
+fn a_session_says_when_it_comes_to_the_end_of_its_plan() {
+    // What a line does to an account: whether its session has to end, how long the model is closed,
+    // and how long the account is.
+    let does = |mut a: Account, line: serde_json::Value| {
+        let said = Billing::of(a.vendor, &line, at(0));
+        let ends = said.is_some_and(|said| note_billing(&mut a, "big", &said, at(0)));
+        let model = a.limits.closed.get("big").cloned();
+        let model = model.map(|c| (c.until, c.why));
+        (ends, model, a.outside_plan(at(0)).map(|c| c.until))
+    };
+    let free = || account("claude-1", None);
+    let on = || paid("claude-1", &[row("week", Some(0.1), None)], -1);
+    let nothing = (false, None, None);
+    // The vendor refuses extra usage: nothing can be billed, and the plan is used to its end.
+    assert_eq!(does(free(), billing(json!({}))), nothing);
+    // It would bill: by its own word, or by what is on record.
+    let whole = (false, None, Some(at(60)));
+    let allowed = json!({"overageStatus": "allowed"});
+    assert_eq!(does(free(), billing(allowed)), whole);
+    let unsaid = json!({"overageStatus": "allowed", "overageEnabled": null});
+    assert_eq!(does(on(), billing(unsaid.clone())), whole);
+    assert_eq!(does(free(), billing(unsaid)), nothing);
+    // The limit that is nearly over can be the other one.
+    let week = json!({"overageStatus": "allowed", "utilization": 0.2, "unifiedWindows": {
+        "seven_day": {"utilization": 0.9, "resetsAt": at(900).timestamp()}}});
+    assert_eq!(does(free(), billing(week)), (false, None, Some(at(900))));
+    let room = json!({"overageStatus": "allowed", "utilization": 0.89, "unifiedWindows": {}});
+    assert_eq!(does(free(), billing(room)), nothing);
+    // The limit of one model closes that model.
+    let one = json!({"overageStatus": "allowed", "rateLimitType": "seven_day_big",
+        "utilization": 0.95, "resetsAt": at(300).timestamp(), "unifiedWindows": {}});
+    let model = Some((at(300), STOPPED_EARLY.to_string()));
+    assert_eq!(does(on(), billing(one)), (true, model, None));
+
+    // It is billed already: whatever else the line says, on every account.
+    let billed = |minutes| Some((at(minutes), BILLED.to_string()));
+    let full = json!({"isUsingOverage": true, "status": "rejected", "utilization": null,
+        "unifiedWindows": null});
+    assert_eq!(
+        does(free(), billing(full)),
+        (true, billed(60), Some(at(60)))
+    );
+    // The plan has room: this model is not in it, and not after the next 5 hours either.
+    let not_in_plan = json!({"isUsingOverage": true, "status": "allowed", "utilization": 0.2,
+        "unifiedWindows": {"seven_day": {"utilization": 0.1, "resetsAt": at(900).timestamp()}}});
+    assert_eq!(
+        does(free(), billing(not_in_plan)),
+        (true, billed(900), None)
+    );
+
+    // No other tool and no other line says it.
+    let line = billing(json!({"isUsingOverage": true}));
+    assert_eq!(Billing::of(ProviderKind::Codex, &line, at(0)), None);
+    let other = json!({"type": "assistant", "message": {}});
+    assert_eq!(Billing::of(ProviderKind::Claude, &other, at(0)), None);
 }
 
 #[test]

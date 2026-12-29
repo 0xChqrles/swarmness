@@ -12,19 +12,20 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration as StdDuration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use hx_adapters::accounts::{
-    after, how_it_ended, note_limits, pick, place, usual_effort, Account, KeeperChoice, Pick,
-    Tools, Want, VENDORS,
+    after, how_it_ended, note_billing, note_limits, note_no_answer, pick, place, usual_effort,
+    Account, KeeperChoice, Pick, Tools, Want, BILLED, STOPPED_EARLY, VENDORS,
 };
 use hx_adapters::activity::Activity;
 #[cfg(target_os = "linux")]
 use hx_adapters::proc::started_at;
-use hx_adapters::stream::{Lines, Retry};
+use hx_adapters::stream::{Billing, Lines, Retry};
 use hx_adapters::types::{
-    is_same_model, LegStartSpec, Models, NormalEventKind, ParsedStream, SessionHandle,
+    is_same_model, LegStartSpec, Models, NormalEventKind, ParsedStream, ProviderKind, SessionHandle,
 };
 use hx_adapters::{is_process_group_alive, stop_process_group, Adapter};
 use hx_core::keeper::{
@@ -65,6 +66,9 @@ pub(crate) const SLEPT: StdDuration = StdDuration::from_secs(120);
 /// again and again, does not.
 /// PROPOSED.
 const SERVES: StdDuration = StdDuration::from_secs(60);
+/// How often the limits are read of an account that is at work and whose vendor would bill what comes
+/// after the plan. PROPOSED.
+const READ_AGAIN: TimeDelta = TimeDelta::minutes(2);
 /// Below this many free bytes nothing starts. PROPOSED.
 pub const DISK_LEFT: u64 = 1_000_000_000;
 pub(crate) const STOP_GRACE: StdDuration = StdDuration::from_secs(1);
@@ -102,6 +106,8 @@ pub(crate) struct KeeperLoop {
     pub(crate) waits: Vec<Waiting>,
     /// By the name of the instrument.
     pub(crate) services: BTreeMap<String, Service>,
+    /// The accounts whose limits are read while they are at work: when that began last.
+    readings: BTreeMap<String, (DateTime<Utc>, JoinHandle<()>)>,
     /// Whether the disk has room for something new.
     pub(crate) has_room: bool,
     /// The last message of the owner that the running keeper was given: an answer to it brings only
@@ -140,6 +146,8 @@ pub(crate) struct Live {
 pub(crate) enum Over {
     Itself,
     Hx(SessionEnd),
+    /// hx, before or because usage beyond the plan is billed, and why. It counts as a limit.
+    Plan(String),
     /// The keeper, and its reason: only then the task does not go on.
     Keeper(String),
 }
@@ -162,6 +170,7 @@ impl Engine {
             calls: Vec::new(),
             waits: Vec::new(),
             services: BTreeMap::new(),
+            readings: BTreeMap::new(),
             has_room: true,
             told: None,
             back_at: None,
@@ -193,6 +202,7 @@ impl Engine {
         keeper.collect_ended(&mut self.records, now)?;
         keeper.end_taken_away(&mut self.records, now)?;
         keeper.watch_silence(&mut self.records, now, now_mono)?;
+        keeper.stay_in_plan(&mut self.records, now)?;
         keeper.see_to_calls(&mut self.records, now)?;
         keeper.ask_who_is_back(now)?;
         let mut is_wanted = false;
@@ -392,11 +402,51 @@ impl KeeperLoop {
 
     /// Ends what runs on an account that the owner took away at once. A task goes on elsewhere.
     fn end_taken_away(&mut self, records: &mut Records, now: DateTime<Utc>) -> Result<()> {
-        let gone = self.config.tools.to_stop()?;
+        for account in self.config.tools.to_stop()? {
+            for id in self.on_account(&account) {
+                self.end_session(records, &id, Over::Hx(SessionEnd::Stopped), now)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The sessions that run on an account.
+    fn on_account(&self, account: &str) -> Vec<String> {
         let on_it = self.live.values().map(|l| &l.session);
-        let on_it = on_it.filter(|s| gone.contains(&s.account));
-        for id in on_it.map(|s| s.id.clone()).collect::<Vec<_>>() {
-            self.end_session(records, &id, Over::Hx(SessionEnd::Stopped), now)?;
+        let on_it = on_it.filter(|s| s.account == account);
+        on_it.map(|s| s.id.clone()).collect()
+    }
+
+    /// Ends what runs on an account before its vendor bills what comes after the plan, and reads the
+    /// limits of such an account again and again while it is at work. Its tool may take half a minute:
+    /// hx goes on meanwhile. One that is off can still be at work.
+    fn stay_in_plan(&mut self, records: &mut Records, now: DateTime<Utc>) -> Result<()> {
+        for account in self.config.tools.all()? {
+            let on_it = self.on_account(&account.id);
+            if on_it.is_empty() || !account.limits.is_paid {
+                continue;
+            }
+            if let Some(closed) = account.outside_plan(now) {
+                for id in on_it {
+                    self.end_session(records, &id, Over::Plan(closed.why.clone()), now)?;
+                }
+                continue;
+            }
+            let is_old = |at: DateTime<Utc>| at + READ_AGAIN <= now;
+            let last = self.readings.get(&account.id);
+            let is_due = last.is_none_or(|(at, reads)| is_old(*at) && reads.is_finished());
+            if is_due && account.limits.read_at.is_none_or(is_old) {
+                let (id, tools) = (account.id.clone(), self.config.tools.clone());
+                let reads = std::thread::spawn(move || {
+                    let answer = tools.adapter(&account, None).and_then(|a| a.probe_quota());
+                    // What cannot be noted is read again.
+                    let _ = tools.change(&account.id, &mut |a| match &answer {
+                        Ok(answer) => note_limits(a, answer, now),
+                        Err(_) => note_no_answer(a, now),
+                    });
+                });
+                self.readings.insert(id, (now, reads));
+            }
         }
         Ok(())
     }
@@ -445,8 +495,18 @@ impl KeeperLoop {
                 end
             }
             Over::Hx(end) => *end,
+            Over::Plan(why) => {
+                words.push(why.clone());
+                SessionEnd::Limit
+            }
             Over::Keeper(_) => SessionEnd::Stopped,
         };
+        // What it said last, when it ended before the next pass.
+        let (mut billing, vendor) = (Vec::new(), vendor_of(&session));
+        live.lines.read(&live.handle.raw_stdout, |line| {
+            let line = serde_json::from_str(line).unwrap_or_default();
+            billing.extend(vendor.and_then(|vendor| Billing::of(vendor, &line, now)));
+        });
         let mut seen = parsed.quota_samples.clone();
         seen.extend(answer.clone().unwrap_or_default());
         let started = live.handle.started_at;
@@ -455,7 +515,15 @@ impl KeeperLoop {
                 note_limits(account, answer, now);
             }
             let closes = what_it_closes(&session, end);
+            // The plan is not used up: how long the account is closed is noted already.
+            let end = match over {
+                Over::Plan(_) => SessionEnd::Stopped,
+                _ => end,
+            };
             after(account, &closes, started, end, resets_at, &seen, now);
+            for said in &billing {
+                note_billing(account, session.model.as_deref().unwrap_or(""), said, now);
+            }
         });
         if let Err(e) = noted {
             words.push(format!("the limits of its account could not be saved: {e}"));
@@ -604,14 +672,17 @@ impl KeeperLoop {
     ) -> Result<()> {
         let last = self.last_pass.replace(mono);
         let slept = last.is_some_and(|last| mono.saturating_sub(last) > SLEPT);
+        let mut billing = Vec::new();
         for live in self.live.values_mut() {
             let (mut spoke, mut retries) = (false, false);
-            let vendor = place(&live.session.account).map(|(vendor, _)| VENDORS[vendor]);
+            let vendor = vendor_of(&live.session);
             live.lines.read(&live.handle.raw_stdout, |line| {
                 let line = serde_json::from_str(line).unwrap_or_default();
                 live.retry = vendor.and_then(|vendor| Retry::of(vendor, &line));
                 retries = live.retry.is_some();
                 spoke |= !retries;
+                let said = vendor.and_then(|vendor| Billing::of(vendor, &line, now));
+                billing.extend(said.map(|said| (live.session.clone(), said)));
             });
             if spoke {
                 live.silence_said = false;
@@ -624,6 +695,16 @@ impl KeeperLoop {
             if retries {
                 let since = live.retried.map_or(mono, |(since, _)| since);
                 live.retried = Some((since, mono));
+            }
+        }
+        for (session, said) in billing {
+            let (mut has_to_end, model) = (false, session.model.as_deref().unwrap_or(""));
+            self.config.tools.change(&session.account, &mut |account| {
+                has_to_end = note_billing(account, model, &said, now);
+            })?;
+            if has_to_end {
+                let why = if said.is_used { BILLED } else { STOPPED_EARLY };
+                self.end_session(records, &session.id, Over::Plan(why.to_string()), now)?;
             }
         }
         // A silent worker holds up nobody, and the keeper is told of it.
@@ -748,7 +829,8 @@ impl KeeperLoop {
     ) -> Result<bool> {
         let launched = match self.launch(records, &mut session, task.as_ref(), now) {
             Ok(Some(launched)) => launched,
-            // Paid usage is on: the task has not failed, and the next pass takes another account.
+            // Too little of the plan is left: the task has not failed, and the next pass takes another
+            // account.
             Ok(None) => return Ok(false),
             Err(e) => {
                 self.note_failed_start(records, session, plain(e), now)?;
@@ -808,7 +890,7 @@ impl KeeperLoop {
         record(records, "session.changed", &session)
     }
 
-    /// `None` when the account would cost more than its plan, or was taken away.
+    /// `None` when the account could cost more than its plan, or was taken away.
     fn launch(
         &self,
         records: &Records,
@@ -837,13 +919,11 @@ impl KeeperLoop {
             let answer = adapter.probe_quota();
             account = tools.change(&session.account, &mut |account| match &answer {
                 Ok(answer) => note_limits(account, answer, now),
-                // Without an answer the last one counts: it is asked again in ten minutes.
-                Err(_) if account.limits.is_paid => account.limits.read_at = Some(now),
-                Err(_) => {}
+                Err(_) => note_no_answer(account, now),
             })?;
-            if account.limits.is_paid {
-                return Ok(None);
-            }
+        }
+        if account.outside_plan(now).is_some() {
+            return Ok(None);
         }
 
         // Only now: a copy of the project can take long.
@@ -1149,6 +1229,10 @@ pub fn who_is_next(last: Option<&Session>, choice: Option<&KeeperChoice>) -> Opt
         (Some((_, who)), _) => Some(who),
         (None, choice) => choice?.who.clone(),
     }
+}
+
+fn vendor_of(session: &Session) -> Option<ProviderKind> {
+    place(&session.account).map(|(vendor, _)| VENDORS[vendor])
 }
 
 /// What a session closes on its account when it ends like this.

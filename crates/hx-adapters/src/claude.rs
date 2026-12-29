@@ -181,6 +181,8 @@ impl ClaudeAdapter {
         );
         // Else the tool ends its helpers 10 minutes after the last turn, and their work is lost.
         builder.insert("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "0");
+        // It is billed apart from the plan, whatever is left of that.
+        builder.insert("CLAUDE_CODE_DISABLE_FAST_MODE", "1");
         builder.build("claude")
     }
 
@@ -420,37 +422,16 @@ pub fn parse_claude_stream(
             }
 
             "rate_limit_event" => {
-                if let Some(info) = val.get("rate_limit_info").and_then(Value::as_object) {
+                if let Some(info) = val.get("rate_limit_info").filter(|info| info.is_object()) {
                     let status = info
                         .get("status")
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_ascii_lowercase();
-                    let resets_at = info
-                        .get("resetsAt")
-                        .or_else(|| info.get("resets_at"))
-                        .and_then(parse_timestamp_value);
-                    let utilization = info
-                        .get("utilization")
-                        .and_then(Value::as_f64)
-                        .map(|u| if u > 1.0 { u / 100.0 } else { u }.clamp(0.0, 1.0));
-                    let window = info
-                        .get("rateLimitType")
-                        .or_else(|| info.get("rate_limit_type"))
-                        .or_else(|| info.get("window"))
-                        .and_then(Value::as_str)
-                        .map(map_claude_window_name)
-                        .unwrap_or_else(|| "week".to_string());
-
-                    parsed.quota_samples.push(QuotaProbeRow {
-                        provider: "claude".to_string(),
-                        window: window.clone(),
-                        used_fraction: utilization,
-                        resets_at,
-                        window_duration_secs: None,
-                        source: "rate_limit_event".to_string(),
-                        observed_at: clock.now(),
-                    });
+                    let row = first_limit_in(info, clock.now());
+                    let (window, resets_at) = (row.window.clone(), row.resets_at);
+                    let utilization = row.used_fraction;
+                    parsed.quota_samples.push(row);
 
                     let is_limited = status == "rejected"
                         || status == "rate_limited"
@@ -758,6 +739,39 @@ fn parse_claude_status_line_value(val: &Value, now: DateTime<Utc>) -> Result<Vec
         });
     }
     Ok(rows)
+}
+
+/// The limit that a `rate_limit_event` is about.
+fn first_limit_in(info: &Value, now: DateTime<Utc>) -> QuotaProbeRow {
+    let names = ["rateLimitType", "rate_limit_type", "window"];
+    let name = names.iter().find_map(|name| info[*name].as_str());
+    limit_in(info, name.unwrap_or("week"), now)
+}
+
+fn limit_in(limit: &Value, name: &str, now: DateTime<Utc>) -> QuotaProbeRow {
+    let used = limit["utilization"].as_f64();
+    let resets_at = limit.get("resetsAt").or_else(|| limit.get("resets_at"));
+    QuotaProbeRow {
+        provider: "claude".to_string(),
+        window: map_claude_window_name(name),
+        used_fraction: used.map(|u| if u > 1.0 { u / 100.0 } else { u }.clamp(0.0, 1.0)),
+        resets_at: resets_at.and_then(parse_timestamp_value),
+        window_duration_secs: None,
+        source: "rate_limit_event".to_string(),
+        observed_at: now,
+    }
+}
+
+/// The same, and after it those of the whole plan that stand beside it. One of a single model there may
+/// be that of another model than the one at work.
+pub(crate) fn limits_in(info: &Value, now: DateTime<Utc>) -> Vec<QuotaProbeRow> {
+    let beside = info["unifiedWindows"].as_object().into_iter().flatten();
+    let beside = beside.map(|(name, limit)| limit_in(limit, name, now));
+    let beside = beside.filter(|row| ["five_hour", "week"].contains(&&*row.window));
+    [first_limit_in(info, now)]
+        .into_iter()
+        .chain(beside)
+        .collect()
 }
 
 /// Reads the answer to `/usage`: how full each limit of the plan is, and whether usage beyond the
