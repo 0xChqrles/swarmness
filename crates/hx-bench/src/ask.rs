@@ -584,8 +584,8 @@ impl KeeperLoop {
         Ok(())
     }
 
-    /// Answers with how much of an account is left right now and what it offers, and with `more`
-    /// behind it. Its tool may take half a minute for each: hx goes on meanwhile.
+    /// Answers with how much of an account is left right now, what it has of the owner's and what it
+    /// offers, and with `more` behind it. Its tool may take half a minute for each: hx goes on meanwhile.
     pub(crate) fn ask_models(
         &self,
         folder: &Path,
@@ -611,8 +611,12 @@ impl KeeperLoop {
                 false => "  its tool did not say how much is left now: a number here is the last reading\n",
             };
             let used = account_lines(&noted.unwrap_or(account.clone()), at_work, now);
+            let setup = match account.already_here {
+                true => "all that the owner set up here, their connectors too",
+                false => "the owner's instructions and skills, but not their connectors",
+            };
             let models = model_lines(tools.models(&account));
-            let text = format!("account\n{used}{is_old}{models}{more}");
+            let text = format!("account\n{used}{is_old}  it has {setup}\n{models}{more}");
             // Else the one who asked has ended, and its folder may be gone.
             if taken_file(&folder, &request).exists() {
                 let _ = send_reply(&folder, &Reply::new(request, Ok(text)));

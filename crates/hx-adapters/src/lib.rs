@@ -14,6 +14,7 @@ pub mod error;
 mod folders;
 #[cfg(target_os = "linux")]
 pub mod proc;
+mod setup;
 pub mod stream;
 pub mod types;
 

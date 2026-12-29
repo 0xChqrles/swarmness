@@ -1643,7 +1643,8 @@ fn look_lists_what_an_account_offers_and_holds_up_nobody() {
     assert_eq!(
         models,
         "account\n  claude-1  not known how much is left; 1 at work\n  its tool did not say how much is left now: \
-         a number here is the last reading\nmodels, and their efforts\n  \
+         a number here is the last reading\n  it has the owner's instructions and skills, but not \
+         their connectors\nmodels, and their efforts\n  \
          big (Big 5): low, high\n  old\nThe owner wrote: \"Use blue.\""
     );
     let words = "\nits tool did not say which models it has: codex app-server timed out after 30s";
@@ -3638,8 +3639,10 @@ fn a_look_at_an_account_asks_how_much_is_left_now() {
         reply.text
     };
     let left = "account\n  claude-1  29 % left of 5 hours; 1 at work\n";
+    let has = "  it has the owner's instructions and skills, but not their connectors\n";
     let text = ask(&mut r);
-    assert!(text.starts_with(&format!("{left}models, ")), "{text}");
+    let expected = format!("{left}{has}models, ");
+    assert!(text.starts_with(&expected), "{text}");
     // It is noted for everybody.
     let look = r.asks(&keeper, &["look"]);
     assert!(
@@ -3650,7 +3653,13 @@ fn a_look_at_an_account_asks_how_much_is_left_now() {
     r.tools.used.lock().unwrap().clear();
     let text = ask(&mut r);
     let old = "  its tool did not say how much is left now: a number here is the last reading\n";
-    assert!(text.starts_with(&format!("{left}{old}models, ")), "{text}");
+    let expected = format!("{left}{old}{has}models, ");
+    assert!(text.starts_with(&expected), "{text}");
+    // The sign-in of this computer lacks nothing.
+    r.tools.accounts.lock().unwrap()[0].already_here = true;
+    let text = ask(&mut r);
+    let all = "\n  it has all that the owner set up here, their connectors too\nmodels, ";
+    assert!(text.contains(all), "{text}");
 }
 
 // --- services -------------------------------------------------------------------------------------
