@@ -200,7 +200,7 @@ impl Engine {
             is_wanted = keeper.start_keeper(&mut self.records, now, now_mono)?;
             keeper.start_workers(&mut self.records, now, now_mono)?;
         }
-        let is_needed = is_wanted || keeper.has_work(self.records.ledger())?;
+        let is_needed = is_wanted || keeper.has_work(self.records.ledger(), now)?;
         match is_needed {
             true => keeper.awake.hold(now_mono),
             false => keeper.awake.let_go(),
@@ -242,6 +242,11 @@ impl Engine {
             Some(keeper) => keeper.stop_all(&mut self.records, why, now),
             None => true,
         }
+    }
+
+    /// Whether it keeps the computer awake.
+    pub fn keeps_awake(&self) -> bool {
+        self.keeper.as_ref().is_some_and(|k| k.awake.is_held())
     }
 
     /// Whether the goal is stopped or closed, and no session, call or service is left.
@@ -569,10 +574,11 @@ impl KeeperLoop {
     }
 
     /// Whether something goes on or comes, even when nobody writes. A page alone does not count.
-    fn has_work(&self, l: &Ledger) -> Result<bool> {
+    fn has_work(&self, l: &Ledger, now: DateTime<Utc>) -> Result<bool> {
         let serves = |(name, service): (&String, &Service)| name != PAGE && service.is_kept_up();
         let is_at_work = !self.live.is_empty() || self.services.iter().any(serves);
-        let waits = |last: Session| last.wake_at.is_some();
+        // Once that time has come it is a reason for a keeper.
+        let waits = |last: Session| last.wake_at.is_some_and(|at| at > now);
         let all = self.config.tools.accounts()?;
         let is_waited_for =
             last_whole_wake(l)?.is_some_and(waits) && !is_held(l, last_keeper(l)?.as_ref())?;
@@ -630,7 +636,8 @@ impl KeeperLoop {
         Ok(())
     }
 
-    /// `true` when there is a reason for a keeper, even if none could be started.
+    /// `true` when there is a reason for a keeper, even if none could be started: the computer stays
+    /// awake for it.
     fn start_keeper(
         &mut self,
         records: &mut Records,
@@ -663,10 +670,12 @@ impl KeeperLoop {
         let (named, named_at) = before.map_or((None, None), |s| (s.next_keeper, s.named_at));
         let want = who.as_deref().and_then(Want::read);
         // Nobody answers in the place of the one that was picked: the window says that it is out. When
-        // only the owner can change that, nothing comes by itself.
+        // only the owner can change that, they are told first: a computer that sleeps tells nobody, and
+        // asks no tool whether it is signed in after all.
         let Some(account) = self.take_account(want.as_ref(), now)? else {
             self.notices.lacks_keeper();
-            return Ok(want.is_none_or(|want| want.can_be_met(&all)));
+            let comes = want.is_none_or(|want| want.can_be_met(&all));
+            return Ok(comes || !self.notices.is_told);
         };
         let session = Session {
             why: Some(why),

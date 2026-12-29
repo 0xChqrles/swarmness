@@ -93,7 +93,7 @@ pub(crate) struct Notices {
     /// For how long that has been so while the computer was awake.
     lacked: Duration,
     /// The owner has heard of it.
-    is_told: bool,
+    pub(crate) is_told: bool,
 }
 
 impl Notices {

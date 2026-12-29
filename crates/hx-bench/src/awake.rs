@@ -31,6 +31,10 @@ impl Awake {
         end(replace(&mut self.before, held));
     }
 
+    pub(crate) fn is_held(&self) -> bool {
+        self.taken_at.is_some()
+    }
+
     pub(crate) fn let_go(&mut self) {
         self.taken_at = None;
         end(self.held.drain(..).chain(self.before.drain(..)));

@@ -3995,6 +3995,40 @@ fn the_owner_is_called_when_every_keeper_only_retries() {
     assert_eq!(r.shown(), [""; 0]);
 }
 
+/// Only the owner can bring this keeper back. The computer sleeps once they were told, and not before: its
+/// tool may only have been out of reach, and is asked again meanwhile.
+#[test]
+fn the_computer_stays_awake_until_the_owner_was_told_that_nobody_is_the_keeper() {
+    for asked_for_a_time in [false, true] {
+        let mut r = Rig::new(&["claude-1", "codex-1"]);
+        *r.tools.choice.lock().unwrap() = Some(KeeperChoice {
+            who: Some("claude-1".to_string()),
+            at: r.clock.now(),
+        });
+        r.tick();
+        let keeper = r.keeper().unwrap();
+        if asked_for_a_time {
+            r.asks(&keeper, &["wait", "30m"]);
+            r.end(&keeper, "");
+            r.tools.accounts.lock().unwrap()[0].signed_in = false;
+            r.pass(29);
+        } else {
+            r.end_as(&keeper, signed_out());
+        }
+        r.pass(14);
+        assert!(r.keeper().is_none() && r.sup().keeps_awake());
+        r.pass(3);
+        assert_eq!(r.shown(), [NO_KEEPER]);
+        assert!(!r.sup().keeps_awake());
+        r.pass(60);
+        assert!(!r.sup().keeps_awake());
+        // It was only out of reach.
+        r.tools.back.lock().unwrap().push("claude-1".to_string());
+        r.pass(11);
+        assert!(r.keeper().is_some() && r.sup().keeps_awake());
+    }
+}
+
 // --- the accounts ---------------------------------------------------------------------------------
 
 #[test]
