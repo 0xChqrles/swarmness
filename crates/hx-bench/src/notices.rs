@@ -106,6 +106,11 @@ impl Notices {
         self.lacks = true;
     }
 
+    /// There is one, and it has got no answer for this long.
+    pub(crate) fn has_lacked(&mut self, time: Duration) {
+        self.lacked = self.lacked.max(time);
+    }
+
     /// There is one, or no reason for one: the next time that nobody can be it is another one.
     pub(crate) fn lacks_nobody(&mut self) {
         (self.lacks, self.lacked, self.is_told) = (false, Duration::ZERO, false);

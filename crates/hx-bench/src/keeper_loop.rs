@@ -61,7 +61,8 @@ const RETRYING: StdDuration = StdDuration::from_secs(15 * 60);
 const TOO_LONG: StdDuration = StdDuration::from_secs(2 * 3600);
 /// A longer time between two passes means that the computer slept: nobody was silent then.
 pub(crate) const SLEPT: StdDuration = StdDuration::from_secs(120);
-/// A keeper that has run this long serves. One that fails at once, again and again, does not.
+/// A keeper that has run this long serves, unless its tool only tries again. One that fails at once,
+/// again and again, does not.
 /// PROPOSED.
 const SERVES: StdDuration = StdDuration::from_secs(60);
 /// Below this many free bytes nothing starts. PROPOSED.
@@ -638,8 +639,12 @@ impl KeeperLoop {
     ) -> Result<bool> {
         let mut live = self.live.values();
         if let Some(keeper) = live.find(|l| l.session.role == Role::Keeper) {
-            if mono.saturating_sub(keeper.began_at) >= SERVES {
-                self.notices.lacks_nobody();
+            let has_run = mono.saturating_sub(keeper.began_at);
+            match (keeper.retried, &keeper.retry) {
+                // Nobody serves while its tool gets no answer. After the last try it may think.
+                (Some((since, last)), _) => self.notices.has_lacked(last - since),
+                (None, None) if has_run >= SERVES => self.notices.lacks_nobody(),
+                _ => {}
             }
             return Ok(false);
         }

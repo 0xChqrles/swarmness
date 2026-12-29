@@ -3955,6 +3955,46 @@ fn a_keeper_that_fails_once_calls_nobody_and_one_that_fails_each_time_does() {
     assert_eq!(r.shown(), [NO_KEEPER]);
 }
 
+/// Its vendor cannot be reached the whole night.
+#[test]
+fn the_owner_is_called_when_every_keeper_only_retries() {
+    for fails in [false, true] {
+        let mut r = Rig::new(&["claude-1"]);
+        r.tick();
+        let mut told = Vec::new();
+        for n in 0..300 {
+            // It fails after two minutes, or is ended as silent after two hours.
+            if let Some(keeper) = r.keeper() {
+                r.prints(&keeper, &retries(n));
+                r.pass(1);
+                r.prints(&keeper, &retries(n));
+                r.pass(1);
+                if fails {
+                    r.end_as(&keeper, broken());
+                }
+            }
+            r.pass(1);
+            told.extend(r.shown().into_iter().map(|said| (n, said)));
+        }
+        assert!(r.sessions().len() > 2);
+        let [(n, said)] = &told[..] else {
+            panic!("{told:?}");
+        };
+        assert_eq!(said, NO_KEEPER);
+        assert!(*n < 20, "{n}");
+    }
+    // One that got through after a few tries, and thinks for long, is at work.
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    for n in 0..5 {
+        r.prints(&keeper, &retries(n));
+        r.pass(1);
+    }
+    r.pass(60);
+    assert_eq!(r.shown(), [""; 0]);
+}
+
 // --- the accounts ---------------------------------------------------------------------------------
 
 #[test]
