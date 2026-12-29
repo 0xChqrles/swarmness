@@ -1703,6 +1703,17 @@ fn a_name_that_nobody_is_typing_opens_no_list() {
 }
 
 #[test]
+fn while_files_are_offered_tab_is_named_nowhere_as_the_key_of_the_next_part() {
+    let mut a = app(at_rest().view());
+    let is_named = |a: &mut App| rows(a, (140, 42)).join(" ").contains("tab next");
+    assert!(is_named(&mut a));
+    names(&mut a, "See @ord");
+    assert!(!is_named(&mut a));
+    esc(&mut a);
+    assert!(is_named(&mut a));
+}
+
+#[test]
 fn a_file_is_taken_with_the_mouse() {
     let mut a = app(at_rest().view());
     names(&mut a, "See @ord");

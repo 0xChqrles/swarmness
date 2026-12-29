@@ -60,7 +60,7 @@ The owner: "it's very basic and minimalist for now, which is cool but it can be 
 
 `Chat`, `Workers`, `Accounts` and `Settings` stand at the top as small tiles, and each can be pressed on all of its lines. The one in front is raised, its name is white, and a light from blue to pink lies under it, the same on every part. A number on `Workers` says how many are at work, on a ground that slowly changes meanwhile, and `!` on `Accounts` that a limit of an account that is on is used up, by its number or because a session ended at it. Where nothing goes on there is no sign.
 
-After the tabs stand the keys, "tab next" and "shift+tab previous", where there is room; elsewhere the line at the foot of the chat says "tab next page". It is never in both places, and nowhere while a question is open, because they do nothing then. No letter and no digit changes the part: they go to the keeper.
+After the tabs stand the keys, "tab next" and "shift+tab previous", where there is room; elsewhere the line at the foot of the chat says "tab next page". It is never in both places, and nowhere while a question is open or [files are offered](#names-of-files): they do nothing then, or something else. No letter and no digit changes the part: they go to the keeper.
 
 They take 3 lines in a window of 31 lines or more, 2 from 20 lines on, and else 1 (all sizes PROPOSED). In a narrow window the signs lose their ground, and then the names that are not in front are shortened: `Work`, `Accts`, `Set`. Which form it is does not depend on the dashboard. Without colours the tiles have no ground: the name in front is bold, with the row of `▀` under it, or turned around where there is only one line.
 
