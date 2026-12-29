@@ -2369,6 +2369,23 @@ fn an_account_is_removed_after_a_question() {
     );
 }
 
+/// Another account can get the number, and what was known of the one before is not its own.
+#[test]
+fn a_number_that_is_used_again_has_no_address_of_before() {
+    let mut v = no_goal(&["claude-1"]);
+    v.accounts[0].signed_in_at = Some(Utc::now() - TimeDelta::hours(1));
+    let mut a = app(v.clone());
+    choose(&mut a, "Accounts");
+    a.to_ask();
+    a.show_address("claude-1", Some("me@home.example".into()));
+    a.show(v.clone());
+    assert!(words(&mut a).contains("me@home.example"));
+    v.accounts[0].signed_in_at = Some(Utc::now());
+    a.show(v);
+    assert!(!words(&mut a).contains("me@home.example"));
+    assert_eq!(a.to_ask().len(), 1);
+}
+
 /// The last account can be turned off or removed during a goal: the owner still reads the talk,
 /// writes and stops.
 #[test]

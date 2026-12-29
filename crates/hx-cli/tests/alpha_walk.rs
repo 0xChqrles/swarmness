@@ -782,7 +782,7 @@ fn a_goal_begins_with_an_image_and_the_name_of_a_file() {
     ends_it(&place, w);
 }
 
-/// Its own tool signs it out, and its number is not given again.
+/// Its own tool signs it out, and the next one takes its number.
 #[test]
 fn an_account_is_removed() {
     let place = Place::new("text");
@@ -798,7 +798,7 @@ fn an_account_is_removed() {
     w.sees(&["Claude 2 is removed."]);
     w.sees_no_more("Claude 2 ");
     assert!(!accounts.join("claude-2").exists());
-    adds(&mut w, "Claude", 3);
+    adds(&mut w, "Claude", 2);
     w.types("\x1b");
     w.sees(&["What do you want?"]);
     w.chooses("Leave");

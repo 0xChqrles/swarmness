@@ -14,8 +14,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use hx_adapters::accounts::{
     address, after, choose_keeper, connect, find_present, how_it_ended, keeper_choice, load,
     models, note_billing, note_limits, note_no_answer, percent_left, pick, read_limits, remove,
-    select, Account, Closed, KeeperChoice, Limits, Pick, RealTools, Removal, Tools, Want, BILLED,
-    FIVE_HOURS, NO_NUMBER, STOPPED_EARLY, VENDORS, WEEK,
+    select, Account, Closed, Connecting, KeeperChoice, Limits, Pick, RealTools, Removal, Tools,
+    Want, BILLED, FIVE_HOURS, NO_NUMBER, STOPPED_EARLY, VENDORS, WEEK,
 };
 use hx_adapters::adapter::run_command_with_timeout;
 use hx_adapters::agy::parse_agy_usage_json;
@@ -1521,6 +1521,15 @@ fn the_sign_in_of_this_mac_is_taken_as_it_is() {
         .map(|a| (a.id.as_str(), a.already_here))
         .collect();
     assert_eq!(all, [("claude-1", false), ("claude-2", true)]);
+
+    // The number of one that was removed is free for it too.
+    let root = TempDir::new().unwrap();
+    let root = root.path();
+    sign_in(root, ProviderKind::Claude, None);
+    remove(root, "claude-1", || false).unwrap();
+    find_present(root).unwrap();
+    let all = load(root).unwrap();
+    assert!(all.len() == 1 && all[0].id == "claude-1" && all[0].already_here);
 }
 
 #[test]
@@ -1597,13 +1606,116 @@ fn an_account_is_signed_out_and_forgotten() {
         assert_eq!(said, "That account was removed.");
         assert!(!own.exists());
         assert_eq!(load(root).unwrap().len(), 1);
-        // Its number is not given again.
-        assert_eq!(sign_in(root, vendor, None).id, format!("{vendor}-3"));
+        // Its number is free.
+        assert_eq!(sign_in(root, vendor, None).id, id);
         remove(root, &id, || false).unwrap();
         assert!(remove(root, "claude-9", || false).is_err());
         assert!(remove(root, "../outside", || false).is_err());
         assert!(outside.join("kept").exists());
     }
+}
+
+/// The lowest number without an account is taken, and the others keep theirs.
+#[test]
+fn a_new_account_gets_the_lowest_number_that_is_free() {
+    tools();
+    let _there = ALL_THERE.read();
+    let root = TempDir::new().unwrap();
+    let root = root.path();
+    let vendor = ProviderKind::Claude;
+    let ids = || {
+        let all = load(root).unwrap().into_iter();
+        all.map(|a| a.id).collect::<Vec<_>>()
+    };
+    let is_there = |id: &str| root.join("accounts").join(id).exists();
+    let new = || connect(root, vendor, None).unwrap();
+    let finish = |mut under_way: Connecting| {
+        assert!(under_way.login.status().unwrap().success());
+        under_way.finish()
+    };
+    for _ in 0..3 {
+        sign_in(root, vendor, None);
+    }
+    let tools = RealTools { root: root.into() };
+    let used = &mut |a: &mut Account| *a = closed(a.clone(), "", at(90));
+    tools.change("claude-1", used).unwrap();
+    remove(root, "claude-1", || false).unwrap();
+    assert_eq!(ids(), ["claude-2", "claude-3"]);
+
+    // A sign-in that is broken off leaves the number as free as it was.
+    let said = new().finish().unwrap_err().to_string();
+    assert_eq!(said, "The sign-in did not finish. Enter tries again.");
+    assert!(!is_there("claude-1"));
+    // Two windows at the same moment: each has a number of its own.
+    let (one, two) = (new(), new());
+    assert_eq!(finish(two).unwrap().id, "claude-4");
+    // Nothing of the one before is left on it.
+    let one = finish(one).unwrap();
+    assert_eq!(one.id, "claude-1");
+    assert_eq!(one.limits, Limits::default());
+    assert!(one.selected && !one.stop && one.removal.is_none());
+    assert_eq!(ids(), ["claude-1", "claude-2", "claude-3", "claude-4"]);
+
+    // One that is only being removed has its number still.
+    let stuck = root.join("accounts/claude-2/stuck");
+    fs::write(&stuck, "").unwrap();
+    assert!(remove(root, "claude-2", || false).is_err());
+    assert_eq!(sign_in(root, vendor, None).id, "claude-5");
+    fs::remove_file(&stuck).unwrap();
+    // So has one where the owner signs in again meanwhile, until that is over.
+    let late = connect(root, vendor, Some("claude-3")).unwrap();
+    assert!(connect(root, vendor, Some("claude-3")).is_err());
+    remove(root, "claude-2", || false).unwrap();
+    remove(root, "claude-3", || false).unwrap();
+    assert_eq!(sign_in(root, vendor, None).id, "claude-2");
+    assert_eq!(sign_in(root, vendor, None).id, "claude-6");
+    fs::create_dir(root.join("accounts/claude-3")).unwrap();
+    assert!(finish(late).is_err());
+    assert!(!is_there("claude-3"));
+
+    // The window was killed during a sign-in that came to its end: nobody is signed in there when the
+    // number is used again.
+    let mut killed = new();
+    assert!(killed.login.status().unwrap().success());
+    drop(killed);
+    assert!(is_there("claude-3/signed-in"));
+    let next = new();
+    assert!(!is_there("claude-3/signed-in"));
+    assert!(next.finish().is_err());
+    // The slower one of two windows that remove an account finds no other one there.
+    let looks = Cell::new(0);
+    let is_at_work = || {
+        looks.set(looks.get() + 1);
+        if looks.get() == 1 {
+            remove(root, "claude-1", || false).unwrap();
+            assert_eq!(sign_in(root, vendor, None).id, "claude-3");
+        }
+        false
+    };
+    remove(root, "claude-1", is_at_work).unwrap();
+    assert_eq!(sign_in(root, vendor, None).id, "claude-1");
+}
+
+/// What was asked or begun before the owner signed in is about whoever had the number then.
+#[test]
+fn what_is_late_says_nothing_about_the_next_account_with_that_number() {
+    let mut a = account("claude-1", None);
+    a.signed_in_at = Some(at(10));
+    let before = a.clone();
+    let full = [row("five_hour", Some(1.0), Some(at(90)))];
+    for end in [SessionEnd::Limit, SessionEnd::Failed, SessionEnd::SignedOut] {
+        after(&mut a, "", at(9), end, Some(at(90)), &full, at(11));
+        assert_eq!(a, before, "{end:?}");
+    }
+    let asked = at(10) - TimeDelta::seconds(20);
+    note_limits(&mut a, &full, asked);
+    assert_eq!(a, before);
+    // A time far ahead is that of a clock that was wrong.
+    note_limits(&mut a, &full, at(0));
+    assert_eq!(a.limits.used, Some(1.0));
+    let mut a = before;
+    after(&mut a, "", at(10), SessionEnd::Limit, None, &full, at(11));
+    assert_eq!(a.limits.closed[""].until, at(90));
 }
 
 /// The usual folders of a tool and of an account, below the home and below the folder of the account;

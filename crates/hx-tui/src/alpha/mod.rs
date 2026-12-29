@@ -508,6 +508,13 @@ impl App {
             let before = self.view.instruments.len();
             *chosen += view.instruments.len().saturating_sub(before);
         }
+        let of = |v: &View, id: &str| {
+            let mut all = v.accounts.iter().chain(&v.others);
+            all.find(|a| a.id == id).map(|a| a.signed_in_at)
+        };
+        // After another sign-in it can be somebody else.
+        let old = &self.view;
+        self.asked.retain(|id, _| of(old, id) == of(&view, id));
         self.view = view;
         self.has_view = true;
         self.fault = None;
@@ -2002,7 +2009,7 @@ enum News {
     Looked(io::Result<View>),
     Models(ProviderKind, Option<Vec<Model>>),
     /// What the tool of an account said about it. What is used of it is on record then.
-    Address(String, Option<String>),
+    Address(Account, Option<String>),
     /// How a decision went, with the records as they are after it.
     Did(Result<Outcome, String>, io::Result<View>),
     /// The same for an account that was to be removed.
@@ -2289,7 +2296,13 @@ impl Outside {
                     self.take_in(app, view);
                 }
                 News::Models(vendor, models) => app.show_models(vendor, models),
-                News::Address(id, address) => app.show_address(&id, address),
+                News::Address(of, address) => {
+                    let now = app.account(&of.id);
+                    // Else another one has its number by now.
+                    if now.is_some_and(|a| a.signed_in_at == of.signed_in_at) {
+                        app.show_address(&of.id, address);
+                    }
+                }
                 News::Did(outcome, view) => {
                     app.end(outcome.as_ref().err().cloned());
                     match outcome {
@@ -2378,7 +2391,7 @@ impl Outside {
                     // Without an answer the last reading stays.
                     let _ = both.spawn(|| accounts::read_limits(&root, &account).is_ok());
                     let address = accounts::address(&root, &account).ok().flatten();
-                    let _ = tell.send(News::Address(account.id.clone(), address));
+                    let _ = tell.send(News::Address(account.clone(), address));
                 });
                 let _ = look.send(());
             });

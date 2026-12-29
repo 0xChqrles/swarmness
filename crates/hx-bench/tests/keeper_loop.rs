@@ -4210,6 +4210,21 @@ fn without_a_reading_for_ten_minutes_nothing_runs_on_paid_usage() {
     assert_eq!(r.tools.reads.count.load(Ordering::SeqCst), count);
 }
 
+/// Another account can have the number since, and nothing is known of its paid usage yet.
+#[test]
+fn an_account_that_has_the_number_of_another_is_asked_at_once() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tools.reads.fail.store(true, Ordering::SeqCst);
+    r.tick();
+    r.reads();
+    let count = |r: &Rig| r.tools.reads.count.load(Ordering::SeqCst);
+    let before = count(&r);
+    r.pass(2);
+    assert_eq!(count(&r), before, "not again for ten minutes");
+    r.tools.accounts.lock().unwrap()[0].signed_in_at = Some(r.clock.now());
+    r.reads();
+}
+
 /// The record is shared: what one engine has read ends the sessions of all. So it does on an account
 /// that is off and lets its agents finish.
 #[test]

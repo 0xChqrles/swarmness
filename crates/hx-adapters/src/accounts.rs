@@ -104,7 +104,7 @@ pub struct Account {
 pub enum Removal {
     /// It is not used any more, and its tool may still be signed in.
     Begun,
-    /// Only its record is left, so that no id is given twice: old goals name accounts by their id.
+    /// Only its record is left. Its number is free, and the next account of the vendor takes it.
     Done,
 }
 
@@ -539,6 +539,10 @@ pub fn note_limits(a: &mut Account, answer: &[QuotaProbeRow], now: DateTime<Utc>
     let says = |what: &str| answer.iter().any(|row| row.window == what);
     // What a session said meanwhile is newer. A time far ahead is that of a clock that was wrong.
     let is_meanwhile = |at: DateTime<Utc>| at > now && at < now + TimeDelta::minutes(1);
+    // It is about whoever had this number before.
+    if a.signed_in_at.is_some_and(is_meanwhile) {
+        return;
+    }
     let is_late = a.limits.said_at.is_some_and(is_meanwhile);
     let is_paid = says(PAID_USAGE) || (a.limits.is_paid && (is_late || says(PAID_UNSAID)));
     a.limits.is_paid = is_paid;
@@ -673,6 +677,10 @@ pub fn after(
     seen: &[QuotaProbeRow],
     now: DateTime<Utc>,
 ) {
+    // It began before the owner signed in, and may be of whoever had this number before.
+    if a.signed_in_at.is_some_and(|at| started < at && at <= now) {
+        return;
+    }
     a.limits.note_plan(seen, false);
     let (windows, _) = windows(seen, now);
     // With paid usage each line was noted when it came: here it could take the place of a newer reading.
@@ -686,9 +694,7 @@ pub fn after(
         SessionEnd::Throttle => "too many requests",
         SessionEnd::Failed => FAILED_LAST,
         SessionEnd::SignedOut => {
-            if a.signed_in_at.is_none_or(|at| started >= at) {
-                (a.signed_in, a.signed_out_at) = (false, Some(now));
-            }
+            (a.signed_in, a.signed_out_at) = (false, Some(now));
             return;
         }
         SessionEnd::Ended
@@ -877,8 +883,34 @@ pub fn shown(vendor: ProviderKind) -> &'static str {
 pub struct Connecting {
     pub login: Command,
     account: Account,
+    /// Not to an account that is there.
+    is_new: bool,
     tool: PathBuf,
     root: PathBuf,
+    held: Held,
+}
+
+/// While somebody holds a number no new account gets it. It is free again however they end.
+struct Held(File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // As in [`locked`]: closing it is not enough.
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
+/// `None` when somebody else holds it. Several can only when all of them share it.
+fn hold(root: &Path, id: &str, is_shared: bool) -> Result<Option<Held>> {
+    let file = File::create(root.join("accounts").join(format!(".{id}.lock")))?;
+    let held = match is_shared {
+        true => FileExt::try_lock_shared(&file),
+        false => FileExt::try_lock_exclusive(&file),
+    };
+    match held {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        held => Ok(held.map(|()| Some(Held(file)))?),
+    }
 }
 
 /// Notes the sign-ins that the tools have on this computer anyway, one at most for each tool, so that the
@@ -904,25 +936,37 @@ pub fn find_present(root: &Path) -> Result<()> {
         let known = load(root)?;
         for vendor in found {
             if !known.iter().any(|a| a.vendor == vendor && a.already_here) {
-                write_account(root, &present(unused_id(root, vendor), vendor))?;
+                let (id, _held) = free_number(root, vendor, |id| {
+                    // An hx from before that is signing in there holds nothing.
+                    !account_folder(root, id).exists()
+                })?;
+                write_account(root, &present(id, vendor))?;
             }
         }
         Ok(())
     })
 }
 
-fn present(id: String, vendor: ProviderKind) -> Account {
+fn new_account(id: String, vendor: ProviderKind) -> Account {
     Account {
         id,
         vendor,
         signed_in: true,
         signed_in_at: None,
         signed_out_at: None,
-        already_here: true,
-        selected: false,
+        already_here: false,
+        selected: true,
         stop: false,
         removal: None,
         limits: Limits::default(),
+    }
+}
+
+fn present(id: String, vendor: ProviderKind) -> Account {
+    Account {
+        already_here: true,
+        selected: false,
+        ..new_account(id, vendor)
     }
 }
 
@@ -951,8 +995,10 @@ pub fn select(root: &Path, id: &str, selected: bool, stop: bool) -> Result<()> {
 pub fn remove(root: &Path, id: &str, is_at_work: impl Fn() -> bool) -> Result<()> {
     let plain = |words: &str| AdapterError::Plain(words.to_string());
     let own = account_folder(root, id);
-    let account = locked(root, || {
+    let (account, _held) = locked(root, || {
         let account = read_account(root, id)?;
+        // Two windows may remove it, and the slower one must not find another account there.
+        let held = hold(root, id, true)?;
         if account.already_here {
             return Err(plain(
                 "The sign-in of this computer can be turned off, not removed.",
@@ -982,7 +1028,7 @@ pub fn remove(root: &Path, id: &str, is_at_work: impl Fn() -> bool) -> Result<()
             };
             write_json(&root.join("keeper.json"), &choice)?;
         }
-        Ok(account)
+        Ok((account, held))
     })?;
     if account.removal == Some(Removal::Done) {
         return Ok(());
@@ -1036,30 +1082,32 @@ fn sign_out(root: &Path, account: &Account) -> Result<bool> {
 /// A call is the owner's yes. `id` is an account that is there; without one a new account is made.
 pub fn connect(root: &Path, vendor: ProviderKind, id: Option<&str>) -> Result<Connecting> {
     let tool = installed(vendor)?;
-    let id = match id {
+    let is_new = id.is_none();
+    let (id, already_here, held) = match id {
         Some(id) if !is_account_of(vendor, id) => {
             return Err(AdapterError::InvalidConfig(format!(
                 "{id} is not an account of {vendor}"
             )))
         }
-        Some(id) => id.to_string(),
-        None => new_id(root, vendor),
-    };
-    let already_here = match read_account(root, &id) {
-        Ok(_) => present_account(root, &id)?.already_here,
-        Err(_) => false,
+        Some(id) => {
+            let already_here = match read_account(root, id) {
+                Ok(_) => present_account(root, id)?.already_here,
+                Err(_) => false,
+            };
+            let held = locked(root, || hold(root, id, false))?.ok_or_else(|| {
+                let words = "Another window is at this account. Try again in a moment.";
+                AdapterError::Plain(words.to_string())
+            })?;
+            (id.to_string(), already_here, held)
+        }
+        None => {
+            let (id, held) = free_number(root, vendor, |id| clear_left(root, vendor, id))?;
+            (id, false, held)
+        }
     };
     let account = Account {
-        id,
-        vendor,
-        signed_in: true,
-        signed_in_at: None,
-        signed_out_at: None,
         already_here,
-        selected: true,
-        stop: false,
-        removal: None,
-        limits: Limits::default(),
+        ..new_account(id, vendor)
     };
     let folder = account_folder(root, &account.id);
     make_folder(&folder)?;
@@ -1082,8 +1130,10 @@ pub fn connect(root: &Path, vendor: ProviderKind, id: Option<&str>) -> Result<Co
     Ok(Connecting {
         login,
         account,
+        is_new,
         tool,
         root: root.to_path_buf(),
+        held,
     })
 }
 
@@ -1210,21 +1260,34 @@ fn read_models(
         .collect()
 }
 
-/// The first number without an account.
-fn new_id(root: &Path, vendor: ProviderKind) -> String {
-    let is_free = |id: &String| !account_folder(root, id).with_extension("json").exists();
-    let mut ids = (1..).map(|number| format!("{vendor}-{number}"));
-    ids.find(is_free).unwrap_or_default()
+/// The lowest number that no account has and nobody holds, if it is also free by `is_free`.
+fn free_number(
+    root: &Path,
+    vendor: ProviderKind,
+    is_free: impl Fn(&str) -> bool,
+) -> Result<(String, Held)> {
+    make_folder(&root.join("accounts"))?;
+    let mut number = 1;
+    loop {
+        let id = format!("{vendor}-{number}");
+        // Held first: what is read then stays as it is.
+        let held = hold(root, &id, false)?;
+        let has_record = account_folder(root, &id).with_extension("json").exists();
+        let is_gone = || read_account(root, &id).is_ok_and(|a| a.removal == Some(Removal::Done));
+        if let Some(held) = held.filter(|_| (!has_record || is_gone()) && is_free(&id)) {
+            return Ok((id, held));
+        }
+        number += 1;
+    }
 }
 
-/// The first number that no sign-in under way has taken either: that one has a folder already.
-fn unused_id(root: &Path, vendor: ProviderKind) -> String {
-    let is_free = |id: &String| {
-        let folder = account_folder(root, id);
-        !folder.exists() && !folder.with_extension("json").exists()
-    };
-    let mut ids = (1..).map(|number| format!("{vendor}-{number}"));
-    ids.find(is_free).unwrap_or_default()
+/// Deletes the folder that a sign-in which was broken off has left at a number without an account.
+/// Somebody can be signed in there after all. `false`: it cannot be cleared.
+fn clear_left(root: &Path, vendor: ProviderKind, id: &str) -> bool {
+    let folder = account_folder(root, id);
+    let account = new_account(id.to_string(), vendor);
+    !folder.exists()
+        || sign_out(root, &account).unwrap_or(false) && remove_tree_force(&folder).is_ok()
 }
 
 impl Connecting {
@@ -1232,25 +1295,33 @@ impl Connecting {
     pub fn finish(self) -> Result<Account> {
         let Self {
             account,
+            is_new,
             tool,
             root,
+            held: _held,
             ..
         } = self;
         if !is_signed_in(&tool, &account, &root)? {
+            if is_new {
+                // Else the next one clears it.
+                let _ = remove_tree_force(&account_folder(&root, &account.id));
+            }
             return Err(AdapterError::Plain(
                 "The sign-in did not finish. Enter tries again.".to_string(),
             ));
         }
         let id = account.id.clone();
         let done = locked(&root, || {
-            // A new sign-in does not open a limit again.
-            let limits = match read_account(&root, &account.id) {
-                Ok(_) => present_account(&root, &account.id)?.limits,
-                Err(_) => Limits::default(),
+            let before = match read_account(&root, &account.id) {
+                // The one that had this number before.
+                Ok(a) if is_new && a.removal == Some(Removal::Done) => None,
+                Ok(_) => Some(present_account(&root, &account.id)?),
+                Err(_) => None,
             };
             let account = Account {
                 signed_in_at: Some(Utc::now()),
-                limits,
+                // A new sign-in does not open a limit again.
+                limits: before.map(|a| a.limits).unwrap_or_default(),
                 ..account
             };
             write_account(&root, &account)?;

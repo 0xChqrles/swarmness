@@ -145,6 +145,8 @@ pub(crate) struct Live {
 
 #[derive(Default)]
 struct Readings {
+    /// When the owner signed in there: another account can have the number since.
+    of: Option<DateTime<Utc>>,
     /// When the last one began, by the date and by the clock that never goes back.
     began: Option<(DateTime<Utc>, StdDuration)>,
     /// The last one on record, and how many have begun since.
@@ -454,6 +456,13 @@ impl KeeperLoop {
                 continue;
             }
             let last = self.readings.entry(account.id.clone()).or_default();
+            if last.of != account.signed_in_at {
+                let of = account.signed_in_at;
+                *last = Readings {
+                    of,
+                    ..Readings::default()
+                };
+            }
             if last.known != account.limits.read_at {
                 (last.known, last.in_vain) = (account.limits.read_at, 0);
             }
