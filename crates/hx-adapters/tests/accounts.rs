@@ -12,10 +12,10 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use hx_adapters::accounts::{
-    address, after, choose_keeper, connect, find_present, how_it_ended, keeper_choice, load,
-    models, note_billing, note_limits, note_no_answer, percent_left, pick, read_limits, remove,
-    select, Account, Closed, Connecting, KeeperChoice, Limits, Pick, RealTools, Removal, Tools,
-    Want, BILLED, FIVE_HOURS, NO_NUMBER, STOPPED_EARLY, VENDORS, WEEK,
+    after, choose_keeper, connect, find_present, how_it_ended, keeper_choice, load, models,
+    note_billing, note_limits, note_no_answer, percent_left, pick, read_limits, remember_name,
+    remove, rename, select, whose, Account, Closed, Connecting, KeeperChoice, Limits, Pick,
+    RealTools, Removal, Tools, Want, BILLED, FIVE_HOURS, NO_NUMBER, STOPPED_EARLY, VENDORS, WEEK,
 };
 use hx_adapters::adapter::run_command_with_timeout;
 use hx_adapters::agy::parse_agy_usage_json;
@@ -51,6 +51,7 @@ fn account(id: &str, used: Option<f64>) -> Account {
         selected: true,
         stop: false,
         removal: None,
+        name: None,
         limits: Limits {
             used,
             ..Default::default()
@@ -1367,7 +1368,8 @@ case "$*" in
   login|"login --device-auth"|"auth login") env > "$own/login"; echo "$*" > "$own/login-args"; echo yes > "$own/signed-in" ;;
   logout|"auth logout") env > "$own/../../logout"; pwd >> "$own/../../logout"
      test -f "$own/stuck" && exit 1; rm -f "$own/signed-in" ;;
-  "{status}") echo '{answer}'; test -f "$own/signed-in" ;;
+  "{status}") if test -f "$own/organization"; then echo '{answer}' | sed "s/}}/, \"orgId\": \"$(cat "$own/organization")\"}}/"
+     else echo '{answer}'; fi; test -f "$own/signed-in" ;;
   app-server) while read -r line; do case "$line" in
      *'"initialize"'*) hello="$line"; echo '{{"id":0,"result":{{}}}}' ;;
      *account/read*) echo '{{"id":1,"result":{{"account":{{"type":"chatgpt","email":"a@codex.example"}}}}}}'; exit ;;
@@ -1639,6 +1641,7 @@ fn a_new_account_gets_the_lowest_number_that_is_free() {
     let tools = RealTools { root: root.into() };
     let used = &mut |a: &mut Account| *a = closed(a.clone(), "", at(90));
     tools.change("claude-1", used).unwrap();
+    rename(root, "claude-1", "work").unwrap();
     remove(root, "claude-1", || false).unwrap();
     assert_eq!(ids(), ["claude-2", "claude-3"]);
 
@@ -1651,7 +1654,7 @@ fn a_new_account_gets_the_lowest_number_that_is_free() {
     assert_eq!(finish(two).unwrap().id, "claude-4");
     // Nothing of the one before is left on it.
     let one = finish(one).unwrap();
-    assert_eq!(one.id, "claude-1");
+    assert_eq!((one.id.as_str(), &one.name), ("claude-1", &None));
     assert_eq!(one.limits, Limits::default());
     assert!(one.selected && !one.stop && one.removal.is_none());
     assert_eq!(ids(), ["claude-1", "claude-2", "claude-3", "claude-4"]);
@@ -1716,6 +1719,110 @@ fn what_is_late_says_nothing_about_the_next_account_with_that_number() {
     let mut a = before;
     after(&mut a, "", at(10), SessionEnd::Limit, None, &full, at(11));
     assert_eq!(a.limits.closed[""].until, at(90));
+}
+
+#[test]
+fn a_name_comes_back_with_the_account() {
+    tools();
+    let _there = ALL_THERE.read();
+    for vendor in VENDORS {
+        let root = TempDir::new().unwrap();
+        let root = root.path();
+        let names = || fs::read_to_string(root.join("names.json")).unwrap_or_default();
+        let name = |a: &Account| {
+            let all = load(root).unwrap();
+            all.iter().find(|b| b.id == a.id).unwrap().full_name()
+        };
+        // As the window does it once the tool has said whose it is.
+        let asks = |a: &Account, is_new| {
+            let who = whose(root, a).unwrap().unwrap();
+            remember_name(root, a, &who, is_new).unwrap();
+        };
+        let shown = |own: &str| Some(format!("{} {own}", hx_adapters::accounts::shown(vendor)));
+
+        // One that never had a name is not remembered.
+        let first = sign_in(root, vendor, None);
+        asks(&first, true);
+        assert_eq!((name(&first), names()), (None, String::new()));
+        rename(root, &first.id, "work").unwrap();
+        assert_eq!(name(&first), shown("work"));
+        asks(&first, false);
+        // No address stands there, nor its plain hash.
+        assert!(names().contains("work") && !names().contains("example"));
+        let plain = hx_core::sha256_hex(format!("a@{vendor}.example").as_bytes());
+        assert!(!names().contains(&plain));
+        // An hx from before drops it when it notes something.
+        let tools = RealTools { root: root.into() };
+        tools.change(&first.id, &mut |a| a.name = None).unwrap();
+        asks(&first, false);
+        assert_eq!(name(&first), shown("work"));
+        // To sign in again keeps it.
+        let first = sign_in(root, vendor, Some(&first.id));
+        assert_eq!(name(&first), shown("work"));
+
+        // It comes back, whichever number the account has then, and not before the tool has answered.
+        let other = sign_in(root, vendor, None);
+        remove(root, &first.id, || false).unwrap();
+        remove(root, &other.id, || false).unwrap();
+        let taken = connect(root, vendor, None).unwrap();
+        let again = sign_in(root, vendor, None);
+        drop(taken);
+        assert_eq!((again.id.as_str(), name(&again)), (&*other.id, None));
+        // Nor to one that is there without a name since long.
+        asks(&again, false);
+        assert_eq!(name(&again), None);
+        asks(&again, true);
+        assert_eq!(name(&again), shown("work"));
+
+        // What was asked about the one before says nothing, and neither does another plan.
+        let next = sign_in(root, vendor, Some(&again.id));
+        rename(root, &next.id, "home").unwrap();
+        let before = names();
+        asks(&again, false);
+        assert_eq!(names(), before);
+        asks(&next, false);
+        assert!(names().contains("home") && !names().contains("work"));
+
+        // One that was taken away is forgotten.
+        rename(root, &next.id, "").unwrap();
+        assert_eq!(name(&next), None);
+        asks(&next, false);
+        assert!(!names().contains("home"));
+        remove(root, &next.id, || false).unwrap();
+        let last = sign_in(root, vendor, None);
+        asks(&last, true);
+        assert_eq!(name(&last), None);
+    }
+}
+
+/// One address can have a plan of its own and one of a company.
+#[test]
+fn an_account_of_a_company_has_a_name_of_its_own() {
+    tools();
+    let _there = ALL_THERE.read();
+    let root = TempDir::new().unwrap();
+    let root = root.path();
+    let vendor = ProviderKind::Claude;
+    let signs_in = |organization: &str| {
+        let a = sign_in(root, vendor, None);
+        let own = root.join("accounts").join(&a.id);
+        fs::write(own.join("organization"), organization).unwrap();
+        a
+    };
+    let asks = |a: &Account| {
+        let who = whose(root, a).unwrap().unwrap();
+        assert_eq!(who.address, "a@claude.example");
+        remember_name(root, a, &who, true).unwrap();
+        let all = load(root).unwrap();
+        all.iter().find(|b| b.id == a.id).unwrap().full_name()
+    };
+    let work = signs_in("o-1");
+    rename(root, &work.id, "work").unwrap();
+    asks(&work);
+    remove(root, &work.id, || false).unwrap();
+    let own = signs_in("o-2");
+    assert_eq!(asks(&own), None);
+    assert_eq!(asks(&signs_in("o-1")).as_deref(), Some("Claude work"));
 }
 
 /// The usual folders of a tool and of an account, below the home and below the folder of the account;
@@ -2035,7 +2142,8 @@ fn a_tool_says_whose_account_it_is() {
     for vendor in VENDORS {
         let account = sign_in(root, vendor, None);
         let expected = format!("a@{vendor}.example");
-        assert_eq!(address(root, &account).unwrap(), Some(expected));
+        let said = whose(root, &account).unwrap();
+        assert_eq!(said.map(|who| who.address), Some(expected));
         // It is not selected, and asked all the same.
         select(root, &account.id, false, true).unwrap();
         let own = root.join("accounts").join(&account.id);

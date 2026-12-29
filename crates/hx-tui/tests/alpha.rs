@@ -532,7 +532,7 @@ fn each_screen_says_what_the_specification_says() {
         ("accounts-first", "+ Add an account a"),
         (
             "accounts-first",
-            "space turn on now x can't remove a add tab menu",
+            "space turn on x can't remove r rename a add tab menu",
         ),
         (
             "accounts-first",
@@ -543,11 +543,11 @@ fn each_screen_says_what_the_specification_says() {
         ("accounts", "39 % left Signed out"),
         (
             "accounts",
-            "enter sign in space turn off now x remove a add",
+            "enter sign in space turn off x remove r rename a add",
         ),
         (
             "accounts-asked",
-            "enter go on space turn off now x remove a add esc back",
+            "enter go on space turn off x remove r rename a add esc back",
         ),
         (
             "accounts-odd",
@@ -573,7 +573,7 @@ fn each_screen_says_what_the_specification_says() {
         ("accounts-many", "1 worker at work"),
         (
             "accounts-many",
-            "space turn off, asks first x remove a add esc back",
+            "space turn off, asks first x remove r rename a add esc back",
         ),
         ("accounts-many", "18 % left"),
         ("accounts-many", "no limit"),
@@ -590,7 +590,7 @@ fn each_screen_says_what_the_specification_says() {
         ),
         (
             "accounts-out",
-            "enter sign in space turn off now x remove a add esc back",
+            "enter sign in space turn off x remove r rename a add esc back",
         ),
         (
             "accounts-here",
@@ -2131,7 +2131,7 @@ fn an_account_is_added_and_then_enter_goes_on() {
     press(&mut a, &[KeyCode::Tab]);
     assert!(panel_rows(&mut a).join(" ").starts_with("Go back Leave"));
     press(&mut a, &[KeyCode::Esc]);
-    let foot = "enter go on space turn off now x remove a add tab menu";
+    let foot = "enter go on space turn off x remove r rename a add tab menu";
     assert!(words(&mut a).contains(foot));
     assert_eq!(enter(&mut a), None);
     assert!(words(&mut a).contains("What do you want?"));
@@ -2180,7 +2180,7 @@ fn the_space_bar_turns_an_account_on_and_off_at_once() {
     carried_out(&mut a, act);
     let said = page(&mut a, (80, 24));
     assert!(said.contains("Claude 1 on ChatGPT 1 off"), "{said}");
-    assert!(said.contains("enter go on space turn off now"), "{said}");
+    assert!(said.contains("enter go on space turn off"), "{said}");
     let act = key(&mut a, SPACE);
     assert_eq!(act, turn("claude-1", false));
     carried_out(&mut a, act);
@@ -2367,6 +2367,138 @@ fn an_account_is_removed_after_a_question() {
         said.contains("It can be turned off, not removed."),
         "{said}"
     );
+}
+
+/// `r` puts a field behind the vendor, and every key is for it until Enter or Esc.
+#[test]
+fn an_account_gets_a_name() {
+    const R: KeyCode = KeyCode::Char('r');
+    let rename = |name: &str| {
+        let (account, name) = ("claude-1".to_string(), name.to_string());
+        Some(Do::Rename { account, name })
+    };
+    let types = |a: &mut App, words: &str| {
+        for c in words.chars() {
+            assert_eq!(key(a, KeyCode::Char(c)), None);
+        }
+    };
+    let mut v = no_goal(&["claude-1", "claude-2"]);
+    v.others = vec![here("codex-1")];
+    let mut a = app(v.clone());
+    choose(&mut a, "Accounts");
+    assert_eq!(key(&mut a, R), None);
+    let said = page(&mut a, (80, 24));
+    assert!(said.contains("Claude ▏ Claude 2"), "{said}");
+    assert!(said.contains("enter save esc cancel"), "{said}");
+    // What these keys do elsewhere they do not do here.
+    types(&mut a, "  x a1");
+    for code in [KeyCode::Tab, KeyCode::Right, KeyCode::Down, KeyCode::Delete] {
+        assert_eq!(key(&mut a, code), None);
+    }
+    let said = page(&mut a, (80, 24));
+    assert!(said.contains("Claude x a1▏ Claude 2"), "{said}");
+    // What is behind it cannot be pressed either.
+    assert_eq!(click(&mut a, "ChatGPT 1"), None);
+    assert!(page(&mut a, (80, 24)).contains("Claude x a1▏"));
+    press(&mut a, &[KeyCode::Backspace; 9]);
+    types(&mut a, "work ");
+    assert_eq!(click(&mut a, "enter save"), rename("work"));
+
+    // It is there at once, everywhere, and its tool is asked whose it is.
+    a.to_ask();
+    a.show_address("claude-1", None);
+    assert!(a.to_ask().is_empty());
+    a.renamed("claude-1", "work".to_string());
+    assert_eq!(a.to_ask()[0].id, "claude-1");
+    assert!(page(&mut a, (80, 24)).contains("Claude work on"));
+    // Esc leaves it, and so does the same name once more.
+    key(&mut a, R);
+    types(&mut a, "er");
+    assert_eq!(esc(&mut a), None);
+    assert!(page(&mut a, (80, 24)).contains("Claude work on"));
+    key(&mut a, R);
+    assert_eq!(enter(&mut a), None);
+    // None gives the number back.
+    key(&mut a, R);
+    press(&mut a, &[KeyCode::Backspace; 4]);
+    assert_eq!(enter(&mut a), rename(""));
+    a.renamed("claude-1", String::new());
+    assert!(page(&mut a, (80, 24)).contains("Claude 1 on"));
+
+    // A paste goes into it, as one line and as much as fits. Wide letters take two cells.
+    for (pasted, kept) in [
+        (" my\r\nown \u{1b}  one ", "my own one"),
+        ("0123456789abcdef", "0123456789ab"),
+        ("日本語テストです", "日本語テスト"),
+    ] {
+        key(&mut a, R);
+        assert_eq!(a.paste(pasted), None);
+        assert_eq!(enter(&mut a), rename(kept), "{pasted:?}");
+    }
+    assert_eq!(a.composer.text(), "");
+
+    // The sign-in of this computer has one too, and the free tile none.
+    click(&mut a, "ChatGPT 1");
+    key(&mut a, R);
+    assert!(page(&mut a, (80, 24)).contains("ChatGPT ▏"));
+    esc(&mut a);
+    press(&mut a, &[KeyCode::Char('a'), R]);
+    assert!(!page(&mut a, (80, 24)).contains('▏'));
+
+    // Another part of the window closes it, and so does the end of the account.
+    let mut v = at_rest().view();
+    let mut a = app(v.clone());
+    choose(&mut a, "Accounts");
+    key(&mut a, R);
+    click(&mut a, "Chat ");
+    click(&mut a, "Accounts");
+    assert!(!page(&mut a, (80, 24)).contains('▏'));
+    key(&mut a, R);
+    v.accounts[0].removal = Some(Removal::Begun);
+    a.show(v);
+    assert!(!page(&mut a, (80, 24)).contains('▏'));
+    assert_eq!(key(&mut a, R), None);
+    assert!(!page(&mut a, (80, 24)).contains('▏'));
+}
+
+/// Wherever the window names an account. One that is gone has its number, and so has every other.
+#[test]
+fn the_name_of_an_account_stands_everywhere() {
+    let mut h = at_rest();
+    h.session_ended("w8", "keeper", "codex-7", serde_json::json!({}));
+    h.task("t1", "running", "One.");
+    h.session("w9", Some("t1"), "claude-1");
+    let mut v = h.view();
+    let mut a = app(v.clone());
+    more(&mut a);
+    assert!(rows(&mut a, (160, 44)).join(" ").contains("Claude 1"));
+    v.accounts[0] = example::named(v.accounts[0].clone(), "work");
+    // The lines of what is over were drawn already.
+    a.show(v.clone());
+    for tab in 0..2 {
+        press(&mut a, &vec![KeyCode::Tab; tab]);
+        let said = rows(&mut a, (160, 44)).join(" ");
+        assert!(said.contains("Claude work"), "{said}");
+        assert!(!said.contains("Claude 1"), "{said}");
+        assert!(tab > 0 || said.contains("ChatGPT 7 worked"), "{said}");
+    }
+    v.keeper = Some("claude-1/big".to_string());
+    v.accounts[0].signed_in = false;
+    let v = cut_off(v);
+    let says = sentence(&v, Utc::now());
+    assert!(says.contains("Claude work is signed out."), "{says}");
+    let mut a = app(v);
+    click(&mut a, "Settings");
+    assert!(words(&mut a).contains("Claude work, big"));
+    choose(&mut a, "Accounts");
+    press(&mut a, &[KeyCode::Char('x')]);
+    let said = page(&mut a, (80, 24));
+    assert!(said.contains("Remove Claude work?"), "{said}");
+    // It is said with its name also when its record is gone by then.
+    a.begin(&Do::Remove("claude-1".to_string()));
+    a.show(no_goal(&["codex-1"]));
+    a.removed("claude-1", None);
+    assert!(words(&mut a).contains("Claude work is removed."));
 }
 
 /// Another account can get the number, and what was known of the one before is not its own.
@@ -2912,7 +3044,7 @@ fn the_accounts_can_be_used_with_the_mouse_alone() {
     let act = click(&mut a, "space");
     assert_eq!(act, turn("codex-1", false));
     carried_out(&mut a, act);
-    assert_eq!(click(&mut a, "space turn on now"), turn("codex-1", true));
+    assert_eq!(click(&mut a, "space turn on"), turn("codex-1", true));
     assert_eq!(click(&mut a, " on"), turn("claude-1", false));
 
     // The free tile, and in it a vendor.

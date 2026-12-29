@@ -1217,8 +1217,13 @@ fn minutes_since(then: DateTime<Utc>, now: DateTime<Utc>) -> i64 {
 /// vendors in it when they have limits of their own: they can be open when the account is closed.
 fn account_lines(account: &Account, at_work: usize, now: DateTime<Utc>) -> String {
     let (id, limits) = (&account.id, &account.limits);
+    // The owner may speak of it by the name that they gave it.
+    let who = match account.full_name() {
+        Some(name) => format!("{id} \"{name}\""),
+        None => id.clone(),
+    };
     if !account.signed_in {
-        return format!("  {id}  signed out\n");
+        return format!("  {who}  signed out\n");
     }
     let outside = account.outside_plan(now).map(|c| (String::new(), c));
     let closed = limits
@@ -1231,7 +1236,7 @@ fn account_lines(account: &Account, at_work: usize, now: DateTime<Utc>) -> Strin
     for (model, c) in closed {
         is_closed |= model.is_empty();
         let name = match model.as_str() {
-            "" => id.clone(),
+            "" => who.clone(),
             model => format!("{id} for {}", model.trim_start_matches(OF_MODEL)),
         };
         lines += &format!(
@@ -1268,7 +1273,7 @@ fn account_lines(account: &Account, at_work: usize, now: DateTime<Utc>) -> Strin
         0 => String::new(),
         n => format!("; {n} at work"),
     };
-    format!("  {id}  {left}{none}{paid}{at_work}\n{lines}")
+    format!("  {who}  {left}{none}{paid}{at_work}\n{lines}")
 }
 
 /// `60 % left of 5 hours, resets 14:00; 80 % left of the week, resets 2 Jan 14:00: 0.55 % an hour`. The

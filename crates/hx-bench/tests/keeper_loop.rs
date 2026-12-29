@@ -328,6 +328,7 @@ impl Rig {
             selected: true,
             stop: false,
             removal: None,
+            name: None,
             limits: Limits::default(),
         };
         let tools = Arc::new(FakeTools {
@@ -4223,6 +4224,38 @@ fn an_account_that_has_the_number_of_another_is_asked_at_once() {
     assert_eq!(count(&r), before, "not again for ten minutes");
     r.tools.accounts.lock().unwrap()[0].signed_in_at = Some(r.clock.now());
     r.reads();
+}
+
+/// The owner may speak of "Claude work", and a task takes the id.
+#[test]
+fn the_keeper_reads_what_the_owner_calls_an_account() {
+    let mut r = Rig::new(&["claude-1", "claude-2", "codex-1"]);
+    {
+        let mut all = r.tools.accounts.lock().unwrap();
+        all[1].name = Some("work".to_string());
+        // The owner has taken this one away.
+        all[2].name = Some(String::new());
+    }
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let prompt = r.prompt(&keeper);
+    let look = r.asks(&keeper, &["look"]);
+    for said in [prompt, look] {
+        assert!(
+            said.contains("\n  claude-2 \"Claude work\"  not known"),
+            "{said}"
+        );
+        assert!(said.contains("\n  claude-1  not known"), "{said}");
+        assert!(said.contains("\n  codex-1  not known"), "{said}");
+    }
+    r.asks(&keeper, &["task", "First.", "--model", "claude-2"]);
+    assert_eq!(r.worker("t1").unwrap().account, "claude-2");
+    r.tools.accounts.lock().unwrap()[1].signed_in = false;
+    let look = r.asks(&keeper, &["look"]);
+    assert!(
+        look.contains("claude-2 \"Claude work\"  signed out"),
+        "{look}"
+    );
 }
 
 /// The record is shared: what one engine has read ends the sessions of all. So it does on an account

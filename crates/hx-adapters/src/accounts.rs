@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, DirBuilder, File};
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, TimeDelta, Utc};
 use fs2::FileExt;
 use hx_core::keeper::SessionEnd;
+use hx_core::sha256_hex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -94,6 +95,10 @@ pub struct Account {
     pub stop: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removal: Option<Removal>,
+    /// What the owner calls it. `None`: nothing. An empty one was taken away, and is still to be
+    /// forgotten in [`Names`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub limits: Limits,
 }
 
@@ -258,6 +263,12 @@ impl Closed {
 }
 
 impl Account {
+    /// `Claude work`, when the owner gave it a name.
+    pub fn full_name(&self) -> Option<String> {
+        let name = self.name.as_deref().filter(|name| !name.is_empty())?;
+        Some(format!("{} {name}", shown(self.vendor)))
+    }
+
     /// Why nothing may run on an account whose vendor bills what comes after the plan, and until when: so
     /// little of the plan is left, or nobody knows how much. Without the time of a reset the tool is
     /// asked again after a rest.
@@ -958,6 +969,7 @@ fn new_account(id: String, vendor: ProviderKind) -> Account {
         selected: true,
         stop: false,
         removal: None,
+        name: None,
         limits: Limits::default(),
     }
 }
@@ -983,6 +995,17 @@ pub fn select(root: &Path, id: &str, selected: bool, stop: bool) -> Result<()> {
         let account = Account {
             selected,
             stop: stop && !selected,
+            ..present_account(root, id)?
+        };
+        write_account(root, &account)
+    })
+}
+
+/// What the owner calls an account from now on. An empty name gives its number back.
+pub fn rename(root: &Path, id: &str, name: &str) -> Result<()> {
+    locked(root, || {
+        let account = Account {
+            name: Some(name.to_string()),
             ..present_account(root, id)?
         };
         write_account(root, &account)
@@ -1053,6 +1076,7 @@ pub fn remove(root: &Path, id: &str, is_at_work: impl Fn() -> bool) -> Result<()
     let left = Account {
         signed_in_at: None,
         removal: Some(Removal::Done),
+        name: None,
         limits: Limits::default(),
         ..account
     };
@@ -1320,6 +1344,7 @@ impl Connecting {
             };
             let account = Account {
                 signed_in_at: Some(Utc::now()),
+                name: before.as_ref().and_then(|a| a.name.clone()),
                 // A new sign-in does not open a limit again.
                 limits: before.map(|a| a.limits).unwrap_or_default(),
                 ..account
@@ -1351,15 +1376,24 @@ fn ask_status(tool: &Path, account: &Account, root: &Path) -> Result<Output> {
     ask_tool(&mut status, account, &account_folder(root, &account.id))
 }
 
-/// The address that this account is signed in with, as its tool says it. The window shows it to the
-/// owner; it is written nowhere.
-pub fn address(root: &Path, account: &Account) -> Result<Option<String>> {
+/// Who is signed in, as the tool says it. The window shows the address to the owner; it is written
+/// nowhere.
+pub struct Whose {
+    pub address: String,
+    /// Its id, if the tool names one: an address can have a plan of its own and one of a company.
+    organization: Option<String>,
+}
+
+pub fn whose(root: &Path, account: &Account) -> Result<Option<Whose>> {
     let tool = installed(account.vendor)?;
-    Ok(match account.vendor {
+    let text = |said: &Value| said.as_str().map(str::to_string);
+    let mut organization = None;
+    let address = match account.vendor {
         ProviderKind::Claude => {
             let answer = ask_status(&tool, account, root)?;
             let answer: Value = serde_json::from_slice(&answer.stdout)?;
-            answer["email"].as_str().map(str::to_string)
+            organization = text(&answer["orgId"]);
+            text(&answer["email"])
         }
         ProviderKind::Codex => {
             let mut ask = Command::new(tool);
@@ -1367,8 +1401,7 @@ pub fn address(root: &Path, account: &Account) -> Result<Option<String>> {
             as_account(&mut ask, account, &account_folder(root, &account.id))?;
             let request = json!({"method": "account/read", "params": {"refreshToken": false}});
             let answer = ask_app_server(&mut ask, request, ANSWER, END)?;
-            let address = &answer["result"]["account"]["email"];
-            address.as_str().map(str::to_string)
+            text(&answer["result"]["account"]["email"])
         }
         ProviderKind::Agy => {
             let answer = ask_status(&tool, account, root)?;
@@ -1378,6 +1411,82 @@ pub fn address(root: &Path, account: &Account) -> Result<Option<String>> {
                 word.trim_matches(['<', '>', '(', ')', ',', '.'])
                     .to_string()
             })
+        }
+    };
+    Ok(address.map(|address| Whose {
+        address,
+        organization,
+    }))
+}
+
+/// `names.json`: what the owner called the accounts, for when one of them is connected again.
+#[derive(Default, Serialize, Deserialize)]
+struct Names {
+    /// Made once for this computer.
+    salt: String,
+    /// By the fingerprint of who is signed in.
+    names: BTreeMap<String, Remembered>,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct Remembered {
+    name: String,
+    /// The account that has or had it.
+    id: String,
+}
+
+/// Remembers the name of an account, or forgets the one that was taken away, now that its tool has
+/// said whose it is. After a sign-in, `is_new`, one without a name gets back the one that it had. So
+/// does one that lost it: an hx from before drops the name when it notes something.
+pub fn remember_name(root: &Path, of: &Account, whose: &Whose, is_new: bool) -> Result<()> {
+    // It is never removed, and keeps its name on record.
+    if of.already_here {
+        return Ok(());
+    }
+    locked(root, || {
+        let mut account = read_account(root, &of.id)?;
+        // Another one may have the number by now.
+        if account.signed_in_at != of.signed_in_at {
+            return Ok(());
+        }
+        let file = root.join("names.json");
+        let mut known: Names = match fs::read(&file) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Names::default(),
+            read => serde_json::from_slice(&read?)?,
+        };
+        if known.salt.is_empty() {
+            let mut random = [0; 32];
+            File::open("/dev/urandom")?.read_exact(&mut random)?;
+            known.salt = sha256_hex(&random);
+        }
+        let vendor = of.vendor.as_str();
+        let who = json!([known.salt, vendor, whose.address, whose.organization]);
+        let print = sha256_hex(who.to_string().as_bytes());
+        let before = known.names.get(&print).cloned();
+        let id = of.id.clone();
+        match (account.name.clone(), before) {
+            (None, Some(before)) if is_new || before.id == id => {
+                account.name = Some(before.name.clone());
+                write_account(root, &account)?;
+                known.names.insert(print, Remembered { id, ..before });
+                write_json(&file, &known)
+            }
+            (Some(name), _) if name.is_empty() => {
+                if known.names.remove(&print).is_some() {
+                    write_json(&file, &known)?;
+                }
+                account.name = None;
+                write_account(root, &account)
+            }
+            (Some(name), before) => {
+                let now = Remembered { name, id };
+                if before.as_ref() == Some(&now) {
+                    return Ok(());
+                }
+                known.names.insert(print, now);
+                write_json(&file, &known)
+            }
+            _ => Ok(()),
         }
     })
 }

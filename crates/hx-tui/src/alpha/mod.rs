@@ -32,7 +32,7 @@ use hx_adapters::ProviderKind;
 use hx_bench::common::{plain, BenchError};
 use hx_bench::control::{send_owner_command, OwnerCommand, OwnerDecision};
 use hx_bench::goal::{is_at_work, start_goal_with};
-use hx_bench::images::{dropped, forget, keep, name_of, named, Image, Images};
+use hx_bench::images::{self, dropped, forget, keep, named, Image, Images};
 use hx_bench::notices::{self, end_look, note_look};
 use hx_bench::services::address;
 use hx_bench::versions::{Changes, Versions};
@@ -45,12 +45,13 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use self::chat::{Shown, Streams};
 use self::data::View;
 use self::names::Names;
-use self::screens::{account_name, is_live, screen_of, standing, who_with, Offers, Screen};
+use self::screens::{is_live, name_of, numbered, screen_of, standing, who_with, Offers, Screen};
 use crate::composer::Composer;
 use crate::desktop::{self, Copied};
 use crate::fx::Depth;
 use crate::kit::{Cursor, Scroll};
 use crate::terminal::{copy_by_terminal, install_panic_hook, tells_keys_apart, Ending, Guard};
+use crate::text::{clean, width};
 
 /// How often the records are read.
 const LOOK: Duration = Duration::from_secs(1);
@@ -68,6 +69,9 @@ const GOOD_NEWS: TimeDelta = TimeDelta::seconds(4);
 const TWICE: TimeDelta = TimeDelta::seconds(2);
 /// How long what a tool said about an account counts, before it is asked again.
 const ASK_AGAIN: TimeDelta = TimeDelta::minutes(5);
+
+/// The most cells of the name that the owner gives an account.
+const NAME_WIDE: usize = 12;
 
 const NO_ANSWER: &str = "No answer yet. Try once more.";
 const NOT_KNOWN: &str =
@@ -102,6 +106,11 @@ pub enum Do {
         account: String,
         is_on: bool,
         stop: bool,
+    },
+    /// What the owner calls this account from now on. An empty name gives its number back.
+    Rename {
+        account: String,
+        name: String,
     },
     /// Signs this account out and forgets it.
     Remove(String),
@@ -140,6 +149,8 @@ enum Front {
     Menu(Item),
     /// Something about an account that is not done without an answer.
     Asking(Question),
+    /// The account that gets a name, and what is typed of it.
+    Naming(String, String),
     /// Who the keeper is: the chosen row, and what is set so far.
     Keeper(KeeperRow, Option<Want>),
     /// What the owner has said, and the id of the chosen entry: they can go back there. `None`: they
@@ -402,14 +413,18 @@ pub struct App {
     vendor: usize,
     /// How many tiles stand beside each other on the last frame.
     across: usize,
-    /// The accounts that are on their way out. It can take minutes, and all else goes on.
-    removing: BTreeSet<String>,
+    /// The accounts that are on their way out, with what they are called. It can take minutes, and all
+    /// else goes on.
+    removing: BTreeMap<String, String>,
     /// An account that was just connected: the next view has it.
     go_to: Option<String>,
     /// What each tool answered. `None`: nothing of use.
     models: BTreeMap<&'static str, Option<Vec<Model>>>,
     /// By the id of the account.
     asked: BTreeMap<String, Asked>,
+    /// Those that were signed in here and whose tool has not said yet whose they are. The name that it
+    /// had before comes back then.
+    is_new: BTreeSet<String>,
     scroll: Scroll,
     /// What the keeper does, as its tool tells it.
     streams: Streams,
@@ -468,10 +483,11 @@ impl App {
             chosen: Cursor::default(),
             vendor: 0,
             across: 1,
-            removing: BTreeSet::new(),
+            removing: BTreeMap::new(),
             go_to: None,
             models: BTreeMap::new(),
             asked: BTreeMap::new(),
+            is_new: BTreeSet::new(),
             scroll: Scroll::default(),
             streams: Streams::default(),
             shown: Shown::Talk,
@@ -515,6 +531,15 @@ impl App {
         // After another sign-in it can be somebody else.
         let old = &self.view;
         self.asked.retain(|id, _| of(old, id) == of(&view, id));
+        // The lines that are kept say names too.
+        let names = |v: &View| {
+            let all = v.accounts.iter().chain(&v.others);
+            all.filter_map(|a| Some((a.id.clone(), a.full_name()?)))
+                .collect::<BTreeMap<_, _>>()
+        };
+        if names(old) != names(&view) {
+            self.lines.clear();
+        }
         self.view = view;
         self.has_view = true;
         self.fault = None;
@@ -539,6 +564,11 @@ impl App {
             let is_there = self.account(of).is_some();
             let is_at_work = who_with(&self.view, of).is_some();
             if !is_there || *asks == Asks::TurnOff && !is_at_work {
+                self.front = Front::Nothing;
+            }
+        }
+        if let Front::Naming(of, _) = &self.front {
+            if self.account(of).is_none_or(|a| a.removal.is_some()) {
                 self.front = Front::Nothing;
             }
         }
@@ -648,6 +678,9 @@ impl App {
 
     /// A tool has answered. Without an address the last one stays.
     pub fn show_address(&mut self, id: &str, address: Option<String>) {
+        if address.is_some() {
+            self.is_new.remove(id);
+        }
         let asked = self.asked.entry(id.to_string()).or_default();
         asked.done_at = Some(self.now);
         asked.address = address.or(asked.address.take());
@@ -657,8 +690,9 @@ impl App {
     pub fn connected(&mut self, account: &Account) {
         // It may be somebody else now.
         self.asked.remove(&account.id);
+        self.is_new.insert(account.id.clone());
         self.go_to = Some(account.id.clone());
-        self.say(format!("{} is connected.", account_name(&account.id)), true);
+        self.say(format!("{} is connected.", name_of(account)), true);
     }
 
     pub fn say(&mut self, words: String, is_good: bool) {
@@ -669,7 +703,7 @@ impl App {
     /// A decision is on its way.
     pub fn begin(&mut self, act: &Do) {
         if let Do::Remove(id) = act {
-            self.removing.insert(id.clone());
+            self.removing.insert(id.clone(), self.view.name_of(id));
             return;
         }
         self.busy = Some(match act {
@@ -694,6 +728,18 @@ impl App {
         }
     }
 
+    /// The same for a name. Its tool is asked whose it is, so that the name can be remembered.
+    pub fn renamed(&mut self, id: &str, name: String) {
+        let v = &mut self.view;
+        let mut all = v.accounts.iter_mut().chain(&mut v.others);
+        if let Some(account) = all.find(|a| a.id == id) {
+            account.name = Some(name);
+        }
+        self.lines.clear();
+        let asked = self.asked.entry(id.to_string()).or_default();
+        asked.done_at = Some(DateTime::UNIX_EPOCH);
+    }
+
     /// The same for the notifications.
     pub fn turn_notifications(&mut self, on: bool) {
         self.view.is_quiet = !on;
@@ -701,10 +747,11 @@ impl App {
 
     /// An account is gone, or it is not and this is why.
     pub fn removed(&mut self, id: &str, failed: Option<String>) {
-        self.removing.remove(id);
+        let name = self.removing.remove(id);
+        let name = name.unwrap_or_else(|| numbered(id));
         match failed {
             Some(why) => self.say(why, false),
-            None => self.say(format!("{} is removed.", account_name(id)), true),
+            None => self.say(format!("{name} is removed."), true),
         }
     }
 
@@ -1302,6 +1349,10 @@ impl App {
     /// Puts text into the field, or the image that it is the path of. Without text it is no text that
     /// was copied: some terminals say so in this way.
     pub fn paste(&mut self, text: &str) -> Option<Do> {
+        if let Front::Naming(_, name) = &mut self.front {
+            add_to_name(name, text);
+            return None;
+        }
         self.go_to_field();
         if !self.is_field_in_front() {
             return None;
@@ -1365,7 +1416,7 @@ impl App {
         let last = self.images.keys().next_back().copied().unwrap_or(0);
         let n = last.max(self.view.last_image) + 1;
         self.images.insert(n, image);
-        self.insert(&name_of(n));
+        self.insert(&images::name_of(n));
     }
 
     fn insert(&mut self, text: &str) {
@@ -1418,6 +1469,9 @@ impl App {
             return Some(Do::Leave);
         }
         self.mark = None;
+        if let Front::Naming(of, name) = self.front.clone() {
+            return self.name_key(key, of, name);
+        }
         if self.names_key(key) {
             return None;
         }
@@ -1484,6 +1538,8 @@ impl App {
             Front::Settings(chosen) => self.settings_key(key.code, chosen),
             Front::Menu(chosen) => self.menu_key(key.code, chosen),
             Front::Asking(question) => self.question_key(key.code, question),
+            // It has its keys before all others.
+            Front::Naming(of, name) => self.name_key(key, of, name),
             Front::Keeper(row, want) => self.keeper_key(key.code, row, want),
             Front::Back(chosen) => self.back_key(key.code, chosen),
             Front::Sure(of, goes) => self.sure_key(key.code, of, goes),
@@ -1788,19 +1844,22 @@ impl App {
             return self.vendor_key(code);
         };
         // Of one that is on its way out nothing else can be changed.
-        let is_leaving = account.removal.is_some() || self.removing.contains(&id);
+        let is_leaving = account.removal.is_some() || self.removing.contains_key(&id);
         match code {
             KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right => self.step_tile(code),
             KeyCode::Char('a') => self.choose_tile(Some(ADD.to_string())),
             KeyCode::Char('x') if account.already_here => {
-                let name = account_name(&id);
+                let name = name_of(&account);
                 let words =
                     format!("{name} is signed in without hx. It can be turned off, not removed.");
                 self.say(words, false);
             }
-            KeyCode::Char('x') if self.removing.contains(&id) => {}
+            KeyCode::Char('x') if self.removing.contains_key(&id) => {}
             KeyCode::Char('x') if is_leaving => return Some(Do::Remove(id)),
             KeyCode::Char('x') => self.ask(Asks::Remove, id),
+            KeyCode::Char('r') if !is_leaving => {
+                self.front = Front::Naming(id, account.name.unwrap_or_default());
+            }
             KeyCode::Char(' ') if !is_leaving => {
                 if account.selected && who_with(&self.view, &id).is_some() {
                     self.ask(Asks::TurnOff, id);
@@ -1871,6 +1930,30 @@ impl App {
 
     fn ask(&mut self, asks: Asks, of: String) {
         self.front = Front::Asking(Question { asks, of, at: 0 });
+    }
+
+    /// While a name is typed every key is for it.
+    fn name_key(&mut self, key: KeyEvent, of: String, mut name: String) -> Option<Do> {
+        let [is_ctrl, is_alt] =
+            [KeyModifiers::CONTROL, KeyModifiers::ALT].map(|m| key.modifiers.contains(m));
+        (self.note, self.note_ends) = (None, None);
+        self.front = Front::Nothing;
+        match key.code {
+            KeyCode::Esc => return None,
+            KeyCode::Enter => {
+                let name = name.trim_end().to_string();
+                let before = self.account(&of)?.name.clone().unwrap_or_default();
+                return (name != before).then_some(Do::Rename { account: of, name });
+            }
+            KeyCode::Backspace => _ = name.pop(),
+            // Some terminals say AltGr as both.
+            KeyCode::Char(c) if is_ctrl == is_alt => {
+                add_to_name(&mut name, c.encode_utf8(&mut [0; 4]));
+            }
+            _ => {}
+        }
+        self.front = Front::Naming(of, name);
+        None
     }
 
     /// The key that leaves the accounts, and what it does.
@@ -1946,6 +2029,22 @@ impl App {
             KeyCode::Home => self.scroll.at = 0,
             KeyCode::End => self.scroll.at = self.scroll.max,
             _ => {}
+        }
+    }
+}
+
+/// Adds what is typed or pasted to a name, as much as fits: one line, and one space at a time.
+fn add_to_name(name: &mut String, more: &str) {
+    let space = |c: char| if c.is_whitespace() { ' ' } else { c };
+    let more: String = more.chars().map(space).collect();
+    for c in clean(&more).chars() {
+        if c == ' ' && (name.is_empty() || name.ends_with(' ')) {
+            continue;
+        }
+        name.push(c);
+        if width(name) > NAME_WIDE {
+            name.pop();
+            break;
         }
     }
 }
@@ -2161,6 +2260,12 @@ pub fn run_window(w: Window) -> io::Result<()> {
                 Ok(()) => app.turn(&account, is_on),
                 Err(e) => app.say(whole_line(&e), false),
             },
+            Some(Do::Rename { account, name }) => {
+                match accounts::rename(&outside.w.root, &account, &name) {
+                    Ok(()) => app.renamed(&account, name),
+                    Err(e) => app.say(whole_line(&e), false),
+                }
+            }
             Some(Do::Notify(on)) => match notices::turn(&outside.w.root, on) {
                 Ok(()) => app.turn_notifications(on),
                 Err(e) => app.say(whole_line(&plain(e)), false),
@@ -2386,11 +2491,17 @@ impl Outside {
         for account in app.to_ask() {
             let (root, tell) = (self.w.root.clone(), self.tell.clone());
             let look = self.look.clone();
+            let is_new = app.is_new.contains(&account.id);
             std::thread::spawn(move || {
                 std::thread::scope(|both| {
                     // Without an answer the last reading stays.
                     let _ = both.spawn(|| accounts::read_limits(&root, &account).is_ok());
-                    let address = accounts::address(&root, &account).ok().flatten();
+                    let whose = accounts::whose(&root, &account).ok().flatten();
+                    // Without it the name is not remembered, and that is all.
+                    let _ = whose
+                        .as_ref()
+                        .map(|whose| accounts::remember_name(&root, &account, whose, is_new));
+                    let address = whose.map(|whose| whose.address);
                     let _ = tell.send(News::Address(account.clone(), address));
                 });
                 let _ = look.send(());
@@ -2406,7 +2517,7 @@ impl Outside {
         let (root, project) = (self.w.root.clone(), self.w.project.clone());
         std::thread::spawn(move || {
             if let Do::Remove(id) = act {
-                let outcome = remove(&root, &id);
+                let outcome = remove(&root, &id, &view.name_of(&id));
                 let _ = tell.send(News::Removed(id, outcome, data::read(&root, &project)));
                 return;
             }
@@ -2481,9 +2592,9 @@ fn sign_in(
     Ok(done.map_err(|e| whole_line(&e)))
 }
 
-fn remove(root: &Path, id: &str) -> Result<(), String> {
+fn remove(root: &Path, id: &str, name: &str) -> Result<(), String> {
     accounts::remove(root, id, || is_at_work(root, id)).map_err(|e| {
-        let (name, why) = (account_name(id), last_line(&e));
+        let why = last_line(&e);
         format!("{name} is not removed yet: {why}. It is not used any more. Press x to try again.")
     })
 }
@@ -2534,6 +2645,7 @@ fn carry_out(
         Do::Leave
         | Do::SignIn { .. }
         | Do::Select { .. }
+        | Do::Rename { .. }
         | Do::Remove(_)
         | Do::AskModels
         | Do::Copy(_)
