@@ -722,6 +722,9 @@ fn a_proof_in_an_empty_folder_arrives_as_a_folder() {
     let place = Place::new("proof");
     let mut w = walk(&place, "proof", &["ChatGPT"]);
     w.sees(&["It is in the folder shop-prove-that-the-sum-of."]);
+    // The window stands in a folder that was made anew meanwhile.
+    fs::remove_dir(place.project()).unwrap();
+    fs::create_dir(place.project()).unwrap();
     w.clicks("It is in the folder");
     w.sees(&["t2.1, since the start 2 files, ", "step-2.txt +"]);
     let folder = place.top().join("shop-prove-that-the-sum-of");

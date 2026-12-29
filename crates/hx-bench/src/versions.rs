@@ -208,7 +208,9 @@ impl Versions {
     pub fn changes(&self, from: &str, to: &str) -> Result<Changes> {
         let diff = |shape: &[&str]| {
             let mut git = self.git();
-            git.args(["diff-tree", "-r", "-M", "--no-color"])
+            // The window can stand in a folder that is gone, and git starts in none of those.
+            git.current_dir(&self.home)
+                .args(["diff-tree", "-r", "-M", "--no-color"])
                 // An attribute can name a program that shows a file.
                 .args(["--no-ext-diff", "--no-textconv"])
                 .args(shape)
