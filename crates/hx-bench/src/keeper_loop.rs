@@ -174,6 +174,7 @@ impl Engine {
         keeper.end_taken_away(&mut self.records, now)?;
         keeper.watch_silence(&mut self.records, now, now_mono)?;
         keeper.see_to_calls(&mut self.records, now)?;
+        keeper.ask_who_is_back(now)?;
         let mut is_wanted = false;
         if self.has_room {
             is_wanted = keeper.start_keeper(&mut self.records, now, now_mono)?;
@@ -555,6 +556,18 @@ impl KeeperLoop {
         Ok(is_at_work || is_work_open(l, &all)? || is_waited_for)
     }
 
+    /// A session can say "signed out" only because the computer slept or had no connection. So the
+    /// tool is asked again after a rest, one in each pass: it can take half a minute.
+    fn ask_who_is_back(&self, now: DateTime<Utc>) -> Result<()> {
+        let tools = &self.config.tools;
+        let all = tools.accounts()?;
+        if let Some(account) = all.iter().find(|a| a.may_be_back(now)) {
+            let is_back = tools.is_signed_in(account).unwrap_or(false);
+            tools.change(&account.id, &mut |a| a.note_sign_in(is_back, now))?;
+        }
+        Ok(())
+    }
+
     fn watch_silence(
         &mut self,
         records: &mut Records,
@@ -608,16 +621,22 @@ impl KeeperLoop {
         let who = who_is_next(before.as_ref(), choice.as_ref());
         let (named, named_at) = before.map_or((None, None), |s| (s.next_keeper, s.named_at));
         let mut want = who.as_deref().and_then(Want::read);
-        let mut account = self.take_account(want.as_ref(), now)?;
-        // The owner is always heard: while that one cannot be used, any other serves.
-        if account.is_none() && want.take().is_some() {
-            account = self.take_account(None, now)?;
+        let mut picked = self.pick_account(want.as_ref(), now)?;
+        // The owner is always heard: while that one cannot be used, any other serves, and says so.
+        let (mut stands_in_for, mut stands_in_why) = (None, None);
+        if let Pick::Wait { why, .. } | Pick::Never(why) = &picked {
+            if let Some(wanted) = want.take() {
+                (stands_in_for, stands_in_why) = (Some(wanted.words()), Some(why.clone()));
+                picked = self.pick_account(None, now)?;
+            }
         }
-        let Some(account) = account else {
+        let Pick::Use(account) = picked else {
             return Ok(true);
         };
         let session = Session {
             why: Some(why),
+            stands_in_for,
+            stands_in_why,
             next_keeper: named,
             named_at,
             ..new_session(records, Role::Keeper, account, want)?
@@ -662,11 +681,15 @@ impl KeeperLoop {
 
     /// An account for the next session. `None`: it waits.
     fn take_account(&self, want: Option<&Want>, now: DateTime<Utc>) -> Result<Option<String>> {
-        let all = self.config.tools.accounts()?;
-        Ok(match pick(&all, &self.running(), want, now) {
+        Ok(match self.pick_account(want, now)? {
             Pick::Use(id) => Some(id),
             _ => None,
         })
+    }
+
+    fn pick_account(&self, want: Option<&Want>, now: DateTime<Utc>) -> Result<Pick> {
+        let all = self.config.tools.accounts()?;
+        Ok(pick(&all, &self.running(), want, now))
     }
 
     /// How many sessions of this goal use each account now.
@@ -953,6 +976,8 @@ fn new_session(
         effort: named.or(usual.map(str::to_string)),
         answered: None,
         in_place_of: None,
+        stands_in_for: None,
+        stands_in_why: None,
         tool_version: "unknown".to_string(),
         why: None,
         state: SessionState::Started,

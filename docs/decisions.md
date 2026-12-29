@@ -45,6 +45,7 @@ What the owner decided, and what follows from it, the newest last. Add a row whe
 | 2026-12-28 | Work on `develop` | changes go to `develop`, and `develop` to `main` once a big feature is ready. The checks on Linux and on a Mac run for what goes to `main` only | the owner: "let's have mac and linux CI running when mergin on main only, we'll then start working on a develop branch and only merge on main once we have a big feature ready to reduce costs" |
 | 2026-12-28 | The repository is public | with its whole history, its issues and its pull requests | the owner: "let's move to public then" |
 | 2026-12-28 | License | MIT, for everything in the repository | the owner: "go for MIT" |
+| 2026-12-29 | A lost sign-in is asked about again, and a keeper that stands in says so | one session that says "signed out" no longer takes an account away until the owner signs in: hx asks its tool again every 10 minutes. While the chosen keeper cannot serve, another one still answers, so that the owner is heard, and the chat says for whom and why. A builder's choice | the owner: "sometimes the accounts get logged off, or I pick gemini for the keeper and it's actually Astra". A session had begun while the computer slept, its tool could not reach its sign-in, and the account stayed out of use |
 
 ## The first version
 

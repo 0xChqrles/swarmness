@@ -152,6 +152,7 @@ pub fn account(id: &str, used: Option<f64>) -> Account {
         vendor,
         signed_in: true,
         signed_in_at: None,
+        signed_out_at: None,
         already_here: false,
         selected: true,
         stop: false,

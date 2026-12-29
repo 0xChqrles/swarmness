@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, TimeDelta, Utc};
-use hx_adapters::accounts::VENDORS;
+use hx_adapters::accounts::{place, Want, VENDORS};
 use hx_adapters::activity::{Activity, Changed, Step, StepState, Tokens, What};
 use hx_adapters::ProviderKind;
 use hx_bench::ask::clock;
@@ -21,7 +21,7 @@ use ratatui::text::{Line, Span};
 
 use super::data::View;
 use super::prose::prose;
-use super::screens::{account_name, first_line, tone_of_id, what_was_set};
+use super::screens::{account_name, first_line, tone_of_id, want_words, what_was_set};
 use crate::kit::ink;
 use crate::text::{clean, count, cut, fold, wrap};
 use crate::theme;
@@ -192,8 +192,8 @@ enum Thing<'a> {
     Goal(&'a str),
     Said(&'a Message),
     Woken(String),
-    /// Another model answered than the one that should have.
-    OtherModel(String),
+    /// Somebody else answered than the one who should have.
+    Other(String),
     Step(&'a Step, &'a str),
     /// Several files that were read one after the other.
     Read(Vec<&'a str>, bool),
@@ -312,11 +312,12 @@ pub(super) fn entries<'a>(v: &'a View, streams: &'a Streams) -> Vec<Entry<'a>> {
         }
         if let Some(activity) = activity.filter(|_| forgotten.is_none()) {
             let at = session.ended_at.unwrap_or(at).max(at);
-            if let Some(other) = other_model(streams, session) {
+            let others = other_model(streams, session).into_iter();
+            for other in others.chain(stands_in(session)) {
                 let other = Entry {
                     id: format!("{} {other}", session.id),
                     is_now: false,
-                    what: Thing::OtherModel(other),
+                    what: Thing::Other(other),
                 };
                 all.push((at, other));
             }
@@ -453,7 +454,7 @@ fn done(work: &[Entry]) -> (Option<(TimeDelta, u64)>, Vec<String>) {
             Thing::Goal(_)
             | Thing::Said(_)
             | Thing::Woken(_)
-            | Thing::OtherModel(_)
+            | Thing::Other(_)
             | Thing::Work(..) => {}
         }
     }
@@ -506,6 +507,21 @@ pub(super) fn other_model(streams: &Streams, session: &Session) -> Option<String
     }
     let (model, of) = session.answered.zip(session.in_place_of)?;
     Some(clean(&format!("{model} answered in place of {of}.")))
+}
+
+/// `ChatGPT 1 stands in for Antigravity, big-6: Antigravity 1 is signed out.`
+fn stands_in(session: &Session) -> Option<String> {
+    let wanted = Want::read(session.stands_in_for.as_deref()?)?;
+    // The accounts by the names that the owner reads.
+    let named = |word: &str| match place(word) {
+        Some(_) => account_name(word),
+        None => word.to_string(),
+    };
+    let why = session.stands_in_why.as_deref().unwrap_or_default();
+    let why: Vec<String> = why.split(' ').map(named).collect();
+    let (who, wanted) = (account_name(&session.account), want_words(wanted));
+    let words = format!("{who} stands in for {wanted}: {}.", why.join(" "));
+    Some(clean(&words))
 }
 
 /// What a session does right now, in a few words.
@@ -692,7 +708,7 @@ impl Page<'_> {
                 lines.extend(marked("● ", ink(tone), prose(&m.text, self.width - 2)));
             }
             Thing::Woken(why) => lines.extend(self.note(&format!("Woken: {why}"), faint)),
-            Thing::OtherModel(words) => lines.extend(self.note(words, faint)),
+            Thing::Other(words) => lines.extend(self.note(words, faint)),
             Thing::Step(step, account) => lines.extend(self.step(step, account, is_running)),
             Thing::Read(paths, failed) => lines.extend(self.read(paths, *failed, is_running)),
             Thing::Over(session, tokens) => lines.extend(self.over(session, *tokens)),
@@ -758,7 +774,7 @@ impl Page<'_> {
             _ => None,
         };
         let other = work.iter().rev().find_map(|e| match &e.what {
-            Thing::OtherModel(words) => Some(Line::styled(words.clone(), faint)),
+            Thing::Other(words) => Some(Line::styled(words.clone(), faint)),
             _ => None,
         });
         let under = other

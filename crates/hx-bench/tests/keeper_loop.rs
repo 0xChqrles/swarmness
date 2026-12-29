@@ -140,6 +140,8 @@ struct FakeTools {
     effort: Mutex<Option<String>>,
     /// While a test holds it, no tool says which models it has.
     is_slow: Mutex<()>,
+    /// The accounts whose tool says that they are signed in, when it is asked again.
+    back: Mutex<Vec<String>>,
     /// The owner takes this account away while a session of it is being started.
     taken_at_start: Mutex<Option<String>>,
     clock: Arc<TestClock>,
@@ -201,6 +203,10 @@ impl Tools for FakeTools {
             model("big", "Big 5", &["low", "high"]),
             model("old", "old", &[]),
         ])
+    }
+
+    fn is_signed_in(&self, a: &Account) -> Result<bool, AdapterError> {
+        Ok(self.back.lock().unwrap().contains(&a.id))
     }
 
     fn change(&self, id: &str, how: &mut dyn FnMut(&mut Account)) -> Result<Account, AdapterError> {
@@ -274,6 +280,7 @@ impl Rig {
             },
             signed_in: true,
             signed_in_at: None,
+            signed_out_at: None,
             already_here: false,
             selected: true,
             stop: false,
@@ -286,6 +293,7 @@ impl Rig {
             choice: Mutex::default(),
             effort: Mutex::default(),
             is_slow: Mutex::default(),
+            back: Mutex::default(),
             taken_at_start: Mutex::default(),
             accounts: Mutex::new(accounts.iter().map(account).collect()),
             clock: clock.clone(),
@@ -1271,6 +1279,43 @@ fn a_session_from_before_the_sign_in_does_not_sign_the_account_out_again() {
     let again = r.worker("t2").or(r.worker("t1")).unwrap();
     r.end_as(&again, signed_out());
     assert!(!r.tools.accounts().unwrap()[0].signed_in);
+}
+
+/// The tool of a computer that slept, or was offline, said that it is signed out. Another keeper stands
+/// in and says for whom, and the chosen one comes back without the owner.
+#[test]
+fn a_keeper_whose_sign_in_was_only_out_of_reach_comes_back() {
+    let mut r = Rig::new(&["agy-1", "codex-1"]);
+    *r.tools.choice.lock().unwrap() = Some(KeeperChoice {
+        who: Some("agy/big".to_string()),
+        at: r.clock.now(),
+    });
+    r.tick();
+    let chosen = r.keeper().unwrap();
+    assert_eq!((&*chosen.account, chosen.stands_in_for), ("agy-1", None));
+    r.end_as(&r.keeper().unwrap(), signed_out());
+
+    let other = r.keeper().unwrap();
+    assert_eq!((&*other.account, &other.model), ("codex-1", &None));
+    assert_eq!(other.stands_in_for.as_deref(), Some("agy/big"));
+    assert_eq!(other.stands_in_why.as_deref(), Some("agy-1 is signed out"));
+    // Its tool is asked after a rest, and again after another one.
+    r.pass(11);
+    assert!(!r.tools.accounts().unwrap()[0].signed_in);
+    r.tools.back.lock().unwrap().push("agy-1".to_string());
+    r.pass(5);
+    assert!(!r.tools.accounts().unwrap()[0].signed_in);
+    r.pass(6);
+    assert!(r.tools.accounts().unwrap()[0].signed_in);
+
+    r.owner_says("Who are you?");
+    r.end_keeper();
+    let back = r.keeper().unwrap();
+    assert_eq!(
+        (&*back.account, back.model.as_deref()),
+        ("agy-1", Some("big"))
+    );
+    assert_eq!((back.stands_in_for, back.stands_in_why), (None, None));
 }
 
 #[test]

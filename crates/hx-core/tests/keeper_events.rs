@@ -592,9 +592,10 @@ fn a_session_on_an_old_record_can_be_read() {
     let old = sessions(&h.l).unwrap().remove(0);
     assert_eq!((&old.effort, old.asked_effort()), (&None, None));
     assert_eq!((old.answered, old.in_place_of), (None, None));
+    assert_eq!((old.stands_in_for, old.stands_in_why), (None, None));
 
-    let more =
-        json!({"effort": "high", "is_usual_effort": true, "answered": "b-1", "in_place_of": "a-1"});
+    let more = json!({"effort": "high", "is_usual_effort": true, "answered": "b-1", "in_place_of": "a-1",
+        "stands_in_for": "agy/a-1", "stands_in_why": "agy-1 is signed out"});
     h.l.append("session.changed", "runner", session(more))
         .unwrap();
     let new = sessions(&h.l).unwrap().remove(0);
@@ -604,4 +605,6 @@ fn a_session_on_an_old_record_can_be_read() {
     );
     assert_eq!(new.answered.as_deref(), Some("b-1"));
     assert_eq!(new.in_place_of.as_deref(), Some("a-1"));
+    assert_eq!(new.stands_in_for.as_deref(), Some("agy/a-1"));
+    assert_eq!(new.stands_in_why.as_deref(), Some("agy-1 is signed out"));
 }
