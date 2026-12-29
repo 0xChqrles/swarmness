@@ -1007,6 +1007,19 @@ fn the_history_shows_the_files_and_what_changed() {
     assert!(words(&mut a).contains("Settings + Dashboard It was wrong."));
     press(&mut a, &[KeyCode::Esc]);
     assert_eq!(enter(&mut a), Some(Do::Read("o2".into())));
+    // What is chosen stays chosen when a new set comes, also behind the files.
+    let mut b = app(h.view());
+    choose(&mut b, "Instruments");
+    press(&mut b, &[KeyCode::Down; 2]);
+    let mut more = h.view();
+    more.instruments.push(more.instruments[4].clone());
+    b.show(more.clone());
+    assert_eq!(enter(&mut b), Some(Do::Read("o3".into())));
+    b.show_papers("Its files.".to_string());
+    more.instruments.push(more.instruments[4].clone());
+    b.show(more);
+    press(&mut b, &[KeyCode::Esc]);
+    assert_eq!(enter(&mut b), Some(Do::Read("o3".into())));
     // Once none is in use, it says so, and why.
     let mut none = h.view();
     none.instruments.truncate(2);

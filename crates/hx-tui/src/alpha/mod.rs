@@ -465,6 +465,10 @@ impl App {
         if self.view.home != view.home {
             self.lines.clear();
             self.tail = Tail::default();
+        } else if let Front::History(chosen) | Front::Papers(_, chosen) = &mut self.front {
+            // The newest stands first, so a new one moves the others.
+            let before = self.view.instruments.len();
+            *chosen += view.instruments.len().saturating_sub(before);
         }
         self.view = view;
         self.has_view = true;

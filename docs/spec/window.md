@@ -111,7 +111,7 @@ Under the talk stand the [sentence](#the-sentence), with the time and the tokens
 
 **Settings.** The keeper, `Stop` or `Go on`, `Open the dashboard` or `Ask for a dashboard`, `Instruments` once there is a set, `End this, start something new` (it cannot be undone, so its words say it), `Leave, work goes on`. What is chosen stays chosen when a row appears; when it is gone, Enter does nothing.
 
-**Instruments**, a page of the settings, where Esc leads back to. Under its name stands why a service is down, in at most half of the room. Then every set, the newest first, each with its name, its time and the text that came with it, those of dropped ones too. Enter on one shows what changed since the set before of the same name, as `diff -ru` says it, and then its files as text. A link is shown as `-> ` and where it leads, and is not followed: it may lead out of the instrument. It only reads. The owner: "I just have to be aware of that, but I'm not accepting or refusing at harness level, but at the agent level".
+**Instruments**, a page of the settings, where Esc leads back to. Under its name stands why a service is down, in at most half of the room. Then every set, the newest first, each with its name, its time and the text that came with it, those of dropped ones too. What is chosen stays chosen when a new one comes. Enter on one shows what changed since the set before of the same name, as `diff -ru` says it, and then its files as text. A link is shown as `-> ` and where it leads, and is not followed: it may lead out of the instrument. It only reads. The owner: "I just have to be aware of that, but I'm not accepting or refusing at harness level, but at the agent level".
 
 ### What is watched
 
