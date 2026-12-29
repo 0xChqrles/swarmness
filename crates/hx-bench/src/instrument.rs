@@ -184,6 +184,8 @@ pub(crate) fn program(
         .env("USER", env.user)
         .env("LANG", env.lang)
         .envs(env.session)
+        // One that starts `claude` is not billed apart from the plan either.
+        .env("CLAUDE_CODE_DISABLE_FAST_MODE", "1")
         .env("HX_DATA", &data)
         .current_dir(&data)
         .stdin(Stdio::null())

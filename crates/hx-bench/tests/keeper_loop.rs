@@ -2942,7 +2942,7 @@ fn a_call_gets_what_it_is_given_as_it_is() {
     r.tick();
     let keeper = r.keeper().unwrap();
     let run = "#!/bin/sh\necho \"$HX_DATA\"\necho \"$HX_CALL\"\npwd\necho \"$HX_VERSION\"\n\
-               cat n\nprintf '<%s>' \"$@\"\necho\ncat\n";
+               echo \"fast $CLAUDE_CODE_DISABLE_FAST_MODE\"\ncat n\nprintf '<%s>' \"$@\"\necho\ncat\n";
     r.instrument(&keeper, "bench", &[("run", run)]);
     let given = ["--fast", "two words", "", "--", "--version", "*", "$HOME\n"];
     let line = [
@@ -2962,7 +2962,7 @@ fn a_call_gets_what_it_is_given_as_it_is() {
     let given: String = given.iter().map(|word| format!("<{word}>")).collect();
     assert_eq!(
         printed,
-        format!("{}t0\n4\n{given}\none\n  two\n", places.concat())
+        format!("{}t0\nfast 1\n4\n{given}\none\n  two\n", places.concat())
     );
     // The folder stays, without the copy.
     assert!(dir.is_dir() && !copy.exists());
