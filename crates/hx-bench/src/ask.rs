@@ -988,8 +988,12 @@ impl KeeperLoop {
             }
             let its = |s: &Session| s.task.as_deref() == Some(id);
             for session in sessions(l)?.into_iter().filter(its) {
-                let live = self.live.get(&session.id).map(|live| live.as_it_is());
-                out += &session_line(&live.unwrap_or(session.clone()));
+                let live = self.live.get(&session.id);
+                let as_it_is = live.map(|live| live.as_it_is());
+                out += &session_line(&as_it_is.unwrap_or(session.clone()));
+                if let Some(retry) = live.and_then(|live| live.retry) {
+                    out += &format!("  {retry}: its tool gets no answer\n");
+                }
                 if let Some(record) = self.record_of(records, &session.id) {
                     out += &format!("  its record: {}\n", record.display());
                 }

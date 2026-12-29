@@ -1,6 +1,9 @@
 //! What a window shows of a session (`docs/spec/tools.md`). Every stream here is made up.
 
+use std::io::Write;
+
 use hx_adapters::activity::{Activity, Changed, Step, StepState, Tokens, What};
+use hx_adapters::stream::{Lines, Retry};
 use hx_adapters::{parse_agy_stream, NormalEventKind, ProviderKind, TestClock};
 use serde_json::{json, Value};
 use StepState::{Done, Failed, Running};
@@ -485,4 +488,76 @@ fn a_step_stays_small() {
         take(&mut seen, &[agy(1, "ACTIVE", "agent_response", words)]);
     }
     assert_eq!(seen.steps, [step(said(cut), Running)]);
+}
+
+#[test]
+fn a_retry_is_known_until_something_else_comes() {
+    let retry = |error: &str| {
+        json!({"type": "system", "subtype": "api_retry", "attempt": 54, "max_retries": 299,
+            "error": error})
+    };
+    let mut limit = retry("rate_limit");
+    limit["usage_limit"] = json!({"resets_at": 1_800_000_000});
+    let error = |message: &str| json!({"type": "error", "message": message});
+    let codex_says = json!({"type": "item.completed",
+        "item": {"id": "i", "type": "agent_message", "text": "Reconnecting... 4/5"}});
+    let (claude, codex) = (ProviderKind::Claude, ProviderKind::Codex);
+    for (vendor, line, shown) in [
+        (claude, retry("unknown"), Some("Retrying, try 54")),
+        (claude, retry("rate_limit"), Some("Retrying, try 54")),
+        (
+            claude,
+            json!({"type": "system", "subtype": "api_retry"}),
+            Some("Retrying"),
+        ),
+        // It waits for the limit of its plan.
+        (claude, limit, None),
+        (claude, json!({"type": "system", "subtype": "init"}), None),
+        (claude, error("Reconnecting... 4/5 (timeout)"), None),
+        (
+            codex,
+            error("Reconnecting... 4/5 (timeout)"),
+            Some("Retrying, try 4"),
+        ),
+        (codex, error("Reconnecting..."), Some("Retrying")),
+        (codex, error("stream disconnected"), None),
+        (codex, codex_says, None),
+        (codex, retry("unknown"), None),
+        (ProviderKind::Agy, retry("unknown"), None),
+    ] {
+        let retry = Retry::of(vendor, &line);
+        let words = retry.map(|r| r.to_string());
+        assert_eq!(words.as_deref(), shown, "{vendor}: {line}");
+        let mut seen = Activity::new(vendor);
+        take(&mut seen, &[line]);
+        assert_eq!(seen.retry, retry);
+        take(&mut seen, &[json!({"type": "tomorrow"})]);
+        assert_eq!(seen.retry, None);
+    }
+}
+
+#[test]
+fn a_growing_file_gives_each_line_once_and_whole() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("stream");
+    let mut lines = Lines::default();
+    let mut read = || {
+        let mut all = Vec::new();
+        lines.read(&path, |line| all.push(line.to_string()));
+        all
+    };
+    assert!(read().is_empty(), "there is no file yet");
+    let mut file = std::fs::File::create(&path).unwrap();
+    // The second write ends within a letter.
+    let (start, end) = "deux é\n".as_bytes().split_at(6);
+    for (more, whole) in [
+        (&b"one\n\ntw"[..], &["one", ""][..]),
+        (b"", &[]),
+        (b"o\n", &["two"]),
+        (start, &[]),
+        (end, &["deux é"]),
+    ] {
+        file.write_all(more).unwrap();
+        assert_eq!(read(), whole);
+    }
 }

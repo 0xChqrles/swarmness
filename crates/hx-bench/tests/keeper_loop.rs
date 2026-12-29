@@ -384,6 +384,14 @@ impl Rig {
         }
     }
 
+    /// The tool of a session prints this.
+    fn prints(&self, session: &Session, text: &str) {
+        let raw = self.home.join("sessions").join(&session.id);
+        let mut file = fs::OpenOptions::new();
+        let file = file.append(true).open(raw.join("raw/stdout.jsonl"));
+        file.unwrap().write_all(text.as_bytes()).unwrap();
+    }
+
     fn sessions(&self) -> Vec<Session> {
         sessions(self.l()).unwrap()
     }
@@ -1931,6 +1939,91 @@ fn a_silent_worker_wakes_the_keeper_once_and_goes_on() {
     write(&raw, "raw/stdout.jsonl", "a line\n");
     r.pass(46);
     assert!(r.keeper().is_some());
+}
+
+/// As the tools were seen to write it.
+fn retries(n: i64) -> String {
+    let line = json!({"type": "system", "subtype": "api_retry", "attempt": n, "max_retries": 299,
+        "error": "unknown"});
+    format!("{line}\n")
+}
+
+#[test]
+fn a_worker_that_only_retries_wakes_the_keeper_once() {
+    let mut r = Rig::new(&["claude-1", "claude-2"]);
+    r.open(&[&["Long work."]]);
+    let worker = r.worker("t1").unwrap();
+    r.pass(30);
+    // It got through after one try, and thinks: that is no long time of trying.
+    r.prints(&worker, "{\"type\":\"assistant\"}\n");
+    r.prints(&worker, &retries(1));
+    r.pass(30);
+    assert!(r.keeper().is_none());
+    r.prints(&worker, "{\"type\":\"assistant\"}\n");
+    for n in 0..15 {
+        r.prints(&worker, &retries(n));
+        r.pass(1);
+        assert!(r.keeper().is_none(), "{n}");
+    }
+    // A line that is not whole yet is nothing, and then it is one more try.
+    let last = retries(54);
+    let (start, end) = last.split_at(20);
+    r.prints(&worker, start);
+    r.pass(1);
+    assert!(r.keeper().is_none());
+    r.prints(&worker, end);
+    r.pass(1);
+    let keeper = r.keeper().unwrap();
+    let why = "t1 has only been retrying for a long time: its tool gets no answer";
+    assert_eq!(keeper.why.as_deref(), Some(why));
+    let seen = r.asks(&keeper, &["look", "t1"]);
+    assert!(
+        seen.contains("  Retrying, try 54: its tool gets no answer\n"),
+        "{seen}"
+    );
+    r.end_keeper();
+    for n in 55..155 {
+        r.prints(&worker, &retries(n));
+        r.pass(1);
+    }
+    assert!(r.keeper().is_none(), "it is told once");
+
+    // It got through, and later it is cut off again.
+    r.prints(&worker, "{\"type\":\"assistant\"}\n");
+    r.pass(1);
+    for n in 0..17 {
+        r.prints(&worker, &retries(n));
+        r.pass(1);
+    }
+    assert_eq!(r.keeper().unwrap().why.as_deref(), Some(why));
+}
+
+#[test]
+fn a_worker_that_waits_for_the_limit_of_its_plan_is_at_work() {
+    let mut r = Rig::new(&["claude-1", "claude-2"]);
+    r.open(&[&["Long work."]]);
+    let worker = r.worker("t1").unwrap();
+    let line = json!({"type": "system", "subtype": "api_retry", "attempt": 1,
+        "error": "rate_limit", "usage_limit": {"resets_at": 1_800_000_000}});
+    for _ in 0..60 {
+        r.prints(&worker, &format!("{line}\n"));
+        r.pass(1);
+    }
+    assert!(r.keeper().is_none());
+}
+
+#[test]
+fn a_keeper_that_only_retries_is_ended_like_a_silent_one() {
+    let mut r = Rig::new(&["codex-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    for n in 0..120 {
+        assert_eq!(r.sessions().len(), 1, "{n}");
+        let line = json!({"type": "error", "message": "Reconnecting... 4/5 (timeout)"});
+        r.prints(&keeper, &format!("{line}\n"));
+        r.pass(1);
+    }
+    assert_eq!(r.sessions()[0].end, Some(SessionEnd::Silent));
 }
 
 #[test]
