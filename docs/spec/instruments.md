@@ -70,7 +70,7 @@ With less than 1 GB free on the disk no call and no service is started.
 ## Services
 
 - A service that ends is started again after 10 seconds. After a crash of hx, and when the owner goes on after a stop, it is started again too.
-- Its address is `http://localhost:$PORT`. When another program answers there, the service cannot start, or it has ended with another exit code than 0, `services/NAME/trouble` says so in one sentence until it is started again. The [window](window.md#what-is-watched) says that it is down then, and `./ask look NAME` shows the sentence. One that ends well is not down: it may only have to look now and then.
+- Its address is `http://localhost:$PORT`. When another program answers there, the service cannot start, or it has ended with another exit code than 0, `services/NAME/trouble` says so in one sentence until it is started again, and after an error until it has then run for 10 seconds: one that breaks at every start stays down. The [window](window.md#what-is-watched) says that it is down then, and `./ask look NAME` shows the sentence. One that ends well is not down: it may only have to look now and then.
 - What it prints wakes nobody. `./ask look NAME` shows the end of it.
 - **It ends for good** when the instrument is dropped, when the owner stops the goal, and when the goal is over. Then hx starts the program `stop` and waits for its end, at most 2 minutes, before it ends the service. An instrument with a `stop` and no `serve` gets this too. Everything else goes on meanwhile. When the instrument comes back in use before that is over, the ending is finished first.
 - When the engine is ended by a signal or breaks, services are ended without `stop`.

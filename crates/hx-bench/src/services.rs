@@ -34,6 +34,8 @@ pub(crate) struct Service {
     serve: Option<Child>,
     /// After a start: before this time there is no other one.
     again_at: Option<StdDuration>,
+    /// Its last run ended with an error, and the one after it has not lasted yet.
+    is_broken: bool,
     /// Its `stop`, and when hx waits for it no longer. The rest ends after it.
     stop: Option<(Child, StdDuration)>,
 }
@@ -45,6 +47,7 @@ impl Service {
             set: set.id.clone(),
             serve: None,
             again_at: None,
+            is_broken: false,
             stop: None,
         }
     }
@@ -209,16 +212,24 @@ impl Service {
         has_room: bool,
         mono: StdDuration,
     ) -> Result<()> {
+        let trouble = self.desk.join("trouble");
         if let Some(child) = &mut self.serve {
             let Some(status) = child.try_wait()? else {
+                if self.is_broken && self.again_at.is_none_or(|at| at <= mono) {
+                    self.is_broken = false;
+                    remove(&trouble)?;
+                }
                 return Ok(());
             };
             self.end_now();
             self.again_at = Some(mono + AGAIN_AFTER);
-            // One that ends well may only have to look now and then.
-            if !status.success() {
+            self.is_broken = !status.success();
+            if self.is_broken {
                 let words = format!("The {name} {}. I start it again.", how_it_ended(status));
-                atomic_write_bytes(&self.desk.join("trouble"), words.as_bytes())?;
+                atomic_write_bytes(&trouble, words.as_bytes())?;
+            } else {
+                // One that ends well may only have to look now and then.
+                remove(&trouble)?;
             }
         }
         let file = instrument_dir(records, &self.set).join("serve");
@@ -240,13 +251,18 @@ impl Service {
             match start() {
                 Ok(child) => {
                     self.serve = Some(child);
-                    return remove(&desk.join("trouble"));
+                    // One that breaks at every start would come and go in the window.
+                    return match self.is_broken {
+                        true => Ok(()),
+                        false => remove(&trouble),
+                    };
                 }
                 Err(e) => format!("The {name} could not be started: {}.", plain(e)),
             }
         };
         fs::create_dir_all(desk)?;
-        atomic_write_bytes(&desk.join("trouble"), words.as_bytes())
+        self.is_broken = false;
+        atomic_write_bytes(&trouble, words.as_bytes())
     }
 
     /// One look at an instrument that goes out of use: first its `stop`, then the rest. `true` when

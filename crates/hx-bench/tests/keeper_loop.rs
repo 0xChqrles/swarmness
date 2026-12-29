@@ -3964,7 +3964,8 @@ fn a_service_that_ends_is_started_again_after_ten_seconds() {
     assert_eq!(r.service_says("page", "hello"), "it is up");
 
     // One that ends at once does not come back at once.
-    let broken = "#!/bin/sh\necho x >> starts\necho broken >&2\nexit 1\n";
+    let broken = "#!/bin/sh\necho x >> starts\necho broken >&2\n\
+                  while [ -e works ]; do sleep 0.02; done\nexit 1\n";
     r.instrument(&keeper, "page", &[("serve", broken)]);
     let starts = r.data("page").join("starts");
     let count = || {
@@ -3985,9 +3986,18 @@ fn a_service_that_ends_is_started_again_after_ten_seconds() {
     let words = "The page failed, exit code 1. I start it again.";
     assert_eq!(fs::read_to_string(&trouble).unwrap(), words);
     assert!(look.contains(words), "{look}");
+    // A start is no proof that it works, so the word does not come and go with each.
+    fs::write(r.data("page").join("works"), "").unwrap();
     r.clock.advance_secs(11);
     r.until("it has started again", |_| count() == 2);
+    assert_eq!(fs::read_to_string(&trouble).unwrap(), words);
+    r.clock.advance_secs(11);
+    r.pass(1);
+    assert!(!trouble.exists());
 
+    // One that is down is that no more once it is taken out of use.
+    fs::remove_file(r.data("page").join("works")).unwrap();
+    r.until("it is down again", |_| trouble.exists());
     r.asks(&keeper, &["instrument", "page", "--drop", "Enough."]);
     r.pass(2);
     assert_eq!(count(), 2);
