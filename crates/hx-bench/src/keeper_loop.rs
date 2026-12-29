@@ -894,8 +894,12 @@ impl KeeperLoop {
         if let Some(whole) = whole {
             fs::write(folder.join("talk.md"), whole)?;
         }
-        // Later its own notes know of it. They are empty again when the owner went back to the start.
-        let is_new = last_whole_wake(ledger)?.is_none() || !has_text(&folder.join("notes.md"));
+        // Later its own notes know of it, unless the owner went back: then they are older ones.
+        let knows = match last_whole_wake(ledger)? {
+            Some(last) => went_back(ledger, last.started_at)?.is_none(),
+            None => false,
+        };
+        let is_new = !knows || !has_text(&folder.join("notes.md"));
         let earlier = left_before(&self.config.work).filter(|_| is_new);
         let since = session.why.as_deref().unwrap_or_default();
         let accounts = self.how_they_stand(&self.config.tools.accounts()?, now);

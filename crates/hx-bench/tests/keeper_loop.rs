@@ -3593,6 +3593,41 @@ fn the_keeper_of_a_new_goal_hears_what_an_earlier_one_left() {
     assert!(r.prompt(&r.keeper().unwrap()).contains(&told));
 }
 
+/// The notes that are put back can be those of a keeper that was cut off and wrote nothing of it.
+#[test]
+fn an_earlier_goal_is_named_again_when_the_owner_goes_back() {
+    let mut first = Rig::new(&["claude-1", "claude-2"]);
+    first.tick();
+    write(&first.work, "keeper/notes.md", "bench prints the number");
+    first.owner(OwnerDecision::End).unwrap();
+    first.run(false);
+
+    let mut r = first.beside("shop");
+    let names_it = |r: &Rig| {
+        let prompt = r.prompt(&r.keeper().unwrap());
+        prompt.contains("An earlier goal of this project left")
+    };
+    r.tick();
+    write(&r.work, "keeper/notes.md", "I begin");
+    let keeper = r.keeper().unwrap();
+    r.end_as(&keeper, limit(r.clock.now() + Duration::hours(3)));
+    r.owner_says("Which one?");
+    let here = messages(r.l()).unwrap().pop().unwrap().id;
+    write(&r.work, "keeper/notes.md", "the earlier goal has a bench");
+    r.end_keeper();
+    r.tick();
+    assert!(!names_it(&r));
+    r.owner_goes_back(&here, "This one.").unwrap();
+    r.tick();
+    let notes = fs::read_to_string(r.work.join("keeper/notes.md")).unwrap();
+    assert_eq!(notes, "I begin");
+    assert!(names_it(&r));
+    r.end_keeper();
+    r.owner_says("Go on.");
+    r.tick();
+    assert!(!names_it(&r));
+}
+
 #[test]
 fn an_earlier_goal_that_left_nothing_is_not_named() {
     let mut first = Rig::new(&["claude-1"]);
