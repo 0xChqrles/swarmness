@@ -61,4 +61,4 @@ With an engine it writes a request, `control/outbox/<id>.json`, with `v`, `id`, 
 
 **A read** never writes in the home of the goal. It opens the view read-only when that fits the events. While an engine runs the view may be behind for an instant, so the read tries again for 0.3 s. Else it makes a view of its own from the events, in a folder that is removed afterwards.
 
-**Windows and engines of two versions** meet after an update: the engine that runs is the old one until the goal is stopped and goes on. So a request keeps its shape, and a field that is gone is still accepted.
+**Windows and engines of two versions** meet after an update: the engine that runs is the old one until the goal is stopped and goes on. So a request keeps its shape, and a field that is gone is still accepted. What only the new one knows waits for that: an engine from before images gives the keeper `[image 1]` without the folder.
