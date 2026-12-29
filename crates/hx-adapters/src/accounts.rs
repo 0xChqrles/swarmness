@@ -763,14 +763,15 @@ pub fn remove(root: &Path, id: &str, is_at_work: impl Fn() -> bool) -> Result<()
             ..account
         };
         write_account(root, &account)?;
-        let is_it = |who: &str| Want::read(who).is_some_and(|w| w.account.as_deref() == Some(id));
-        let keeper = keeper_choice(root)?.and_then(|choice| choice.who);
-        if keeper.is_some_and(|who| is_it(&who)) {
-            let anyone = KeeperChoice {
-                who: None,
+        let keeper = keeper_choice(root)?.and_then(|choice| Want::read(&choice.who?));
+        if let Some(mut want) = keeper.filter(|w| w.account.as_deref() == Some(id)) {
+            // Another account of the same vendor can be that keeper, and no other one.
+            want.account = None;
+            let choice = KeeperChoice {
+                who: Some(want.words()),
                 at: Utc::now(),
             };
-            write_json(&root.join("keeper.json"), &anyone)?;
+            write_json(&root.join("keeper.json"), &choice)?;
         }
         Ok(account)
     })?;

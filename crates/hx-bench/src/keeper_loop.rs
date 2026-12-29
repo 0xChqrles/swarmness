@@ -620,23 +620,14 @@ impl KeeperLoop {
         let before = last_keeper(records.ledger())?;
         let who = who_is_next(before.as_ref(), choice.as_ref());
         let (named, named_at) = before.map_or((None, None), |s| (s.next_keeper, s.named_at));
-        let mut want = who.as_deref().and_then(Want::read);
-        let mut picked = self.pick_account(want.as_ref(), now)?;
-        // The owner is always heard: while that one cannot be used, any other serves, and says so.
-        let (mut stands_in_for, mut stands_in_why) = (None, None);
-        if let Pick::Wait { why, .. } | Pick::Never(why) = &picked {
-            if let Some(wanted) = want.take() {
-                (stands_in_for, stands_in_why) = (Some(wanted.words()), Some(why.clone()));
-                picked = self.pick_account(None, now)?;
-            }
-        }
-        let Pick::Use(account) = picked else {
-            return Ok(true);
+        let want = who.as_deref().and_then(Want::read);
+        // Nobody answers in the place of the one that was picked: the window says that it is out. When
+        // only the owner can change that, nothing comes by itself.
+        let Some(account) = self.take_account(want.as_ref(), now)? else {
+            return Ok(want.is_none_or(|want| want.can_be_met(&all)));
         };
         let session = Session {
             why: Some(why),
-            stands_in_for,
-            stands_in_why,
             next_keeper: named,
             named_at,
             ..new_session(records, Role::Keeper, account, want)?
@@ -681,15 +672,11 @@ impl KeeperLoop {
 
     /// An account for the next session. `None`: it waits.
     fn take_account(&self, want: Option<&Want>, now: DateTime<Utc>) -> Result<Option<String>> {
-        Ok(match self.pick_account(want, now)? {
+        let all = self.config.tools.accounts()?;
+        Ok(match pick(&all, &self.running(), want, now) {
             Pick::Use(id) => Some(id),
             _ => None,
         })
-    }
-
-    fn pick_account(&self, want: Option<&Want>, now: DateTime<Utc>) -> Result<Pick> {
-        let all = self.config.tools.accounts()?;
-        Ok(pick(&all, &self.running(), want, now))
     }
 
     /// How many sessions of this goal use each account now.
@@ -976,8 +963,6 @@ fn new_session(
         effort: named.or(usual.map(str::to_string)),
         answered: None,
         in_place_of: None,
-        stands_in_for: None,
-        stands_in_why: None,
         tool_version: "unknown".to_string(),
         why: None,
         state: SessionState::Started,

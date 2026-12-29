@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
-use hx_adapters::accounts::{pick, shown, usual_effort, Account, Pick, Want, FAILED_LAST, VENDORS};
+use hx_adapters::accounts::{pick, shown, usual_effort, Account, Pick, Want};
+use hx_adapters::accounts::{FAILED_LAST, LIMIT_REACHED, VENDORS};
 use hx_adapters::ProviderKind;
 use hx_bench::ask::clock;
 use hx_bench::services::address;
@@ -76,6 +77,8 @@ pub fn sentence(v: &View, now: DateTime<Utc>) -> String {
 pub(super) enum Offers {
     GoOn,
     SignIn(String),
+    /// The keeper is out. What is typed is not sent before there is one.
+    PickKeeper,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,6 +104,9 @@ pub(super) fn standing(v: &View, now: DateTime<Utc>) -> Standing {
     }
     if let Some(trouble) = &v.trouble {
         return blocked(trouble.clone(), "", None);
+    }
+    if let Some(blocked) = keeper_out(v, now) {
+        return blocked;
     }
     let waits = is_interrupted(v);
     if let Some(says) = at_work(v) {
@@ -139,6 +145,37 @@ fn blocked(says: String, asks: &'static str, offers: Option<Offers>) -> Standing
         mood: Mood::Blocked,
         offers,
     }
+}
+
+/// Why the keeper that was picked cannot serve. Nobody else answers in its place. One that is at work
+/// can still be spoken to.
+fn keeper_out(v: &View, now: DateTime<Utc>) -> Option<Standing> {
+    let want = v.keeper.as_deref().and_then(Want::read)?;
+    if v.accounts.is_empty() || keeper_at_work(v).is_some() {
+        return None;
+    }
+    let who = who_words(&want);
+    let (why, asks) = if !want.can_be_met(&v.accounts) {
+        let asks = "Enter picks another keeper. Or bring it back under Accounts.";
+        (out_of_reach(v, &want).says, asks)
+    } else {
+        let picked = pick(&v.accounts, &BTreeMap::new(), Some(&want), now);
+        let Pick::Wait { until, why } = picked else {
+            return None;
+        };
+        let at = clock(until?, now);
+        let why = match why.as_str() {
+            LIMIT_REACHED => format!("{who} is used up until {at}."),
+            why => format!("I try again at {at}: {why}."),
+        };
+        (
+            why,
+            "Enter picks another keeper. Or wait, and I go on then.",
+        )
+    };
+    let name = want.model.as_deref().map_or(who, clean);
+    let says = format!("{name} is not available as the keeper. {why}");
+    Some(blocked(says, asks, Some(Offers::PickKeeper)))
 }
 
 /// Why no account can start a session. While one can, the list of the accounts tells the rest.
@@ -189,18 +226,22 @@ fn no_named_account(v: &View) -> Option<Standing> {
     if wants.iter().any(|want| want.can_be_met(&v.accounts)) {
         return None;
     }
-    let named = v.accounts.iter().filter(|a| first.fits(&a.id));
-    for_the_owner(&named.collect::<Vec<_>>()).or_else(|| {
-        let name = first.account.as_deref().unwrap_or(first.vendor.as_str());
+    Some(out_of_reach(v, first))
+}
+
+/// What only the owner can change about the accounts that are asked for.
+fn out_of_reach(v: &View, want: &Want) -> Standing {
+    let named = v.accounts.iter().filter(|a| want.fits(&a.id));
+    for_the_owner(&named.collect::<Vec<_>>()).unwrap_or_else(|| {
+        let name = who_words(want);
         // One that is being removed cannot be turned on.
         let mut others = v.others.iter().filter(|a| a.removal.is_none());
-        if others.any(|a| first.fits(&a.id)) {
-            let says = format!("{} is off.", account_name(name));
+        if others.any(|a| want.fits(&a.id)) {
             let asks = "Turn it on under Accounts, or tell me how to go on.";
-            return Some(blocked(says, asks, None));
+            return blocked(format!("{name} is off."), asks, None);
         }
-        let says = format!("{} is not connected.", account_name(name));
-        Some(blocked(says, "Tell me how to go on.", None))
+        let says = format!("{name} is not connected.");
+        blocked(says, "Tell me how to go on.", None)
     })
 }
 
@@ -980,14 +1021,20 @@ const SOME_TASKS: usize = 8;
 fn keys_of_talk(app: &App) -> Vec<(&'static str, &'static str)> {
     let is_typing = !app.composer.text().trim().is_empty();
     let is_thinking = keeper_at_work(&app.view).is_some();
+    let is_out = app.has_no_keeper();
     let mut keys = Vec::new();
     if app.rewording.is_some() {
-        keys.extend([("enter", "go on from here"), ("esc", "cancel")]);
+        let does = if is_out {
+            "pick a keeper"
+        } else {
+            "go on from here"
+        };
+        keys.extend([("enter", does), ("esc", "cancel")]);
         keys.push((app.new_line, "new line"));
         return keys;
     }
     if is_typing {
-        keys.push(("enter", "send"));
+        keys.push(("enter", if is_out { "pick a keeper" } else { "send" }));
     }
     if is_thinking {
         keys.push(("esc", "stop"));
@@ -1165,13 +1212,11 @@ fn settings(app: &mut App, buf: &mut Buffer, page: Rect, chosen: Item) {
 fn keeper_words(v: &View) -> String {
     match v.keeper.as_deref().and_then(Want::read) {
         None => "any account, with its usual model".to_string(),
-        Some(want) => want_words(want),
+        Some(want) => {
+            let parts = [Some(who_words(&want)), want.model, want.effort];
+            parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
+        }
     }
-}
-
-pub(super) fn want_words(want: Want) -> String {
-    let parts = [Some(who_words(&want)), want.model, want.effort];
-    parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
 fn who_words(want: &Want) -> String {
@@ -1218,8 +1263,9 @@ fn keeper(app: &App, buf: &mut Buffer, page: Rect, chosen: KeeperRow, want: Opti
         spans(buf, inset(at, 1), 0, &parts);
     }
     let mut note = Text::new(page);
-    let words = "While it cannot be used, another account takes over. A keeper that is at work \
-        now stays until it ends.";
+    let words =
+        "While it cannot be used, no other one answers for it. A keeper that is at work now \
+        stays until it ends.";
     note.say(words, ink(theme::FAINT));
     note.draw(
         buf,

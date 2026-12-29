@@ -799,7 +799,7 @@ impl KeeperLoop {
         // At once: a session that is cut off has said it too.
         record(records, "session.changed", &live.session)?;
         Ok(format!(
-            "you are {who} from your next session on; while it cannot be used, any other account serves"
+            "you are {who} from your next session on; while it cannot be used, there is no keeper until the owner picks another"
         ))
     }
 

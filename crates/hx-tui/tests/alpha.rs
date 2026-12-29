@@ -595,6 +595,10 @@ fn each_screen_says_what_the_specification_says() {
         ("paid", "Paid extra usage is on for Claude 1."),
         ("stopped", "Stopped. Enter goes on."),
         ("signed-out", "ChatGPT 1 is signed out. Enter signs in."),
+        (
+            "keeper-out",
+            "big-6 is not available as the keeper. ChatGPT 1 is signed out. Enter picks another",
+        ),
         ("message", "Nothing was changed."),
     ] {
         assert!(said[scene].contains(text), "{scene}: {}", said[scene]);
@@ -757,7 +761,7 @@ fn the_records_are_read_as_they_are() {
     assert_eq!(read_goal(&dir).unwrap().port, None);
 }
 
-/// An account that was removed is nowhere, and a keeper that was chosen on it is any one again.
+/// An account that was removed is nowhere, and a keeper that was chosen on it is still the one.
 #[test]
 fn a_removed_account_is_not_shown() {
     let root = tempfile::tempdir().unwrap();
@@ -779,7 +783,7 @@ fn a_removed_account_is_not_shown() {
     (gone.selected, gone.removal) = (false, Some(Removal::Done));
     write(&gone);
     let v = read();
-    assert_eq!(v.keeper, None);
+    assert_eq!(v.keeper.as_deref(), Some("claude-1/big"));
     let ids: Vec<&str> = v.accounts.iter().map(|a| a.id.as_str()).collect();
     assert_eq!((ids, v.others.len()), (vec!["codex-1"], 0));
 }
@@ -3082,23 +3086,82 @@ fn a_task_that_never_began_and_a_dashboard_that_is_down_say_why() {
     assert!(narrow[0].contains("Dashboard"), "{}", narrow[0]);
 }
 
-/// The owner chose one keeper and another one answers: they read it, and why.
+/// Nobody answers in the place of the keeper that was picked: the prompt is blocked, says why, and leads to
+/// the page where another one is picked. What was typed stays.
 #[test]
-fn a_keeper_that_stands_in_says_for_whom() {
-    let mut h = at_rest();
-    let who = json!({"stands_in_for": "agy/big-6", "stands_in_why": "agy-1 is signed out"});
-    h.session("w3", None, "codex-1");
-    h.stream("w3", &[says("a", "I go on.", 10, 0)]);
-    let line = "ChatGPT 1 stands in for Antigravity, big-6: Antigravity 1 is signed out.";
-    assert!(!words(&mut app(h.view())).contains("stands in"));
-    let mut data = json!({"id": "w3", "role": "keeper", "account": "codex-1", "tool_version": "1",
-        "state": "started"});
-    for (field, value) in who.as_object().unwrap() {
-        data[field] = value.clone();
+fn without_the_keeper_that_was_picked_nothing_is_sent() {
+    let now = Utc::now();
+    let mut v = at_rest().view();
+    v.accounts = vec![account("claude-1", None), account("agy-1", None)];
+    v.keeper = Some("agy/big-6".to_string());
+    let is_free = |v: &View| !sentence(v, now).contains("not available");
+    assert!(is_free(&v));
+
+    let out = |why: &str, then: &str| {
+        format!("big-6 is not available as the keeper. {why} Enter picks another keeper. Or {then}")
+    };
+    let back = "bring it back under Accounts.";
+    let mut signed_out = v.clone();
+    signed_out.accounts[1].signed_in = false;
+    let mut is_off = v.clone();
+    is_off.others = vec![example::off(is_off.accounts.remove(1))];
+    let mut gone = v.clone();
+    gone.accounts.pop();
+    let mut billed = v.clone();
+    billed.accounts[1] = paid(account("agy-1", None));
+    for (v, why) in [
+        (&signed_out, "Antigravity 1 is signed out."),
+        (&is_off, "Antigravity is off."),
+        (&gone, "Antigravity is not connected."),
+        (&billed, "Paid extra usage is on for Antigravity 1."),
+    ] {
+        assert_eq!(sentence(v, now), out(why, back));
     }
-    h.add("session.changed", "runner", data);
-    let talk = words(&mut app(h.view()));
-    assert_eq!(talk.matches(line).count(), 1, "{talk}");
+    // What passes by itself says when.
+    let until = now + TimeDelta::minutes(30);
+    let mut waits = v.clone();
+    for (why, says) in [
+        ("limit reached", "Antigravity is used up until "),
+        ("the last session failed", "I try again at "),
+    ] {
+        let why = why.to_string();
+        let closed = Closed { until, why };
+        waits.accounts[1]
+            .limits
+            .closed
+            .insert("big-6".to_string(), closed);
+        let said = sentence(&waits, now);
+        assert!(said.contains(says), "{said}");
+        assert!(said.ends_with("Or wait, and I go on then."), "{said}");
+    }
+    // Any account may be the keeper: then one that is out does not matter.
+    waits.keeper = None;
+    assert!(is_free(&waits));
+
+    let mut a = app(signed_out.clone());
+    a.composer.insert("Hello.");
+    assert!(words(&mut a).contains("enter pick a keeper"));
+    assert_eq!(enter(&mut a), Some(Do::AskModels));
+    assert!(words(&mut a).contains("Who is the keeper?"));
+    press(&mut a, &[KeyCode::Left]);
+    let picked = enter(&mut a);
+    assert!(matches!(&picked, Some(Do::Keeper(who)) if who.as_deref() != Some("agy/big-6")));
+    // It leads back to the chat, and now it is sent.
+    assert_eq!(a.composer.text(), "Hello.");
+    signed_out.keeper = Some("claude".to_string());
+    a.show(signed_out.clone());
+    assert_eq!(enter(&mut a), Some(Do::Say("Hello.".to_string())));
+
+    // One that is at work hears the owner, whoever comes next.
+    signed_out.keeper = Some("agy/big-6".to_string());
+    let keeper = signed_out
+        .sessions
+        .iter_mut()
+        .rfind(|s| s.role == hx_core::keeper::Role::Keeper);
+    let keeper = keeper.unwrap();
+    (keeper.state, keeper.end, keeper.ended_at) = (SessionState::Started, None, None);
+    signed_out.running = true;
+    assert!(is_free(&signed_out));
 }
 
 /// One plain line where another model answered, and nothing elsewhere.

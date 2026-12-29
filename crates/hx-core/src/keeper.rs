@@ -245,12 +245,6 @@ pub struct Session {
     /// The one that should have, when `answered` is another.
     #[serde(default)]
     pub in_place_of: Option<String>,
-    /// Who the keeper should have been, `agy/NAME`, when that one could not serve.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stands_in_for: Option<String>,
-    /// Why it could not: `agy-1 is signed out`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stands_in_why: Option<String>,
     pub tool_version: String,
     /// What woke the keeper.
     pub why: Option<String>,

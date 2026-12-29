@@ -63,7 +63,7 @@ A session has a program `./ask`. It writes `outbox/<id>.json` and waits for `inb
 | `say "..."` | keeper | a message to the owner |
 | `give ID "..."` | keeper | puts a version in the owner's project as a new branch, or as a folder beside it without git, and shows the words. It ends nothing, and can be asked again |
 | `wait 12h` | keeper | the time of its next start, if nothing happens before |
-| `keeper WHO[/NAME][@EFFORT]` | keeper | who the keeper is from its next session on: a vendor or an account, a model and an effort. It holds until something else is said, here or by the owner in the window ([accounts](accounts.md)). When a session failed as that one, it is forgotten |
+| `keeper WHO[/NAME][@EFFORT]` | keeper | who the keeper is from its next session on: a vendor or an account, a model and an effort. It holds until something else is said, here or by the owner in the window ([accounts](accounts.md)). While it cannot be used [there is no keeper](accounts.md#which-account-serves). When a session failed as that one, it is forgotten |
 
 An ID may be written as the tag of the version too: `hx/t3.1`.
 

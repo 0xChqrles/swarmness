@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use chrono::{DateTime, Utc};
-use hx_adapters::accounts::{self, can_start, Account, Want};
+use hx_adapters::accounts::{self, can_start, Account};
 use hx_bench::ask::clock;
 use hx_bench::common::usual;
 use hx_bench::engine::{Disk, RealDisk};
@@ -60,14 +60,9 @@ pub fn read(root: &Path, project: &Path) -> io::Result<View> {
         None => View::default(),
     };
     let all = accounts::load(root).map_err(io::Error::other)?;
-    let is_there = |who: &String| {
-        let named = Want::read(who).and_then(|want| want.account);
-        named.is_none_or(|id| all.iter().any(|a| a.id == id))
-    };
     let choice = accounts::keeper_choice(root).map_err(io::Error::other)?;
     let last = view.sessions.iter().rev().find(|s| s.role == Role::Keeper);
-    // Instead of one that was removed any other one serves.
-    view.keeper = who_is_next(last, choice.as_ref()).filter(is_there);
+    view.keeper = who_is_next(last, choice.as_ref());
     (view.accounts, view.others) = all.into_iter().partition(|a| a.selected);
     Ok(view)
 }
