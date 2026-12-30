@@ -32,11 +32,11 @@ Every goal has a home with one ledger. This file says how the ledger works and w
 | Type | Fields | By |
 |---|---|---|
 | `charter.recorded` | `id` (always `g1`), `state` (`draft`), `charter`: a file in `blobs/` with the owner's first words | owner |
-| `charter.changed` | `id`, `state`: `active` at the start, `ended` when the owner starts something new. With the start of a [draft](keeper.md#before-the-start) `charter` too: the goal as the owner saw it | owner |
+| `charter.changed` | `id`, `state`: `active` at the start, `draft` when the owner [opens the goal again](keeper.md#changing-the-goal), `ended` when they start something new. With the start of a [draft](keeper.md#before-the-start) `charter` too: the goal as the owner saw it; and with `draft`: the goal that was in force | owner |
 | `control.changed` | `control` (`stop`), `active`: the owner stopped the goal, or lets it go on | owner |
 | `supervisor.started`, `supervisor.stopped`, `ledger.repaired` | the runs of the engine, and what was repaired | supervisor |
 
-**A draft** is a goal without a start on record. It is open like any other: a project has one at most, it is there again when the window opens, and the owner can end it. Its first words are also the message `n1`, so that they can be taken back like the others. It has no `t0`: that is recorded right before the start. A goal that began without a talk, as all did before 2026-12-30, has its start right after its first words, and no message before it.
+**A draft** is a goal without a start on record, or one that was opened again after its last start. It is open like any other: a project has one at most, it is there again when the window opens, and the owner can end it. Its first words are also the message `n1`, so that they can be taken back like the others. Before its first start it has no `t0`: that is recorded right before it, and once. A goal that began without a talk, as all did before 2026-12-30, has its start right after its first words, and no message before it.
 
 ## The images
 
@@ -86,6 +86,6 @@ A call without `end` runs. `end` is `ended`, or begins with `failed`, `stopped: 
 
 ## The view
 
-A record is one row of `state` with the key `keeper:<type>:<id>`, for example `keeper:task.changed:t3`: the fields of each event laid over the row that is there, plus `at`, the time of the last event. A session and a call have `started_at`, from their first event, and `ended_at` too. The last `status.said` is the row `status`, and the start of the goal the row `start`: a view from before 2026-12-30 has none, and its goals have no talk before it.
+A record is one row of `state` with the key `keeper:<type>:<id>`, for example `keeper:task.changed:t3`: the fields of each event laid over the row that is there, plus `at`, the time of the last event. A session and a call have `started_at`, from their first event, and `ended_at` too. The last `status.said` is the row `status`, and the last start of the goal the row `start`: a view from before 2026-12-30 has none, and its goals have no talk before it. Each time that the goal was opened again is a row `turn:<time>`, and so is each start before that.
 
 **No version is the best one.** hx does not know what a result means, so it compares none. The history of the instruments is the list of their sets, and the newest set of a name counts; the files of each are in `instruments/<id>/`.

@@ -12,7 +12,7 @@ use hx_bench::control::{send_owner_command, OwnerCommand, OwnerDecision};
 use hx_bench::engine::{Engine, RealDisk};
 use hx_bench::goal::start_goal;
 use hx_bench::records::{is_engine_running, open_verified_ledger};
-use hx_core::keeper::{messages, GOAL};
+use hx_core::keeper::{is_draft, messages, GOAL};
 use hx_core::{is_open, Ledger};
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -173,4 +173,38 @@ fn a_window_reads_a_goal_whose_view_is_of_another_version() {
     assert!(is_engine_running(&home));
     assert_eq!(said(&home), ["one"]);
     assert_eq!(fs::read(&view).unwrap(), before);
+}
+
+/// An engine from before an update does not know every request: the window says what helps.
+#[test]
+fn an_older_engine_that_does_not_know_a_request_is_named() {
+    let (_dir, home) = goal();
+    let outbox = home.join("control/outbox");
+    fs::create_dir_all(&outbox).unwrap();
+    let lock = fs::File::create(home.join("supervisor.lockfile")).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let decision = OwnerDecision::Goal { text: None };
+    let sent = std::thread::scope(|both| {
+        let sent = both
+            .spawn(|| send_owner_command(&home, OwnerCommand::Decide { decision }, LONG).unwrap());
+        while !sent.is_finished() {
+            for entry in fs::read_dir(&outbox).unwrap() {
+                let request = entry.unwrap().path();
+                if request.extension().is_some_and(|e| e == "json") {
+                    let id = request.file_stem().unwrap().to_str().unwrap().to_string();
+                    let words = "the request could not be read: nothing was recorded";
+                    let answer = json!({"v": 1, "id": id, "ok": false, "message": words});
+                    fs::create_dir_all(home.join("control/inbox")).unwrap();
+                    fs::remove_file(&request).unwrap();
+                    let inbox = home.join(format!("control/inbox/{id}.json"));
+                    fs::write(inbox, answer.to_string()).unwrap();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        sent.join().unwrap()
+    });
+    assert!(!sent.ok && sent.message.contains("from before the update"));
+    assert!(!sent.message.contains("could not be read"));
+    assert!(!is_draft(&open_verified_ledger(&home).unwrap().ledger).unwrap());
 }

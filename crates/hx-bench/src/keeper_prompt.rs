@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use hx_core::keeper::{Instrument, Talk, Who};
+use hx_core::keeper::{Instrument, Talk, Turn, TurnTo, Who};
 
 use crate::images::file_of;
 
@@ -31,14 +31,15 @@ pub fn talk_to_read(talk: &Talk) -> (String, Option<String>) {
         false => format!("The goal: {}\n\n", talk.goal),
     };
     let mut said = String::new();
-    let mut start = talk.started_at;
+    let mut turns = talk.turns.iter().peekable();
     let mut is_cut = false;
     let mut later = messages.iter().filter(|m| m.who == Who::Keeper).count();
     let left_out = later.saturating_sub(WHOLE + CUT);
     for m in messages {
-        if start.take_if(|start| m.at >= *start).is_some() {
-            said += STARTED;
-            whole += STARTED;
+        while let Some(turn) = turns.next_if(|turn| m.at >= turn.at) {
+            let line = line_of_turn(turn, talk);
+            said += &line;
+            whole += &line;
         }
         whole += &line_of(m.who, &m.text);
         if m.who == Who::Keeper {
@@ -55,9 +56,10 @@ pub fn talk_to_read(talk: &Talk) -> (String, Option<String>) {
         }
         said += &line_of(m.who, &m.text);
     }
-    if start.is_some() {
-        said += STARTED;
-        whole += STARTED;
+    for turn in turns {
+        let line = line_of_turn(turn, talk);
+        said += &line;
+        whole += &line;
     }
     if !said.is_empty() {
         said.push('\n');
@@ -75,8 +77,22 @@ pub fn talk_to_read(talk: &Talk) -> (String, Option<String>) {
     (note + &said, Some(whole))
 }
 
-/// Stands in the talk between what was said about a draft and what was said since.
-const STARTED: &str = "(Here the owner started the work. What counts is the goal at the top, also where a `goal.md` from this talk says something else.)\n";
+/// Stands in the talk between what was said about a draft and what was said since, and where the owner
+/// opened the goal again.
+fn line_of_turn(turn: &Turn, talk: &Talk) -> String {
+    match &turn.to {
+        TurnTo::Work if Some(turn.at) == talk.started_at => "(Here the owner started the work. What counts is the goal at the top, also where a `goal.md` from this talk says something else.)\n".to_string(),
+        TurnTo::Work => "(Here the owner started the work.)\n".to_string(),
+        TurnTo::Talk { goal, last_call } => {
+            let calls = last_call.as_ref().map(|c| format!("\n  The calls up to {c} were made for that."));
+            let goal = goal.trim().replace('\n', "\n  ");
+            format!(
+                "(Here the owner stopped the work to change the goal. Until then it was:\n  {goal}{})\n",
+                calls.unwrap_or_default()
+            )
+        }
+    }
+}
 
 fn line_of(who: Who, text: &str) -> String {
     let who = match who {
@@ -116,12 +132,67 @@ fn about_earlier(earlier: Option<&Path>) -> String {
     earlier.unwrap_or_default()
 }
 
-/// What the keeper is told while the owner and it work out the goal.
-pub fn draft_prompt(project: &Path, earlier: Option<&Path>, said: &str, since: &str) -> String {
+/// What the keeper is told of the work before the owner opened the goal again: in that talk, and at the
+/// start after it. `stopped` are the tasks that were not over, and `last_call` was the last call for
+/// another goal than the one now.
+pub fn about_reopened(
+    is_draft: bool,
+    is_same: bool,
+    stopped: &[String],
+    last_call: Option<&str>,
+) -> String {
+    let mut out = match (is_draft, is_same) {
+        (true, _) => "The work on this goal had begun, and the owner stopped it to change the goal. What they wanted until then stands in the talk, and nothing of the work is lost.".to_string(),
+        (false, true) => "The owner had stopped the work to change the goal, and has left it as it was: go on where it stopped.".to_string(),
+        (false, false) => "The owner had stopped the work to change the goal. What they wanted until then stands in the talk; the goal at the top takes its place.".to_string(),
+    };
+    out += " All agents were ended, also the keeper of that time: `notes.md` may not know the last of it.";
+    if !stopped.is_empty() {
+        out += &format!(" These tasks were stopped: {}.", stopped.join(", "));
+        out += match is_draft {
+            true => " After the start they do not go on by themselves.",
+            false => " None of them goes on by itself: give out again what still fits, from the version that it left, and drop the rest.",
+        };
+    }
+    if let Some(call) = last_call {
+        out += &format!(" What was measured up to {call} was for the goal of that time. It stays true, but it may not answer the new one");
+        out += match is_draft {
+            true => {
+                ": tell the owner which results still count, and which instruments have to change."
+            }
+            false => {
+                ": look which results still count, and which instruments have to change first."
+            }
+        };
+    }
+    out + "\n\n"
+}
+
+/// What the keeper is told while the owner and it work out the goal. `is_again` when it was started
+/// before.
+pub fn draft_prompt(
+    project: &Path,
+    is_again: bool,
+    earlier: Option<&Path>,
+    said: &str,
+    since: &str,
+) -> String {
     let project = project.display();
     let earlier = about_earlier(earlier);
+    let (stands, reads, stops) = match is_again {
+        false => (
+            "is not started yet. You and the owner are working out together what it is. Once they start it",
+            format!("The project is in `{project}`, the owner's own folder: read it there, with its `AGENTS.md` or `CLAUDE.md` if it has one. The work will begin from its last commit at that time, or from the files where there is no git."),
+            "",
+        ),
+        true => (
+            "was stopped to be changed. You and the owner are working out together what it is now. Once they start it again",
+            format!("`goal.md` began as the goal that was in force. When they start it unchanged, the work goes on as before.\n`project/` is a copy of the project with every version up to now as a tag, `hx/t0` for the first start; the work will go on from these. The owner's own folder is `{project}`: what they changed there since `hx/t0` is in none of them.\n`instruments/` has the instruments. Those in use stay so, and their services go on: change nothing there before the start."),
+            "\nCalls that ran when the owner stopped the work go on to their end. `./ask look c7` shows one, and `./ask stop c7 \"why\"` ends it, if the owner wants that",
+        ),
+    };
     format!(
-        r#"You are the keeper of a goal that is not started yet. You and the owner are working out together what it is. Once they start it, you or another one gets it done with as many workers as it takes; now you only talk.
+        r#"You are the keeper of a goal that {stands}, you or another one gets it done with as many workers as it takes; now you only talk.
 
 {said}{earlier}Since last time: {since}
 
@@ -131,10 +202,10 @@ Do not begin the work, and change nothing outside this folder. Only the owner be
 In this folder:
 `goal.md` is the goal as it stands now. The owner sees it beside the talk, and what is in it when they type `/start` is the goal. Write the first version early, and change it with each answer that changes something: only the lines that change, because they are marked for the owner. Write it in the owner's language, short and easy to read, as Markdown: what they want, what done looks like, what is not part of it, and what is still open.
 `notes.md` is your memory: what you found out that is in neither the talk nor the goal. Read it first and keep it up to date as you go, because you can be ended at any moment, also by `/start`.
-The project is in `{project}`, the owner's own folder: read it there, with its `AGENTS.md` or `CLAUDE.md` if it has one. The work will begin from its last commit at that time, or from the files where there is no git.
+{reads}
 `./ask say "..."` talks to the owner: they read nothing else of what you write. `./ask say --needs-answer "..."` also calls them with a notification, for when they have waited long
 `./ask wait owner` waits until the owner has written, and prints their words. End each answer with it and stay in the talk: whoever comes after you starts anew and has to read everything again. Give this command the longest time that your own tool allows, and start it again when the tool breaks it off. When nobody has written for 30 minutes it says so; then you end
-`./ask look` shows the accounts that can do the work, and `./ask look ACCOUNT` how much of one is left and which models it has
+`./ask look` shows the accounts that can do the work, and `./ask look ACCOUNT` how much of one is left and which models it has{stops}
 `./ask keeper WHO[/NAME][@EFFORT]` makes another one the keeper, if the owner wants that. It takes over when you wait the next time, so bring `notes.md` up to date before: WHO is claude, codex, agy or an account that `look` lists, NAME a model
 
 {KEEPER_HONESTY} Be brief and plain, as in a conversation: an answer that comes soon is worth more than a long one.

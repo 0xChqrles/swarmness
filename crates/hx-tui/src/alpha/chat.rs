@@ -12,6 +12,7 @@ use hx_adapters::activity::{Activity, Changed, Step, StepState, Tokens, What};
 use hx_adapters::stream::{Lines, Retry};
 use hx_adapters::ProviderKind;
 use hx_bench::ask::clock;
+use hx_bench::goal::keeper_folder;
 use hx_bench::keeper_loop::{note_who_answered, GOAL_FILE};
 use hx_core::keeper::{Instrument, Message, Role, Session, SessionEnd, SessionState, Task, Who};
 use hx_core::keeper::{TaskState, GOAL};
@@ -1155,15 +1156,6 @@ impl Page<'_> {
             None => clean(&path.to_string_lossy()),
         }
     }
-}
-
-/// Where the keeper of the goal in this home works: `work/shop/1/keeper` beside `goals/shop/1`.
-pub(super) fn keeper_folder(home: &Path) -> Option<PathBuf> {
-    let number = home.file_name()?;
-    let goal = home.parent()?;
-    let root = goal.parent()?.parent()?;
-    let work = root.join("work").join(goal.file_name()?).join(number);
-    Some(work.join("keeper"))
 }
 
 /// Why a session ended before its time.

@@ -6,12 +6,15 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use hx_adapters::AdapterError;
-use hx_core::keeper::{sessions, GoalFile, SessionState, GOAL, START};
-use hx_core::{is_open, record_charter, sha256_hex, start_charter, Ledger};
+use hx_core::keeper::{
+    sessions, talk, tasks, versions, Course, GoalFile, SessionState, TaskState, GOAL, START,
+};
+use hx_core::{is_open, record_charter, reopen_charter, sha256_hex, start_charter, Ledger};
 use serde_json::json;
 
-use crate::common::{atomic_write_json, plain, Result};
+use crate::common::{atomic_write_bytes, atomic_write_json, plain, Result};
 use crate::images::{keep, Images};
+use crate::keeper_loop::GOAL_FILE;
 use crate::records::{is_engine_running, open_verified_ledger};
 use crate::versions::{make_whole, project_of, short_name, Kept, Versions};
 
@@ -101,14 +104,51 @@ fn fill(home: &Path, project: &Path, words: &str, images: &Images, opened: Opene
         }
         Opened::Started => {
             let kept = Versions::open(home).start(project)?;
-            begin(&mut ledger, None, &kept)?;
+            begin(&mut ledger, None, Some(&kept))?;
+        }
+    }
+    Ok(())
+}
+
+/// Where the keeper of the goal in this home works: `work/shop/1/keeper` beside `goals/shop/1`.
+pub fn keeper_folder(home: &Path) -> Option<PathBuf> {
+    let number = home.file_name()?;
+    let goal = home.parent()?;
+    let root = goal.parent()?.parent()?;
+    let work = root.join("work").join(goal.file_name()?).join(number);
+    Some(work.join("keeper"))
+}
+
+/// Why a task is over that was not when the owner opened the goal again.
+pub(crate) const FOR_THE_GOAL: &str = "the owner stopped the work to change the goal";
+
+/// The owner opens a goal again that was started. It stands in the file of the goal from the first
+/// moment, in the words that were in force. The engine then ends what is at work.
+pub(crate) fn reopen(ledger: &mut Ledger) -> Result<()> {
+    let goal = talk(ledger)?.goal;
+    // Before it is on record: until then nobody reads that file.
+    if let Some(folder) = keeper_folder(ledger.home_dir()) {
+        atomic_write_bytes(&folder.join(GOAL_FILE), goal.as_bytes())?;
+    }
+    reopen_charter(ledger, GOAL, &goal)?;
+    stop_tasks(ledger)
+}
+
+/// While a goal is worked out no task is open: none may go on for what was wanted before.
+pub(crate) fn stop_tasks(ledger: &mut Ledger) -> Result<()> {
+    for mut task in tasks(ledger)? {
+        if matches!(task.state, TaskState::Open | TaskState::Running) {
+            task.state = TaskState::Stopped;
+            task.why = Some(FOR_THE_GOAL.to_string());
+            ledger.append("task.changed", "runner", serde_json::to_value(&task)?)?;
         }
     }
     Ok(())
 }
 
 /// The owner starts a draft: `goal` is what they saw as the goal, and `more` puts something else on
-/// record first. The work begins from the project as it is now.
+/// record first. The first time the work begins from the project as it is now. Later it goes on from
+/// the versions that are there.
 pub(crate) fn start_draft(
     ledger: &mut Ledger,
     goal: &str,
@@ -122,21 +162,27 @@ pub(crate) fn start_draft(
         let file: GoalFile = serde_json::from_slice(&fs::read(home.join("goal.json"))?)?;
         Versions::open(&home).start(&file.project)
     };
-    let kept = copy().map_err(|e| {
+    // A copy makes the versions anew. A start that broke off before it was on record left the first one.
+    let is_first = !Course::of(ledger)?.has_begun() && versions(ledger)?.len() <= 1;
+    let kept = is_first.then(copy).transpose().map_err(|e| {
         let why = plain(e).to_string();
         let why = why.trim_end_matches('.');
         format!("I could not copy the project: {why}. The work has not begun.")
     })?;
+    // One that broke off when the goal was opened again may have left some.
+    stop_tasks(ledger)?;
     more(ledger)?;
-    begin(ledger, Some(goal), &kept)?;
+    begin(ledger, Some(goal), kept.as_ref())?;
     Ok(())
 }
 
 /// The first version stands before the start on record: what has begun has it.
-fn begin(ledger: &mut Ledger, goal: Option<&str>, kept: &Kept) -> Result<()> {
-    let version = json!({"id": START, "task": START, "commit": kept.commit,
-        "left_out": kept.left_out});
-    ledger.append("version.kept", "runner", version)?;
+fn begin(ledger: &mut Ledger, goal: Option<&str>, kept: Option<&Kept>) -> Result<()> {
+    if let Some(kept) = kept {
+        let version = json!({"id": START, "task": START, "commit": kept.commit,
+            "left_out": kept.left_out});
+        ledger.append("version.kept", "runner", version)?;
+    }
     Ok(start_charter(ledger, GOAL, goal)?)
 }
 

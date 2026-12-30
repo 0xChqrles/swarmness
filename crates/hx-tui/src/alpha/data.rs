@@ -11,7 +11,7 @@ use hx_adapters::accounts::{self, can_start, Account};
 use hx_bench::ask::clock;
 use hx_bench::common::{read_start, usual};
 use hx_bench::engine::{Disk, RealDisk};
-use hx_bench::goal::find_goal;
+use hx_bench::goal::{find_goal, keeper_folder};
 use hx_bench::images;
 use hx_bench::keeper_loop::{who_is_next, DISK_LEFT, GOAL_FILE, OWNERS_TURN};
 use hx_bench::notices::are_on;
@@ -23,7 +23,6 @@ use hx_core::keeper::{
 };
 use hx_core::Ledger;
 
-use super::chat::keeper_folder;
 use crate::text::is_clean;
 
 /// The most that is shown of the files of an instrument, and of what changed in them.
