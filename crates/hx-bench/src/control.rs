@@ -8,13 +8,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Utc};
-use hx_core::keeper::{self, messages, Message, Who, GOAL};
+use hx_core::keeper::{self, is_draft, messages, started_at, Message, Who, GOAL};
 use hx_core::{close_charter, sha256_hex, CharterState, Ledger};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::common::{atomic_write_bytes, BenchError, Result};
 use crate::engine::EngineLock;
+use crate::goal::start_draft;
 use crate::records::is_engine_running;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,6 +41,14 @@ pub enum OwnerDecision {
         /// The owner goes back: this stands in place of their message with this id, or of the goal.
         #[serde(default)]
         instead_of: Option<String>,
+    },
+    /// The owner starts the work on a draft.
+    Start {
+        /// The goal as they saw it.
+        goal: String,
+        /// What they say with it.
+        #[serde(default)]
+        text: Option<String>,
     },
     /// Ends the goal. Only the owner does.
     End,
@@ -80,6 +89,8 @@ impl ControlResponse {
 
 /// How long an owner who gave up still waits for the answer to a request already taken up.
 const TAKEN_UP_WAIT: StdDuration = StdDuration::from_secs(5);
+/// The same for a start: the project is copied meanwhile, and one can be large. PROPOSED.
+const COPY_WAIT: StdDuration = StdDuration::from_secs(10 * 60);
 
 /// Has a command of the owner carried out. `Stop` writes the file `STOP` first, so it holds even
 /// when the engine cannot be reached. Without an answer within `timeout` the request is withdrawn,
@@ -107,6 +118,11 @@ fn ask_engine(home: &Path, command: OwnerCommand, timeout: StdDuration) -> Resul
     let request_path = home.join("control/outbox").join(format!("{id}.json"));
     let answer_path = home.join("control/inbox").join(format!("{id}.json"));
     let is_stop = matches!(command, OwnerCommand::Stop);
+    let taken_up_wait = if is_start(&command) {
+        COPY_WAIT
+    } else {
+        TAKEN_UP_WAIT
+    };
     let end = Duration::from_std(timeout).ok();
     let end = end.and_then(|wait| Utc::now().checked_add_signed(wait));
     let request = ControlRequest {
@@ -124,13 +140,18 @@ fn ask_engine(home: &Path, command: OwnerCommand, timeout: StdDuration) -> Resul
         "nothing new starts, but the engine has not answered: what runs may not have ended yet"
     } else if withdraw(&request_path) {
         "the engine did not answer: nothing was recorded"
-    } else if let Some(answer) = wait_for_answer(&answer_path, TAKEN_UP_WAIT) {
+    } else if let Some(answer) = wait_for_answer(&answer_path, taken_up_wait) {
         return Ok(answer);
     } else {
         let unknown = "the engine took this up and has not answered: its result is not known yet";
         return Err(BenchError::ResultUnknown(unknown.to_string()));
     };
     Err(BenchError::SupervisorSilent(silence.to_string()))
+}
+
+fn is_start(command: &OwnerCommand) -> bool {
+    let start = |decision: &OwnerDecision| matches!(decision, OwnerDecision::Start { .. });
+    matches!(command, OwnerCommand::Decide { decision } if start(decision))
 }
 
 /// Takes a request back. `false`: its reader was first. Both rename, because one name can leave a
@@ -172,7 +193,14 @@ pub(crate) fn write_stop_file(home: &Path) -> Result<()> {
 /// end because an owner asked for something twice.
 pub(crate) fn apply(home: &Path, ledger: &mut Ledger, command: &OwnerCommand) -> Result<Answer> {
     let done = match command {
-        OwnerCommand::Decide { decision } => return Ok(apply_owner_decision(ledger, decision)),
+        OwnerCommand::Decide { decision } => {
+            let answer = apply_owner_decision(ledger, decision);
+            // What the owner starts goes on, also when it was stopped before.
+            if answer.is_ok() && is_start(command) && home.join("STOP").exists() {
+                go_on(home, ledger)?;
+            }
+            return Ok(answer);
+        }
         // Only an engine has a keeper at work, and it does this itself.
         OwnerCommand::Interrupt => "the keeper is not at work",
         OwnerCommand::Stop => {
@@ -180,15 +208,19 @@ pub(crate) fn apply(home: &Path, ledger: &mut Ledger, command: &OwnerCommand) ->
             "stopped"
         }
         OwnerCommand::Resume => {
-            match fs::remove_file(home.join("STOP")) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
-            }
-            record_stop(ledger, false)?;
+            go_on(home, ledger)?;
             "goes on"
         }
     };
     Ok(Ok(done.to_string()))
+}
+
+fn go_on(home: &Path, ledger: &mut Ledger) -> Result<()> {
+    match fs::remove_file(home.join("STOP")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    record_stop(ledger, false)
 }
 
 pub(crate) fn record_stop(ledger: &mut Ledger, is_stopped: bool) -> Result<()> {
@@ -211,9 +243,15 @@ fn decide(
             if text.trim().is_empty() {
                 return Err("there is nothing to say".into());
             }
-            if let Some(of) = instead_of.as_deref().filter(|of| *of != GOAL) {
-                let is_it = |m: &Message| m.id == of && m.who == Who::Owner;
-                if !messages(ledger)?.iter().any(is_it) {
+            if let Some(of) = instead_of.as_deref() {
+                // A draft begins with a message, and after the start nobody goes back to before it.
+                let start = started_at(ledger)?.unwrap_or(DateTime::UNIX_EPOCH);
+                let is_it = |m: &Message| m.id == of && m.who == Who::Owner && m.at >= start;
+                let is_there = match of {
+                    GOAL => !is_draft(ledger)?,
+                    _ => messages(ledger)?.iter().any(is_it),
+                };
+                if !is_there {
                     return Err("That is no longer part of the talk.".into());
                 }
             }
@@ -221,6 +259,19 @@ fn decide(
             let said = json!({"id": id, "who": "owner", "text": text, "instead_of": instead_of});
             ledger.append("message.said", "owner", said)?;
             Ok(format!("{id} said"))
+        }
+        OwnerDecision::Start { goal, text } => {
+            if !is_draft(ledger)? {
+                return Err("The work has already begun.".into());
+            }
+            start_draft(ledger, goal, |ledger| match text.clone() {
+                Some(text) => {
+                    let instead_of = None;
+                    decide(ledger, &OwnerDecision::Say { text, instead_of }).map(|_| ())
+                }
+                None => Ok(()),
+            })?;
+            Ok("the work begins".to_string())
         }
         OwnerDecision::End => {
             close_charter(ledger, GOAL, CharterState::Ended)?;

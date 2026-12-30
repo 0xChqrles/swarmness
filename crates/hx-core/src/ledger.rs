@@ -846,6 +846,9 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
                     opt_str(d, "charter")
                 ],
             )?;
+            if opt_str(d, "state") == Some(CharterState::Active.as_str()) {
+                upsert_state(conn, crate::keeper::START_ROW, d, ts)?;
+            }
         }
         "control.changed" => upsert_state(conn, req_str(d, "control", t)?, d, ts)?,
         "supervisor.started" | "supervisor.stopped" => upsert_state(conn, "supervisor", d, ts)?,

@@ -5,10 +5,10 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 
-use hx_core::keeper::messages;
+use hx_core::keeper::{messages, talk};
 use hx_core::{
-    close_charter, is_open, load_charter, record_charter, sha256_hex, CharterState, HxCoreError,
-    Ledger,
+    close_charter, is_open, load_charter, record_charter, sha256_hex, start_charter, CharterState,
+    HxCoreError, Ledger,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -66,6 +66,43 @@ fn a_goal_is_kept_in_the_owners_words_and_ends_once() {
     let goal = load_charter(&ledger, "g1").unwrap();
     assert_eq!(goal, (CharterState::Ended, words));
     assert!(ledger.verify().unwrap());
+}
+
+/// What was said before the start stays, whatever the owner takes back since.
+#[test]
+fn a_draft_is_started_with_other_words_or_ended() {
+    let dir = TempDir::new().unwrap();
+    let mut ledger = Ledger::open(dir.path()).unwrap();
+    record_charter(&mut ledger, "g1", "A page").unwrap();
+    say(&mut ledger, "n1");
+    let now = talk(&ledger).unwrap();
+    assert!(now.is_draft && now.started_at.is_none() && is_open(&ledger, "g1").unwrap());
+    assert_eq!(now.goal, "n1", "how the talk began");
+
+    start_charter(&mut ledger, "g1", Some("A fast\u{7} page")).unwrap();
+    say(&mut ledger, "n2");
+    let back = json!({"id": "n3", "who": "owner", "text": "A red page", "instead_of": "g1"});
+    ledger.append("message.said", "owner", back).unwrap();
+    let is_right = |ledger: &Ledger| {
+        let now = talk(ledger).unwrap();
+        assert!(!now.is_draft && now.started_at > Some(now.messages[0].at));
+        assert_eq!(
+            (now.goal.as_str(), said(ledger)),
+            ("A red page", vec!["n1".to_string()])
+        );
+        let words = load_charter(ledger, "g1").unwrap();
+        assert_eq!(words, (CharterState::Active, "A fast page".to_string()));
+    };
+    is_right(&ledger);
+    ledger.rebuild().unwrap();
+    is_right(&ledger);
+
+    let dir = TempDir::new().unwrap();
+    let mut ledger = Ledger::open(dir.path()).unwrap();
+    record_charter(&mut ledger, "g1", "A page").unwrap();
+    close_charter(&mut ledger, "g1", CharterState::Ended).unwrap();
+    assert!(!is_open(&ledger, "g1").unwrap());
+    assert!(start_charter(&mut ledger, "g1", None).is_err());
 }
 
 #[test]

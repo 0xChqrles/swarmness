@@ -19,6 +19,7 @@ How `hx` works, in the order to read it. A detail marked PROPOSED was a builder'
 |---|---|
 | owner | the person whose computer, accounts and goals these are |
 | goal | what the owner wants, in their words. A project has one open goal at most |
+| draft | a goal that the owner and the keeper still work out. The owner starts it |
 | keeper | the agent that stays with a goal and talks with the owner |
 | worker | an agent that does one task |
 | session | one run of a vendor's tool, as the keeper or as a worker |

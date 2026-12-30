@@ -36,7 +36,7 @@ fn every_verb_is_read() {
         drop,
     };
     let status = |text: &str| Ask::Status { text: text.into() };
-    let cases: [(&[&str], Ask); 25] = [
+    let cases: [(&[&str], Ask); 26] = [
         (&["look"], Ask::Look { id: None }),
         (&["look", "t5.1"], Ask::Look { id: some("t5.1") }),
         (&["task", "Write it."], task(None, None)),
@@ -100,6 +100,7 @@ fn every_verb_is_read() {
         (&["wait", "12h"], Ask::Wait { minutes: 720 }),
         (&["wait", "3d"], Ask::Wait { minutes: 4320 }),
         (&["wait", "c7"], Ask::WaitFor { id: "c7".into() }),
+        (&["wait", "owner"], Ask::WaitOwner),
         (
             &["keeper", "claude-2/x"],
             Ask::Keeper {

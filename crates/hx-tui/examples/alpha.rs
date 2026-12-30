@@ -16,7 +16,7 @@ use hx_adapters::ProviderKind;
 use hx_bench::images::Image;
 use hx_bench::versions::{ChangedFile, Changes};
 use hx_core::keeper::{Instrument, SessionEnd, SessionState, TaskState, GOAL};
-use hx_core::{record_charter, Ledger};
+use hx_core::{record_charter, start_charter, Ledger};
 use hx_tui::alpha::data::{papers, read_goal, View};
 use hx_tui::alpha::{App, Do};
 use hx_tui::Copied;
@@ -33,14 +33,31 @@ pub struct Home {
 
 impl Home {
     pub fn new(goal: &str) -> Self {
+        let mut home = Self::empty(goal);
+        home.version("t0");
+        home.starts(None);
+        home
+    }
+
+    /// A goal that is still worked out, with its first words.
+    pub fn draft(words: &str) -> Self {
+        let mut home = Self::empty(words);
+        home.message("n1", "owner", words, None);
+        home
+    }
+
+    fn empty(goal: &str) -> Self {
         let dir = TempDir::new().expect("folder");
         let mut l = Ledger::open(dir.path()).expect("ledger");
         record_charter(&mut l, GOAL, goal).expect("charter");
         let file = json!({"project": "shop"});
         std::fs::write(dir.path().join("goal.json"), file.to_string()).expect("goal.json");
-        let mut home = Self { dir, l };
-        home.version("t0");
-        home
+        Self { dir, l }
+    }
+
+    /// The owner starts it, with this as the goal.
+    pub fn starts(&mut self, goal: Option<&str>) {
+        start_charter(&mut self.l, GOAL, goal).expect("charter");
     }
 
     pub fn add(&mut self, event: &str, by: &str, data: Value) {
@@ -387,6 +404,46 @@ pub fn names(a: &mut App, typed: &str) {
     term.draw(|f| a.draw(f)).expect("draw");
 }
 
+const DRAFT_FIRST: &str = "# Orders as a file
+
+People can download their orders from the orders page.
+
+## Done when
+- a button on the orders page gives a file
+- every order is in it once
+
+## Still open
+- which kind of file
+- whose orders
+";
+const DRAFT: &str = "# Orders as a file
+
+People can download their own orders from the orders page.
+
+## Done when
+- a button on the orders page gives a CSV file
+- it opens in a spreadsheet, with prices as plain numbers
+- every order is in it once, the newest first
+
+## Not part of it
+- the orders of other people
+
+## Still open
+- what somebody gets who has no orders yet
+";
+const DRAFT_MORE: &str = "
+## How it is checked
+- twenty orders with odd names, prices and dates, made for this
+- the file is opened with the two spreadsheets that people use here
+- the old page still prints as before, on paper and as PDF
+
+## Later, not now
+- a file for each month
+- a mail with the file in it
+- the same for invoices, once they have a page of their own
+- a choice of what is in the file
+";
+
 const GOAL_WORDS: &str = "Let people download their orders as a CSV file";
 const INSTRUMENT_WORDS: &str =
     "Counts the checks that pass: the button is on the orders page, the \
@@ -508,10 +565,7 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     all.push(("accounts-looking", a));
     all.push(("accounts-first", app(first.clone())));
     let mut a = app(no_goal(vec![account("claude-1", Some(0.61)), out.clone()]));
-    press(
-        &mut a,
-        &[KeyCode::Tab, KeyCode::Down, KeyCode::Enter, KeyCode::Down],
-    );
+    press(&mut a, &[KeyCode::Tab, KeyCode::Tab, KeyCode::Down]);
     all.push(("accounts", a));
     // What the tools said about them.
     let mut near = with_times(account("claude-2", Some(0.93)));
@@ -522,7 +576,7 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     ]);
     view.others = vec![near, here("agy-1")];
     let mut a = app(view);
-    press(&mut a, &[KeyCode::Tab, KeyCode::Down, KeyCode::Enter]);
+    press(&mut a, &[KeyCode::Tab; 2]);
     let asked = a.to_ask();
     for (account, address) in asked.iter().zip(["me@home.example", "me@work.example"]) {
         a.show_address(&account.id, Some(address.to_string()));
@@ -536,22 +590,111 @@ pub fn scenes() -> Vec<(&'static str, App)> {
         ),
     ] {
         let mut a = app(no_goal(one()));
-        press(&mut a, &[KeyCode::Tab]);
-        press(&mut a, &[KeyCode::Down, KeyCode::Down, KeyCode::Enter]);
+        press(&mut a, &[KeyCode::BackTab, KeyCode::Enter]);
         a.show_models(ProviderKind::Claude, Some(models()));
         press(&mut a, keys);
         all.push((name, a));
     }
-    let mut a = app(no_goal(one()));
+    let mut a = app(first);
     press(&mut a, &[KeyCode::Tab, KeyCode::Down]);
     all.push(("menu", a));
-    all.push(("goal", app(no_goal(one()))));
-    let mut a = app(no_goal(one()));
-    a.composer.insert(GOAL_WORDS);
-    all.push(("goal-typed", a));
+    let typed = |view: View, words: &str| {
+        let mut a = app(view);
+        a.composer.insert(words);
+        a
+    };
+    all.push(("start", app(no_goal(one()))));
+    all.push(("start-typed", typed(no_goal(one()), GOAL_WORDS)));
     let mut a = app(no_goal(one()));
     names(&mut a, "Make @order");
-    all.push(("goal-names", a));
+    all.push(("start-names", a));
+    all.push(("start-command", typed(no_goal(one()), "/st")));
+    let words = format!("/start {GOAL_WORDS}");
+    all.push(("start-at-once", typed(no_goal(one()), &words)));
+    let mut view = no_goal(one());
+    view.keeper = Some("codex".to_string());
+    all.push(("start-out", typed(view, GOAL_WORDS)));
+
+    // The talk before the work: nothing is there yet, then the goal takes shape.
+    let mut h = Home::draft("People keep asking me for their orders as a file");
+    h.session("w1", None, "claude-1");
+    let files = ["app/orders.py", "app/orders_page.html", "README.md"];
+    let read = |(n, file): (usize, &&str)| {
+        let id = format!("r{n}");
+        let input = json!({"file_path": format!("/srv/shop/{file}")});
+        [
+            does(&id, "Read", input),
+            did(&id, "...", false, json!(null)),
+        ]
+    };
+    let mut talked: Vec<Value> = files.iter().enumerate().flat_map(read).collect();
+    h.stream("w1", &talked);
+    all.push(("draft-new", app(h.view())));
+    let words = "The orders page can only be printed today, so a button there that gives a file is \
+        little work. Two things change what I would build:\n\n\
+        1. Who opens the file? For a spreadsheet I would take **CSV**, with prices as plain numbers.\n\
+        2. Is it one person's own orders, or also all of them for you?";
+    h.message("n2", "keeper", words, None);
+    let say = json!({"command": "./ask say \"The orders page can only be printed\""});
+    let wait = json!({"command": "./ask wait owner"});
+    talked.extend([
+        does("s1", "Bash", say),
+        did("s1", "said", false, json!(null)),
+        does(
+            "e1",
+            "Write",
+            json!({"file_path": "goal.md", "content": DRAFT_FIRST}),
+        ),
+        did("e1", "", false, json!(null)),
+        does("s2", "Bash", wait),
+    ]);
+    h.stream("w1", &talked);
+    let turn = |h: &Home, goal: &str| {
+        let mut view = h.view();
+        (view.draft, view.is_owners_turn) = (Some(goal.to_string()), true);
+        view
+    };
+    all.push(("draft", app(turn(&h, DRAFT_FIRST))));
+    // The owner answers, and the goal changes.
+    let mut a = app(turn(&h, DRAFT_FIRST));
+    h.message("n3", "owner", "A spreadsheet. Only their own orders.", None);
+    let mut view = turn(&h, DRAFT_FIRST);
+    view.is_owners_turn = false;
+    a.show(view.clone());
+    a.look();
+    all.push(("draft-thinking", a));
+    let mut a = app(turn(&h, DRAFT_FIRST));
+    h.message(
+        "n4",
+        "keeper",
+        "Then it is clear to me: a CSV of one's own orders, the newest first. What should somebody \
+        see who has none yet? I would give them a file with only its header.",
+        None,
+    );
+    let mut before = turn(&h, DRAFT_FIRST);
+    before.messages.truncate(2);
+    let mut b = app(before);
+    b.show(view);
+    b.show(turn(&h, DRAFT));
+    b.look();
+    all.push(("draft-turn", b));
+    a.show(turn(&h, DRAFT));
+    press(&mut a, &[KeyCode::Char('/')]);
+    all.push(("draft-command", a));
+    all.push(("draft-start", typed(turn(&h, DRAFT), "/start")));
+    let long = format!("{DRAFT}{DRAFT_MORE}");
+    all.push(("draft-long", app(turn(&h, &long))));
+    let mut a = app(turn(&h, &long));
+    let _ = a.key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+    all.push(("draft-whole", a));
+    let mut a = app(turn(&h, DRAFT));
+    press(&mut a, &[KeyCode::BackTab]);
+    all.push(("draft-settings", a));
+    h.session_ended("w1", "keeper", "claude-1", json!({"end": "stopped"}));
+    h.starts(Some(DRAFT));
+    h.version("t0");
+    h.session("w2", None, "claude-1");
+    all.push(("started", app(h.view())));
 
     let mut h = Home::new("Show that every even number above two is a sum of two primes");
     h.session("w1", None, "claude-1");

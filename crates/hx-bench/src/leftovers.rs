@@ -117,12 +117,12 @@ fn said(command: &mut Command) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn is_alive(id: i32) -> bool {
+pub(crate) fn is_alive(id: i32) -> bool {
     proc::stat(id as u32).is_some_and(|s| !s.has_ended)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn is_alive(id: i32) -> bool {
+pub(crate) fn is_alive(id: i32) -> bool {
     // SAFETY: signal 0 only asks.
     unsafe { libc::kill(id, 0) == 0 }
 }

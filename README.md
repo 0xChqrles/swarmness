@@ -1,6 +1,6 @@
 # swarmness
 
-A harness for one person, on a Mac or on Linux. In the folder of a project you type `hx`, say what you want, and leave. One agent, the keeper, talks with you, gives the work to others, builds the instruments it needs (something that measures, a queue, a watch, a page for you), and hands over the result as a new branch, or as a folder beside a project without git.
+A harness for one person, on a Mac or on Linux. In the folder of a project you type `hx` and say what you want. One agent, the keeper, works the goal out with you. When it is right you type `/start`, and leave: it gives the work to others, builds the instruments it needs (something that measures, a queue, a watch, a page for you), and hands over the result as a new branch, or as a folder beside a project without git.
 
 - **Any goal**: a feature, a proof, a book, a faster kernel. `hx` knows none of them. It gives capable models a few basic tools and gets out of the way.
 - **Your own accounts**: Claude, ChatGPT and Antigravity, several of each if you have them, through the vendors' official programs. No API key, and hx never switches on paid extra usage.
@@ -19,9 +19,10 @@ cargo install --path crates/hx-bench --bin hx-ask-goal
 
 Both programs must end up in the same folder. Then, in the folder of a project, type `hx`. Its own files go to `~/.hx`, or to `$HX_ROOT`.
 
-- Agents work under your own user with full access: they can read, change and delete anything you can, and the network is open. Nothing asks you first. They work in copies of your project, and the result comes as a new branch.
+- Agents work under your own user with full access: they can read, change and delete anything you can, and the network is open. Nothing asks you first. They work in copies of your project, and the result comes as a new branch. Before `/start` the keeper reads your own folder: it is asked to change nothing there, and nothing stops it.
 - Where paid extra usage is on for an account, as it can be for one of a company, hx says so and stops at 10 % left of the plan until that starts again. That is no guarantee: an answer that is under way can still pass the limit and be billed. Only the switch at the vendor is sure, and hx cannot turn it for you. Where it is off there is nothing to do.
-- Once you have said what you want, the window has parts: Chat, Workers, Accounts, Settings. Tab goes to the next one, or press it with the mouse. The chat shows what the keeper says and does, and Ctrl+O shows all of it; beside it, or under it in a narrow window, are the workers and how much of each account is left.
+- `hx` opens in the chat. Write a thought, not a finished goal: the keeper reads the project, asks, and writes down the goal, which you see beside the talk as it changes. Ctrl+G opens all of it. `/start` begins the work with the goal that you see, from the project as it is then. If you know already what you want, `/start` and your words begin at once.
+- The window has parts: Chat, Workers, Accounts, Settings. Tab goes to the next one, or press it with the mouse. The chat shows what the keeper says and does, and Ctrl+O shows all of it; beside it, or under it in a narrow window, are the workers and how much of each account is left.
 - `Accounts` says which accounts hx may use, also during work. `r` gives one a name, such as "Claude work", and it is remembered when you remove the account and connect it again. `Keeper`, in the settings, says who the keeper is: the account, the model and the effort. Both count for every project.
 - Ctrl+V puts an image that you copied among your words, and so does dropping an image file on the window. `@` and a few letters offer the files of the project.
 - The work goes on without the window. The computer does not go to sleep by itself while something is at work or planned. `Stop` in the settings ends both.

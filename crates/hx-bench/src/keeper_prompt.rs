@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use hx_core::keeper::{Instrument, Message, Who};
+use hx_core::keeper::{Instrument, Talk, Who};
 
 use crate::images::file_of;
 
@@ -23,13 +23,23 @@ const BEGINNING: usize = 300;
 
 /// The talk for the prompt of the keeper, and all of it for `talk.md` when the prompt has less. What
 /// the owner said is always whole: it counts as much as the goal.
-pub fn talk_to_read(goal: &str, messages: &[Message]) -> (String, Option<String>) {
-    let mut whole = format!("The goal: {goal}\n\n");
+pub fn talk_to_read(talk: &Talk) -> (String, Option<String>) {
+    let messages = &talk.messages;
+    // A draft has no goal yet beside what was said.
+    let mut whole = match talk.is_draft {
+        true => String::new(),
+        false => format!("The goal: {}\n\n", talk.goal),
+    };
     let mut said = String::new();
+    let mut start = talk.started_at;
     let mut is_cut = false;
     let mut later = messages.iter().filter(|m| m.who == Who::Keeper).count();
     let left_out = later.saturating_sub(WHOLE + CUT);
     for m in messages {
+        if start.take_if(|start| m.at >= *start).is_some() {
+            said += STARTED;
+            whole += STARTED;
+        }
         whole += &line_of(m.who, &m.text);
         if m.who == Who::Keeper {
             later -= 1;
@@ -44,6 +54,10 @@ pub fn talk_to_read(goal: &str, messages: &[Message]) -> (String, Option<String>
             }
         }
         said += &line_of(m.who, &m.text);
+    }
+    if start.is_some() {
+        said += STARTED;
+        whole += STARTED;
     }
     if !said.is_empty() {
         said.push('\n');
@@ -61,6 +75,9 @@ pub fn talk_to_read(goal: &str, messages: &[Message]) -> (String, Option<String>
     (note + &said, Some(whole))
 }
 
+/// Stands in the talk between what was said about a draft and what was said since.
+const STARTED: &str = "(Here the owner started the work. What counts is the goal at the top, also where a `goal.md` from this talk says something else.)\n";
+
 fn line_of(who: Who, text: &str) -> String {
     let who = match who {
         Who::Owner => "owner",
@@ -71,13 +88,58 @@ fn line_of(who: Who, text: &str) -> String {
 }
 
 /// Where the images are that these words of the owner name. Empty when none of them is there.
-pub fn about_images<'a>(home: &Path, words: impl IntoIterator<Item = &'a str>) -> String {
+pub fn about_images<'a>(
+    home: &Path,
+    words: impl IntoIterator<Item = &'a str>,
+    is_draft: bool,
+) -> String {
     let Some(file) = file_of(home, words) else {
         return String::new();
     };
     let folder = file.parent().unwrap_or(home).display();
     let name = file.file_name().unwrap_or_default().display();
-    format!("`[image N]` in the owner's words is a picture: the file N in `{folder}`, such as `{name}`. Open it to see it, and give its path to a worker who needs it.")
+    // Before the start there is no worker.
+    let give = match is_draft {
+        true => "",
+        false => ", and give its path to a worker who needs it",
+    };
+    format!("`[image N]` in the owner's words is a picture: the file N in `{folder}`, such as `{name}`. Open it to see it{give}.")
+}
+
+fn about_earlier(earlier: Option<&Path>) -> String {
+    let earlier = earlier.map(|folder| {
+        format!(
+            "An earlier goal of this project left `{}`, with the `notes.md` and the `instruments/` of its keeper; a lower number in that path is an older goal. All of it, also what is in a `data/`, may be out of date, and no service of it runs: copy what is still useful into this folder, and change nothing there.\n\n",
+            folder.display()
+        )
+    });
+    earlier.unwrap_or_default()
+}
+
+/// What the keeper is told while the owner and it work out the goal.
+pub fn draft_prompt(project: &Path, earlier: Option<&Path>, said: &str, since: &str) -> String {
+    let project = project.display();
+    let earlier = about_earlier(earlier);
+    format!(
+        r#"You are the keeper of a goal that is not started yet. You and the owner are working out together what it is. Once they start it, you or another one gets it done with as many workers as it takes; now you only talk.
+
+{said}{earlier}Since last time: {since}
+
+Talk as somebody who knows this kind of work and wants it to become right. Read the project first, and whatever else helps, so that you ask only what you cannot find out. Ask few questions at once, those whose answer changes the work most, each with what you would do yourself if you have an idea. Say so when something will not work, or when there is a simpler way. When the owner only wants to think aloud, think with them.
+Do not begin the work, and change nothing outside this folder. Only the owner begins it, by typing `/start`. Tell them so when you think that the goal is clear, once and not each time. When they tell you in words to begin, say that `/start` does it.
+
+In this folder:
+`goal.md` is the goal as it stands now. The owner sees it beside the talk, and what is in it when they type `/start` is the goal. Write the first version early, and change it with each answer that changes something: only the lines that change, because they are marked for the owner. Write it in the owner's language, short and easy to read, as Markdown: what they want, what done looks like, what is not part of it, and what is still open.
+`notes.md` is your memory: what you found out that is in neither the talk nor the goal. Read it first and keep it up to date as you go, because you can be ended at any moment, also by `/start`.
+The project is in `{project}`, the owner's own folder: read it there, with its `AGENTS.md` or `CLAUDE.md` if it has one. The work will begin from its last commit at that time, or from the files where there is no git.
+`./ask say "..."` talks to the owner: they read nothing else of what you write. `./ask say --needs-answer "..."` also calls them with a notification, for when they have waited long
+`./ask wait owner` waits until the owner has written, and prints their words. End each answer with it and stay in the talk: whoever comes after you starts anew and has to read everything again. Give this command the longest time that your own tool allows, and start it again when the tool breaks it off. When nobody has written for 30 minutes it says so; then you end
+`./ask look` shows the accounts that can do the work, and `./ask look ACCOUNT` how much of one is left and which models it has
+`./ask keeper WHO[/NAME][@EFFORT]` makes another one the keeper, if the owner wants that. It takes over when you wait the next time, so bring `notes.md` up to date before: WHO is claude, codex, agy or an account that `look` lists, NAME a model
+
+{KEEPER_HONESTY} Be brief and plain, as in a conversation: an answer that comes soon is worth more than a long one.
+"#
+    )
 }
 
 /// `said` is the talk of [`talk_to_read`], `since` is what has happened since the last session, and
@@ -96,13 +158,7 @@ pub fn keeper_prompt(
     let project = project.display();
     let status = status.map(|(age, text)| format!("Your status, said {age}: {text}\n\n"));
     let status = status.unwrap_or_default();
-    let earlier = earlier.map(|folder| {
-        format!(
-            "An earlier goal of this project left `{}`, with the `notes.md` and the `instruments/` of its keeper; a lower number in that path is an older goal. All of it, also what is in a `data/`, may be out of date, and no service of it runs: copy what is still useful into this folder, and change nothing there.\n\n",
-            folder.display()
-        )
-    });
-    let earlier = earlier.unwrap_or_default();
+    let earlier = about_earlier(earlier);
     format!(
         r#"You are the keeper of one goal. You act for the owner, and they trust you with it: you decide, unless they ask to decide something themselves. Their words come first, and what they say later counts just as much.
 

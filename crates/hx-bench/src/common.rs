@@ -129,15 +129,23 @@ pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 /// Reads a file that an agent has written. It may be anything: what is no plain file, such as a
 /// pipe that nobody writes to, or is larger than this, is an error and holds nobody up.
 pub fn read_small_file(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    match read_start(path, max_bytes)? {
+        (bytes, false) => Ok(bytes),
+        _ => Err(io::Error::other("this is no small file")),
+    }
+}
+
+/// The same, or its first `max_bytes` when it has more, and whether that is so.
+pub fn read_start(path: &Path, max_bytes: u64) -> io::Result<(Vec<u8>, bool)> {
     let mut options = OpenOptions::new();
     let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
     let file = options.read(true).custom_flags(flags).open(path)?;
-    let mut bytes = Vec::new();
-    if file.metadata()?.is_file() {
-        file.take(max_bytes + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 <= max_bytes {
-            return Ok(bytes);
-        }
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("this is no file"));
     }
-    Err(io::Error::other("this is no small file"))
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    let is_cut = bytes.len() as u64 > max_bytes;
+    bytes.truncate(max_bytes as usize);
+    Ok((bytes, is_cut))
 }

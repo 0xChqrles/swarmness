@@ -141,7 +141,10 @@ impl Engine {
                 OwnerCommand::Decide { .. } => {}
             }
             apply(&home, self.records.ledger_mut(), command)
-        })
+        })?;
+        // The start of a draft lets it go on too.
+        self.stopped &= home.join("STOP").exists();
+        Ok(())
     }
 
     /// Ends every session and call. Whether they are gone, and the ledger is whole.

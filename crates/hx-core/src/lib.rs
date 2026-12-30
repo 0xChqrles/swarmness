@@ -7,6 +7,8 @@ pub mod keeper;
 pub mod ledger;
 
 pub use canonical::sha256_hex;
-pub use charter::{close_charter, is_open, load_charter, record_charter, CharterState};
+pub use charter::{
+    close_charter, is_open, load_charter, record_charter, start_charter, CharterState,
+};
 pub use error::{HxCoreError, Result};
 pub use ledger::{EventRecord, Ledger, SCHEMA_VERSION};
