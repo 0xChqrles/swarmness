@@ -5,10 +5,10 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 
-use hx_core::keeper::{messages, talk};
+use hx_core::keeper::{messages, talk, Course, TurnTo};
 use hx_core::{
-    close_charter, is_open, load_charter, record_charter, sha256_hex, start_charter, CharterState,
-    HxCoreError, Ledger,
+    close_charter, is_open, load_charter, record_charter, reopen_charter, sha256_hex,
+    start_charter, CharterState, HxCoreError, Ledger,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -103,6 +103,72 @@ fn a_draft_is_started_with_other_words_or_ended() {
     close_charter(&mut ledger, "g1", CharterState::Ended).unwrap();
     assert!(!is_open(&ledger, "g1").unwrap());
     assert!(start_charter(&mut ledger, "g1", None).is_err());
+}
+
+/// Each `/goal` and each `/start` stays known, with the goal that was in force until then.
+#[test]
+fn a_goal_can_be_opened_again_and_again() {
+    let (_dir, mut ledger) = goal();
+    let back = json!({"id": "n2", "who": "owner", "text": "A red page", "instead_of": "g1"});
+    ledger.append("message.said", "owner", back).unwrap();
+    let was = talk(&ledger).unwrap();
+    assert!(was.turns.is_empty() && was.goal_at.is_some());
+    reopen_charter(&mut ledger, "g1", &was.goal).unwrap();
+    assert!(reopen_charter(&mut ledger, "g1", "x").is_err());
+    let by_hx = json!({"id": "g1", "state": "draft"});
+    assert!(ledger.append("charter.changed", "runner", by_hx).is_err());
+    let now = talk(&ledger).unwrap();
+    assert!(now.is_draft && is_open(&ledger, "g1").unwrap());
+    assert_eq!((now.goal.as_str(), now.goal_at), ("A red page", None));
+    assert_eq!((now.started_at, now.since), (None, now.turns[0].at));
+    say(&mut ledger, "n3");
+    assert_eq!(talk(&ledger).unwrap().goal, "A red page");
+
+    start_charter(&mut ledger, "g1", Some("A blue page")).unwrap();
+    say(&mut ledger, "n4");
+    let back = json!({"id": "n5", "who": "owner", "text": "A page", "instead_of": "g1"});
+    ledger.append("message.said", "owner", back).unwrap();
+    reopen_charter(&mut ledger, "g1", "A page").unwrap();
+    start_charter(&mut ledger, "g1", Some("A page")).unwrap();
+    let is_right = |ledger: &Ledger| {
+        let now = talk(ledger).unwrap();
+        assert_eq!((now.goal.as_str(), now.goal_at), ("A page", None));
+        // What the owner took back in each round is still gone.
+        assert_eq!(said(ledger), ["n3"]);
+        let turns = now.turns.iter().map(|turn| match &turn.to {
+            TurnTo::Work => "/start",
+            TurnTo::Talk { goal, .. } => goal.as_str(),
+        });
+        let turns: Vec<_> = turns.collect();
+        assert_eq!(turns, ["A red page", "/start", "A page", "/start"]);
+        assert_eq!(now.started_at, Some(now.turns[3].at));
+        assert_eq!(now.since, now.turns[3].at);
+        assert!(ledger.verify().unwrap());
+        now
+    };
+    let now = is_right(&ledger);
+    ledger.rebuild().unwrap();
+    assert_eq!(is_right(&ledger), now);
+    close_charter(&mut ledger, "g1", CharterState::Ended).unwrap();
+    assert!(reopen_charter(&mut ledger, "g1", "x").is_err());
+}
+
+/// A view from before 2026-12-30 does not know when the goal was started.
+#[test]
+fn a_goal_from_before_can_be_opened_again() {
+    let (_dir, mut ledger) = goal();
+    let ask = "DELETE FROM state WHERE key = 'start'";
+    ledger.connection().execute(ask, []).unwrap();
+    let was = Course::of(&ledger).unwrap();
+    let start = chrono::DateTime::UNIX_EPOCH;
+    assert!(was.is_work(start) && !was.has_begun() && was.since() == start);
+    reopen_charter(&mut ledger, "g1", "A page").unwrap();
+    start_charter(&mut ledger, "g1", Some("A red page")).unwrap();
+    let now = talk(&ledger).unwrap();
+    assert_eq!((now.turns.len(), said(&ledger).len()), (2, 1));
+    let course = Course::of(&ledger).unwrap();
+    assert!(course.is_work(now.messages[0].at) && !course.is_work(now.turns[0].at));
+    assert_eq!(course.first_start(), start);
 }
 
 #[test]

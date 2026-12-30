@@ -11,24 +11,24 @@ use hx_adapters::accounts::{self, can_start, Account};
 use hx_bench::ask::clock;
 use hx_bench::common::{read_start, usual};
 use hx_bench::engine::{Disk, RealDisk};
-use hx_bench::goal::find_goal;
+use hx_bench::goal::{find_goal, keeper_folder};
 use hx_bench::images;
 use hx_bench::keeper_loop::{who_is_next, DISK_LEFT, GOAL_FILE, OWNERS_TURN};
 use hx_bench::notices::are_on;
 use hx_bench::records::{is_engine_running, open_verified_ledger};
 use hx_bench::versions::{git_here, what_it_starts_from};
 use hx_core::keeper::{
-    self, Call, GoalFile, Instrument, InstrumentState, Message, Role, Session, Status, Task,
-    Version, PAGE,
+    self, Call, GoalFile, Instrument, InstrumentState, Message, Role, Session, Status, Task, Turn,
+    TurnTo, Version, Who, PAGE,
 };
 use hx_core::Ledger;
 
-use super::chat::keeper_folder;
 use crate::text::is_clean;
 
 /// The most that is shown of the files of an instrument, and of what changed in them.
 const PAPERS_MAX_BYTES: u64 = 256 * 1024;
-/// The most that is read of the goal while it is a draft. PROPOSED.
+/// The most that is read of the goal while it is a draft, beside one that was in force before: those are
+/// the owner's own words. PROPOSED.
 const DRAFT_MAX_BYTES: u64 = 64 * 1024;
 
 /// What hx keeps running for an instrument in use.
@@ -60,10 +60,14 @@ pub struct View {
     pub is_draft_cut: bool,
     /// The keeper waits for the owner to write.
     pub is_owners_turn: bool,
-    /// When the owner started the goal, if there was a talk before it.
-    pub started_at: Option<DateTime<Utc>>,
+    /// Each `/start` and `/goal` of the owner, in order. A start without a talk before it is none.
+    pub turns: Vec<Turn>,
+    /// Nobody goes back to before this: the last of them, or the start.
+    pub since: DateTime<Utc>,
     /// When the owner put the goal in other words.
     pub goal_at: Option<DateTime<Utc>>,
+    /// The same for the work before a `/goal`: when they said it, and the words.
+    pub earlier_goals: Vec<(DateTime<Utc>, String)>,
     pub messages: Vec<Message>,
     /// The highest number that an image of the goal has, 0 without any.
     pub last_image: u32,
@@ -88,6 +92,38 @@ pub struct View {
     pub stopped: bool,
     pub running: bool,
     pub trouble: Option<String>,
+}
+
+impl View {
+    /// The work goes on, or it is stopped: there is no draft.
+    pub(super) fn has_begun(&self) -> bool {
+        self.goal.is_some() && !self.is_draft
+    }
+
+    /// The goal was started before, and is worked out once more.
+    pub(super) fn is_again(&self) -> bool {
+        self.is_draft && !self.turns.is_empty()
+    }
+
+    /// The owner typed `/goal` and has said nothing since: no keeper is asked then.
+    pub(super) fn is_just_opened(&self) -> bool {
+        let is_new = |m: &Message| m.who == Who::Owner && m.at >= self.since;
+        self.is_again() && !self.messages.iter().any(is_new)
+    }
+
+    /// A call runs. In a talk it is one from the work before.
+    pub(super) fn has_call(&self) -> bool {
+        self.calls.iter().any(|c| c.end.is_none())
+    }
+
+    /// Whether the goal was worked out at that time, and not worked on.
+    pub(super) fn is_talk_at(&self, at: DateTime<Utc>) -> bool {
+        let begins_work = |turn: &Turn| turn.to == TurnTo::Work;
+        match self.turns.iter().rfind(|turn| turn.at <= at) {
+            Some(turn) => !begins_work(turn),
+            None => self.turns.first().map_or(self.is_draft, begins_work),
+        }
+    }
 }
 
 /// The accounts, and the open goal of `project` if there is one.
@@ -136,9 +172,13 @@ pub fn read_goal(home: &Path) -> io::Result<View> {
     });
     view.services = services.collect();
     view.last_image = images::last(home);
-    view.is_owners_turn = view.running && home.join(OWNERS_TURN).exists();
+    // After `/start` that file can stay until the keeper of the talk has ended.
+    let is_waited_for = view.is_draft && view.running && home.join(OWNERS_TURN).exists();
+    view.is_owners_turn = is_waited_for || view.is_just_opened();
     if view.is_draft {
-        if let Some((text, is_cut)) = draft(home) {
+        let own = view.goal.as_ref().filter(|_| view.is_again());
+        let most = DRAFT_MAX_BYTES + own.map_or(0, |goal| goal.len() as u64);
+        if let Some((text, is_cut)) = draft(home, most) {
             (view.draft, view.is_draft_cut) = (Some(text), is_cut);
         }
     }
@@ -147,9 +187,9 @@ pub fn read_goal(home: &Path) -> io::Result<View> {
 }
 
 /// It is a file of an agent: no link is followed, and of a long one the start is read.
-fn draft(home: &Path) -> Option<(String, bool)> {
+fn draft(home: &Path, most: u64) -> Option<(String, bool)> {
     let file = keeper_folder(home)?.join(GOAL_FILE);
-    let (text, is_cut) = read_start(&file, DRAFT_MAX_BYTES).ok()?;
+    let (text, is_cut) = read_start(&file, most).ok()?;
     let text = String::from_utf8_lossy(&text).into_owned();
     Some((text, is_cut)).filter(|(text, _)| !text.trim().is_empty())
 }
@@ -159,8 +199,10 @@ fn records(l: &Ledger) -> hx_core::Result<View> {
     Ok(View {
         goal: Some(talk.goal),
         is_draft: talk.is_draft,
-        started_at: talk.started_at,
+        turns: talk.turns,
+        since: talk.since,
         goal_at: talk.goal_at,
+        earlier_goals: talk.earlier_goals,
         messages: talk.messages,
         forgotten: talk.forgotten,
         status: keeper::status(l)?,
@@ -296,12 +338,12 @@ pub fn start_line(project: &Path) -> String {
     let Some(commit) = start.started_from else {
         return format!("In {name}. No commit here, so I start from the files as they are.");
     };
-    let from = format!("In {name}, from the last commit ({commit:.7}).");
+    let from = format!("In {name}, from the last commit ({commit:.7})");
     let left_out = start.not_in_it;
     if left_out.is_empty() {
-        return from;
+        return from + ".";
     }
-    let more = if left_out.len() > 3 { ", ..." } else { "" };
+    let more = if left_out.len() > 3 { ", ..." } else { "." };
     let some = left_out[..left_out.len().min(3)].join(", ");
-    format!("{from} Not in it: {some}{more}.")
+    format!("{from}, so without {some}{more}")
 }

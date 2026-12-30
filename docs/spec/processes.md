@@ -49,7 +49,7 @@ Not tried: how it looks on a real screen, on either system. A Mac shows it under
 
 ## How the window reaches the engine
 
-What the owner does in the window is a command: `stop`, `resume`, `interrupt` (the keeper alone), or a decision, `say`, `start` and `end`. Without an engine the window carries it out itself, under the lock `supervisor.lockfile`, which one engine or one such window holds at a time.
+What the owner does in the window is a command: `stop`, `resume`, `interrupt` (the keeper alone), or a decision, `say`, `start`, `goal` and `end`. Without an engine the window carries it out itself, under the lock `supervisor.lockfile`, which one engine or one such window holds at a time.
 
 With an engine it writes a request, `control/outbox/<id>.json`, with `v`, `id`, `command` and, except for `stop`, `expires_at`: the moment when the owner stops waiting. The answer comes in `control/inbox/<id>.json`. Both are written aside and renamed, so that nobody reads half a file.
 
@@ -58,8 +58,9 @@ With an engine it writes a request, `control/outbox/<id>.json`, with `v`, `id`, 
 - A request past `expires_at` is answered as asked too long ago, and not carried out.
 - A `.taken` file that is there when an engine starts is what the last one left. It is never carried out again: it is answered as not known, and removed.
 - `start` carries the text of the goal that the owner saw, and what they say with it. It is recorded or refused with a reason, and never dropped.
+- `goal` [opens the goal again](keeper.md#changing-the-goal), with what the owner says with it if they do. The answer comes before the agents have ended.
 - `stop` first writes the file `STOP`, so it holds without an engine and whoever hears it. It is never taken back and never expires. Whoever deletes the file lets the goal go on.
 
 **A read** never writes in the home of the goal. It opens the view read-only when that fits the events. While an engine runs the view may be behind for an instant, so the read tries again for 0.3 s. Else it makes a view of its own from the events, in a folder that is removed afterwards.
 
-**Windows and engines of two versions** meet after an update: the engine that runs is the old one until the goal is stopped and goes on. So a request keeps its shape, and a field that is gone is still accepted. What only the new one knows waits for that: an engine from before images gives the keeper `[image 1]` without the folder. A draft is a new goal, so its engine is started from the new program. An hx from before 2026-12-30 that is started there anyway does not take it for a goal that has begun: it finds no version to copy, and starts no agent. It can also not start it.
+**Windows and engines of two versions** meet after an update: the engine that runs is the old one until the goal is stopped and goes on. So a request keeps its shape, and a field that is gone is still accepted. What only the new one knows waits for that: an engine from before images gives the keeper `[image 1]` without the folder. A draft is a new goal, so its engine is started from the new program. An hx from before 2026-12-30 that is started there anyway does not take it for a goal that has begun: it finds no version to copy, and starts no agent. It can also not start it. A request that the engine does not know, such as `goal` for one from before that, records nothing: the answer says that the goal still runs with hx from before the update, and that it knows this once the goal was stopped and goes on.

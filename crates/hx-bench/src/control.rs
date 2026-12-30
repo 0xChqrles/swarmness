@@ -8,14 +8,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Utc};
-use hx_core::keeper::{self, is_draft, messages, started_at, Message, Who, GOAL};
-use hx_core::{close_charter, sha256_hex, CharterState, Ledger};
+use hx_core::keeper::{self, is_draft, messages, Course, Message, Who, GOAL};
+use hx_core::{close_charter, is_open, sha256_hex, CharterState, Ledger};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::common::{atomic_write_bytes, BenchError, Result};
 use crate::engine::EngineLock;
-use crate::goal::start_draft;
+use crate::goal::{reopen, start_draft};
 use crate::records::is_engine_running;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +47,12 @@ pub enum OwnerDecision {
         /// The goal as they saw it.
         goal: String,
         /// What they say with it.
+        #[serde(default)]
+        text: Option<String>,
+    },
+    /// The owner works the goal out again. The agents stop, and all that was made and measured stays.
+    Goal {
+        /// What they say with it. Without words nobody is asked: it is their turn.
         #[serde(default)]
         text: Option<String>,
     },
@@ -92,6 +98,13 @@ const TAKEN_UP_WAIT: StdDuration = StdDuration::from_secs(5);
 /// The same for a start: the project is copied meanwhile, and one can be large. PROPOSED.
 const COPY_WAIT: StdDuration = StdDuration::from_secs(10 * 60);
 
+/// The answer to a request that an engine does not understand.
+const NOT_READ: &str = "the request could not be read: nothing was recorded";
+/// The same for the owner: this program wrote it, so the engine is an older one.
+const OLDER_ENGINE: &str =
+    "This goal still runs with hx from before the update, which does not know this yet. Once it was \
+     stopped and goes on, it does.";
+
 /// Has a command of the owner carried out. `Stop` writes the file `STOP` first, so it holds even
 /// when the engine cannot be reached. Without an answer within `timeout` the request is withdrawn,
 /// unless it is `Stop`, and the error is [`BenchError::SupervisorSilent`]; when it was already
@@ -105,7 +118,11 @@ pub fn send_owner_command(
         write_stop_file(home)?;
     }
     if is_engine_running(home) {
-        return ask_engine(home, command, timeout);
+        let mut answer = ask_engine(home, command, timeout)?;
+        if !answer.ok && answer.message == NOT_READ {
+            answer.message = OLDER_ENGINE.to_string();
+        }
+        return Ok(answer);
     }
     let _lock = EngineLock::acquire(home)?;
     let mut ledger = Ledger::open(home)?;
@@ -195,8 +212,9 @@ pub(crate) fn apply(home: &Path, ledger: &mut Ledger, command: &OwnerCommand) ->
     let done = match command {
         OwnerCommand::Decide { decision } => {
             let answer = apply_owner_decision(ledger, decision);
-            // What the owner starts goes on, also when it was stopped before.
-            if answer.is_ok() && is_start(command) && home.join("STOP").exists() {
+            // What the owner starts goes on, also when it was stopped before. So does a talk.
+            let goes_on = is_start(command) || matches!(decision, OwnerDecision::Goal { .. });
+            if answer.is_ok() && goes_on && home.join("STOP").exists() {
                 go_on(home, ledger)?;
             }
             return Ok(answer);
@@ -244,9 +262,9 @@ fn decide(
                 return Err("there is nothing to say".into());
             }
             if let Some(of) = instead_of.as_deref() {
-                // A draft begins with a message, and after the start nobody goes back to before it.
-                let start = started_at(ledger)?.unwrap_or(DateTime::UNIX_EPOCH);
-                let is_it = |m: &Message| m.id == of && m.who == Who::Owner && m.at >= start;
+                // A draft begins with a message, and nobody goes back to before a `/start` or a `/goal`.
+                let since = Course::of(ledger)?.since();
+                let is_it = |m: &Message| m.id == of && m.who == Who::Owner && m.at >= since;
                 let is_there = match of {
                     GOAL => !is_draft(ledger)?,
                     _ => messages(ledger)?.iter().any(is_it),
@@ -272,6 +290,20 @@ fn decide(
                 None => Ok(()),
             })?;
             Ok("the work begins".to_string())
+        }
+        OwnerDecision::Goal { text } => {
+            if !is_open(ledger, GOAL)? {
+                return Err("This goal is over.".into());
+            }
+            if is_draft(ledger)? {
+                return Err("We are already working out the goal.".into());
+            }
+            reopen(ledger)?;
+            if let Some(text) = text.clone().filter(|text| !text.trim().is_empty()) {
+                let instead_of = None;
+                decide(ledger, &OwnerDecision::Say { text, instead_of })?;
+            }
+            Ok("the goal is open again".to_string())
         }
         OwnerDecision::End => {
             close_charter(ledger, GOAL, CharterState::Ended)?;
@@ -330,7 +362,7 @@ pub(crate) fn answer_requests(
         let request: Option<ControlRequest> =
             request.and_then(|raw| serde_json::from_slice(&raw).ok());
         let answer = match request {
-            None => Err("the request could not be read: nothing was recorded".to_string()),
+            None => Err(NOT_READ.to_string()),
             Some(r) if r.expires_at.is_some_and(|end| Utc::now() > end) => {
                 Err("asked too long ago: nothing was recorded".to_string())
             }

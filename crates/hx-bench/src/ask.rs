@@ -18,8 +18,8 @@ use hx_adapters::types::{QuotaProbeRow, OF_MODEL, OF_OTHERS};
 use hx_adapters::AdapterError;
 use hx_core::keeper::{
     calls, in_use, instruments, is_draft, messages, next_id, sessions, talk, tasks, versions,
-    wakes, Call, Instrument, InstrumentState, Message, Role, Session, SessionState, Status, Task,
-    TaskState, Version, Who, FAILED, LINE_MAX_CHARS,
+    wakes, Call, Course, Instrument, InstrumentState, Message, Role, Session, SessionState, Status,
+    Task, TaskState, Version, Who, FAILED, LINE_MAX_CHARS,
 };
 use hx_core::Ledger;
 use serde::{Deserialize, Serialize};
@@ -520,11 +520,20 @@ impl KeeperLoop {
                 | Ask::Keeper { .. }
         );
         let is_draft = is_draft(records.ledger())?;
-        if is_draft && !talks {
-            return Err(refused(
-                "the work has not begun: until the owner types /start you only talk, with look, \
-                 say, wait and keeper",
-            ));
+        // A call from before the owner opened the goal again can still run.
+        let has_begun = is_draft && Course::of(records.ledger())?.has_begun();
+        let ends_call = has_begun && matches!(&ask, Ask::Stop { id, .. } if is_call(id));
+        if is_draft && !talks && !ends_call {
+            return Err(refused(match has_begun {
+                false => {
+                    "the work has not begun: until the owner types /start you only talk, with look, \
+                     say, wait and keeper"
+                }
+                true => {
+                    "the work is stopped: until the owner types /start you only talk, with look, \
+                     say, wait, keeper, and stop c7 for a call that runs"
+                }
+            }));
         }
         if let Ask::Look { id: Some(id) } = &ask {
             if let Some(account) = self.find_account(records, id, has_all)? {

@@ -39,7 +39,7 @@ use hx_bench::images::Images;
 use hx_bench::keeper_loop::{run_goal, wake_reason, KeeperConfig, DISK_LEFT};
 use hx_bench::notices::{end_look, note_look, turn, Notify};
 use hx_core::keeper::*;
-use hx_core::{load_charter, record_charter, start_charter, CharterState, Ledger};
+use hx_core::{load_charter, record_charter, reopen_charter, start_charter, CharterState, Ledger};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -1279,6 +1279,644 @@ fn a_draft_ends_when_the_owner_wants_something_new() {
     assert!(r.live().is_empty() && r.is_over());
     assert_eq!(find(&r), None);
     assert_eq!(load_charter(r.l(), GOAL).unwrap().0, CharterState::Ended);
+}
+
+// --- the talk after the start ----------------------------------------------------------------------
+
+/// Why a task is over that was at work when the owner typed `/goal`.
+const FOR_THE_GOAL: &str = "the owner stopped the work to change the goal";
+
+impl Rig {
+    /// `/goal`, with these words if there are any.
+    fn opens_it_again(&mut self, text: Option<&str>) -> Result<String, String> {
+        let text = text.map(str::to_string);
+        self.owner(OwnerDecision::Goal { text })
+    }
+
+    /// The states of all tasks.
+    fn states(&self) -> Vec<TaskState> {
+        let all = tasks(self.l()).unwrap();
+        all.into_iter().map(|t| t.state).collect()
+    }
+
+    fn lines_of_talk(&self) -> Vec<String> {
+        let all = messages(self.l()).unwrap();
+        all.into_iter().map(|m| m.text).collect()
+    }
+}
+
+/// All agents stop and nothing is lost: the versions, the calls, the instruments and the notes.
+#[test]
+fn the_owner_changes_a_goal_during_the_work() {
+    let mut r = Rig::new(&["claude-1", "codex-1"]);
+    r.close_account("codex-1", "", r.clock.now() + Duration::hours(9));
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let go = r.top().join("go");
+    r.instrument(&keeper, "bench", &[("run", &once(&go, "cat n"))]);
+    r.instrument(&keeper, "page", &[("serve", SERVE)]);
+    write(&r.work, "keeper/notes.md", "bench is slow");
+    write(&r.work, "keeper/goal.md", "of an older talk");
+    r.asks(&keeper, &["task", "First."]);
+    r.asks(
+        &keeper,
+        &["task", "Second.", "--from", "t0", "--model", "codex"],
+    );
+    let worker = r.worker("t1").unwrap();
+    write(&r.folder(&worker), "project/n", "5\n");
+    r.runs(&worker, &["--version", ".", "bench"]);
+    r.runs(&worker, &["bench", "late"]);
+    write(&r.folder(&worker), "project/half", "half");
+    assert_eq!(r.service_says("page", "hello"), "it is up");
+    let page = group_in(&r.service_dir("page"));
+    // In the middle of a request: nothing is done for them any more.
+    let request = |line: &[&str]| {
+        let words: Vec<String> = line.iter().map(|w| w.to_string()).collect();
+        let id = format!("1-{}", std::process::id());
+        let ask = parse(&words).unwrap();
+        serde_json::to_string(&Request { id, ask }).unwrap()
+    };
+    let name = format!("outbox/1-{}.json", std::process::id());
+    write(&r.folder(&worker), &name, &request(&["run", "bench"]));
+    let task = request(&["task", "Third.", "--from", "t0"]);
+    write(&r.folder(&keeper), &name, &task);
+
+    r.opens_it_again(None).unwrap();
+    // The window shows the goal at once, and no task is open.
+    assert_eq!(r.goal_file().as_deref(), Some("Make it better."));
+    assert_eq!(r.states(), [TaskState::Stopped; 2]);
+    r.tick();
+    assert_eq!(r.live(), []);
+    assert!(!is_process_group_alive(pid_of(&r, &worker)));
+    let ended = r.sessions();
+    assert!(ended.iter().all(|s| s.end == Some(SessionEnd::Stopped)));
+    assert_eq!(r.states(), [TaskState::Stopped; 2]);
+    assert_eq!(r.task("t1").why.as_deref(), Some(FOR_THE_GOAL));
+    assert_eq!(r.version("t1.2").from.as_deref(), Some("t0"));
+    // A call that runs may have been given that folder.
+    assert!(r.work.join("t1").exists());
+    assert_eq!(calls(r.l()).unwrap().len(), 2);
+
+    // It is the turn of the owner: nobody is asked, and what runs goes on.
+    r.pass(5);
+    assert_eq!(r.live(), []);
+    assert!(r.call("c1").end.is_none() && r.sup().keeps_awake());
+    assert_eq!(group_in(&r.service_dir("page")), page);
+    let line = r.opens_it_again(None).unwrap_err();
+    assert_eq!(line, "We are already working out the goal.");
+
+    r.owner_says("It has to be small, not fast.");
+    r.tick();
+    let talks = r.keeper().unwrap();
+    assert_eq!(talks.why.as_deref(), Some("the owner wrote"));
+    let prompt = r.prompt(&talks);
+    for part in [
+        "was stopped to be changed",
+        "Until then it was:\n  Make it better.\n  The calls up to c2 were made for that.)\nowner: It has",
+        "These tasks were stopped: t1 (its work is t1.2), t2 (nothing was kept).",
+        "What was measured up to c2 was for the goal of that time.",
+        "tell the owner which results still count, and which instruments have to change",
+        "./ask stop c7",
+    ] {
+        assert!(prompt.contains(part), "no {part} in {prompt}");
+    }
+    assert!(!prompt.contains("./ask task") && !prompt.contains("is not started yet"));
+    let notes = fs::read_to_string(r.work.join("keeper/notes.md")).unwrap();
+    assert_eq!(notes, "bench is slow");
+    // It can look at what is there, and start nothing.
+    assert!(r.work.join("keeper/project/half").metadata().is_err());
+    assert!(r.asks(&talks, &["look", "t1"]).contains("version t1.2"));
+    let lines: [&[&str]; 6] = [
+        &["task", "Go on.", "--from", "t1.2"],
+        &["run", "bench"],
+        &["instrument", "bench", "It counts."],
+        &["give", "t1", "Here."],
+        &["stop", "t1", "wrong"],
+        &["status", "Half is done."],
+    ];
+    for line in lines {
+        let why = r.is_refused(&talks, line);
+        assert!(
+            why.contains("until the owner types /start"),
+            "{line:?}: {why}"
+        );
+    }
+    assert_eq!(
+        r.asks(&talks, &["stop", "c2", "not needed"]),
+        "c2 is stopped"
+    );
+    r.sends(&talks, &["wait", "owner"]);
+    fs::write(&go, "").unwrap();
+    assert_eq!(r.ended("c1"), ("ended".to_string(), "5".to_string()));
+    r.pass(1);
+    assert_eq!(r.keeper().unwrap().id, talks.id, "nobody is started for it");
+    assert!(!r.work.join("t1").exists());
+    assert!(r.asks(&talks, &["look", "c1"]).contains(": ended\n"));
+
+    // The versions stay as they are, and so does the first one.
+    let t0 = r.version("t0");
+    write(&r.project, "n", "9\n");
+    r.starts_it("Make it small.", Some("That is it.")).unwrap();
+    r.tick();
+    assert_eq!(r.version("t0"), t0);
+    let keeper = r.keeper().unwrap();
+    let why = "the owner has started the goal again; c2 (bench) stopped: not needed; \
+        c1 (bench, t1.1) ended: 5";
+    assert_eq!(keeper.why.as_deref(), Some(why));
+    let prompt = r.prompt(&keeper);
+    for part in [
+        "The goal: Make it small.\n",
+        "Until then it was:\n  Make it better.\n",
+        "owner: That is it.\n(Here the owner started the work. What counts",
+        "t1 (its work is t1.2), t2 (nothing was kept). None of them goes on by itself",
+        "look which results still count",
+    ] {
+        assert!(prompt.contains(part), "no {part} in {prompt}");
+    }
+    r.asks(&keeper, &["task", "Go on.", "--from", "t1.2"]);
+    r.tick();
+    let project = r.folder(&r.worker("t3").unwrap()).join("project");
+    let read = |file: &str| fs::read_to_string(project.join(file)).unwrap();
+    assert_eq!((read("n"), read("half")), ("5\n".into(), "half".into()));
+    assert_eq!(group_in(&r.service_dir("page")), page);
+    // Later the notes know it, and where the talk turned stays in sight.
+    r.end(&keeper, "");
+    r.owner_says("How is it?");
+    r.tick();
+    let next = r.keeper().unwrap();
+    assert_eq!(next.why.as_deref(), Some("the owner wrote"));
+    let prompt = r.prompt(&next);
+    assert!(!prompt.contains("These tasks were stopped"), "{prompt}");
+    assert!(prompt.contains("The calls up to c2 were made for that."));
+}
+
+/// With the same goal the work goes on, however often and however fast the owner turns around. No
+/// worker resumes by itself.
+#[test]
+fn an_unchanged_goal_goes_on() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.open(&[&["First."]]);
+    let worker = r.worker("t1").unwrap();
+    write(&r.folder(&worker), "project/half", "half");
+    for _ in 0..3 {
+        // Both before the engine has made a pass.
+        r.opens_it_again(None).unwrap();
+        r.starts_it("Make it better.\n", None).unwrap();
+    }
+    r.tick();
+    assert_eq!(r.worker("t1"), None);
+    assert_eq!(r.states(), [TaskState::Stopped]);
+    assert_eq!(r.version("t1.1").task, "t1");
+    let keeper = r.keeper().unwrap();
+    assert_eq!(
+        keeper.why.as_deref(),
+        Some("the owner has started the goal again")
+    );
+    let prompt = r.prompt(&keeper);
+    assert!(prompt.contains("has left it as it was"), "{prompt}");
+    assert!(prompt.contains("These tasks were stopped: t1 (its work is t1.1)."));
+    assert_eq!(
+        prompt.matches("(Here the owner stopped the work").count(),
+        3
+    );
+    assert_eq!(
+        prompt.matches("(Here the owner started the work").count(),
+        3
+    );
+    r.pass(3);
+    assert_eq!(r.live(), [keeper]);
+
+    // Another goal, and the same once more before a keeper has dealt with it: it is still another.
+    for _ in 0..2 {
+        r.opens_it_again(None).unwrap();
+        r.starts_it("Make it red.", None).unwrap();
+        r.tick();
+    }
+    let prompt = r.prompt(&r.keeper().unwrap());
+    assert!(
+        prompt.contains("the goal at the top takes its place"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("These tasks were stopped: t1 (its work is t1.1)."));
+}
+
+/// What came at the end of the work and what came during the talk is told after it, and starts nobody
+/// before.
+#[test]
+fn nothing_that_came_before_the_start_is_lost_on_the_keeper() {
+    let mut h = Records::new();
+    h.keeper("w1", "ended", json!({"wake_at": "2026-01-01T00:00:00Z"}));
+    h.task("t1", "ended");
+    h.call("c1", json!({"end": "ended", "line": "4"}));
+    let before = h.why().unwrap();
+    assert!(before.contains("t1 ended; c1 (bench) ended: 4"), "{before}");
+    h.call("c2", json!({}));
+    reopen_charter(&mut h.l, GOAL, "Do it.").unwrap();
+    assert_eq!(h.why(), None);
+    h.call("c2", json!({"end": "ended", "line": "5"}));
+    h.wake("k1", None, "a place is free");
+    assert_eq!(h.why(), None, "nobody has written");
+    h.owner("n1", "Is it enough?");
+    assert_eq!(h.why().as_deref(), Some("the owner wrote"));
+    // One that talks has read all of it: the one that works has to know it too.
+    h.keeper(
+        "w2",
+        "ended",
+        json!({"seen": ["n1", "c1", "c2", "t1", "k1"]}),
+    );
+    assert_eq!(h.why(), None);
+    start_charter(&mut h.l, GOAL, Some("Do more.")).unwrap();
+    let all = "the owner has started the goal again; t1 ended; queue says: a place is free; \
+        c1 (bench) ended: 4; c2 (bench) ended: 5";
+    assert_eq!(h.why().as_deref(), Some(all));
+    // Also over a second talk, until one that works has dealt with it.
+    h.keeper("w3", "limit", json!({}));
+    assert_eq!(h.why(), Some(again(all)));
+    reopen_charter(&mut h.l, GOAL, "Do more.").unwrap();
+    assert_eq!(h.why(), None);
+    start_charter(&mut h.l, GOAL, Some("Do less.")).unwrap();
+    assert_eq!(h.why().as_deref(), Some(all));
+    h.keeper("w4", "ended", json!({}));
+    assert_eq!(h.why().as_deref(), Some(NOTHING));
+}
+
+/// Wherever hx breaks off, the goal is open again with all that belongs to that, or it goes on.
+#[test]
+fn a_crash_while_the_goal_is_opened_again_loses_nothing() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.open(&[&["First."], &["Second.", "--from", "t0"]]);
+    r.tick();
+    for task in ["t1", "t2"] {
+        let worker = r.worker(task).unwrap();
+        write(&r.folder(&worker), "project/half", task);
+    }
+    // Only that it is open is on record.
+    reopen_charter(r.sup().ledger_mut(), GOAL, "Make it better.").unwrap();
+    r.start();
+    assert_eq!(r.states(), [TaskState::Stopped; 2]);
+    r.pass(3);
+    assert_eq!(r.live(), []);
+    assert_eq!(r.states(), [TaskState::Stopped; 2]);
+    for task in ["t1", "t2"] {
+        assert_eq!(r.ends(task), [("claude-1".to_string(), SessionEnd::Lost)]);
+        assert_eq!(r.version(&format!("{task}.1")).task, task);
+        assert!(!r.work.join(task).exists());
+    }
+    // Over a restart it stays the turn of the owner, and the file of the goal as it is.
+    write(&r.work, "keeper/goal.md", "Make it small.");
+    r.start();
+    r.pass(2);
+    assert_eq!(r.live(), []);
+    assert_eq!(r.goal_file().as_deref(), Some("Make it small."));
+    r.starts_it("Make it small.", None).unwrap();
+    r.tick();
+    r.open(&[&["Third.", "--from", "t1.1"]]);
+
+    // The same, and the start comes before the next engine.
+    r.tick();
+    assert!(r.worker("t3").is_some());
+    reopen_charter(r.sup().ledger_mut(), GOAL, "Make it small.").unwrap();
+    r.starts_it("Make it small.", None).unwrap();
+    r.start();
+    r.pass(2);
+    assert_eq!(r.worker("t3"), None);
+    assert_eq!(r.states(), [TaskState::Stopped; 3]);
+    // The sign of a talk that was over says nothing of the keeper that worked.
+    write(&r.home, "owners-turn", "");
+    let keeper = r.keeper().unwrap();
+    r.owner_says("Hello?");
+    let last = messages(r.l()).unwrap().pop().unwrap().id;
+    write(&r.home, "owners-turn", &last);
+    r.start();
+    let lost = r.sessions().into_iter().find(|s| s.id == keeper.id);
+    assert_eq!(lost.unwrap().seen, [""; 0]);
+}
+
+/// Nobody goes back to before a `/goal` or a `/start`, and between them each talk goes back like the
+/// first one.
+#[test]
+fn the_owner_goes_back_only_within_the_present_talk() {
+    let gone = "That is no longer part of the talk.";
+    let mut r = Rig::talked(&["claude-1"]);
+    let notes = |r: &Rig| fs::read_to_string(r.work.join("keeper/notes.md")).unwrap();
+    r.tick();
+    r.starts_it("# Fast", None).unwrap();
+    r.tick();
+    write(&r.work, "keeper/notes.md", "it works");
+    r.end_keeper();
+    r.owner_says("In red.");
+    r.tick();
+    write(&r.work, "keeper/notes.md", "it works in red");
+    // They take it back, and nobody has heard that before the goal is open again.
+    r.owner_goes_back("n2", "In blue.").unwrap();
+    r.opens_it_again(Some("I want something else.")).unwrap();
+    r.tick();
+    assert_eq!(notes(&r), "it works");
+    assert_eq!(r.goal_file().as_deref(), Some("# Fast"));
+    for of in ["n1", "n3", GOAL] {
+        assert_eq!(r.owner_goes_back(of, "x").unwrap_err(), gone);
+    }
+    let talks = r.keeper().unwrap();
+    assert_eq!(talks.why.as_deref(), Some("the owner wrote"));
+    write(&r.work, "keeper/goal.md", "# Small");
+    r.answers(&talks, "And cheap.");
+    write(&r.work, "keeper/goal.md", "# Small and cheap");
+    r.owner_goes_back("n5", "And light.").unwrap();
+    r.tick();
+    assert_eq!(r.goal_file().as_deref(), Some("# Small"));
+    r.owner_goes_back("n4", "Something quite different.")
+        .unwrap();
+    r.tick();
+    assert_eq!(r.goal_file().as_deref(), Some("# Fast"));
+    let talk = ["Make it better.", "In blue.", "Something quite different."];
+    assert_eq!(r.lines_of_talk(), talk);
+
+    r.starts_it("# Different", None).unwrap();
+    assert_eq!(r.owner_goes_back("n7", "x").unwrap_err(), gone);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let why = keeper.why.as_deref();
+    assert_eq!(why, Some("the owner has started the goal again"));
+    write(&r.work, "keeper/notes.md", "different");
+    r.end_keeper();
+    r.owner_says("Is it done?");
+    r.owner_goes_back(GOAL, "# Quite different").unwrap();
+    r.tick();
+    let prompt = r.prompt(&r.keeper().unwrap());
+    assert!(prompt.contains("The goal: # Quite different\n"), "{prompt}");
+    assert!(prompt.contains("Until then it was:\n  # Fast)"));
+    assert!(!prompt.contains("Is it done?") && !prompt.contains("In red."));
+    assert_eq!(notes(&r), "it works");
+    assert_eq!(r.lines_of_talk(), talk);
+    // Opened once more, the goal is what it was last, in the words that took its place.
+    r.opens_it_again(None).unwrap();
+    assert_eq!(r.goal_file().as_deref(), Some("# Quite different"));
+    assert_eq!(r.lines_of_talk(), talk);
+    let now = hx_core::keeper::talk(r.l()).unwrap();
+    assert_eq!(
+        (now.goal.as_str(), now.goal_at),
+        ("# Quite different", None)
+    );
+}
+
+/// Whatever state the goal is in, the owner is heard.
+#[test]
+fn a_goal_is_opened_again_when_it_is_stopped_and_without_an_engine() {
+    let goal = |text: Option<&str>| OwnerCommand::Decide {
+        decision: OwnerDecision::Goal {
+            text: text.map(str::to_string),
+        },
+    };
+    let mut r = Rig::new(&["claude-1"]);
+    r.open(&[&["First."]]);
+    let worker = r.worker("t1").unwrap();
+    write(&r.folder(&worker), "project/half", "half");
+    r.stop();
+    assert_eq!(r.states(), [TaskState::Open]);
+    r.sup = None;
+    let sent = send_owner_command(&r.home, goal(Some("Smaller.")), StdDuration::ZERO);
+    assert!(sent.unwrap().ok);
+    assert!(!r.home.join("STOP").exists());
+    r.start();
+    r.tick();
+    assert_eq!(r.states(), [TaskState::Stopped]);
+    assert!(!r.work.join("t1").exists());
+    assert_eq!(r.keeper().unwrap().why.as_deref(), Some("the owner wrote"));
+    assert_eq!(r.live().len(), 1);
+    // The owner stops the keeper of the talk, and starts all the same.
+    let now = r.clock.now();
+    r.sup().interrupt_keeper(now).unwrap();
+    r.pass(1);
+    assert_eq!(r.live(), []);
+    r.starts_it("Make it smaller.", None).unwrap();
+    r.tick();
+    assert!(r.keeper().is_some());
+
+    // A keeper that they had stopped during the work does not start for a `/goal` alone.
+    let now = r.clock.now();
+    r.sup().interrupt_keeper(now).unwrap();
+    r.owner_says("Wait.");
+    r.opens_it_again(Some("  ")).unwrap();
+    r.pass(2);
+    assert_eq!(r.live(), []);
+    r.owner(OwnerDecision::End).unwrap();
+    r.tick();
+    assert!(r.is_over());
+    assert_eq!(r.opens_it_again(None).unwrap_err(), "This goal is over.");
+}
+
+/// A task that waits for the limit of its account has work in its folder: it is kept too.
+#[test]
+fn a_task_that_waits_for_an_account_is_kept_when_the_goal_is_opened_again() {
+    let mut r = Rig::new(&["claude-1", "codex-1"]);
+    r.open(&[&["First.", "--model", "claude"]]);
+    let worker = r.worker("t1").unwrap();
+    let until = r.clock.now() + Duration::hours(3);
+    r.end_as(&worker, limit(until));
+    assert_eq!(r.task("t1").state, TaskState::Open);
+    write(&r.folder(&worker), "project/late", "late");
+    r.opens_it_again(None).unwrap();
+    r.pass(200);
+    assert_eq!(r.live(), []);
+    assert_eq!(r.states(), [TaskState::Stopped]);
+    assert_eq!(r.version("t1.1").task, "t1");
+    assert!(!r.work.join("t1").exists());
+}
+
+/// Slow and scarce as it may be, a call that measures the folder of a worker finds it there to its end.
+#[test]
+fn a_call_in_the_folder_of_a_stopped_worker_runs_to_its_end() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let go = r.top().join("go");
+    r.instrument(&keeper, "bench", &[("run", &once(&go, "cat \"$1/n\""))]);
+    r.asks(&keeper, &["task", "First."]);
+    let worker = r.worker("t1").unwrap();
+    write(&r.folder(&worker), "project/n", "5\n");
+    let folder = r.folder(&worker).join("project").display().to_string();
+    r.runs(&worker, &["bench", &folder]);
+    r.sends(&worker, &["wait", "c1"]);
+    r.opens_it_again(None).unwrap();
+    r.pass(2);
+    assert_eq!(r.version("t1.1").task, "t1");
+    // Also over the next start.
+    r.starts_it("Make it small.", None).unwrap();
+    r.pass(2);
+    fs::write(&go, "").unwrap();
+    assert_eq!(r.ended("c1"), ("ended".to_string(), "5".to_string()));
+    r.tick();
+    assert!(!r.work.join("t1").exists());
+}
+
+/// The owner may only have changed their mind: what no version has is still there, and the keeper is
+/// told where.
+#[test]
+fn what_git_ignores_stays_when_the_goal_is_opened_again() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.open(&[&["First."], &["Second.", "--from", "t0"]]);
+    r.tick();
+    let worker = r.worker("t1").unwrap();
+    write(&r.folder(&worker), "project/half", "half");
+    r.stop();
+    // It came after the version was kept, so nothing on record names it.
+    write(&r.folder(&worker), "project/cache/results", "41");
+    r.opens_it_again(None).unwrap();
+    r.starts_it("Make it better.", None).unwrap();
+    r.start();
+    r.goes_on();
+    let folder = r.work.join("t1/project");
+    let results = folder.join("cache/results");
+    assert_eq!(fs::read_to_string(&results).unwrap(), "41");
+    assert!(!r.work.join("t2").exists());
+    let prompt = r.prompt(&r.keeper().unwrap());
+    let where_it_is = format!(
+        "t1 (its work is t1.1; what git ignores is still in `{}`), t2 (its work is t2.1).",
+        folder.display()
+    );
+    assert!(prompt.contains(&where_it_is), "{prompt}");
+    r.pass(3);
+    assert!(results.exists());
+    // It goes with the goal.
+    r.owner(OwnerDecision::End).unwrap();
+    r.tick();
+    assert!(!r.work.join("t1").exists());
+}
+
+/// What is left of a folder that was being removed is not the work of its task.
+#[test]
+fn a_crash_while_a_folder_is_removed_makes_no_version_of_the_rest() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.open(&[&["First."]]);
+    let worker = r.worker("t1").unwrap();
+    write(&r.folder(&worker), "project/a", "a");
+    r.opens_it_again(None).unwrap();
+    r.tick();
+    assert!(!r.work.join("t1").exists());
+    // As a removal that broke off leaves it.
+    write(&r.work, "t1.gone/project/a", "a");
+    r.start();
+    r.tick();
+    assert!(!r.work.join("t1.gone").exists());
+    let all = versions(r.l()).unwrap();
+    let all: Vec<_> = all.iter().map(|v| v.id.as_str()).collect();
+    assert_eq!(all, ["t0", "t1.1"]);
+}
+
+/// A result is named with the goal that it was made for, and with no other.
+#[test]
+fn calls_are_named_with_the_goal_they_were_made_for() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.instrument(&keeper, "bench", &[("run", NUMBER)]);
+    r.runs(&keeper, &["--version", "t0", "bench"]);
+    r.ended("c1");
+    r.end_keeper();
+    let turns = |r: &mut Rig, goal: &str| {
+        r.opens_it_again(None).unwrap();
+        r.starts_it(goal, None).unwrap();
+        r.tick();
+        let keeper = r.keeper().unwrap();
+        let prompt = r.prompt(&keeper);
+        (keeper, prompt)
+    };
+    let was = |goal: &str, calls: &str| {
+        let made = format!("\n  The calls {calls} were made for that.");
+        let made = if calls.is_empty() { "" } else { &made };
+        format!("Until then it was:\n  {goal}{made})\n")
+    };
+    let (_, prompt) = turns(&mut r, "Make it red.");
+    assert!(prompt.contains("What was measured up to c1 was for the goal of that time."));
+    // Nothing was called for that one, and the goal is what it was when c1 was made.
+    let (_, prompt) = turns(&mut r, "Make it better.");
+    assert!(prompt.contains(&was("Make it better.", "up to c1")));
+    assert!(prompt.contains(&was("Make it red.", "")), "{prompt}");
+    assert!(!prompt.contains("What was measured"), "{prompt}");
+    assert!(!prompt.contains("has left it as it was"), "{prompt}");
+    // A third goal, before any keeper has dealt with that: c1 counts again as one for another.
+    let (keeper, prompt) = turns(&mut r, "Make it small.");
+    assert!(
+        prompt.contains("What was measured up to c1 was"),
+        "{prompt}"
+    );
+    for _ in 0..2 {
+        r.runs(&keeper, &["--version", "t0", "bench"]);
+    }
+    r.ended("c2");
+    r.ended("c3");
+    let (_, prompt) = turns(&mut r, "Make it better.");
+    assert!(prompt.contains(&was("Make it small.", "from c2 to c3")));
+    assert!(
+        prompt.contains("What was measured from c2 to c3 was for the goal of that time."),
+        "{prompt}"
+    );
+}
+
+/// The stopped tasks are told until a keeper has dealt with them whose notes are still there: neither
+/// longer, nor shorter.
+#[test]
+fn stopped_tasks_are_told_as_long_as_the_notes_do_not_know_of_them() {
+    let told = "These tasks were stopped: t1 (its work is t1.1).";
+    let mut r = Rig::new(&["claude-1"]);
+    let notes = |r: &Rig| fs::read_to_string(r.work.join("keeper/notes.md")).unwrap();
+    r.open(&[&["First."]]);
+    let worker = r.worker("t1").unwrap();
+    write(&r.folder(&worker), "project/half", "half");
+    r.opens_it_again(None).unwrap();
+    r.starts_it("# Small", None).unwrap();
+    r.tick();
+    write(&r.work, "keeper/notes.md", "t1 is to go on");
+    r.end_keeper();
+    // The notes that knew of it are gone.
+    r.owner_goes_back(GOAL, "# Smaller").unwrap();
+    r.tick();
+    assert_eq!(notes(&r), "");
+    r.opens_it_again(None).unwrap();
+    r.starts_it("# Smaller", None).unwrap();
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    assert!(r.prompt(&keeper).contains(told), "{}", r.prompt(&keeper));
+
+    write(&r.work, "keeper/notes.md", "t1 is done");
+    r.end_keeper();
+    r.owner_says("How is it?");
+    r.tick();
+    assert!(!r.prompt(&r.keeper().unwrap()).contains(told));
+    r.end_keeper();
+    // Only the last message is taken back, and the notes from before it know all.
+    let last = messages(r.l()).unwrap().pop().unwrap().id;
+    r.owner_goes_back(&last, "How fast is it?").unwrap();
+    r.tick();
+    assert_eq!(notes(&r), "t1 is done");
+    let prompt = r.prompt(&r.keeper().unwrap());
+    assert!(prompt.contains("owner: How fast is it?"));
+    assert!(!prompt.contains(told), "{prompt}");
+}
+
+/// Where another goal stood is not where this one stands.
+#[test]
+fn the_status_goes_with_its_goal() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.asks(&keeper, &["status", "41 of 44 checks pass."]);
+    r.opens_it_again(None).unwrap();
+    r.starts_it("Make it better.\n", None).unwrap();
+    r.tick();
+    let said = |r: &Rig| status(r.l()).unwrap().map(|s| s.text);
+    assert_eq!(said(&r).as_deref(), Some("41 of 44 checks pass."));
+    // Other words for it by going back are no new start.
+    r.owner_goes_back(GOAL, "Make it much better.").unwrap();
+    assert!(said(&r).is_some());
+    r.opens_it_again(None).unwrap();
+    r.starts_it("Make it red.", None).unwrap();
+    r.tick();
+    assert_eq!(said(&r), None);
+    let keeper = r.keeper().unwrap();
+    assert!(!r.prompt(&keeper).contains("41 of 44"));
+    r.asks(&keeper, &["status", "It is half red."]);
+    assert_eq!(said(&r).as_deref(), Some("It is half red."));
 }
 
 // --- what wakes the keeper, from the ledger alone --------------------------------------------------
