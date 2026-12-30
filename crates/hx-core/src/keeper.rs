@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::charter::load_charter;
+use crate::charter::{load_charter, CharterState};
 use crate::error::{HxCoreError, Result};
 use crate::ledger::Ledger;
 
@@ -36,6 +36,9 @@ pub const LINE_MAX_CHARS: usize = 200;
 
 /// The key of the last `status.said` in the `state` table.
 pub(crate) const STATUS_ROW: &str = "status";
+/// The key of the event with which the owner started the goal. A view from before 2026-12-30 has none:
+/// then the goal began with its first words.
+pub(crate) const START_ROW: &str = "start";
 
 /// `goal.json` in the home of a goal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +132,10 @@ pub struct Status {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Talk {
     pub goal: String,
+    /// The work has not begun: the goal is being worked out, and `goal` is how the talk began.
+    pub is_draft: bool,
+    /// When the owner started the goal, if there was a talk before it.
+    pub started_at: Option<DateTime<Utc>>,
     /// When the owner said it, if they have put it in other words since the start.
     pub goal_at: Option<DateTime<Utc>>,
     pub messages: Vec<Message>,
@@ -440,23 +447,49 @@ pub fn next_id(l: &Ledger, prefix: &str) -> Result<String> {
 
 /// The talk as it is now, without what the owner went back before.
 pub fn talk(l: &Ledger) -> Result<Talk> {
-    let start = load_charter(l, GOAL)?.1;
-    Ok(follow(
-        start,
-        records(l, "message.said", "n")?,
-        DateTime::UNIX_EPOCH,
-    )
-    .0)
+    let (state, goal) = load_charter(l, GOAL)?;
+    let start = started_at(l)?;
+    let mut talk = follow(goal, said(l)?, start, DateTime::UNIX_EPOCH).0;
+    let first = talk.messages.first();
+    talk.is_draft = state == CharterState::Draft;
+    talk.started_at = start.filter(|start| first.is_some_and(|m| m.at < *start));
+    if let Some(first) = first.filter(|_| talk.is_draft) {
+        talk.goal = first.text.clone();
+    }
+    Ok(talk)
 }
 
 pub fn messages(l: &Ledger) -> Result<Vec<Message>> {
-    Ok(follow(
+    let all = follow(
         String::new(),
-        records(l, "message.said", "n")?,
+        said(l)?,
+        started_at(l)?,
         DateTime::UNIX_EPOCH,
-    )
-    .0
-    .messages)
+    );
+    Ok(all.0.messages)
+}
+
+fn said(l: &Ledger) -> Result<Vec<Message>> {
+    records(l, "message.said", "n")
+}
+
+/// When the owner started the goal. `None`: it is a draft, or it began before that was kept apart.
+pub fn started_at(l: &Ledger) -> Result<Option<DateTime<Utc>>> {
+    let ask = "SELECT since FROM state WHERE key = ?1";
+    let row = l
+        .connection()
+        .query_row(ask, [START_ROW], |r| r.get::<_, String>(0));
+    let at = row.optional()?.map(|at| DateTime::parse_from_rfc3339(&at));
+    let at = at.transpose();
+    let at = at.map_err(|e| refused("charter.changed", e.to_string()))?;
+    Ok(at.map(|at| at.with_timezone(&Utc)))
+}
+
+/// Whether the goal is still being worked out: nothing is built before the owner starts it.
+pub fn is_draft(l: &Ledger) -> Result<bool> {
+    let ask = "SELECT state = 'draft' FROM goal WHERE id = ?1";
+    let row = l.connection().query_row(ask, [GOAL], |r| r.get(0));
+    Ok(row.optional()?.unwrap_or(false))
 }
 
 /// What the keeper said last about where the goal stands. It is no part of the talk, so it stays when
@@ -485,12 +518,21 @@ pub struct WentBack {
 /// To where the owner went back after `since`, the earliest point if they did so more than once.
 /// `None`: they did not.
 pub fn went_back(l: &Ledger, since: DateTime<Utc>) -> Result<Option<WentBack>> {
-    Ok(follow(String::new(), records(l, "message.said", "n")?, since).1)
+    Ok(follow(String::new(), said(l)?, started_at(l)?, since).1)
 }
 
-fn follow(goal: String, said: Vec<Message>, since: DateTime<Utc>) -> (Talk, Option<WentBack>) {
+/// What was said before `start` stays: nobody goes back to before the start of the work.
+fn follow(
+    goal: String,
+    said: Vec<Message>,
+    start: Option<DateTime<Utc>>,
+    since: DateTime<Utc>,
+) -> (Talk, Option<WentBack>) {
+    let start = start.unwrap_or(DateTime::UNIX_EPOCH);
     let mut talk = Talk {
         goal,
+        is_draft: false,
+        started_at: None,
         goal_at: None,
         messages: Vec::new(),
         forgotten: Vec::new(),
@@ -499,9 +541,10 @@ fn follow(goal: String, said: Vec<Message>, since: DateTime<Utc>) -> (Talk, Opti
     for m in said {
         let to = match m.instead_of.as_deref() {
             Some(GOAL) => {
-                let at = talk.goal_at.unwrap_or(DateTime::UNIX_EPOCH);
+                let at = talk.goal_at.unwrap_or(start);
                 let is_reworded = talk.goal_at.is_some();
-                Some((0, WentBack { at, is_reworded }))
+                let before = talk.messages.iter().take_while(|m| m.at < start);
+                Some((before.count(), WentBack { at, is_reworded }))
             }
             Some(id) => {
                 let place = talk.messages.iter().position(|o| o.id == id);

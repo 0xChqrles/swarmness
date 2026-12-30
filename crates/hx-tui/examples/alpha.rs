@@ -16,7 +16,7 @@ use hx_adapters::ProviderKind;
 use hx_bench::images::Image;
 use hx_bench::versions::{ChangedFile, Changes};
 use hx_core::keeper::{Instrument, SessionEnd, SessionState, TaskState, GOAL};
-use hx_core::{record_charter, Ledger};
+use hx_core::{record_charter, start_charter, Ledger};
 use hx_tui::alpha::data::{papers, read_goal, View};
 use hx_tui::alpha::{App, Do};
 use hx_tui::Copied;
@@ -36,6 +36,7 @@ impl Home {
         let dir = TempDir::new().expect("folder");
         let mut l = Ledger::open(dir.path()).expect("ledger");
         record_charter(&mut l, GOAL, goal).expect("charter");
+        start_charter(&mut l, GOAL, None).expect("charter");
         let file = json!({"project": "shop"});
         std::fs::write(dir.path().join("goal.json"), file.to_string()).expect("goal.json");
         let mut home = Self { dir, l };

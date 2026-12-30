@@ -31,7 +31,7 @@ use hx_adapters::accounts::{
 use hx_adapters::ProviderKind;
 use hx_bench::common::{plain, BenchError};
 use hx_bench::control::{send_owner_command, OwnerCommand, OwnerDecision};
-use hx_bench::goal::{is_at_work, start_goal_with};
+use hx_bench::goal::{is_at_work, open_goal, Opened};
 use hx_bench::images::{self, dropped, forget, keep, named, Image, Images};
 use hx_bench::notices::{self, end_look, note_look};
 use hx_bench::services::address;
@@ -2616,7 +2616,7 @@ fn carry_out(
     act: Do,
 ) -> Result<Outcome, String> {
     if let Do::Start(words) = act {
-        let made = start_goal_with(root, project, &words, images);
+        let made = open_goal(root, project, &words, images, Opened::Started);
         return made.map(|_| Outcome::Seen).map_err(|e| {
             let why = last_line(&plain(e));
             format!("I could not copy the project: {why}. Nothing was changed.")
@@ -2702,7 +2702,7 @@ fn send(home: &Path, command: OwnerCommand) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use hx_core::keeper::GOAL;
-    use hx_core::{record_charter, Ledger};
+    use hx_core::{record_charter, start_charter, Ledger};
 
     use super::*;
 
@@ -2742,6 +2742,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut ledger = Ledger::open(dir.path()).unwrap();
         record_charter(&mut ledger, GOAL, "x").unwrap();
+        start_charter(&mut ledger, GOAL, None).unwrap();
         drop(ledger);
         let view = View {
             home: Some(dir.path().to_path_buf()),
@@ -2761,6 +2762,7 @@ mod tests {
         let home = dir.path();
         let mut ledger = Ledger::open(home).unwrap();
         record_charter(&mut ledger, GOAL, "x").unwrap();
+        start_charter(&mut ledger, GOAL, None).unwrap();
         drop(ledger);
         let view = View {
             home: Some(home.to_path_buf()),

@@ -2,6 +2,8 @@
 
 A goal has one **keeper**: a model that talks with the owner, gives tasks to **workers**, builds instruments and hands over the result. It asks for what is to be on record, and the engine writes it. Its memory is its own file, `notes.md`. A worker gets the keeper's text as it is, and only the keeper is spoken to. What both are told at their start is in `keeper_prompt.rs`; it also asks both for honest words and numbers.
 
+Before the work there can be [a talk](#before-the-start), in which the owner and the keeper work out the goal.
+
 There is nothing to approve, and hx has no opinion on how to split the work: a capable model gets that from plain words. Code is for what words cannot do: start agents, keep their work, and see the limits of the accounts.
 
 ## One pass
@@ -25,6 +27,22 @@ A session has its folder `sessions/<id>/` with the prompt, the process group and
 
 **After a crash** no session is taken over. A process group is ended if its leader has the start time that was noted. The work in its folder is kept as a version, the session ends as `lost`, and its task is open. A call without an end is ended as `cut off: hx broke off` and not started again. The services are ended and start again.
 
+## Before the start
+
+A goal can begin as a draft: the owner writes a thought, and the keeper finds out with them what they want. Only the owner starts the work, with [`/start`](window.md#the-goal-takes-shape) in the window.
+
+**The keeper of a draft talks.** It has a prompt of its own, and it is a short one: read the project, ask only what cannot be found out, few questions at once, with a proposal of its own, say what will not work. There is no table of rules: a capable model knows how to do this. Of the [requests](#requests) it has `look`, `say`, `wait` and `keeper`. The engine refuses the others and says why, so nothing can be built before the start. That it changes nothing outside its own folder is asked for in words. Nothing is copied yet: it reads the project in the owner's folder. To "go" in words it answers that `/start` does it.
+
+**It stays in the conversation.** Each answer ends with `./ask wait owner`, so one session hears one message after the other and keeps in mind what it has read. While it waits no model is used, the session is not silent, and it does not keep the computer [awake](processes.md#awake). The file `owners-turn` in the home of the goal tells the window whose turn it is. When nobody has said anything for 30 minutes (PROPOSED) the wait answers so, and the keeper ends. What it has read of the owner's words counts as heard (`seen`), so the next one starts when they write again and not before. Words in an answer that nobody has read do not count, for example because the tool had ended the command: the next answer brings them once more. A keeper that is at work on a started goal has no such wait: it would hear of nothing else meanwhile.
+
+**The goal is a file**, `goal.md` in the folder of the keeper: what is wanted, what done looks like, what is out, what is open. The keeper writes it with its own tools, and the window shows it as it changes.
+
+**The start.** The window sends the text of the goal that the owner sees, and exactly that goes on record as the goal, whatever is in the file by then. Without a `goal.md` it is the first words. Then:
+
+- `t0` is made, so the work begins from the project as it is at the start and not as it was when the talk began. When it cannot be copied nothing has begun, and the owner hears why.
+- The keeper that talked is ended, and the next one starts at once with the full prompt, because "the owner has started the goal". "The goal" there is the confirmed text, and the talk before the start is in the talk, with a line where the start was. The notes stay.
+- A goal that was stopped goes on, and a keeper that the owner had stopped does not hold it up. When nobody can be the keeper now, or no engine runs, the start is on record and the next keeper begins with it.
+
 ## What the keeper is told of the talk
 
 A keeper starts fresh each time, so its prompt has the goal and the talk. **The goal and what the owner said are always whole.** Of the keeper's own messages the last 10 are whole, up to 10,000 characters each: a Mac starts no program with a megabyte. The 50 before those are cut to their first 300 characters, with `…`: "yes, do that" needs what it answers. Older ones are left out, and one line says how many (all these numbers PROPOSED). A line of a long message is set in, so that it cannot be read as the next message.
@@ -45,7 +63,7 @@ It is the newest earlier goal whose keeper left a note or an instrument. When th
 
 There is one keeper at a time. It is woken for what has happened since the start of its last session that ended by itself, and all reasons are in one line:
 
-- the goal is new, or the owner wrote, or went back in the talk ([below](#the-owner));
+- the goal is new, or the owner [started](#before-the-start) it, or wrote, or went back in the talk ([below](#the-owner));
 - a task ended: `t3 ended`;
 - a program of an instrument said `ask wake`: `queue says: TEXT` for a service, `c7 (queue) says: TEXT` for a call. When one source said it several times, its last text and `(and 12 before)`;
 - a call ended: `c7 (bench, t3.2) ended: LINE`, `c8 (submit) failed, exit code 3: LINE`, `c9 (bench) was cut off: hx was stopped`. A call that somebody stopped is no reason;
@@ -75,6 +93,7 @@ A session has a program `./ask`. It writes `outbox/<id>.json` and waits for `inb
 | `instrument NAME --drop "why"` | keeper | takes it out of use. Its calls go on |
 | `run [--version ID] [--stdin] NAME [ARG...]` | keeper, worker | starts a call and answers at once with its ID ([calls](instruments.md#calls)). What stands after the name goes to the program as it is. `--stdin` passes on what `./ask` reads there; it has to be said, because the standard input of an agent may never end |
 | `wait c7` | keeper, worker | answers when that call has ended, with what `look c7` says. hx sets no time limit, but the tool around the command has one: `claude` ends or moves away a command after at most 10 minutes [V]. The agents are told to start the wait again then: the call goes on |
+| `wait owner` | the keeper of a [draft](#before-the-start) | answers when the owner has written, with their words, or when nobody has for 30 minutes. The tool around it may end it too, and it is started again |
 | `wake "..."` | a program of an instrument | wakes the keeper ([below](#what-wakes-the-keeper)). It prints nothing |
 | `say [--needs-answer] "..."` | keeper | a message to the owner. With `--needs-answer` a [notification](processes.md#notifications) calls them too: for when the keeper cannot go on without them |
 | `give ID "..."` | keeper | puts a version in the owner's project as a new branch, or as a folder beside it without git, and shows the words. A [notification](processes.md#notifications) calls the owner. It ends nothing, and can be asked again |
@@ -102,7 +121,7 @@ The owner's decisions are written to the ledger, with or without an engine, and 
 
 **Stopping it.** The owner can end the keeper's session and nothing else (`interrupt` of the control requests; it ends as `interrupted`). Then no reason of [What wakes the keeper](#what-wakes-the-keeper) starts a keeper before the owner has written. The workers, the calls and the open tasks go on.
 
-**Going back.** The owner can put something they said in other words, or the goal. That is one `message.said` with `instead_of` ([records](records.md)): the talk goes on from there, and the next prompt has nothing of what was said after it. The keeper at work is ended, and `notes.md` and `notes/` are as they were at the start of the first keeper that heard those words: hx copies them to `sessions/<id>/notes/` at each start of a keeper. Nothing else goes back: the workers and calls go on, and versions, instruments, images, the status and what was given stay. The keeper hears of it in its reasons, and can stop what no longer fits.
+**Going back.** The owner can put something they said in other words, or the goal. That is one `message.said` with `instead_of` ([records](records.md)): the talk goes on from there, and the next prompt has nothing of what was said after it. The keeper at work is ended, and `notes.md` and `notes/` are as they were at the start of the first keeper that heard those words: hx copies them to `sessions/<id>/notes/` at each start of a keeper. In a [draft](#before-the-start) one keeper hears many messages, so they are also copied before each of them, to `sessions/<id>/heard/<time>/`, and `goal.md` goes back with them. After the start nobody goes back to before it: the goal can be put in other words, and the talk that led to it stays. Nothing else goes back: the workers and calls go on, and versions, instruments, images, the status and what was given stay. The keeper hears of it in its reasons, and can stop what no longer fits.
 
 ## A page for the owner
 

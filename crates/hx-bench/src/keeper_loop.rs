@@ -28,10 +28,10 @@ use hx_adapters::types::{
 };
 use hx_adapters::{is_process_group_alive, stop_process_group, Adapter};
 use hx_core::keeper::{
-    calls, instruments, instruments_in_use, messages, next_id, sessions, status, talk, tasks,
-    versions, wakes, went_back, Call, Instrument, Message, Role, Session, SessionEnd, SessionState,
-    Task, TaskState, Version, Wake, WentBack, Who, CUT_OFF, ENDED, GOAL, PAGE, SAID_MAX_BYTES,
-    START,
+    calls, instruments, instruments_in_use, messages, next_id, sessions,
+    started_at as goal_started_at, status, talk, tasks, versions, wakes, went_back, Call,
+    Instrument, Message, Role, Session, SessionEnd, SessionState, Task, TaskState, Version, Wake,
+    WentBack, Who, CUT_OFF, ENDED, GOAL, PAGE, SAID_MAX_BYTES, START,
 };
 use hx_core::{is_open, Ledger};
 use serde::{Deserialize, Serialize};
@@ -46,7 +46,9 @@ use crate::common::{
 };
 use crate::engine::Engine;
 use crate::instrument::{copy_folder, instrument_dir};
-use crate::keeper_prompt::{about_images, keeper_prompt, talk_to_read, worker_prompt};
+use crate::keeper_prompt::{
+    about_images, draft_prompt, keeper_prompt, talk_to_read, worker_prompt,
+};
 use crate::leftovers::end_leftovers;
 use crate::notices::{Notices, Notify};
 use crate::records::Records;
@@ -75,6 +77,12 @@ pub const DISK_LEFT: u64 = 1_000_000_000;
 pub(crate) const STOP_GRACE: StdDuration = StdDuration::from_secs(1);
 /// The reason of the one wake that nothing asked for.
 const NOTHING_PLANNED: &str = "no task or call is open and nothing is planned";
+/// In the folder of the keeper: the goal as it stands while the owner and the keeper work it out.
+pub const GOAL_FILE: &str = "goal.md";
+/// In the home of a goal while the keeper waits for the owner to write.
+pub const OWNERS_TURN: &str = "owners-turn";
+/// In the folder of a session: the notes before each of the words that it heard in a talk.
+const HEARD: &str = "heard";
 /// What the next keeper hears of an owner who went back in the talk.
 const WENT_BACK: &str =
     "the owner went back to an earlier point of the talk and goes on from there \
@@ -221,8 +229,10 @@ impl Engine {
             return Ok(());
         }
         keeper.has_room = self.has_room;
+        keeper.end_talk(&mut self.records, now)?;
         keeper.go_back(&mut self.records, now)?;
         keeper.answer_requests(&mut self.records, now)?;
+        keeper.answer_owner_waits(&self.records, now)?;
         keeper.collect_ended(&mut self.records, now)?;
         keeper.end_taken_away(&mut self.records, now)?;
         keeper.watch_silence(&mut self.records, now, now_mono)?;
@@ -240,6 +250,7 @@ impl Engine {
             false => keeper.awake.let_go(),
         }
         let home = self.records.home_dir();
+        keeper.show_turn(home);
         keeper.notices.pass(&keeper.config, home, now_mono);
         Ok(())
     }
@@ -312,6 +323,7 @@ impl KeeperLoop {
     fn recover(&mut self, records: &mut Records, now: DateTime<Utc>) -> Result<()> {
         self.recover_calls(records, now)?;
         self.recover_services(records);
+        self.show_turn(records.home_dir());
         // A session that was started just before a crash is not in the ledger yet.
         end_leftover(&self.session_dir(records, &next_id(records.ledger(), "w")?));
         let all = sessions(records.ledger())?;
@@ -353,6 +365,29 @@ impl KeeperLoop {
         Ok(())
     }
 
+    /// The keeper that talked about a draft ends when the owner has started it: the work has one of its
+    /// own.
+    fn end_talk(&mut self, records: &mut Records, now: DateTime<Utc>) -> Result<()> {
+        let start = goal_started_at(records.ledger())?;
+        let talked = |s: Session| s.state == SessionState::Started && Some(s.started_at) < start;
+        if last_keeper(records.ledger())?.is_some_and(talked) {
+            self.end_keeper(records, SessionEnd::Stopped, now)?;
+        }
+        Ok(())
+    }
+
+    /// Shows the window whether the keeper waits for the owner. A sign that cannot be written costs only
+    /// a word there.
+    fn show_turn(&self, home: &Path) {
+        let sign = home.join(OWNERS_TURN);
+        let is_theirs = self.live.keys().any(|id| self.waits_for_owner(id));
+        let _ = match (is_theirs, sign.exists()) {
+            (true, false) => fs::write(sign, ""),
+            (false, true) => fs::remove_file(sign),
+            _ => Ok(()),
+        };
+    }
+
     /// When the owner has gone back in the talk, the keeper goes back too: the one at work ends, and
     /// its notes are again as they were. The workers go on, and all that was made stays.
     fn go_back(&mut self, records: &mut Records, now: DateTime<Utc>) -> Result<()> {
@@ -371,22 +406,45 @@ impl KeeperLoop {
             s.role == Role::Keeper && (was_there || s.started_at >= back.at)
         };
         let all = sessions(records.ledger())?.into_iter().filter(heard);
-        let mut kept = all.map(|s| self.session_dir(records, &s.id).join("notes"));
+        let mut kept = all.map(|s| {
+            let dir = self.session_dir(records, &s.id);
+            // In a talk one keeper hears many words, and its notes are kept before each.
+            let words = entries(&dir.join(HEARD)).into_iter();
+            let words = words.filter_map(|p| Some((p.file_name()?.to_str()?.parse().ok()?, p)));
+            let words = words.filter(|(at, _): &(i64, _)| *at >= back.at.timestamp_micros());
+            let first = words.min().filter(|_| s.started_at < back.at);
+            first.map_or(dir.join("notes"), |(_, kept)| kept)
+        });
         if let Some(kept) = kept.find(|kept| kept.is_dir()) {
             let own = self.keeper_dir();
-            remove(&own.join("notes.md"))?;
-            remove(&own.join("notes"))?;
+            for name in ["notes.md", "notes", GOAL_FILE] {
+                remove(&own.join(name))?;
+            }
             copy_folder(&kept, &own, Path::new(""))?;
         }
         self.back_at = to;
         Ok(())
     }
 
-    /// Keeps the notes as this keeper finds them, for an owner who goes back to before it.
-    fn keep_notes(&self, dir: &Path) -> Result<()> {
-        let (own, kept) = (self.keeper_dir(), dir.join("notes"));
-        fresh_dir(&kept)?;
+    /// Keeps the notes as they are before the keeper hears what was said then.
+    pub(crate) fn keep_notes_before(&self, records: &Records, session: &str, at: DateTime<Utc>) {
+        let dir = self.session_dir(records, session).join(HEARD);
+        let kept = dir.join(at.timestamp_micros().to_string());
+        // Notes that cannot be copied hold up nobody. The ones before are too old then, and not wrong.
+        if !kept.exists() && self.keep_notes(&kept).is_err() {
+            let _ = remove(&kept);
+        }
+    }
+
+    /// Keeps the notes as this keeper finds them, for an owner who goes back to before it, and the goal
+    /// as it stood while they worked it out.
+    fn keep_notes(&self, kept: &Path) -> Result<()> {
+        let own = self.keeper_dir();
+        fresh_dir(kept)?;
         fs::copy(own.join("notes.md"), kept.join("notes.md"))?;
+        if own.join(GOAL_FILE).is_file() {
+            fs::copy(own.join(GOAL_FILE), kept.join(GOAL_FILE))?;
+        }
         if own.join("notes").is_dir() {
             fs::create_dir(kept.join("notes"))?;
             copy_folder(&own.join("notes"), &kept.join("notes"), Path::new(""))?;
@@ -730,7 +788,9 @@ impl KeeperLoop {
     /// Whether something goes on or comes, even when nobody writes. A page alone does not count.
     fn has_work(&self, l: &Ledger, now: DateTime<Utc>) -> Result<bool> {
         let serves = |(name, service): (&String, &Service)| name != PAGE && service.is_kept_up();
-        let is_at_work = !self.live.is_empty() || self.services.iter().any(serves);
+        // While one waits for the owner nothing goes on.
+        let is_busy = self.live.keys().any(|id| !self.waits_for_owner(id));
+        let is_at_work = is_busy || self.services.iter().any(serves);
         // Once that time has come it is a reason for a keeper.
         let waits = |last: Session| last.wake_at.is_some_and(|at| at > now);
         let all = self.config.tools.accounts()?;
@@ -1029,8 +1089,9 @@ impl KeeperLoop {
             None => {
                 let prompt = self.keeper_folder(records, &folder, session, now)?;
                 // Notes that cannot be copied hold up nobody: going back then leaves them.
-                if self.keep_notes(&dir).is_err() {
-                    remove(&dir.join("notes"))?;
+                let kept = dir.join("notes");
+                if self.keep_notes(&kept).is_err() {
+                    remove(&kept)?;
                 }
                 (folder.clone(), prompt)
             }
@@ -1088,14 +1149,17 @@ impl KeeperLoop {
         now: DateTime<Utc>,
     ) -> Result<String> {
         let ledger = records.ledger();
-        remove(&folder.join("project"))?;
-        self.versions.copy(START, &folder.join("project"))?;
-        fs::create_dir_all(folder.join("instruments"))?;
+        let talk = talk(ledger)?;
+        // A draft has no version yet: its keeper reads the project where it is.
+        if !talk.is_draft {
+            remove(&folder.join("project"))?;
+            self.versions.copy(START, &folder.join("project"))?;
+            fs::create_dir_all(folder.join("instruments"))?;
+        }
         if fs::symlink_metadata(folder.join("notes.md")).is_err() {
             fs::write(folder.join("notes.md"), "")?;
         }
-        let talk = talk(ledger)?;
-        let (mut said, whole) = talk_to_read(&talk.goal, &talk.messages);
+        let (mut said, whole) = talk_to_read(&talk);
         let by_owner = talk.messages.iter().filter(|m| m.who == Who::Owner);
         let by_owner = [talk.goal.as_str()]
             .into_iter()
@@ -1118,6 +1182,10 @@ impl KeeperLoop {
         let is_new = !knows || !has_text(&folder.join("notes.md"));
         let earlier = left_before(&self.config.work).filter(|_| is_new);
         let since = session.why.as_deref().unwrap_or_default();
+        if talk.is_draft {
+            let project = &self.config.project;
+            return Ok(draft_prompt(project, earlier.as_deref(), &said, since));
+        }
         let accounts = self.how_they_stand(&self.config.tools.accounts()?, now);
         Ok(keeper_prompt(
             &talk.goal,
@@ -1139,6 +1207,7 @@ impl KeeperLoop {
             gone &= ended.unwrap_or(false);
         }
         self.end_rest(&self.config.work);
+        self.show_turn(records.home_dir());
         self.awake.let_go();
         self.notices = Notices::default();
         gone
@@ -1284,7 +1353,9 @@ pub fn wake_reason(
         return Ok(None);
     }
     let why = what_happened(l, all, silent, now)?;
-    let last = last.filter(|s| s.end != Some(SessionEnd::Ended));
+    // The one that talked before the start did none of the work.
+    let start = goal_started_at(l)?;
+    let last = last.filter(|s| s.end != Some(SessionEnd::Ended) && Some(s.started_at) >= start);
     let (Some(why), Some(last)) = (&why, last) else {
         return Ok(why);
     };
@@ -1312,6 +1383,9 @@ fn is_held(l: &Ledger, last: Option<&Session>) -> Result<bool> {
     let Some(at) = interrupted.and_then(|s| s.ended_at) else {
         return Ok(false);
     };
+    if goal_started_at(l)? >= Some(at) {
+        return Ok(false);
+    }
     let is_new = |m: &Message| m.who == Who::Owner && m.at >= at;
     Ok(!messages(l)?.iter().any(is_new) && went_back(l, at)?.is_none())
 }
@@ -1352,18 +1426,26 @@ fn what_happened(
     now: DateTime<Utc>,
 ) -> Result<Option<String>> {
     let last = last_whole_wake(l)?;
-    let since = last.as_ref().map_or(DateTime::UNIX_EPOCH, |s| s.started_at);
+    let start = goal_started_at(l)?.unwrap_or(DateTime::UNIX_EPOCH);
+    let since = last.as_ref().map_or(start, |s| s.started_at);
+    let talk = talk(l)?;
     let mut why = Vec::new();
-    if last.is_none() {
-        why.push("the owner has just given you this goal".to_string());
+    // A draft begins with a message of the owner, and that is the reason.
+    if last.is_none() && !talk.is_draft {
+        let how = match talk.started_at {
+            Some(_) => "the owner has started the goal",
+            None => "the owner has just given you this goal",
+        };
+        why.push(how.to_string());
     }
-    let mut said = messages(l)?;
+    let mut said = talk.messages;
     said.retain(|m| m.at >= since);
-    if said.iter().any(|m| m.who == Who::Owner) {
-        why.push("the owner wrote".to_string());
-    }
     // What the last one has read is no news, unless its notes are gone.
     let mut seen = last.as_ref().map(|s| s.seen.clone()).unwrap_or_default();
+    let is_new = |m: &Message| m.who == Who::Owner && !seen.contains(&m.id);
+    if said.iter().any(is_new) {
+        why.push("the owner wrote".to_string());
+    }
     if went_back(l, since)?.is_some() {
         why.push(WENT_BACK.to_string());
         seen.clear();
@@ -1409,9 +1491,9 @@ fn what_happened(
         Some(format!("{task} put {} in use as {}", o.name, o.id))
     };
     let sets = last_of(sets.iter().filter_map(by_worker).collect(), "sets");
-    let Some(last) = last.filter(|_| why.is_empty()) else {
+    let Some(last) = last.filter(|_| why.is_empty() && !talk.is_draft) else {
         why.extend(sets);
-        return Ok(Some(why.join("; ")));
+        return Ok((!why.is_empty()).then(|| why.join("; ")));
     };
 
     let something_comes = wake_at.is_some() || is_work_open(l, all)?;
@@ -1503,9 +1585,14 @@ pub(crate) fn find_version(l: &Ledger, id: &str) -> Result<Version> {
     found.ok_or_else(|| refused(&format!("there is no version {id}")))
 }
 
-/// The last session of the keeper that ended by itself: what came before it is dealt with.
+/// The last session of the keeper that ended by itself: what came before it is dealt with. Of a goal
+/// that the owner has started none that only talked about it counts.
 fn last_whole_wake(l: &Ledger) -> Result<Option<Session>> {
-    let whole = |s: &Session| s.role == Role::Keeper && s.end == Some(SessionEnd::Ended);
+    let start = goal_started_at(l)?;
+    let whole = |s: &Session| {
+        let has_ended = s.role == Role::Keeper && s.end == Some(SessionEnd::Ended);
+        has_ended && Some(s.started_at) >= start
+    };
     Ok(sessions(l)?.into_iter().rev().find(whole))
 }
 
