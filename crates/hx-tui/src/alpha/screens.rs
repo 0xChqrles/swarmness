@@ -893,7 +893,9 @@ fn intro(app: &App, buf: &mut Buffer, room: Rect) {
 /// What the command does, in the lines above the field, while it is typed.
 fn command(app: &mut App, buf: &mut Buffer, room: Rect) {
     // While files are offered that place is theirs.
-    let Some(typed) = app.command().filter(|_| app.names.fit.is_empty()) else {
+    let typed = app.command().filter(|_| app.names.fit.is_empty());
+    // Nor does it do anything while the owner puts something in other words.
+    let Some(typed) = typed.filter(|_| app.rewording.is_none()) else {
         return;
     };
     let v = &app.view;

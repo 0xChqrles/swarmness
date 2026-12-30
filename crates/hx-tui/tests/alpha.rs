@@ -4821,14 +4821,15 @@ fn the_goal_in_sight_is_the_one_that_starts() {
     );
     press(&mut a, &[KeyCode::Enter]);
     assert_eq!(a.composer.text(), "An export");
-    a.composer = Default::default();
-    a.paste("/start An import");
-    assert_eq!(enter(&mut a), None);
-    assert!(words(&mut a).contains("Say it without /start first"));
-    assert_eq!(a.composer.text(), "/start An import");
-    a.composer = Default::default();
-    a.paste("/start");
-    assert_eq!(enter(&mut a), begin("# One", None));
+    for typed in ["/start An import", "/start"] {
+        a.composer = Default::default();
+        a.paste(typed);
+        let said = words(&mut a);
+        assert!(!said.contains("begins the work"), "{said}");
+        assert_eq!(enter(&mut a), None);
+        assert!(words(&mut a).contains("First send this without /start"));
+        assert_eq!(a.composer.text(), typed);
+    }
 
     // Without a keeper it is not sent, and stays, also when another one still waits.
     let mut out = v;

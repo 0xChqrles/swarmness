@@ -1978,6 +1978,11 @@ impl App {
         let is_new = screen == Screen::Start;
         let command = self.command();
         match &command {
+            Some(_) if self.rewording.is_some() => {
+                let words = "First send this without /start, or cancel it: the goal goes back too.";
+                self.say(words.to_string(), false);
+                return None;
+            }
             // It is written out first: only the whole word begins anything.
             Some(Command::Part) => {
                 let gap = if is_new { " " } else { "" };
@@ -1986,11 +1991,6 @@ impl App {
             }
             Some(Command::Whole(words)) if is_new && words.is_empty() => {
                 let words = "Write what you want behind it. Or say it without, and we talk first.";
-                self.say(words.to_string(), false);
-                return None;
-            }
-            Some(Command::Whole(words)) if self.rewording.is_some() && !words.is_empty() => {
-                let words = "Say it without /start first: the goal goes back with the talk.";
                 self.say(words.to_string(), false);
                 return None;
             }
