@@ -237,35 +237,17 @@ impl Window {
         self.types(&format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m"));
     }
 
-    /// Takes this row of the settings, or of the panel while there is no goal.
+    /// Takes this row of the settings.
     fn chooses(&mut self, entry: &str) {
-        let is_open = self.text().trim_start().starts_with("Chat ");
-        if is_open {
-            self.clicks("Settings");
-            let all = self.sees(&["enter do it", entry]);
-            let mut rows = all.lines().map(str::trim);
-            let mut rows = rows.by_ref().skip_while(|l| !l.starts_with("Keeper "));
-            let mut row = rows.position(|l| l.starts_with(entry)).unwrap();
-            // It is the last one, also when another row comes before the keys do.
-            if entry.starts_with("Leave") {
-                row += 9;
-            }
-            self.types(&"\x1b[B".repeat(row));
-            self.types("\r");
-            return;
+        self.clicks("Settings");
+        let all = self.sees(&["enter do it", entry]);
+        let mut rows = all.lines().map(str::trim);
+        let mut rows = rows.by_ref().skip_while(|l| !l.starts_with("Keeper "));
+        let mut row = rows.position(|l| l.starts_with(entry)).unwrap();
+        // It is the last one, also when another row comes before the keys do.
+        if entry.starts_with("Leave") {
+            row += 9;
         }
-        // While it carries something out, the window takes no key and says so in this place.
-        self.sees(&["tab menu"]);
-        self.types("\t");
-        let panel = self.sees(&["Go back", entry]);
-        // The words of the screen behind it stand beside its rows.
-        let place = |l: &str| l.find("Go back").map(|at| l[..at].chars().count());
-        let left = panel.lines().find_map(place).unwrap();
-        let rows = panel
-            .lines()
-            .map(|l| l.chars().skip(left).collect::<String>());
-        let mut rows = rows.skip_while(|l| !l.starts_with("Go back"));
-        let row = rows.position(|l| l.starts_with(entry)).unwrap();
         self.types(&"\x1b[B".repeat(row));
         self.types("\r");
     }
@@ -547,7 +529,10 @@ impl Drop for Place {
 
 // --- the walks -----------------------------------------------------------------------------------
 
-/// The first start: connects accounts, says the goal, and stays at the window.
+/// What stands in the chat before the first words.
+const FIRST_WORDS: &str = "Tell me what you want to do.";
+
+/// The first start: connects accounts, starts the goal without a talk, and stays at the window.
 fn walk(place: &Place, name: &str, add: &[&str]) -> Window {
     let mut w = connect(place, add);
     say_goal(&mut w, name);
@@ -572,7 +557,7 @@ fn connect(place: &Place, add: &[&str]) -> Window {
         adds(&mut w, account, number);
     }
     w.types("\r");
-    w.sees(&["What do you want?"]);
+    w.sees(&[FIRST_WORDS]);
     w
 }
 
@@ -594,13 +579,12 @@ fn adds(w: &mut Window, vendor: &str, number: usize) {
 
 fn say_goal(w: &mut Window, name: &str) {
     let goal = fs::read_to_string(story(name).join("goal.txt")).unwrap();
-    w.types(goal.trim());
-    w.types("\r");
+    w.types(&format!("/start {}\r", goal.trim()));
 }
 
 fn ends_it(place: &Place, mut w: Window) {
     w.chooses("End this, start something new");
-    w.sees(&["What do you want?"]);
+    w.sees(&[FIRST_WORDS]);
     place.until("the engine has ended", || !is_engine_running(&place.home()));
     let (state, _) = place.with_ledger(|l| load_charter(l, GOAL));
     assert_eq!(state, CharterState::Ended);
@@ -757,6 +741,7 @@ fn a_goal_begins_with_an_image_and_the_name_of_a_file() {
     let picture = place.top().join("a sketch.png");
     fs::write(&picture, "picture").unwrap();
     let mut w = connect(&place, &[]);
+    w.types("/start ");
     let drops = |w: &mut Window| {
         let path = picture.display().to_string().replace(' ', "\\ ");
         w.types(&format!("\x1b[200~{path}\x1b[201~"));
@@ -769,10 +754,10 @@ fn a_goal_begins_with_an_image_and_the_name_of_a_file() {
     w.types("a story as in @ftry");
     w.sees(&["enter select", "first-try.txt"]);
     w.types("\r");
-    w.sees(&["enter start"]);
+    w.sees(&["enter begin the work"]);
     w.types("\r");
     let said = "[image 1], a story as in @first-try.txt";
-    w.sees(&["Chat", said]);
+    w.sees(&["Chat", &format!("› {said}")]);
     let (_, goal) = place.with_ledger(|l| load_charter(l, GOAL));
     assert_eq!(goal, said);
     let kept = fs::read_dir(place.home().join("images")).unwrap();
@@ -787,8 +772,8 @@ fn a_goal_begins_with_an_image_and_the_name_of_a_file() {
 fn an_account_is_removed() {
     let place = Place::new("text");
     let mut w = connect(&place, &[]);
-    w.chooses("Accounts");
-    w.sees(&["space turn off"]);
+    w.clicks("Accounts");
+    w.sees(&["space turn off", "esc back"]);
     adds(&mut w, "Claude", 2);
     let accounts = place.root().join("accounts");
     assert!(accounts.join("claude-2/signed-in").exists());
@@ -809,7 +794,7 @@ fn an_account_is_removed() {
     let has_address = |file: &Path| fs::read_to_string(file).unwrap().contains("me@");
     assert!(!has_address(&names) && !has_address(&accounts.join("claude-2.json")));
     w.types("\x1b");
-    w.sees(&["What do you want?"]);
+    w.sees(&[FIRST_WORDS]);
     w.chooses("Leave");
     assert!(w.hx.wait().unwrap().success());
 }
@@ -827,12 +812,12 @@ fn a_text_needs_no_instrument() {
     w.types("\x1b[B\x1b[C");
     w.sees(&["Effort ‹ low ›"]);
     w.types("\r");
-    w.sees(&["Keeper: Claude, big, low."]);
+    w.sees(&["Settings Keeper Claude, big, low"]);
     say_goal(&mut w, "text");
     // The terminal says that the owner looks: nothing calls them.
     w.types("\x1b[I");
     let looks = || place.home().join("looked-at").exists();
-    w.sees(&["Chat Workers"]);
+    w.sees(&["› Write a short story about a lighthouse"]);
     place.until("the sign of the window", looks);
     w.sees(&[
         "It is in the folder shop-write-a-short-story-about.",

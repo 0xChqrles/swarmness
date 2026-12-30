@@ -26,10 +26,11 @@ use hx_adapters::activity::Changed;
 use hx_adapters::stream::Billing;
 use hx_adapters::ProviderKind;
 use hx_bench::ask::clock;
-use hx_bench::images::{Image, IMAGE_MAX_BYTES};
+use hx_bench::goal::{open_goal, Opened};
+use hx_bench::images::{Image, Images, IMAGE_MAX_BYTES};
 use hx_bench::notices;
 use hx_bench::versions::Changes;
-use hx_core::keeper::{SessionState, Status};
+use hx_core::keeper::{SessionEnd, SessionState, Status};
 use hx_tui::alpha::data::{files_of, papers, read_goal, start_line, View, MOST_FILES};
 use hx_tui::alpha::screens::{screen_of, sentence, Screen};
 use hx_tui::alpha::{App, Between, Do};
@@ -175,6 +176,16 @@ fn no_goal(ids: &[&str]) -> View {
     }
 }
 
+/// What stands in the chat before the owner has said anything.
+const FIRST_WORDS: &str = "Tell me what you want to do. We work it out together, and /start begins";
+
+/// The page that asks which accounts hx may use, where these are found.
+fn asked(view: View) -> App {
+    let mut a = app(View::default());
+    a.show(view);
+    a
+}
+
 /// A goal whose keeper has thought once and has nothing more to do.
 fn at_rest() -> Home {
     let mut h = Home::new("Do it");
@@ -189,7 +200,7 @@ fn one_screen_for_each_state() {
     let mut out = no_goal(&["claude-1"]);
     out.accounts[0].signed_in = false;
     assert_eq!(screen_of(&out), Screen::Accounts, "none is connected");
-    assert_eq!(screen_of(&no_goal(&["claude-1"])), Screen::Goal);
+    assert_eq!(screen_of(&no_goal(&["claude-1"])), Screen::Start);
 
     let mut h = at_rest();
     assert_eq!(screen_of(&h.view()), Screen::Talk, "no task yet");
@@ -509,7 +520,8 @@ fn every_scene_draws_at_every_size() {
 fn each_screen_says_what_the_specification_says() {
     let mut said: BTreeMap<&str, String> = BTreeMap::new();
     for (name, mut app) in scenes() {
-        let is_page = name.starts_with("accounts") || name.starts_with("result");
+        let pages = ["accounts", "result", "draft-whole"];
+        let is_page = pages.iter().any(|page| name.starts_with(page));
         let text = match is_page {
             true => page(&mut app, (80, 24)),
             false => words(&mut app),
@@ -547,7 +559,7 @@ fn each_screen_says_what_the_specification_says() {
         ),
         (
             "accounts-asked",
-            "enter go on space turn off x remove r rename a add esc back",
+            "arrows choose space turn off x remove r rename a add esc back",
         ),
         (
             "accounts-odd",
@@ -625,14 +637,37 @@ fn each_screen_says_what_the_specification_says() {
             "keeper-set",
             "Account Claude Model ‹ Big 5 › Effort The usual one",
         ),
+        ("start", FIRST_WORDS),
         (
-            "goal",
-            "What do you want? In shop, from the last commit (a1b2c3d).",
+            "start",
+            "In shop, from the last commit (a1b2c3d). Not in it: app.py, notes.md, export/. \
+             Keeper: any account, with its usual model.",
         ),
+        ("start-typed", "enter send"),
         (
-            "goal",
-            "export/. Keeper: any account, with its usual model. Tab changes it.",
+            "start-command",
+            "/start and your words behind it: the work begins at once, without a talk /st",
         ),
+        ("start-at-once", "enter begin the work"),
+        (
+            "start-out",
+            "ChatGPT is not available as the keeper. ChatGPT is not connected. Enter picks another",
+        ),
+        ("draft-new", "● At work: 3 files read"),
+        ("draft-new", "The keeper is thinking. "),
+        (
+            "draft",
+            "It is your turn. Goal Orders as a file ctrl+g opens it /start begin the work",
+        ),
+        ("draft-thinking", "The keeper is thinking. "),
+        ("draft-turn", "Goal, changed Orders as a file"),
+        (
+            "draft-start",
+            "/start begins the work with the goal as it stands In shop, from the last commit",
+        ),
+        ("draft-whole", "Goal Orders as a file People can download"),
+        ("draft-whole", "- the orders of other people "),
+        ("started", "› /start ⎿ The work began. The goal is under Settings."),
         (
             "talk-thinking",
             "Chat Workers Accounts Settings + Dashboard › Show that every even number",
@@ -660,7 +695,7 @@ fn each_screen_says_what_the_specification_says() {
         ("workers", "● Running python -m pytest checks/empty.py"),
         (
             "settings",
-            "Keeper any account, with its usual model Stop Ask for a dashboard a web page that the keeper builds for you Instruments what the keeper built, and what changed Notifications on End this",
+            "Keeper any account, with its usual model Stop Ask for a dashboard a web page that the keeper builds for you Instruments what the keeper built, and what changed Goal Let people download their orders as a CSV file Notifications on End this",
         ),
         ("dropped", "Not in use any more: It counted one list twice."),
         ("page", "Settings Dashboard localhost:4711 › The day first"),
@@ -1453,7 +1488,7 @@ fn typing_talks_to_the_keeper() {
     assert_eq!(enter(&mut a), None);
     let keys: Vec<KeyCode> = "Do it".chars().map(KeyCode::Char).collect();
     press(&mut a, &keys);
-    assert_eq!(enter(&mut a), Some(Do::Start("Do it".into())));
+    assert_eq!(enter(&mut a), Some(Do::Talk("Do it".into())));
 }
 
 /// Nothing that is typed is lost while something is on its way, or when it does not arrive.
@@ -1662,12 +1697,19 @@ fn a_file_is_named_with_an_at_and_a_few_letters() {
         words(&mut a);
         press(&mut a, &[KeyCode::Tab]);
         assert_eq!(typed(&a), "See @app/orders.py and @app/prices.py ");
-        assert!(matches!(enter(&mut a), Some(Do::Say(_) | Do::Start(_))));
+        assert!(matches!(enter(&mut a), Some(Do::Say(_) | Do::Talk(_))));
     }
 }
 
 #[test]
 fn esc_closes_the_list_of_files_and_nothing_else() {
+    // Behind the command too the list is in sight, and what the command does comes after it.
+    let mut a = app(no_goal(&["claude-1"]));
+    names(&mut a, "/start with @ord");
+    assert!(words(&mut a).contains("old/order.py"));
+    esc(&mut a);
+    assert!(words(&mut a).contains("the work begins at once"));
+
     let mut h = at_rest();
     h.session("w4", None, "claude-1");
     let mut a = app(h.view());
@@ -2023,7 +2065,7 @@ fn the_settings_have_what_can_be_done_now() {
     };
     let mut h = at_rest();
     let first = "Keeper any account, with its usual model Stop";
-    let last = "Notifications on End this, start something new Leave, work goes on";
+    let last = "Goal Do it Notifications on End this, start something new Leave, work goes on";
     let none = "Ask for a dashboard a web page that the keeper builds for you";
     assert_eq!(shown(h.view()), format!("{first} {none} {last}"));
     let quiet = h.view();
@@ -2039,10 +2081,15 @@ fn the_settings_have_what_can_be_done_now() {
     v.stopped = true;
     let stopped = shown(v);
     assert!(stopped.contains("Go on") && !stopped.contains("work goes on"));
-    let mut none = app(no_goal(&["claude-1"]));
-    press(&mut none, &[KeyCode::Tab]);
-    let none = panel_rows(&mut none);
-    assert_eq!(none, ["Go back", "Accounts", "Keeper", "Leave"]);
+    // Before there is a goal, and while it is worked out, nothing is at work that could be stopped.
+    let keeper = "Keeper any account, with its usual model";
+    let none = shown(no_goal(&["claude-1"]));
+    assert_eq!(none, format!("{keeper} Notifications on Leave"));
+    let mut draft = Home::draft("Do it").view();
+    let last = "Notifications on End this, start something new Leave";
+    assert_eq!(shown(draft.clone()), format!("{keeper} {last}"));
+    draft.draft = Some("# **Do** it\nand more".to_string());
+    assert_eq!(shown(draft), format!("{keeper} Goal Do it {last}"));
 
     // One switch for every project. The settings stay in front.
     let mut a = app(quiet.clone());
@@ -2134,7 +2181,7 @@ fn an_account_is_added_and_then_enter_goes_on() {
     let foot = "enter go on space turn off x remove r rename a add tab menu";
     assert!(words(&mut a).contains(foot));
     assert_eq!(enter(&mut a), None);
-    assert!(words(&mut a).contains("What do you want?"));
+    assert!(words(&mut a).contains(FIRST_WORDS));
 
     // Another one: `a`, from any of them, and the vendor. Esc leads back as from everywhere.
     choose(&mut a, "Accounts");
@@ -2724,7 +2771,10 @@ fn the_owner_says_who_the_keeper_is() {
     let mut v = no_goal(&["claude-1", "codex-1"]);
     v.keeper = Some("claude/old@high".to_string());
     a.show(v.clone());
-    assert!(words(&mut a).contains("Keeper: Claude, old, high. Tab changes it."));
+    assert!(words(&mut a).contains("Keeper Claude, old, high"));
+    esc(&mut a);
+    let said = words(&mut a);
+    assert!(said.contains("Keeper: Claude, old, high."), "{said}");
     open(&mut a);
     assert!(words(&mut a).contains("Model old Effort"));
     // While a tool has not answered, or did not, what is set stays.
@@ -2746,7 +2796,7 @@ fn the_owner_says_who_the_keeper_is() {
     // Esc changes nothing.
     open(&mut a);
     press(&mut a, &[right, KeyCode::Esc]);
-    assert!(words(&mut a).contains("Keeper: Claude, old, high."));
+    assert!(words(&mut a).contains("Keeper Claude, old, high"));
     // An account that is not on any more is still said to be the one.
     v.keeper = Some("claude-9".to_string());
     a.show(v);
@@ -2857,8 +2907,7 @@ fn moving_through_the_accounts_shows_each() {
         };
         for all in 1..=20 {
             let ids: Vec<&str> = ids[..all].iter().map(String::as_str).collect();
-            let mut a = app(no_goal(&ids));
-            choose(&mut a, "Accounts");
+            let mut a = asked(no_goal(&ids));
             let is_at = |a: &mut App, i: usize| {
                 let chosen = lifted(a, *size);
                 assert_eq!(chosen, name(i, all), "{all} at {size:?}");
@@ -3111,10 +3160,7 @@ fn all_that_is_said_about_an_account_can_be_reached() {
 fn the_accounts_can_be_used_with_the_mouse_alone() {
     let mut v = no_goal(&["claude-1", "claude-2"]);
     v.others = vec![here("codex-1")];
-    let mut a = app(v.clone());
-    press(&mut a, &[KeyCode::Tab]);
-    assert_eq!(click(&mut a, "Accounts"), None);
-    click(&mut a, "Accounts");
+    let mut a = asked(v.clone());
     assert!(words(&mut a).contains("Which accounts may I use?"));
 
     // On the name, or anywhere else in its tile.
@@ -3155,8 +3201,8 @@ fn the_accounts_can_be_used_with_the_mouse_alone() {
     click(&mut a, "x remove");
     let remove = Some(Do::Remove("claude-2".to_string()));
     assert_eq!(click(&mut a, "Remove it"), remove);
-    click(&mut a, "esc back");
-    assert!(words(&mut a).contains("What do you want?"));
+    click(&mut a, "enter go on");
+    assert!(words(&mut a).contains(FIRST_WORDS));
 
     // The question about those at work.
     let mut h = at_rest();
@@ -4087,7 +4133,7 @@ fn nothing_is_lost_on_the_way_between_the_parts() {
     // The goal ends while another part is in front: the field is ready for the next.
     click(&mut a, "Workers");
     a.show(no_goal(&["claude-1"]));
-    assert!(words(&mut a).contains("What do you want?"));
+    assert!(words(&mut a).contains(FIRST_WORDS));
     let mouse = MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: 10,
@@ -4454,7 +4500,7 @@ fn the_settings_say_why_the_dashboard_is_down_in_every_window() {
         press(&mut a, &[KeyCode::BackTab]);
         assert!(page(&mut a, size).contains(trouble), "{size:?}");
         // The chosen row stays in sight, also above a long message, and a press takes the one it is on.
-        press(&mut a, &[KeyCode::Down; 7]);
+        press(&mut a, &[KeyCode::Down; 8]);
         a.say(
             "No browser opens here. It is at http://localhost:4711.".to_string(),
             false,
@@ -4625,4 +4671,412 @@ fn another_model_is_said_where_it_answered() {
     let (talk, _) = seen(&h);
     assert_eq!(talk.matches(words_of).count(), 1, "{talk}");
     assert_eq!(talk.matches("● Worked for").count(), 1, "{talk}");
+}
+
+// --- the talk before the start --------------------------------------------------------------------
+
+/// The keeper has asked, the goal is written down, and it is the owner's turn.
+fn their_turn(goal: Option<&str>) -> (Home, View) {
+    let mut h = Home::draft("An export");
+    h.session("w1", None, "claude-1");
+    h.message("n2", "keeper", "Which columns?", None);
+    let mut v = h.view();
+    (v.draft, v.is_owners_turn) = (goal.map(str::to_string), true);
+    (h, v)
+}
+
+fn begin(goal: &str, text: Option<&str>) -> Option<Do> {
+    Some(Do::Begin {
+        goal: goal.to_string(),
+        text: text.map(str::to_string),
+    })
+}
+
+/// The owner is in the chat at once, with the field where it stays.
+#[test]
+fn it_opens_in_the_chat_and_nothing_jumps_with_the_first_words() {
+    for size in [(140, 42), (120, 30), (104, 24), (80, 24), (60, 20)] {
+        let typed = |view: View| {
+            let mut a = app(view);
+            a.paste("Hello");
+            let all = rows(&mut a, size);
+            let (x, y) = place_of(&all, "Hello");
+            let edge = all[y].chars().position(|c| c == '│');
+            (x, y, edge, all[0].clone())
+        };
+        let mut talks = Home::draft("An export");
+        talks.session("w1", None, "claude-1");
+        let start = typed(no_goal(&["claude-1"]));
+        assert_eq!(start, typed(talks.view()), "{size:?}");
+        assert!(start.0 == 5 && start.1 >= usize::from(size.1) - 5);
+    }
+    // What could be done on the page before can be done here.
+    let mut a = app(no_goal(&["claude-1"]));
+    assert!(words(&mut a).starts_with("Chat Workers Accounts Settings"));
+    assert_eq!(enter(&mut a), None);
+    assert_eq!(esc(&mut a), None);
+    assert_eq!(esc(&mut a), None);
+    assert!(
+        words(&mut a).contains(FIRST_WORDS),
+        "there is nothing to go back to"
+    );
+    assert_eq!(choose(&mut a, "Keeper"), Some(Do::AskModels));
+    assert_eq!(choose(&mut a, "Leave"), Some(Do::Leave));
+    click(&mut a, "Accounts");
+    assert!(words(&mut a).contains("Claude 1"));
+    a.paste("Hi");
+    assert_eq!(a.composer.text(), "", "letters are keys there");
+
+    // The keeper that was picked cannot serve: the words stay, and the page to pick one opens.
+    let mut v = no_goal(&["claude-1"]);
+    v.keeper = Some("codex".to_string());
+    let mut a = app(v);
+    a.paste("An export");
+    assert_eq!(enter(&mut a), Some(Do::AskModels));
+    assert_eq!(a.composer.text(), "An export");
+}
+
+#[test]
+fn only_the_whole_word_begins_the_work() {
+    let at_start = |typed: &str| {
+        let mut a = app(no_goal(&["claude-1"]));
+        a.paste(typed);
+        (enter(&mut a), a.composer.text().to_string())
+    };
+    let gone = String::new();
+    let one_go = Some(Do::Start("with the tests".to_string()));
+    assert_eq!(at_start(" /start with the tests "), (one_go, gone.clone()));
+    let lines = Some(Do::Start("one\ntwo".to_string()));
+    assert_eq!(at_start("/start\none\ntwo"), (lines, gone.clone()));
+    for text in [
+        "/started",
+        "/start/it.sh fails",
+        "/tmp is full",
+        "Then /start",
+        "/Start",
+    ] {
+        let talk = Some(Do::Talk(text.to_string()));
+        assert_eq!(at_start(text), (talk, gone.clone()));
+    }
+    // Alone it has nothing to begin, and a part of it is written out.
+    assert_eq!(at_start("/start"), (None, "/start".to_string()));
+    assert_eq!(at_start("/"), (None, "/start ".to_string()));
+
+    let in_talk = |goal, typed: &str| {
+        let mut a = app(their_turn(goal).1);
+        a.paste(typed);
+        (enter(&mut a), a.composer.text().to_string())
+    };
+    let goal = "# An export\nas CSV";
+    assert_eq!(
+        in_talk(Some(goal), "  /start\n"),
+        (begin(goal, None), gone.clone())
+    );
+    let with = begin(goal, Some("All of them."));
+    assert_eq!(
+        in_talk(Some(goal), "/start All of them."),
+        (with, gone.clone())
+    );
+    assert_eq!(
+        in_talk(None, "/start"),
+        (begin("An export", None), gone.clone())
+    );
+    assert_eq!(in_talk(Some(goal), "/sta"), (None, "/start".to_string()));
+    let say = Some(Do::Say("go".to_string()));
+    assert_eq!(in_talk(Some(goal), "go"), (say, gone.clone()));
+
+    // Once the work goes on it is no command, and nobody means to say it.
+    let mut a = app(at_rest().view());
+    a.paste("/start");
+    assert_eq!(enter(&mut a), None);
+    assert!(words(&mut a).contains("The work has already begun."));
+    a.paste("/s");
+    assert!(!words(&mut a).contains("/start"));
+    assert_eq!(enter(&mut a), Some(Do::Say("/s".to_string())));
+}
+
+/// What the window shows is what is started, however it is asked for, and no try is lost.
+#[test]
+fn the_goal_in_sight_is_the_one_that_starts() {
+    let (_h, v) = their_turn(Some("# One"));
+    let mut a = app(v.clone());
+    a.paste("wait, ");
+    let foot = words(&mut a);
+    assert!(!foot.contains("/start begin"), "{foot}");
+    let mut a = app(v.clone());
+    assert_eq!(click(&mut a, "/start begin the work"), begin("# One", None));
+
+    // It did not arrive: it is in the field again.
+    a.paste("/start and more");
+    let act = enter(&mut a).unwrap();
+    a.begin(&act);
+    assert!(words(&mut a).contains("Copying the project"));
+    a.end(Some("The disk is full.".to_string()));
+    assert_eq!(a.composer.text(), "/start and more");
+    // While the owner puts something in other words, the goal in sight is that of the talk they leave.
+    let mut a = app(v.clone());
+    press(
+        &mut a,
+        &[KeyCode::Esc, KeyCode::Esc, KeyCode::Up, KeyCode::Enter],
+    );
+    press(&mut a, &[KeyCode::Enter]);
+    assert_eq!(a.composer.text(), "An export");
+    a.composer = Default::default();
+    a.paste("/start An import");
+    assert_eq!(enter(&mut a), None);
+    assert!(words(&mut a).contains("Say it without /start first"));
+    assert_eq!(a.composer.text(), "/start An import");
+    a.composer = Default::default();
+    a.paste("/start");
+    assert_eq!(enter(&mut a), begin("# One", None));
+
+    // Without a keeper it is not sent, and stays.
+    let mut out = v;
+    out.keeper = Some("codex-7".to_string());
+    out.sessions.clear();
+    let mut a = app(out);
+    a.paste("/start");
+    assert_eq!(enter(&mut a), Some(Do::AskModels));
+    assert_eq!(a.composer.text(), "/start");
+}
+
+#[test]
+fn the_owner_sees_whose_turn_it_is() {
+    let now = Utc::now();
+    let (mut h, v) = their_turn(None);
+    assert_eq!(sentence(&v, now), "It is your turn.");
+    let mut a = app(v.clone());
+    let said = words(&mut a);
+    assert!(
+        !said.contains("thinking") && !said.contains("esc stop"),
+        "{said}"
+    );
+    assert!(!said.contains("At work"), "{said}");
+    assert_eq!(esc(&mut a), None, "nothing is to be stopped");
+    // Others may use up its account meanwhile: this one can still be spoken to.
+    let mut closed_now = v;
+    closed_now.accounts = vec![closed(account("claude-1", None), now + TimeDelta::hours(1))];
+    assert_eq!(sentence(&closed_now, now), "It is your turn.");
+
+    h.message("n3", "owner", "All of them.", None);
+    let mut v = h.view();
+    assert_eq!(sentence(&v, now), "The keeper is thinking.");
+    assert_eq!(esc(&mut app(v.clone())), Some(Do::Interrupt));
+    // It has ended after a while without a word, and had read all that was said.
+    v.sessions[0].state = SessionState::Ended;
+    v.sessions[0].end = Some(SessionEnd::Ended);
+    v.sessions[0].ended_at = Some(Utc::now());
+    assert_eq!(sentence(&v, now), "I go on in a moment.");
+    v.sessions[0].seen = vec!["n3".to_string()];
+    assert_eq!(sentence(&v, now), "It is your turn.");
+}
+
+/// The lines that are new since the owner last wrote have a mark, and what is new comes into sight.
+#[test]
+fn the_goal_is_seen_to_change() {
+    let size = (120, 30);
+    let marked = |a: &mut App| {
+        let all = rows(a, size);
+        let its = all.iter().filter_map(|r| r.split_once("▎ "));
+        its.map(|(_, r)| r.trim_end_matches([' ', '│', '┃']).to_string())
+            .collect::<Vec<_>>()
+    };
+    let (mut h, mut v) = their_turn(None);
+    let mut a = app(v.clone());
+    let quiet = rows(&mut a, size).join(" ");
+    assert!(quiet.contains("It takes shape here while we talk."));
+    v.draft = Some("# An export\n\nOne file.\n\n- all columns".to_string());
+    a.show(v.clone());
+    let all = rows(&mut a, size).join(" ");
+    assert!(
+        all.contains("One file.") && marked(&mut a).is_empty(),
+        "all of it is new"
+    );
+    h.message("n3", "owner", "Make it two.", None);
+    v.messages = h.view().messages;
+    a.show(v.clone());
+    v.draft = Some("# An export\n\nTwo files.\n\n- all columns".to_string());
+    a.show(v.clone());
+    assert_eq!(marked(&mut a), ["Two files."]);
+    let many: String = (0..60).map(|n| format!("- point {n}\n")).collect();
+    v.draft = Some(format!("{}\n{many}- the last one", v.draft.unwrap()));
+    a.show(v.clone());
+    h.message("n4", "owner", "Not the last one.", None);
+    v.messages = h.view().messages;
+    a.show(v.clone());
+    assert!(marked(&mut a).is_empty());
+    v.draft = v.draft.map(|text| text.replace("the last one", "one more"));
+    a.show(v);
+    assert_eq!(marked(&mut a), ["- one more"]);
+
+    // The wheel scrolls what it is over.
+    let mut wheel = |column: u16| {
+        let kind = MouseEventKind::ScrollUp;
+        let (row, modifiers) = (10, KeyModifiers::NONE);
+        for _ in 0..40 {
+            a.mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers,
+            });
+        }
+        rows(&mut a, size).join(" ").contains("Two files.")
+    };
+    assert!(!wheel(20));
+    assert!(wheel(100));
+}
+
+#[test]
+fn the_whole_goal_is_a_page_that_leads_back() {
+    let opens = |a: &mut App| {
+        assert_eq!(
+            a.key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)),
+            None
+        );
+    };
+    let text = "# An export\n\nOne file.";
+    let (mut h, v) = their_turn(Some(text));
+    let mut a = app(v);
+    for how in 0..2 {
+        match how {
+            0 => opens(&mut a),
+            _ => assert_eq!(
+                click(&mut a, "Goal An export".split(' ').next().unwrap()),
+                None
+            ),
+        }
+        let said = words(&mut a);
+        assert!(said.contains("Goal An export One file. esc back"), "{said}");
+        esc(&mut a);
+        assert!(words(&mut a).contains("Which columns?"));
+    }
+    // Typing there talks, as everywhere.
+    opens(&mut a);
+    press(&mut a, &[KeyCode::Char('/')]);
+    assert!(words(&mut a).contains("begins the work with the goal as it stands"));
+
+    // After the start it is under Settings, and Esc leads back there.
+    h.starts(Some(text));
+    let mut a = app(h.view());
+    assert_eq!(choose(&mut a, "Goal"), None);
+    assert!(words(&mut a).contains("Goal An export One file. esc back"));
+    esc(&mut a);
+    assert!(words(&mut a).contains("enter do it"));
+}
+
+/// The talk stays, and the owner goes back to nothing that was said in it.
+#[test]
+fn after_the_start_the_way_back_ends_there() {
+    let (mut h, v) = their_turn(Some("# An export"));
+    let mut a = app(v);
+    press(&mut a, &[KeyCode::Esc, KeyCode::Esc]);
+    let said = words(&mut a);
+    assert!(said.contains("Rewind to An export"), "{said}");
+    assert!(!said.contains("The goal"), "{said}");
+
+    h.starts(Some("# An export\nof everything"));
+    h.message("n3", "owner", "Is it done?", None);
+    let mut a = app(h.view());
+    let said = words(&mut a);
+    let talk = "› An export ● Which columns? › /start ⎿ The work began. The goal is under \
+        Settings. › Is it done?";
+    assert!(said.contains(talk), "{said}");
+    press(
+        &mut a,
+        &[
+            KeyCode::Esc,
+            KeyCode::Esc,
+            KeyCode::Up,
+            KeyCode::Up,
+            KeyCode::Up,
+        ],
+    );
+    let said = words(&mut a);
+    let list = said.split("Rewind to ").nth(1).unwrap();
+    assert!(
+        list.starts_with("› # An export of everything The goal Is it done?"),
+        "{said}"
+    );
+    press(&mut a, &[KeyCode::Enter, KeyCode::Enter]);
+    let said = words(&mut a);
+    assert!(
+        said.contains("› /start") && !said.contains("› Is it done?"),
+        "{said}"
+    );
+    assert_eq!(a.composer.text(), "# An export\nof everything");
+}
+
+/// The file of the keeper is read as the file of an agent, and the wait for the owner is no step.
+#[test]
+fn the_records_of_a_draft_are_read_as_they_are() {
+    let root = tempfile::TempDir::new().unwrap();
+    let (homes, project) = (root.path().join("hx"), root.path().join("shop"));
+    std::fs::create_dir_all(&homes).unwrap();
+    std::fs::create_dir(&project).unwrap();
+    let (none, draft) = (Images::new(), Opened::Draft);
+    let home = open_goal(&homes, &project, "An export", &none, draft).unwrap();
+    let read = || read_goal(&home).unwrap();
+    let v = read();
+    assert!(v.is_draft && v.draft.is_none() && v.versions.is_empty());
+    assert_eq!(v.messages[0].text, "An export");
+    let own = homes
+        .join("work")
+        .join(home.strip_prefix(homes.join("goals")).unwrap());
+    let file = own.join("keeper/goal.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, " \n").unwrap();
+    assert_eq!(read().draft, None);
+    std::fs::write(&file, "x".repeat(70_000)).unwrap();
+    let long = read().draft.unwrap();
+    assert!(long.len() < 65_600 && long.ends_with("The rest is too long to show here."));
+    std::fs::remove_file(&file).unwrap();
+    std::fs::write(own.join("secret"), "x").unwrap();
+    symlink(own.join("secret"), &file).unwrap();
+    assert_eq!(read().draft, None, "no link is followed");
+
+    let mut h = Home::draft("An export");
+    h.session("w1", None, "claude-1");
+    let command = |id: &str, line: &str| does(id, "Bash", json!({"command": line}));
+    let wait = "./ask wait owner";
+    h.message("n2", "keeper", "Which columns?", None);
+    h.message("n3", "owner", "All.", None);
+    h.message("n4", "keeper", "Good.", None);
+    h.stream(
+        "w1",
+        &[
+            command("1", "./ask say \"Which columns?\""),
+            did("1", "said", false, json!(null)),
+            command("2", wait),
+            did("2", "Command timed out", true, json!(null)),
+            command("3", wait),
+            did("3", "The owner wrote: \"All.\"", false, json!(null)),
+            command("4", "ls columns"),
+            did("4", "all", false, json!(null)),
+            command("5", "./ask say Good."),
+            did("5", "said", false, json!(null)),
+            command("6", wait),
+        ],
+    );
+    let mut v = h.view();
+    v.is_owners_turn = true;
+    let mut a = app(v);
+    let said = words(&mut a);
+    let talk = "› An export ● Which columns? › All. ● 1 command ● Good. It is your turn.";
+    assert!(said.contains(talk), "{said}");
+
+    // One that only printed its answer is heard all the same.
+    let mut h = Home::draft("An export");
+    h.session("w1", None, "claude-1");
+    let answer = [
+        says("a", "I look first.", 10, 0),
+        says("b", "Which columns?", 10, 0),
+        command("1", wait),
+    ];
+    h.stream("w1", &answer);
+    let mut v = h.view();
+    v.is_owners_turn = true;
+    let said = words(&mut app(v));
+    let talk = "› An export ● Which columns? It is your turn.";
+    assert!(said.contains(talk), "{said}");
 }

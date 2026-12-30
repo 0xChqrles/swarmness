@@ -46,11 +46,9 @@ pub enum OwnerDecision {
     Start {
         /// The goal as they saw it.
         goal: String,
-        /// What they say first, as in [`OwnerDecision::Say`].
+        /// What they say with it.
         #[serde(default)]
         text: Option<String>,
-        #[serde(default)]
-        instead_of: Option<String>,
     },
     /// Ends the goal. Only the owner does.
     End,
@@ -262,17 +260,13 @@ fn decide(
             ledger.append("message.said", "owner", said)?;
             Ok(format!("{id} said"))
         }
-        OwnerDecision::Start {
-            goal,
-            text,
-            instead_of,
-        } => {
+        OwnerDecision::Start { goal, text } => {
             if !is_draft(ledger)? {
                 return Err("The work has already begun.".into());
             }
             start_draft(ledger, goal, |ledger| match text.clone() {
                 Some(text) => {
-                    let instead_of = instead_of.clone();
+                    let instead_of = None;
                     decide(ledger, &OwnerDecision::Say { text, instead_of }).map(|_| ())
                 }
                 None => Ok(()),

@@ -124,7 +124,7 @@ In this folder:
 `notes.md` is your memory: what you found out that is in neither the talk nor the goal. Read it first and keep it up to date as you go, because you can be ended at any moment, also by `/start`.
 The project is in `{project}`, the owner's own folder: read it there, with its `AGENTS.md` or `CLAUDE.md` if it has one. The work will begin from its last commit at that time, or from the files where there is no git.
 `./ask say "..."` talks to the owner: they read nothing else of what you write. `./ask say --needs-answer "..."` also calls them with a notification, for when they have waited long
-`./ask wait owner` waits until the owner has written, and prints their words. End each answer with it and stay in the talk: whoever comes after you starts anew and has to read everything again. If your own tool breaks the wait off, start it again. When nobody has written for 30 minutes it says so; then you end
+`./ask wait owner` waits until the owner has written, and prints their words. End each answer with it and stay in the talk: whoever comes after you starts anew and has to read everything again. Give this command the longest time that your own tool allows, and start it again when the tool breaks it off. When nobody has written for 30 minutes it says so; then you end
 `./ask look` shows the accounts that can do the work, and `./ask look ACCOUNT` how much of one is left and which models it has
 `./ask keeper WHO[/NAME][@EFFORT]` is who the keeper is from the next session on, if the owner wants another one: WHO is claude, codex, agy or an account that `look` lists, NAME a model
 

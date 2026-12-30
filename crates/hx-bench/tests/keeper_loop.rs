@@ -840,12 +840,7 @@ impl Rig {
 
     fn starts_it(&mut self, goal: &str, text: Option<&str>) -> Result<String, String> {
         let (goal, text) = (goal.to_string(), text.map(str::to_string));
-        let instead_of = None;
-        self.owner(OwnerDecision::Start {
-            goal,
-            text,
-            instead_of,
-        })
+        self.owner(OwnerDecision::Start { goal, text })
     }
 
     fn goal_file(&self) -> Option<String> {
@@ -1030,7 +1025,6 @@ fn no_start_is_lost() {
         decision: OwnerDecision::Start {
             goal: "Make it better.".to_string(),
             text: None,
-            instead_of: None,
         },
     };
     let sent = std::thread::spawn({

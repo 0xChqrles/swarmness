@@ -9,11 +9,11 @@ use std::process::Command;
 use chrono::{DateTime, Utc};
 use hx_adapters::accounts::{self, can_start, Account};
 use hx_bench::ask::clock;
-use hx_bench::common::usual;
+use hx_bench::common::{read_start, usual};
 use hx_bench::engine::{Disk, RealDisk};
 use hx_bench::goal::find_goal;
 use hx_bench::images;
-use hx_bench::keeper_loop::{who_is_next, DISK_LEFT};
+use hx_bench::keeper_loop::{who_is_next, DISK_LEFT, GOAL_FILE, OWNERS_TURN};
 use hx_bench::notices::are_on;
 use hx_bench::records::{is_engine_running, open_verified_ledger};
 use hx_bench::versions::{git_here, what_it_starts_from};
@@ -23,10 +23,13 @@ use hx_core::keeper::{
 };
 use hx_core::Ledger;
 
+use super::chat::keeper_folder;
 use crate::text::is_clean;
 
 /// The most that is shown of the files of an instrument, and of what changed in them.
 const PAPERS_MAX_BYTES: u64 = 256 * 1024;
+/// The most that is read of the goal while it is a draft. PROPOSED.
+const DRAFT_MAX_BYTES: u64 = 64 * 1024;
 
 /// What hx keeps running for an instrument in use.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,7 +50,16 @@ pub struct View {
     /// The owner has turned the notifications off.
     pub is_quiet: bool,
     pub home: Option<PathBuf>,
+    /// While it is a draft, the words with which the talk began.
     pub goal: Option<String>,
+    /// The owner and the keeper still work the goal out.
+    pub is_draft: bool,
+    /// The goal of a draft as the keeper has it written down by now.
+    pub draft: Option<String>,
+    /// The keeper waits for the owner to write.
+    pub is_owners_turn: bool,
+    /// When the owner started the goal, if there was a talk before it.
+    pub started_at: Option<DateTime<Utc>>,
     /// When the owner put the goal in other words.
     pub goal_at: Option<DateTime<Utc>>,
     pub messages: Vec<Message>,
@@ -122,14 +134,31 @@ pub fn read_goal(home: &Path) -> io::Result<View> {
     });
     view.services = services.collect();
     view.last_image = images::last(home);
+    view.is_owners_turn = view.running && home.join(OWNERS_TURN).exists();
+    if view.is_draft {
+        view.draft = draft(home);
+    }
     view.home = Some(home.to_path_buf());
     Ok(view)
+}
+
+/// It is a file of an agent: no link is followed, and of a long one the start is read.
+fn draft(home: &Path) -> Option<String> {
+    let file = keeper_folder(home)?.join(GOAL_FILE);
+    let (text, is_cut) = read_start(&file, DRAFT_MAX_BYTES).ok()?;
+    let mut text = String::from_utf8_lossy(&text).into_owned();
+    if is_cut {
+        text += "\n\nThe rest is too long to show here.";
+    }
+    Some(text).filter(|text| !text.trim().is_empty())
 }
 
 fn records(l: &Ledger) -> hx_core::Result<View> {
     let talk = keeper::talk(l)?;
     Ok(View {
         goal: Some(talk.goal),
+        is_draft: talk.is_draft,
+        started_at: talk.started_at,
         goal_at: talk.goal_at,
         messages: talk.messages,
         forgotten: talk.forgotten,
