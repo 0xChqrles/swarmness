@@ -38,7 +38,7 @@ The owner: "it would be interesting to have the option to start a session with t
 The keeper keeps the goal in a file, `goal.md`, and the window shows it as it changes, as Markdown. It is read once a second beside the drawing, as a file of an agent: its control characters are left out, no link is followed, and only the first 64 KB count (PROPOSED): what is not shown is not started either.
 
 - **Beside the talk**, in a window of at least 104 columns, it has the whole sidebar, and two fifths of the window up to 64 columns (PROPOSED): in a draft there is no worker, no dashboard and nothing watched. The accounts are on their own page. Before the file is there the place says "It takes shape here while we talk." The lines that are new since the owner last wrote have a thin mark at their left. The window remembers what stood there before, so after it was closed nothing is marked until they write again. When something new is out of sight it scrolls there by itself, and the wheel scrolls it.
-- **In a narrower window** one line under the sentence names it: "Goal  Orders as a file  ctrl+g opens it", or "Goal, changed" when it is not what it was when the owner last wrote.
+- **In a narrower window** one line under the sentence names it: "Goal  Orders as a file  ctrl+g opens it", with the first line that has words, or "Goal, changed" when it is not what it was when the owner last wrote.
 - **Ctrl+G**, or a press on it, opens the whole goal as a page that only reads. Esc leads back. After the start the entry `Goal` in the settings opens it too.
 
 ### Start

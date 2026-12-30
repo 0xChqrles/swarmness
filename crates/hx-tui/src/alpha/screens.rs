@@ -1474,10 +1474,13 @@ fn goal_in_short(app: &App, wide: usize) -> Option<Line<'static>> {
     ]))
 }
 
-/// The first line of a goal, without the marks of Markdown.
+/// The first line of a goal that has words, without the marks of Markdown.
 fn title_of(text: &str, wide: usize) -> String {
-    let first = prose(first_line(text), usize::MAX / 2).into_iter().next();
-    cut(&first.map(|l| l.to_string()).unwrap_or_default(), wide)
+    // Wide enough that a line is cut and not broken.
+    let lines = text.lines().flat_map(|l| prose(l, 1000));
+    let mut lines = lines.map(|l| l.to_string());
+    let first = lines.find(|l| l.contains(char::is_alphanumeric));
+    cut(first.unwrap_or_default().trim(), wide)
 }
 
 /// The fewest lines that the workers keep before the accounts take less room.

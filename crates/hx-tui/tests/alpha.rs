@@ -4873,6 +4873,31 @@ fn the_owner_sees_whose_turn_it_is() {
     assert_eq!(sentence(&v, now), "It is your turn.");
 }
 
+/// A model may begin the goal with anything that Markdown has.
+#[test]
+fn a_goal_is_named_by_its_first_words() {
+    let goals = [
+        ("---\ntitle: A card\n---\n# Real", "title: A card"),
+        ("***\n\n# A card", "A card"),
+        ("```\nA card\n```", "A card"),
+        ("#\n- - -\n\n> **A** card", "A card"),
+        ("---", ""),
+    ];
+    for (goal, name) in goals {
+        let (mut h, v) = their_turn(Some(goal));
+        let said = page(&mut app(v.clone()), (80, 24));
+        let line = format!("Goal {name} ctrl+g opens it").replace("  ", " ");
+        assert!(said.contains(&line), "{said}");
+        h.starts(Some(goal));
+        for v in [v, h.view()] {
+            let mut a = app(v);
+            click(&mut a, "Settings");
+            let said = page(&mut a, (120, 30));
+            assert!(said.contains(format!("Goal {name}").trim()), "{said}");
+        }
+    }
+}
+
 /// The lines that are new since the owner last wrote have a mark, and what is new comes into sight.
 #[test]
 fn the_goal_is_seen_to_change() {
