@@ -11,6 +11,7 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration as StdDuration;
 
 use chrono::{Local, TimeDelta, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -26,11 +27,12 @@ use hx_adapters::activity::Changed;
 use hx_adapters::stream::Billing;
 use hx_adapters::ProviderKind;
 use hx_bench::ask::clock;
+use hx_bench::control::{send_owner_command, OwnerCommand, OwnerDecision};
 use hx_bench::goal::{open_goal, Opened};
 use hx_bench::images::{Image, Images, IMAGE_MAX_BYTES};
 use hx_bench::notices;
 use hx_bench::versions::Changes;
-use hx_core::keeper::{SessionEnd, SessionState, Status};
+use hx_core::keeper::{SessionEnd, SessionState, Status, GOAL};
 use hx_tui::alpha::data::{files_of, papers, read_goal, start_line, View, MOST_FILES};
 use hx_tui::alpha::screens::{screen_of, sentence, Screen};
 use hx_tui::alpha::{App, Between, Do};
@@ -5239,7 +5241,7 @@ fn during_the_work_the_other_word_counts() {
     // The word that has nothing to do sends nothing, and what stands behind it stays.
     let (_h, draft) = their_turn(Some("# One"));
     let talks = "We are already working out the goal.";
-    let begins = "Write what you want: we work out the goal together.";
+    let begins = "Enter sends what you write: we work out the goal together.";
     for (view, word, why) in [
         (at_rest().view(), "/start", "The work has already begun."),
         (draft.clone(), "/goal", talks),
@@ -5272,9 +5274,9 @@ fn a_goal_that_was_not_opened_again_leaves_the_words_in_the_field() {
     let mut view = at_rest().view();
     view.keeper = Some("codex-7".to_string());
     let mut a = app(view);
-    a.paste("/goal");
+    a.paste("/goal Smaller.");
     assert_eq!(enter(&mut a), Some(Do::AskModels));
-    assert_eq!(a.composer.text(), "/goal");
+    assert_eq!(a.composer.text(), "/goal Smaller.");
 
     // While something is put in other words it is not clear what goes back.
     let mut a = app(at_rest().view());
@@ -5455,4 +5457,148 @@ fn several_rounds_stand_in_the_talk() {
         "{said}"
     );
     assert_eq!(a.composer.text(), "# An export\nas XML");
+}
+
+/// The word alone asks nobody, so the workers stop also while the keeper that was picked is out.
+#[test]
+fn the_work_stops_without_a_keeper() {
+    let mut h = at_rest();
+    h.task("t1", "running", "Begin.");
+    h.session("w2", Some("t1"), "claude-1");
+    let mut view = h.view();
+    view.keeper = Some("codex-7".to_string());
+    let mut a = app(view);
+    a.paste("/go");
+    assert_eq!(enter(&mut a), None);
+    assert_eq!(a.composer.text(), "/goal ");
+    assert!(words(&mut a).contains("enter change the goal"));
+    assert_eq!(enter(&mut a), Some(Do::Goal(None)));
+}
+
+/// What the owner said stays in the talk where they said it, also the goal in other words.
+#[test]
+fn the_goal_in_other_words_stays_in_the_talk() {
+    let reworded = |h: &mut Home, id: &str, text: &str| {
+        let data = json!({"id": id, "who": "owner", "text": text, "instead_of": GOAL});
+        h.add("message.said", "owner", data);
+    };
+    let page_of = |h: &Home| page(&mut app(h.view()), (100, 60));
+    let mut h = Home::draft("An export");
+    h.starts(Some("# An export"));
+    reworded(&mut h, "n2", "An export with dates");
+    let before = "› An export › /start ⎿ The work began. The goal is under Settings. \
+        › An export with dates";
+    assert!(page_of(&h).contains(before));
+    h.opens("An export with dates", &[]);
+    let opened = "› /goal ⎿ The work stopped. Measurements and instruments stay.";
+    let said = page_of(&h);
+    assert!(said.contains(&format!("{before} {opened}")), "{said}");
+    h.message("n3", "owner", "As XML.", None);
+    h.starts(Some("# An XML export"));
+    reworded(&mut h, "n4", "An XML export with times");
+    let said = page_of(&h);
+    let all = format!(
+        "{before} {opened} › As XML. › /start ⎿ The work goes on. The goal is under Settings. \
+        › An XML export with times"
+    );
+    assert!(said.contains(&all), "{said}");
+
+    // Without a talk before it the goal stands once, in its last words.
+    let mut h = Home::new("An import");
+    reworded(&mut h, "n1", "An import with dates");
+    h.opens("An import with dates", &[]);
+    let said = page_of(&h);
+    let all = format!("› An import with dates {opened}");
+    assert!(said.contains(&all), "{said}");
+    assert_eq!(said.matches("› An import").count(), 1, "{said}");
+}
+
+/// It only copies text into the field, so it does not end where going back does.
+#[test]
+fn what_was_said_before_comes_back_into_the_field_in_each_talk() {
+    let mut h = Home::new("An export");
+    h.message("n1", "owner", "A long thing.", None);
+    let recalls = |h: &Home| {
+        let mut a = app(h.view());
+        words(&mut a);
+        let mut all = Vec::new();
+        for _ in 0..4 {
+            press(&mut a, &[KeyCode::Up]);
+            all.push(a.composer.text().to_string());
+        }
+        all
+    };
+    let first = ["A long thing.", "An export", "An export", "An export"];
+    assert_eq!(recalls(&h), first);
+    h.opens("An export", &[]);
+    assert_eq!(recalls(&h), first);
+    h.message("n2", "owner", "As XML.", None);
+    h.starts(Some("An XML export"));
+    let all = ["As XML.", "A long thing.", "An XML export", "An export"];
+    assert_eq!(recalls(&h), all);
+}
+
+/// Closing the window ends no measurement, and the settings say so.
+#[test]
+fn a_call_that_runs_during_the_talk_goes_on_without_the_window() {
+    let mut h = opened_again();
+    h.call("c1", None, None, "");
+    let leave = |view: View| {
+        let mut a = app(view);
+        click(&mut a, "Settings");
+        settings(&mut a).pop().unwrap()
+    };
+    assert_eq!(leave(h.view()), "Leave, work goes on");
+    let mut alone = h.view();
+    alone.running = false;
+    assert_eq!(leave(alone), "Leave");
+    h.call("c1", None, Some("ended"), "");
+    assert_eq!(leave(h.view()), "Leave");
+}
+
+#[test]
+fn a_task_that_goal_stopped_before_it_began_says_why() {
+    let mut a = app(opened_again().view());
+    click(&mut a, "Workers");
+    for size in [(80, 24), (60, 20)] {
+        let said = page(&mut a, size);
+        let why = "Stopped before it began. The owner stopped the work to change the goal";
+        assert!(said.contains(why), "{said}");
+    }
+}
+
+/// Where another goal stood is not where this one stands.
+#[test]
+fn the_status_of_another_goal_does_not_come_back() {
+    let status = "41 of 44 checks pass.";
+    let mut h = opened_again();
+    h.starts(Some("An export"));
+    assert!(words(&mut app(h.view())).contains(status));
+    h.opens("An export", &[]);
+    h.starts(Some("A game"));
+    assert!(!words(&mut app(h.view())).contains(status));
+    h.status("The rules are written.");
+    assert!(words(&mut app(h.view())).contains("The rules are written."));
+}
+
+/// The owner's own words are never cut, however long they are.
+#[test]
+fn a_long_goal_goes_on_whole() {
+    let root = tempfile::TempDir::new().unwrap();
+    let (homes, project) = (root.path().join("hx"), root.path().join("shop"));
+    std::fs::create_dir_all(&homes).unwrap();
+    std::fs::create_dir(&project).unwrap();
+    let goal = format!("{}\nAnd never touch the last line.", "x é ".repeat(20_000));
+    let home = open_goal(&homes, &project, &goal, &Images::new(), Opened::Started).unwrap();
+    let decision = OwnerDecision::Goal { text: None };
+    let command = OwnerCommand::Decide { decision };
+    let answer = send_owner_command(&home, command, StdDuration::ZERO).unwrap();
+    assert!(answer.ok, "{}", answer.message);
+    let mut view = read_goal(&home).unwrap();
+    assert!(!view.is_draft_cut);
+    view.accounts = vec![account("claude-1", None)];
+    let mut a = app(view);
+    a.paste("/start");
+    assert!(words(&mut a).contains("goes on with the goal as it was"));
+    assert_eq!(enter(&mut a), begin(&goal, None));
 }

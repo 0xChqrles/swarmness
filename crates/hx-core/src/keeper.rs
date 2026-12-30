@@ -145,6 +145,8 @@ pub struct Talk {
     pub since: DateTime<Utc>,
     /// When the owner said it, if they have put it in other words since the start.
     pub goal_at: Option<DateTime<Utc>>,
+    /// The same for the work before a `/goal`: when they said it, and the words.
+    pub earlier_goals: Vec<(DateTime<Utc>, String)>,
     pub messages: Vec<Message>,
     /// From when to when the talk went a way that the owner has taken back.
     pub forgotten: Vec<(DateTime<Utc>, DateTime<Utc>)>,
@@ -161,10 +163,12 @@ pub struct Turn {
 pub enum TurnTo {
     /// `/start`
     Work,
-    /// `/goal`: they work the goal out again. `goal` was in force until then, and `last_call` was the
-    /// last one that was made for it.
+    /// `/goal`: they work the goal out again. `goal` was in force until then, since the `/start` before.
     Talk {
         goal: String,
+        /// The first call that was made for it, if others were made before.
+        first_call: Option<String>,
+        /// The last one. `None`: none was made for it.
         last_call: Option<String>,
     },
 }
@@ -587,23 +591,26 @@ impl Course {
 
     /// `first` is when the first words of the talk were said.
     fn turns(&self, l: &Ledger, first: Option<DateTime<Utc>>) -> Result<Vec<Turn>> {
-        let mut calls = match self.reopened_at() {
+        let calls = match self.reopened_at() {
             Some(_) => calls(l)?,
             None => Vec::new(),
         };
-        let mut turns = Vec::new();
-        for (at, is_start, blob) in self.turns.iter().rev() {
-            calls.retain(|c| c.started_at < *at);
+        let (mut turns, mut before) = (Vec::new(), 0);
+        for (at, is_start, blob) in &self.turns {
+            let until = calls.iter().take_while(|c| c.started_at < *at).count();
+            let its = &calls[before..until];
+            let first = its.first().filter(|_| before > 0);
             let to = match blob {
                 Some(blob) if !is_start => TurnTo::Talk {
                     goal: words_in(l, blob)?,
-                    last_call: calls.last().map(|c| c.id.clone()),
+                    first_call: first.map(|c| c.id.clone()),
+                    last_call: its.last().map(|c| c.id.clone()),
                 },
                 _ => TurnTo::Work,
             };
+            before = until;
             turns.push(Turn { at: *at, to });
         }
-        turns.reverse();
         let is_first = |turn: &Turn| turn.to == TurnTo::Work && first.is_none_or(|m| m >= turn.at);
         if turns.first().is_some_and(is_first) {
             turns.remove(0);
@@ -620,7 +627,7 @@ pub fn is_draft(l: &Ledger) -> Result<bool> {
 }
 
 /// What the keeper said last about where the goal stands. It is no part of the talk, so it stays when
-/// the owner goes back.
+/// the owner goes back. It goes when they start another goal: it was about the work on the one before.
 pub fn status(l: &Ledger) -> Result<Option<Status>> {
     let ask = "SELECT value FROM state WHERE key = ?1";
     let row = l
@@ -630,7 +637,19 @@ pub fn status(l: &Ledger) -> Result<Option<Status>> {
         Some(raw) => serde_json::from_str(&raw)?,
         None => None,
     };
-    Ok(last.filter(|s| !s.text.is_empty()))
+    let Some(last) = last.filter(|s| !s.text.is_empty()) else {
+        return Ok(None);
+    };
+    let mut turns = Course::of(l)?.turns(l, None)?;
+    turns.retain(|turn| turn.at > last.at);
+    for turn in turns {
+        if let TurnTo::Talk { goal, .. } = turn.to {
+            if goal.trim() != load_charter(l, GOAL)?.1.trim() {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(last))
 }
 
 /// The words that the owner went back to.
@@ -664,6 +683,7 @@ fn follow(
         turns: Vec::new(),
         since: course.since(),
         goal_at: None,
+        earlier_goals: Vec::new(),
         messages: Vec::new(),
         forgotten: Vec::new(),
     };
@@ -671,7 +691,8 @@ fn follow(
     for m in said {
         // The words of an earlier start are on record with what came after it.
         if start != course.since_of(m.at) {
-            (start, reworded) = (course.since_of(m.at), None);
+            start = course.since_of(m.at);
+            talk.earlier_goals.extend(reworded.take());
         }
         let to = match m.instead_of.as_deref() {
             Some(GOAL) => {
@@ -703,8 +724,9 @@ fn follow(
             talk.messages.push(m);
         }
     }
-    if let Some((at, goal)) = reworded.filter(|_| start == talk.since) {
-        (talk.goal, talk.goal_at) = (goal, Some(at));
+    match reworded {
+        Some((at, goal)) if start == talk.since => (talk.goal, talk.goal_at) = (goal, Some(at)),
+        reworded => talk.earlier_goals.extend(reworded),
     }
     (talk, back)
 }

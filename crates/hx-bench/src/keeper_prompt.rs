@@ -83,14 +83,23 @@ fn line_of_turn(turn: &Turn, talk: &Talk) -> String {
     match &turn.to {
         TurnTo::Work if Some(turn.at) == talk.started_at => "(Here the owner started the work. What counts is the goal at the top, also where a `goal.md` from this talk says something else.)\n".to_string(),
         TurnTo::Work => "(Here the owner started the work.)\n".to_string(),
-        TurnTo::Talk { goal, last_call } => {
-            let calls = last_call.as_ref().map(|c| format!("\n  The calls up to {c} were made for that."));
+        TurnTo::Talk { goal, first_call, last_call } => {
+            let calls = last_call.as_ref().map(|last| of_calls(first_call.as_deref(), last));
+            let calls = calls.map(|calls| format!("\n  The calls {calls} were made for that."));
             let goal = goal.trim().replace('\n', "\n  ");
             format!(
                 "(Here the owner stopped the work to change the goal. Until then it was:\n  {goal}{})\n",
                 calls.unwrap_or_default()
             )
         }
+    }
+}
+
+/// The calls that were made for one goal. Without `first` none was made before.
+pub fn of_calls(first: Option<&str>, last: &str) -> String {
+    match first {
+        Some(first) => format!("from {first} to {last}"),
+        None => format!("up to {last}"),
     }
 }
 
@@ -133,14 +142,9 @@ fn about_earlier(earlier: Option<&Path>) -> String {
 }
 
 /// What the keeper is told of the work before the owner opened the goal again: in that talk, and at the
-/// start after it. `stopped` are the tasks that were not over, and `last_call` was the last call for
-/// another goal than the one now.
-pub fn about_reopened(
-    is_draft: bool,
-    is_same: bool,
-    stopped: &[String],
-    last_call: Option<&str>,
-) -> String {
+/// start after it. `stopped` are the tasks that were not over, and `measured` names the calls that were
+/// made for another goal than the one now, if there are any.
+pub fn about_reopened(is_draft: bool, is_same: bool, stopped: &[String], measured: &str) -> String {
     let mut out = match (is_draft, is_same) {
         (true, _) => "The work on this goal had begun, and the owner stopped it to change the goal. What they wanted until then stands in the talk, and nothing of the work is lost.".to_string(),
         (false, true) => "The owner had stopped the work to change the goal, and has left it as it was: go on where it stopped.".to_string(),
@@ -154,8 +158,8 @@ pub fn about_reopened(
             false => " None of them goes on by itself: give out again what still fits, from the version that it left, and drop the rest.",
         };
     }
-    if let Some(call) = last_call {
-        out += &format!(" What was measured up to {call} was for the goal of that time. It stays true, but it may not answer the new one");
+    if !measured.is_empty() {
+        out += &format!(" What was measured {measured} was for the goal of that time. It stays true, but it may not answer the new one");
         out += match is_draft {
             true => {
                 ": tell the owner which results still count, and which instruments have to change."

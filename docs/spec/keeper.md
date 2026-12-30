@@ -21,7 +21,7 @@ The engine does this about once a second:
 
 **On the owner's stop** sessions and calls end at once. Then the instruments in use end, each with its `stop`. The engine ends when nothing of all this runs.
 
-**The folder of a task** goes when the task is over and what was in it is kept as a version. What git ignores and repositories inside it are not in a version and go with the folder; the worker is told so at its start. When keeping failed, the folder stays and the session says why. When the goal is closed, the keeper's copy of the project goes too; its notes and its instruments stay.
+**The folder of a task** goes when the task is over and what was in it is kept as a version. What git ignores and repositories inside it are not in a version and go with the folder; the worker is told so at its start. When keeping failed, the folder stays and the session says why. A task that [`/goal`](#changing-the-goal) stopped is different: the owner did not say that anything can go. Its folder stays as long as a call from before runs, and until the goal is over when it has something that is in no version. A folder is moved aside before it is removed, so that after a crash what is left of it is not taken for the work. When the goal is closed, the keeper's copy of the project goes too; its notes and its instruments stay.
 
 A session has its folder `sessions/<id>/` with the prompt, the process group and the raw stream, `raw/stdout.jsonl`. When a session on a task was cut off, the next worker is told where that file is, for each session on the task before it: it can read what was done and tried. This works with every account and vendor.
 
@@ -56,14 +56,14 @@ After the start `/goal` makes the goal a draft again: the same one, with its hom
 | | What becomes of it |
 |---|---|
 | the agents | they end, the keeper too, also in the middle of a request. The next one starts when the owner writes |
-| the tasks that ran, were open or waited | they are `stopped`, and what is in their folders is kept as versions. None goes on by itself later |
+| the tasks that ran, were open or waited | they are `stopped`, and what is in their folders is kept as versions. None goes on by itself later. A folder with something that git ignores [stays](#one-pass), and the keeper is told where it is |
 | the calls that run | they go on to their end, also those of a worker that was stopped, and their results are on record: a measurement can be slow, far away and scarce. hx starts each call at once, so none waits. A request that nobody had taken up yet is not carried out |
 | the versions, the instruments in use with their services and data, `notes.md`, the images, the talk | they stay. A page is online at the same link |
 | `goal.md` | it is the goal that was in force, from the first moment. What was in the file is gone |
 
 - **The keeper of this talk** has `./ask stop c7` too, for a call that the owner does not want any more. It has a copy of the project with all versions.
-- **Nothing but the owner's words starts it.** What ends or calls during the talk is told to the keeper after the start, also what the one that talked has read: it did none of the work.
-- **What it is told.** In the talk stands where the owner stopped the work, what the goal was until then, and the last call that was made for it; this stays there. In the talk, and after the start until a keeper has ended by itself, it also reads which tasks were stopped, each with its last version, that what was measured stays true and may not answer the new goal, and that it should tell the owner which results still count and which instruments have to change. hx judges and deletes nothing.
+- **Nothing but the owner's words starts it.** What ends or calls during the talk is told to the keeper after the start, also what the one that talked has read or stopped: it did none of the work.
+- **What it is told.** In the talk stands where the owner stopped the work, what the goal was until then, and which calls were made for it, if there were any; this stays there. In the talk, and after the start until a keeper has ended by itself whose notes the owner has not taken back since, it also reads which tasks were stopped, each with its last version, that what was measured for another goal than the one now stays true and may not answer it, and that it should tell the owner which results still count and which instruments have to change. hx judges and deletes nothing.
 - **`/start`** goes on from the versions that are there. `t0` stays what it was: nothing is copied again. The reason is "the owner has started the goal again". With an unchanged goal the keeper is told to go on where it stopped, so that is how the owner changes their mind.
 - **A goal that was stopped** goes on with `/goal`, as with `/start`. In a draft and in a goal that is over it is refused with a reason.
 - **After a crash** the next engine ends what is left to end. Only that the goal is open again has to be on record for that, and it comes first. The words come right after it.
@@ -76,7 +76,7 @@ When something is cut or left out, the whole talk is in `talk.md` in the keeper'
 
 **Files and images.** `@src/main.txt` in the owner's words is [a file of the project](window.md#names-of-files), and nothing is said about it. Where the owner's words name an image that [is there](records.md#the-images), one sentence after the talk says that `[image N]` is the file N in that folder, with its whole path. The same sentence stands under [what the owner wrote meanwhile](#what-the-owner-wrote-meanwhile). The keeper opens the file with its own tool ([which can](tools.md#images)), and gives a worker the path.
 
-After the talk stands its last [status](#requests), if there is one, with how long ago it said that. It is asked to keep it true whenever something important changes, and told that often only the first 90 characters or so are in sight.
+After the talk stands its last [status](#requests), if there is one and it was not said for [another goal](#changing-the-goal), with how long ago it said that. It is asked to keep it true whenever something important changes, and told that often only the first 90 characters or so are in sight.
 
 ## What an earlier goal left
 
@@ -91,7 +91,7 @@ There is one keeper at a time. It is woken for what has happened since the start
 - the goal is new, or the owner [started](#before-the-start) it, or started it [again](#changing-the-goal), or wrote, or went back in the talk ([below](#the-owner));
 - a task ended: `t3 ended`;
 - a program of an instrument said `ask wake`: `queue says: TEXT` for a service, `c7 (queue) says: TEXT` for a call. When one source said it several times, its last text and `(and 12 before)`;
-- a call ended: `c7 (bench, t3.2) ended: LINE`, `c8 (submit) failed, exit code 3: LINE`, `c9 (bench) was cut off: hx was stopped`. A call that somebody stopped is no reason;
+- a call ended: `c7 (bench, t3.2) ended: LINE`, `c8 (submit) failed, exit code 3: LINE`, `c9 (bench) was cut off: hx was stopped`. A call that somebody stopped is no reason, unless that was [in the talk](#changing-the-goal) about another goal;
 - a worker is silent: `t3 has said nothing for a long time`, or `t3 has only been retrying for a long time: its tool gets no answer`;
 - the time it asked for has come.
 

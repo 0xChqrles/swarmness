@@ -156,17 +156,12 @@ pub(super) fn standing(v: &View, now: DateTime<Utc>) -> Standing {
 
 /// The keeper waits for the owner to write, in a talk about the goal.
 fn your_turn(v: &View) -> Standing {
-    let asks = match v.running && has_call(v) {
+    let asks = match v.running && v.has_call() {
         _ if v.is_just_opened() => "Tell me what should change.",
         true => "An instrument is still at work.",
         false => "",
     };
     plain(YOUR_TURN.to_string(), asks)
-}
-
-/// A call runs. In a talk it is one from the work before.
-fn has_call(v: &View) -> bool {
-    v.calls.iter().any(|c| c.end.is_none())
 }
 
 fn plain(says: String, asks: &'static str) -> Standing {
@@ -375,7 +370,7 @@ fn last_of_owner(v: &View) -> Option<DateTime<Utc>> {
 /// What goes on by itself while no agent runs. `None` when nothing is left to do.
 fn what_comes(v: &View, now: DateTime<Utc>) -> Option<String> {
     // In a talk nothing comes of it.
-    if v.running && !v.is_draft && has_call(v) {
+    if v.running && !v.is_draft && v.has_call() {
         return Some("An instrument is at work.".to_string());
     }
     if v.running && is_all_done(v, now) {
@@ -1683,12 +1678,20 @@ fn who_is_on(app: &App, buf: &mut Buffer, area: Rect, task: &Task) -> u16 {
     let Some(session) = its.find(|s| s.task.as_ref() == Some(&task.id)) else {
         let why = task.why.as_deref().unwrap_or_default();
         let words = match task.state {
-            TaskState::Stopped => format!("Stopped before it began. {}", first_line(why)),
+            TaskState::Stopped => {
+                let mut why = first_line(why).chars();
+                let first = why.next().into_iter().flat_map(char::to_uppercase);
+                let why: String = first.chain(why.clone()).collect();
+                format!("Stopped before it began. {why}")
+            }
             _ => "It waits for an account.".to_string(),
         };
-        let words = cut(&words, usize::from(area.width));
-        line(buf, area, 0, &words, ink(theme::FAINT));
-        return 1;
+        let mut words = wrap(&words, area.width.into());
+        words.truncate(area.height.into());
+        for (i, words) in words.iter().enumerate() {
+            line(buf, area, i as u16, words, ink(theme::FAINT));
+        }
+        return words.len() as u16;
     };
     let name = app.view.name_of(&session.account);
     let model = [&session.model, &session.effort].into_iter().flatten();

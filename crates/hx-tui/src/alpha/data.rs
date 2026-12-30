@@ -27,7 +27,8 @@ use crate::text::is_clean;
 
 /// The most that is shown of the files of an instrument, and of what changed in them.
 const PAPERS_MAX_BYTES: u64 = 256 * 1024;
-/// The most that is read of the goal while it is a draft. PROPOSED.
+/// The most that is read of the goal while it is a draft, beside one that was in force before: those are
+/// the owner's own words. PROPOSED.
 const DRAFT_MAX_BYTES: u64 = 64 * 1024;
 
 /// What hx keeps running for an instrument in use.
@@ -65,6 +66,8 @@ pub struct View {
     pub since: DateTime<Utc>,
     /// When the owner put the goal in other words.
     pub goal_at: Option<DateTime<Utc>>,
+    /// The same for the work before a `/goal`: when they said it, and the words.
+    pub earlier_goals: Vec<(DateTime<Utc>, String)>,
     pub messages: Vec<Message>,
     /// The highest number that an image of the goal has, 0 without any.
     pub last_image: u32,
@@ -106,6 +109,11 @@ impl View {
     pub(super) fn is_just_opened(&self) -> bool {
         let is_new = |m: &Message| m.who == Who::Owner && m.at >= self.since;
         self.is_again() && !self.messages.iter().any(is_new)
+    }
+
+    /// A call runs. In a talk it is one from the work before.
+    pub(super) fn has_call(&self) -> bool {
+        self.calls.iter().any(|c| c.end.is_none())
     }
 
     /// Whether the goal was worked out at that time, and not worked on.
@@ -168,7 +176,9 @@ pub fn read_goal(home: &Path) -> io::Result<View> {
     let is_waited_for = view.is_draft && view.running && home.join(OWNERS_TURN).exists();
     view.is_owners_turn = is_waited_for || view.is_just_opened();
     if view.is_draft {
-        if let Some((text, is_cut)) = draft(home) {
+        let own = view.goal.as_ref().filter(|_| view.is_again());
+        let most = DRAFT_MAX_BYTES + own.map_or(0, |goal| goal.len() as u64);
+        if let Some((text, is_cut)) = draft(home, most) {
             (view.draft, view.is_draft_cut) = (Some(text), is_cut);
         }
     }
@@ -177,9 +187,9 @@ pub fn read_goal(home: &Path) -> io::Result<View> {
 }
 
 /// It is a file of an agent: no link is followed, and of a long one the start is read.
-fn draft(home: &Path) -> Option<(String, bool)> {
+fn draft(home: &Path, most: u64) -> Option<(String, bool)> {
     let file = keeper_folder(home)?.join(GOAL_FILE);
-    let (text, is_cut) = read_start(&file, DRAFT_MAX_BYTES).ok()?;
+    let (text, is_cut) = read_start(&file, most).ok()?;
     let text = String::from_utf8_lossy(&text).into_owned();
     Some((text, is_cut)).filter(|(text, _)| !text.trim().is_empty())
 }
@@ -192,6 +202,7 @@ fn records(l: &Ledger) -> hx_core::Result<View> {
         turns: talk.turns,
         since: talk.since,
         goal_at: talk.goal_at,
+        earlier_goals: talk.earlier_goals,
         messages: talk.messages,
         forgotten: talk.forgotten,
         status: keeper::status(l)?,

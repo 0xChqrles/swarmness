@@ -218,19 +218,24 @@ impl Shown {
 pub(super) fn entries<'a>(v: &'a View, streams: &'a Streams) -> Vec<Entry<'a>> {
     let mut all: Vec<(DateTime<Utc>, Entry)> = Vec::new();
     let goal_at = v.goal_at.unwrap_or(DateTime::UNIX_EPOCH);
-    // The work began without a talk, and the goal was opened again since: what it was stays at the top.
+    // Nobody goes back to what was wanted before a `/goal`, and it stays where it was said.
+    let earlier = |at: DateTime<Utc>, goal: &'a str| Entry {
+        is_now: false,
+        id: format!("before {}", at.timestamp_micros()),
+        what: Thing::Goal(goal),
+    };
+    let reworded = v.earlier_goals.iter();
+    all.extend(reworded.map(|(at, goal)| (*at, earlier(*at, goal))));
+    // The work began without a talk: what the goal was stays at the top, unless it was said later.
     if let Some(Turn {
+        at,
         to: TurnTo::Talk { goal, .. },
-        ..
     }) = v.turns.first()
     {
-        let first = Entry {
-            is_now: false,
-            // Nobody goes back to it.
-            id: "began".to_string(),
-            what: Thing::Goal(goal),
-        };
-        all.push((DateTime::UNIX_EPOCH, first));
+        if v.earlier_goals.first().is_none_or(|(said, _)| said > at) {
+            let top = DateTime::UNIX_EPOCH;
+            all.push((top, earlier(top, goal)));
+        }
     }
     // A goal that came out of a talk stands on a page of its own, and here once it was put in other
     // words.

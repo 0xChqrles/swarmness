@@ -64,7 +64,7 @@ These ids count for themselves. An id has one spelling only (`t3.2`, never `t03.
 | `instrument.set` | `id`, `name`, `state` (`in_use`, `dropped`), `text` (what it is, or why it is out of use) | `task` (whose worker did it; without one the keeper did, or it is from before 2026-12-27) | runner |
 | `call.changed` | `id`, `instrument` (its name), `set`, `args` (at most 200 characters) | `task` (whose worker called it; without one the keeper did), `version`, `line`, `end` | runner |
 | `keeper.woken` | `id`, `instrument`, `text` (at most 200 characters) | `call` (without one the service said it) | runner |
-| `status.said` | `text` (at most 200 characters): where the goal stands. An empty one takes it away. It has no `id`, because only the last one counts | | runner |
+| `status.said` | `text` (at most 200 characters): where the goal stands. An empty one takes it away, and so does a start with another goal: no event says that, it is left out when it is read. It has no `id`, because only the last one counts | | runner |
 
 A call without `end` runs. `end` is `ended`, or begins with `failed`, `stopped: ` or `cut off: ` ([calls](instruments.md#calls)). `line` is the last line that it printed, or of its errors when it failed, at most 200 characters. What it printed is in its folder and never in the ledger.
 

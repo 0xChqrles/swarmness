@@ -35,7 +35,7 @@ The owner: "it would be interesting to have the option to start a session with t
 
 ### The goal takes shape
 
-The keeper keeps the goal in a file, `goal.md`, and the window shows it as it changes, as Markdown. It is read once a second beside the drawing, as a file of an agent: its control characters are left out, no link is followed, and only the first 64 KB count (PROPOSED). Of a longer one the page says that the rest is not shown and not started.
+The keeper keeps the goal in a file, `goal.md`, and the window shows it as it changes, as Markdown. It is read once a second beside the drawing, as a file of an agent: its control characters are left out, no link is followed, and only the first 64 KB count (PROPOSED), after `/goal` beside as much as the goal had that was in force: the owner's own words are not cut. Of a longer one the page says that the rest is not shown and not started.
 
 - **Beside the talk**, in a window of at least 104 columns, it has the whole sidebar, and two fifths of the window up to 64 columns (PROPOSED): in a draft there is no worker and nothing watched. A dashboard that is there from [the work before](#changing-the-goal) stays above it. The accounts are on their own page. Before the file is there the place says "It takes shape here while we talk." The lines that are new since the owner last wrote have a thin mark at their left. The window remembers what stood there before, so after it was closed nothing is marked until they write again. When something new is out of sight it scrolls there by itself, and the wheel scrolls it.
 - **In a narrower window** one line under the sentence names it: "Goal  Orders as a file  ctrl+g opens it", with the first line that has words, or "Goal, changed" when it is not what it was when the owner last wrote.
@@ -51,7 +51,7 @@ The keeper keeps the goal in a file, `goal.md`, and the window shows it as it ch
 | `/start WORDS` | the words are the goal, and the work begins at once, without a talk | says the words too, and begins |
 | `/` and a part of the word | Enter writes the word out, and begins nothing | the same |
 
-Any other text with a slash is text for the keeper: a path, `/started`, or `/start` after other words. A command that has nothing to do is not said to the keeper either: the window says in one line "The work has already begun.", or for `/goal` "We are already working out the goal.", and what stood behind it stays in the field without it.
+Any other text with a slash is text for the keeper: a path, `/started`, or `/start` after other words. A command that has nothing to do is not said to the keeper either: the window says in one line "The work has already begun.", or for `/goal` "We are already working out the goal.", before the first words "Enter sends what you write: we work out the goal together.", and what stood behind it stays in the field without it.
 
 While the word or a part of it is typed, a line above the field says what it does, and in a draft from where the work would start with what is not in it: that is looked up anew then, because the project may have changed during the talk. The key at the foot says "enter begin the work". In a draft "/start begin the work" stands at the foot as soon as there is a goal or it is the owner's turn, and can be pressed. What is typed in the field stays there then. While the owner puts something [in other words](#rules), `/start` begins nothing and stays in the field with the reason: the goal goes back too.
 
@@ -74,11 +74,13 @@ The owner: "now we should need a way to redefine goal, it stops all workers but 
 The talk is the one of a draft, and all of [Before the start](#before-the-start) holds, but for this:
 
 - The goal that was in force is beside the talk from the first moment, and what is new since then is marked, also after the window was closed, until the owner has written once more.
-- In the talk stands "/goal", and under it "The work stopped. Measurements and instruments stay." What the agents did, and that their tasks were stopped, stands above it. A goal that began without a talk stays at the top. Each later `/start` and `/goal` stands there too, and under a later `/start` "The work goes on."
+- In the talk stands "/goal", and under it "The work stopped. Measurements and instruments stay." What the agents did, and that their tasks were stopped, stands above it. A goal that began without a talk stays at the top, and one that was put in other words during the work stays where that was said. Each later `/start` and `/goal` stands there too, and under a later `/start` "The work goes on."
 - After `/goal` alone the sentence is "It is your turn. Tell me what should change."
 - Nothing is copied, so nothing is said of the last commit. `/start` "goes on with the goal as it was", or "as it stands now" when it was changed, and the keys say "/start go on with the work". That is also how the owner changes their mind.
-- The dashboard is online, and in the settings are the last result and the instruments. Where the goal stood is not shown: that was about the work before.
-- Going back ends at the last `/goal` or `/start`. While nothing was said since, it is not offered.
+- The dashboard is online, and in the settings are the last result and the instruments. Where the goal stood is not shown: that was about the work before. It is there again when the work goes on with the same goal.
+- Going back ends at the last `/goal` or `/start`. While nothing was said since, it is not offered. Up in the field still brings back all that was said, and the goals that were in force: that only copies.
+- `/goal` alone asks nobody, so it also stops the work while the keeper that was picked cannot serve.
+- While a call from before runs, the settings say `Leave, work goes on`.
 
 ## Images
 
@@ -191,7 +193,7 @@ Under the talk stand the [sentence](#the-sentence), with the time and the tokens
 
 ### Where it stands
 
-After a day of real use more than a quarter of what the owner wrote was "status?" or "ETA?". So the last [`./ask status`](keeper.md#requests) of the keeper stands beside the talk, in its own words, and under it how old it is, faint: "12 min ago". It is plain, and an old one is seen to be old by that alone. It stays when the owner goes back in the talk, when the goal is stopped and when the window was closed, until the keeper says another one. Only while [the goal is changed](#changing-the-goal) it is not there.
+After a day of real use more than a quarter of what the owner wrote was "status?" or "ETA?". So the last [`./ask status`](keeper.md#requests) of the keeper stands beside the talk, in its own words, and under it how old it is, faint: "12 min ago". It is plain, and an old one is seen to be old by that alone. It stays when the owner goes back in the talk, when the goal is stopped and when the window was closed, until the keeper says another one. Only while [the goal is changed](#changing-the-goal) it is not there, and after a start with another goal it is gone.
 
 It stands in the sidebar between the dashboard and the keeper, in at most 3 lines, and what is longer ends with `…`. Without a sidebar it is right above the sentence, in one or two lines with its age at the end. When there is little room it goes after the dashboard and after what is watched, and before a worker or an account does. It gets shorter first, down to one line, and when the sidebar has no room for that either it stands above the sentence there too. There it keeps one line, however many tasks there are: the list of those says "and 8 more". Without one there is nothing in its place, no head and no air.
 

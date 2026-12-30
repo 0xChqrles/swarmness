@@ -36,7 +36,7 @@ use hx_bench::images::{self, dropped, forget, keep, named, Image, Images};
 use hx_bench::notices::{self, end_look, note_look};
 use hx_bench::services::address;
 use hx_bench::versions::{Changes, Versions};
-use hx_core::keeper::{Role, TaskState, Who, GOAL, START};
+use hx_core::keeper::{Role, TaskState, TurnTo, Who, GOAL, START};
 use ratatui::layout::{Position, Rect};
 use ratatui::text::Line;
 use ratatui::Frame;
@@ -1365,9 +1365,17 @@ impl App {
         }
     }
 
-    /// The keeper that was picked cannot serve, and nobody else answers.
+    /// The keeper that was picked cannot serve, and nobody else answers: Enter picks another one.
     fn has_no_keeper(&self) -> bool {
-        self.has_field() && standing(&self.view, self.now).offers == Some(Offers::PickKeeper)
+        // The word that stops the work asks nobody, as long as no words are behind it.
+        let is_alone = match self.command() {
+            Some(Command::Part) => true,
+            Some(Command::Whole(words)) => words.is_empty(),
+            None => false,
+        };
+        let asks_nobody = is_alone && self.view.has_begun() && self.rewording.is_none();
+        let picks = || standing(&self.view, self.now).offers == Some(Offers::PickKeeper);
+        self.has_field() && !asks_nobody && picks()
     }
 
     fn pick_keeper(&mut self, from_chat: bool) -> Option<Do> {
@@ -1404,7 +1412,9 @@ impl App {
         if self.view.goal.is_some() {
             items.push(Item::SomethingNew);
         }
-        items.push(match self.view.has_begun() && !self.view.stopped {
+        // A call from before a `/goal` goes on too.
+        let goes_on = self.view.has_begun() || self.view.running && self.view.has_call();
+        items.push(match goes_on && !self.view.stopped {
             true => Item::LeaveAtWork,
             false => Item::Leave,
         });
@@ -1993,8 +2003,16 @@ impl App {
     /// Puts what the owner said before into the field, or after it, and at the end what they were
     /// writing. What they changed in it is something they are writing.
     fn recall(&mut self, is_older: bool) {
+        let v = &self.view;
+        // Also what nobody can go back to any more: here it is only copied.
+        let words = v.messages.iter().rev().filter(|m| m.who == Who::Owner);
+        let goal = v.goal.as_ref().filter(|_| v.has_begun() || v.is_again());
+        let before = v.turns.iter().rev().filter_map(|turn| match &turn.to {
+            TurnTo::Talk { goal, .. } => Some(goal),
+            TurnTo::Work => None,
+        });
         let mut said: Vec<String> = Vec::new();
-        for (_, _, text) in self.prompts() {
+        for text in words.map(|m| &m.text).chain(goal).chain(before) {
             // As the field holds it.
             let text = Composer::with(text).text().to_string();
             if !text.is_empty() && said.last() != Some(&text) {
@@ -2065,7 +2083,7 @@ impl App {
             self.fill(&words);
             let why = match screen {
                 _ if has_begun => "The work has already begun.",
-                Screen::Start => "Write what you want: we work out the goal together.",
+                Screen::Start => "Enter sends what you write: we work out the goal together.",
                 _ => "We are already working out the goal.",
             };
             self.say(why.to_string(), true);
