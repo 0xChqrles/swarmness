@@ -531,7 +531,9 @@ impl Rig {
     fn sends(&mut self, session: &Session, line: &[&str]) -> PathBuf {
         let words: Vec<String> = line.iter().map(|w| w.to_string()).collect();
         let folder = self.folder(session);
-        let id = format!("{}-7", Utc::now().timestamp_nanos_opt().unwrap());
+        let nanos = Utc::now().timestamp_nanos_opt().unwrap();
+        // hx looks whether the one who asks is still there: here that is the test.
+        let id = format!("{nanos}-{}", std::process::id());
         let request = Request {
             id: id.clone(),
             ask: parse(&words).unwrap(),
@@ -966,6 +968,125 @@ fn what_was_written_meanwhile_ends_the_wait() {
     write(&r.home, "images/1.png", "x");
     let said = r.answers(&keeper, "Like [image 1].");
     assert!(said.ends_with("Open it to see it.\n"), "{said}");
+}
+
+/// Nobody answers in the place of the keeper that was picked, also when one is there and waits.
+#[test]
+fn a_keeper_that_waits_makes_room_for_the_one_that_was_picked() {
+    let mut r = Rig::talked(&["claude-1", "codex-1"]);
+    r.tick();
+    let pick = |r: &Rig, who: &str| {
+        let (who, at) = (Some(who.to_string()), r.clock.now());
+        *r.tools.choice.lock().unwrap() = Some(KeeperChoice { who, at });
+    };
+    let next = |r: &mut Rig, text: &str| {
+        r.tick();
+        assert_eq!(r.keeper(), None);
+        r.pass(1);
+        assert_eq!(r.keeper(), None, "nobody has written");
+        r.owner_says(text);
+        r.tick();
+        let keeper = r.keeper().unwrap();
+        assert_eq!(keeper.why.as_deref(), Some("the owner wrote"));
+        keeper
+    };
+    let first = r.keeper().unwrap();
+    let other = match first.account.as_str() {
+        "claude-1" => "codex-1",
+        _ => "claude-1",
+    };
+    pick(&r, other);
+    r.pass(1);
+    assert!(r.keeper().is_some(), "it is still thinking");
+    r.sends(&first, &["wait", "owner"]);
+    let second = next(&mut r, "And who are you?");
+    assert_eq!(second.account, other);
+
+    // The keeper names another one itself.
+    r.sends(&second, &["wait", "owner"]);
+    r.pass(1);
+    assert_eq!(r.keeper().unwrap().id, second.id);
+    r.answers(&second, "Let the other one do it.");
+    r.asks(&second, &["keeper", &first.account]);
+    r.sends(&second, &["wait", "owner"]);
+    let third = next(&mut r, "Hello?");
+    assert_eq!(third.account, first.account);
+
+    // Its account is turned off, and what runs there may end by itself.
+    *r.tools.choice.lock().unwrap() = None;
+    let off = |a: &mut Account| a.selected = false;
+    r.tools.change(&third.account, &mut { off }).unwrap();
+    r.sends(&third, &["wait", "owner"]);
+    r.tick();
+    assert_eq!(r.keeper(), None);
+}
+
+/// Whatever ends a keeper that waits, the next one starts when the owner writes and not before.
+#[test]
+fn nobody_answers_twice_when_the_wait_is_cut_off() {
+    let mut r = Rig::talked(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.answers(&keeper, "Faster.");
+    r.asks(&keeper, &["say", "How fast?"]);
+    r.sends(&keeper, &["wait", "owner"]);
+    for _ in 0..2 {
+        r.start();
+        r.pass(2);
+        assert_eq!(r.keeper(), None);
+        assert!(!r.sup().keeps_awake());
+    }
+    r.owner_says("Twice.");
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    assert_eq!(keeper.why.as_deref(), Some("the owner wrote"));
+    r.sends(&keeper, &["wait", "owner"]);
+    r.stop();
+    r.sup = None;
+    let on = send_owner_command(&r.home, OwnerCommand::Resume, StdDuration::ZERO);
+    assert!(on.unwrap().ok);
+    r.start();
+    r.pass(1);
+    assert_eq!(r.keeper(), None);
+
+    // What came while no engine ran is new.
+    r.owner_says("Three times.");
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.sends(&keeper, &["wait", "owner"]);
+    r.sup = None;
+    let say = OwnerDecision::Say {
+        text: "Four times.".to_string(),
+        instead_of: None,
+    };
+    let say = OwnerCommand::Decide { decision: say };
+    assert!(
+        send_owner_command(&r.home, say, StdDuration::ZERO)
+            .unwrap()
+            .ok
+    );
+    r.start();
+    r.tick();
+    assert_eq!(r.keeper().unwrap().why.as_deref(), Some("the owner wrote"));
+}
+
+/// The tool of the keeper has a limit of its own for a command. Then the keeper goes on, and it is not
+/// the turn of the owner.
+#[test]
+fn a_wait_that_was_broken_off_is_none() {
+    let mut r = Rig::talked(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let mut asking = Command::new(r.folder(&keeper).join("ask"));
+    let mut asking = asking.args(["wait", "owner"]).spawn().unwrap();
+    let sign = r.home.join("owners-turn");
+    r.until("the keeper waits", |_| sign.exists());
+    assert!(!r.sup().keeps_awake());
+    asking.kill().unwrap();
+    asking.wait().unwrap();
+    r.tick();
+    assert!(!sign.exists() && r.sup().keeps_awake());
+    assert_eq!(r.answers(&keeper, "Red."), "The owner wrote: \"Red.\"\n");
 }
 
 #[test]

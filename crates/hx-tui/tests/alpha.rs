@@ -4830,10 +4830,9 @@ fn the_goal_in_sight_is_the_one_that_starts() {
     a.paste("/start");
     assert_eq!(enter(&mut a), begin("# One", None));
 
-    // Without a keeper it is not sent, and stays.
+    // Without a keeper it is not sent, and stays, also when another one still waits.
     let mut out = v;
     out.keeper = Some("codex-7".to_string());
-    out.sessions.clear();
     let mut a = app(out);
     a.paste("/start");
     assert_eq!(enter(&mut a), Some(Do::AskModels));
@@ -4868,6 +4867,9 @@ fn the_owner_sees_whose_turn_it_is() {
     v.sessions[0].ended_at = Some(Utc::now());
     assert_eq!(sentence(&v, now), "I go on in a moment.");
     v.sessions[0].seen = vec!["n3".to_string()];
+    assert_eq!(sentence(&v, now), "It is your turn.");
+    // Nor does one come when hx broke off while it waited.
+    v.sessions[0].end = Some(SessionEnd::Lost);
     assert_eq!(sentence(&v, now), "It is your turn.");
 }
 

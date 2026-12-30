@@ -33,6 +33,7 @@ use crate::keeper_loop::{
     write_program, KeeperLoop, Over,
 };
 use crate::keeper_prompt::about_images;
+use crate::leftovers::is_alive;
 use crate::notices::Need;
 use crate::records::Records;
 use crate::versions::HandedOver;
@@ -459,6 +460,12 @@ pub(crate) fn take_requests(folder: &Path) -> Vec<Request> {
     requests
 }
 
+/// The id of a request ends with the number of the `./ask` that waits for its answer.
+fn is_client_there(request: &str) -> bool {
+    let number = request.rsplit('-').next().and_then(|n| n.parse().ok());
+    number.is_some_and(is_alive)
+}
+
 pub(crate) fn was_printed(folder: &Path, request: &str) -> bool {
     !answer_file(folder, request).exists()
 }
@@ -745,15 +752,19 @@ impl KeeperLoop {
     /// What the owner wrote since the keeper was last told, so that a long session hears it too. An
     /// answer that came late counts once it was read.
     pub(crate) fn unheard<'a>(&self, session: &str, all: &'a [Message]) -> Vec<&'a Message> {
+        let new = all[self.heard_until(session, all)..].iter();
+        new.filter(|m| m.who == Who::Owner).collect()
+    }
+
+    /// How many of these messages the session knows.
+    pub(crate) fn heard_until(&self, session: &str, all: &[Message]) -> usize {
         let after = |id: &String| all.iter().position(|m| m.id == *id).map(|at| at + 1);
         let read = self.live.get(session).into_iter().flat_map(|live| {
             let shown = live.shown.iter();
             let shown = shown.filter(|(request, _)| was_printed(&live.folder, request));
             shown.flat_map(|(_, ids)| ids)
         });
-        let from = read.chain(&self.told).filter_map(after).max().unwrap_or(0);
-        let new = all[from..].iter();
-        new.filter(|m| m.who == Who::Owner).collect()
+        read.chain(&self.told).filter_map(after).max().unwrap_or(0)
     }
 
     /// Whether the session waits for words of the owner: it is their turn then.
@@ -765,9 +776,13 @@ impl KeeperLoop {
     /// Answers whoever waits for the owner, when they have written or nobody has for a while.
     pub(crate) fn answer_owner_waits(
         &mut self,
-        records: &Records,
+        records: &mut Records,
         now: DateTime<Utc>,
     ) -> Result<()> {
+        // When its tool has broken the command off, the session goes on, and it is not their turn.
+        let is_held = |w: &Waiting| w.of != Awaited::Owner || is_client_there(&w.request);
+        self.waits.retain(is_held);
+        self.end_replaced(records, now)?;
         if !self.waits.iter().any(|w| w.of == Awaited::Owner) {
             return Ok(());
         }

@@ -279,8 +279,8 @@ pub struct Session {
     /// When a keeper said that. It is handed on together with it.
     #[serde(default)]
     pub named_at: Option<DateTime<Utc>>,
-    /// The tasks, calls and wakes that this keeper has read about to the end: they are no news for
-    /// the next one. Only on record when it ended by itself.
+    /// The tasks, calls and wakes that this keeper has read about to the end, and in a draft the words
+    /// of the owner: they are no news for the next one. Only on record when it [is whole](Self::is_whole).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seen: Vec<String>,
     #[serde(skip_serializing)]
@@ -293,6 +293,12 @@ impl Session {
     /// The effort that somebody asked for.
     pub fn asked_effort(&self) -> Option<&str> {
         self.effort.as_deref().filter(|_| !self.is_usual_effort)
+    }
+
+    /// It has dealt with all that it was told: it ended by itself, or was ended while it waited for the
+    /// owner to write.
+    pub fn is_whole(&self) -> bool {
+        self.end == Some(SessionEnd::Ended) || !self.seen.is_empty()
     }
 }
 

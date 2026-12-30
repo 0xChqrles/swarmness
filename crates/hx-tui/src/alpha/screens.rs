@@ -175,7 +175,7 @@ fn blocked(says: String, asks: &'static str, offers: Option<Offers>) -> Standing
 /// can still be spoken to.
 fn keeper_out(v: &View, now: DateTime<Utc>) -> Option<Standing> {
     let want = v.keeper.as_deref().and_then(Want::read)?;
-    if v.accounts.is_empty() || keeper_here(v).is_some() {
+    if v.accounts.is_empty() || keeper_at_work(v).is_some() {
         return None;
     }
     let who = who_words(v, &want);
@@ -335,13 +335,9 @@ fn at_work(v: &View) -> Option<String> {
 
 /// The session of the keeper that thinks now. One that waits for the owner does not.
 pub(super) fn keeper_at_work(v: &View) -> Option<&Session> {
-    keeper_here(v).filter(|_| !v.is_owners_turn)
-}
-
-/// The session of the keeper that runs now.
-fn keeper_here(v: &View) -> Option<&Session> {
     let is_it = |s: &&Session| s.role == Role::Keeper && is_live(s);
-    v.sessions.iter().rev().find(is_it).filter(|_| v.running)
+    let live = v.sessions.iter().rev().find(is_it);
+    live.filter(|_| v.running && !v.is_owners_turn)
 }
 
 /// The owner stopped the keeper and has not written since.
@@ -523,13 +519,13 @@ fn is_owner_waiting(v: &View) -> bool {
     keeper.is_none_or(|k| !is_live(k) && k.started_at < at && !has_heard(k))
 }
 
-/// The keeper was the last to end, in good order, and left nothing that would start it again.
+/// The keeper was the last to end, had dealt with all, and left nothing that would start it again.
 fn is_all_done(v: &View, now: DateTime<Utc>) -> bool {
     let is_unfinished = |t: &Task| matches!(t.state, TaskState::Open | TaskState::Running);
     let last = v.sessions.iter().max_by_key(|s| s.ended_at);
     let is_at_rest = last.is_some_and(|s| {
         let asked = s.wake_at.is_some_and(|at| at > now);
-        s.role == Role::Keeper && s.end == Some(SessionEnd::Ended) && !asked
+        s.role == Role::Keeper && s.is_whole() && !asked
     });
     is_at_rest && !v.tasks.iter().any(is_unfinished) && !is_owner_waiting(v)
 }

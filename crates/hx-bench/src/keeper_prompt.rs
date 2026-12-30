@@ -135,7 +135,7 @@ The project is in `{project}`, the owner's own folder: read it there, with its `
 `./ask say "..."` talks to the owner: they read nothing else of what you write. `./ask say --needs-answer "..."` also calls them with a notification, for when they have waited long
 `./ask wait owner` waits until the owner has written, and prints their words. End each answer with it and stay in the talk: whoever comes after you starts anew and has to read everything again. Give this command the longest time that your own tool allows, and start it again when the tool breaks it off. When nobody has written for 30 minutes it says so; then you end
 `./ask look` shows the accounts that can do the work, and `./ask look ACCOUNT` how much of one is left and which models it has
-`./ask keeper WHO[/NAME][@EFFORT]` is who the keeper is from the next session on, if the owner wants another one: WHO is claude, codex, agy or an account that `look` lists, NAME a model
+`./ask keeper WHO[/NAME][@EFFORT]` makes another one the keeper, if the owner wants that. It takes over when you wait the next time, so bring `notes.md` up to date before: WHO is claude, codex, agy or an account that `look` lists, NAME a model
 
 {KEEPER_HONESTY} Be brief and plain, as in a conversation: an answer that comes soon is worth more than a long one.
 "#
