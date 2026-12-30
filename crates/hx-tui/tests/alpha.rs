@@ -4899,6 +4899,18 @@ fn a_goal_is_named_by_its_first_words() {
     }
 }
 
+/// The owner types right after `hx`, before the goal is read.
+#[test]
+fn no_letter_is_lost_at_the_start() {
+    let mut a = App::new(Utc::now());
+    press(&mut a, &[KeyCode::Char('m'), KeyCode::Char('a')]);
+    a.paste("ke it");
+    press(&mut a, &[KeyCode::Enter]);
+    a.show(their_turn(None).1);
+    assert_eq!(a.composer.text(), "make it");
+    assert_eq!(enter(&mut a), Some(Do::Say("make it".to_string())));
+}
+
 /// The lines that are new since the owner last wrote have a mark, and what is new comes into sight.
 #[test]
 fn the_goal_is_seen_to_change() {
@@ -5010,6 +5022,8 @@ fn after_the_start_the_way_back_ends_there() {
     let talk = "› An export ● Which columns? › /start ⎿ The work began. The goal is under \
         Settings. › Is it done?";
     assert!(said.contains(talk), "{said}");
+    let narrow = page(&mut app(h.view()), (40, 12));
+    assert!(narrow.contains("is under Settings."), "{narrow}");
     press(
         &mut a,
         &[
@@ -5056,8 +5070,17 @@ fn the_records_of_a_draft_are_read_as_they_are() {
     std::fs::write(&file, " \n").unwrap();
     assert_eq!(read().draft, None);
     std::fs::write(&file, "x".repeat(70_000)).unwrap();
-    let long = read().draft.unwrap();
-    assert!(long.len() < 65_600 && long.ends_with("The rest is too long to show here."));
+    let long = read();
+    let kept = long.draft.clone().unwrap();
+    assert_eq!(kept, "x".repeat(64 * 1024));
+    // The window says so, and what it starts does not.
+    let mut a = app(long);
+    a.key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+    words(&mut a);
+    press(&mut a, &[KeyCode::End]);
+    assert!(words(&mut a).contains("The rest is too long: it is not shown and not started."));
+    a.paste("/start");
+    assert_eq!(enter(&mut a), begin(&kept, None));
     std::fs::remove_file(&file).unwrap();
     std::fs::write(own.join("secret"), "x").unwrap();
     symlink(own.join("secret"), &file).unwrap();

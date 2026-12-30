@@ -779,11 +779,10 @@ impl Page<'_> {
             Thing::Goal(goal) => lines.extend(self.owner(goal)),
             Thing::Start => {
                 lines.extend(self.owner("/start"));
-                let words = vec![Line::styled(
-                    "The work began. The goal is under Settings.",
-                    faint,
-                )];
-                lines.extend(marked("  ⎿ ", faint, words));
+                let words = "The work began. The goal is under Settings.";
+                let words = wrap(words, self.width - 4).into_iter();
+                let words = words.map(|l| Line::styled(l, faint));
+                lines.extend(marked("  ⎿ ", faint, words.collect()));
             }
             Thing::Said(m) if m.who == Who::Owner => lines.extend(self.owner(&m.text)),
             Thing::Said(m) => {

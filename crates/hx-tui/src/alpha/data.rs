@@ -56,6 +56,8 @@ pub struct View {
     pub is_draft: bool,
     /// The goal of a draft as the keeper has it written down by now.
     pub draft: Option<String>,
+    /// It is longer than what hx reads of it.
+    pub is_draft_cut: bool,
     /// The keeper waits for the owner to write.
     pub is_owners_turn: bool,
     /// When the owner started the goal, if there was a talk before it.
@@ -136,21 +138,20 @@ pub fn read_goal(home: &Path) -> io::Result<View> {
     view.last_image = images::last(home);
     view.is_owners_turn = view.running && home.join(OWNERS_TURN).exists();
     if view.is_draft {
-        view.draft = draft(home);
+        if let Some((text, is_cut)) = draft(home) {
+            (view.draft, view.is_draft_cut) = (Some(text), is_cut);
+        }
     }
     view.home = Some(home.to_path_buf());
     Ok(view)
 }
 
 /// It is a file of an agent: no link is followed, and of a long one the start is read.
-fn draft(home: &Path) -> Option<String> {
+fn draft(home: &Path) -> Option<(String, bool)> {
     let file = keeper_folder(home)?.join(GOAL_FILE);
     let (text, is_cut) = read_start(&file, DRAFT_MAX_BYTES).ok()?;
-    let mut text = String::from_utf8_lossy(&text).into_owned();
-    if is_cut {
-        text += "\n\nThe rest is too long to show here.";
-    }
-    Some(text).filter(|text| !text.trim().is_empty())
+    let text = String::from_utf8_lossy(&text).into_owned();
+    Some((text, is_cut)).filter(|(text, _)| !text.trim().is_empty())
 }
 
 fn records(l: &Ledger) -> hx_core::Result<View> {

@@ -999,7 +999,17 @@ impl App {
             let is_new = is_new(&line);
             (line, is_new)
         });
-        let lines: GoalLines = Rc::new(lines.collect());
+        let mut lines: Vec<_> = lines.collect();
+        if self.view.is_draft_cut {
+            // It is no part of the goal, and is not started with it.
+            let rest = prose(
+                "The rest is too long: it is not shown and not started.",
+                width,
+            );
+            let rest = std::iter::once(Line::default()).chain(rest);
+            lines.extend(rest.map(|line| (line, false)));
+        }
+        let lines: GoalLines = Rc::new(lines);
         self.goal_lines = Some((width, lines.clone()));
         lines
     }
@@ -1501,7 +1511,9 @@ impl App {
             return None;
         }
         self.go_to_field();
-        if !self.is_field_in_front() {
+        // The owner can be faster than the first look at the goal.
+        let is_early = !self.has_view && self.front == Front::Nothing && !text.is_empty();
+        if !self.is_field_in_front() && !is_early {
             return None;
         }
         if text.is_empty() {
@@ -1913,7 +1925,10 @@ impl App {
             (_, KeyCode::Esc) if self.way_back().0 == "esc" => self.at_accounts = None,
             (_, KeyCode::Esc) => {}
             (_, KeyCode::Tab) => self.front = Front::Menu(Item::Back),
-            (None, _) => {}
+            // The owner types at once, and the goal is still being read.
+            (None, _) => {
+                self.composer.key(key);
+            }
             (Some(Screen::Accounts), code) => return self.accounts_key(code),
             (Some(screen), KeyCode::Enter) if key.modifiers.is_empty() => {
                 return self.enter(screen);
