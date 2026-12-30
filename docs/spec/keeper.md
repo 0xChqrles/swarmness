@@ -29,18 +29,20 @@ A session has its folder `sessions/<id>/` with the prompt, the process group and
 
 ## Before the start
 
-A goal can begin as a draft: the owner writes a thought, and the keeper finds out with them what they want. Only the owner starts the work, with [`/start`](window.md#the-goal-takes-shape) in the window.
+A goal can begin as a draft: the owner writes a thought, and the keeper finds out with them what they want. Only the owner starts the work, with [`/start`](window.md#start) in the window.
 
 **The keeper of a draft talks.** It has a prompt of its own, and it is a short one: read the project, ask only what cannot be found out, few questions at once, with a proposal of its own, say what will not work. There is no table of rules: a capable model knows how to do this. Of the [requests](#requests) it has `look`, `say`, `wait` and `keeper`. The engine refuses the others and says why, so nothing can be built before the start. That it changes nothing outside its own folder is asked for in words. Nothing is copied yet: it reads the project in the owner's folder. To "go" in words it answers that `/start` does it.
 
-**It stays in the conversation.** Each answer ends with `./ask wait owner`, so one session hears one message after the other and keeps in mind what it has read. While it waits no model is used, the session is not silent, and it does not keep the computer [awake](processes.md#awake). The file `owners-turn` in the home of the goal tells the window whose turn it is. When nobody has said anything for 30 minutes (PROPOSED) the wait answers so, and the keeper ends. What it has read of the owner's words counts as heard (`seen`), so the next one starts when they write again and not before. Words in an answer that nobody has read do not count, for example because the tool had ended the command: the next answer brings them once more. A keeper that is at work on a started goal has no such wait: it would hear of nothing else meanwhile.
+**It stays in the conversation.** Each answer ends with `./ask wait owner`, so one session hears one message after the other and keeps in mind what it has read. While it waits no model is used, the session is not silent, and it does not keep the computer [awake](processes.md#awake). The file `owners-turn` in the home of the goal tells the window whose turn it is. When nobody has said anything for 30 minutes (PROPOSED) the wait answers so, and the keeper ends. The next one starts when they write again and not before. A keeper that is at work on a started goal has no such wait: it would hear of nothing else meanwhile.
+
+**Only the wait brings the owner's words**, and the answers to `say`, `look` and `keeper` do not: with `./ask say "..." && ./ask wait owner` in one command the keeper reads all of it at the end. What the wait has printed counts as heard (`seen`). Words that nobody has read do not count: the next wait brings them once more.
 
 **The goal is a file**, `goal.md` in the folder of the keeper: what is wanted, what done looks like, what is out, what is open. The keeper writes it with its own tools, and the window shows it as it changes.
 
 **The start.** The window sends the text of the goal that the owner sees, and exactly that goes on record as the goal, whatever is in the file by then. Without a `goal.md` it is the first words. Then:
 
 - `t0` is made, so the work begins from the project as it is at the start and not as it was when the talk began. When it cannot be copied nothing has begun, and the owner hears why.
-- The keeper that talked is ended, and the next one starts at once with the full prompt, because "the owner has started the goal". "The goal" there is the confirmed text, and the talk before the start is in the talk, with a line where the start was. The notes stay.
+- The keeper that talked is ended, and the next one starts at once with the full prompt, because "the owner has started the goal". "The goal" there is the confirmed text, and the talk before the start is in the talk, with a line where the start was. The notes stay. `goal.md` stays too, and that line says that the goal in the prompt counts.
 - A goal that was stopped goes on, and a keeper that the owner had stopped does not hold it up. When nobody can be the keeper now, or no engine runs, the start is on record and the next keeper begins with it.
 
 ## What the keeper is told of the talk
@@ -113,7 +115,7 @@ While hx holds a request, it stays in `outbox/` under its new name, `<id>.json.t
 
 ### What the owner wrote meanwhile
 
-Every answer to the keeper ends with what the owner has written meanwhile. An answer that comes later, to `wait c7` or `look ACCOUNT`, may find nobody who reads it, so the next answer says it again. It is woken for that once more all the same, unlike for [what else it has read](#what-wakes-the-keeper): the owner is heard twice rather than not at all.
+Every answer to the keeper ends with what the owner has written meanwhile. An answer that comes later, to `wait c7` or `look ACCOUNT`, may find nobody who reads it, so the next answer says it again. It is woken for that once more all the same, unlike for [what else it has read](#what-wakes-the-keeper): the owner is heard twice rather than not at all. In a draft it is [different](#before-the-start).
 
 ## The owner
 

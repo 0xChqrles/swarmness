@@ -1170,7 +1170,7 @@ impl KeeperLoop {
         let by_owner = [talk.goal.as_str()]
             .into_iter()
             .chain(by_owner.map(|m| m.text.as_str()));
-        let images = about_images(records.home_dir(), by_owner);
+        let images = about_images(records.home_dir(), by_owner, talk.is_draft);
         if !images.is_empty() {
             said += &format!("{images}\n\n");
         }

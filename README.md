@@ -19,7 +19,7 @@ cargo install --path crates/hx-bench --bin hx-ask-goal
 
 Both programs must end up in the same folder. Then, in the folder of a project, type `hx`. Its own files go to `~/.hx`, or to `$HX_ROOT`.
 
-- Agents work under your own user with full access: they can read, change and delete anything you can, and the network is open. Nothing asks you first. They work in copies of your project, and the result comes as a new branch.
+- Agents work under your own user with full access: they can read, change and delete anything you can, and the network is open. Nothing asks you first. They work in copies of your project, and the result comes as a new branch. Before `/start` the keeper reads your own folder: it is asked to change nothing there, and nothing stops it.
 - Where paid extra usage is on for an account, as it can be for one of a company, hx says so and stops at 10 % left of the plan until that starts again. That is no guarantee: an answer that is under way can still pass the limit and be billed. Only the switch at the vendor is sure, and hx cannot turn it for you. Where it is off there is nothing to do.
 - `hx` opens in the chat. Write a thought, not a finished goal: the keeper reads the project, asks, and writes down the goal, which you see beside the talk as it changes. Ctrl+G opens all of it. `/start` begins the work with the goal that you see, from the project as it is then. If you know already what you want, `/start` and your words begin at once.
 - The window has parts: Chat, Workers, Accounts, Settings. Tab goes to the next one, or press it with the mouse. The chat shows what the keeper says and does, and Ctrl+O shows all of it; beside it, or under it in a narrow window, are the workers and how much of each account is left.

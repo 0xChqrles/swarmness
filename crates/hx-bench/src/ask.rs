@@ -644,13 +644,11 @@ impl KeeperLoop {
         let Some(live) = self.live.get(session) else {
             return Ok(());
         };
-        let more = match live.session.role {
-            Role::Keeper => {
-                let all = messages(records.ledger())?;
-                new_words(records.home_dir(), &self.unheard(session, &all))
-            }
-            Role::Worker => String::new(),
-        };
+        let mut more = String::new();
+        if live.session.role == Role::Keeper && !is_draft(records.ledger())? {
+            let all = messages(records.ledger())?;
+            more = new_words(records.home_dir(), &self.unheard(session, &all), false);
+        }
         self.ask_models(&live.folder, request.to_string(), account, more, now);
         Ok(())
     }
@@ -712,19 +710,19 @@ impl KeeperLoop {
         let (folder, role) = (live.folder.clone(), live.session.role);
         let mut reply = Reply::new(request, done);
         let mut heard = Vec::new();
-        if role == Role::Keeper {
+        let is_draft = is_draft(records.ledger())?;
+        // In a talk only `wait owner` brings the words, and that answer is always a late one. A command
+        // can say something and then wait: what the first answer brings is read when the wait is over.
+        if role == Role::Keeper && (is_late || !is_draft) {
             let all = messages(records.ledger())?;
             let new = self.unheard(session, &all);
-            let words = new_words(records.home_dir(), &new);
+            let words = new_words(records.home_dir(), &new, is_draft);
             reply.text += match reply.text.is_empty() {
                 true => words.trim_start(),
                 false => &words,
             };
-            // In a talk what it has read is heard: else the next one would answer it once more.
-            if let Some(last) = new
-                .last()
-                .filter(|_| is_draft(records.ledger()).unwrap_or(false))
-            {
+            // There what it has read is heard: else the next one would answer it once more.
+            if let Some(last) = new.last().filter(|_| is_draft) {
                 self.keep_notes_before(records, session, last.at);
                 heard = new.iter().map(|m| m.id.clone()).collect();
             }
@@ -1194,11 +1192,11 @@ impl KeeperLoop {
 }
 
 /// The words of the owner as an answer brings them.
-fn new_words(home: &Path, new: &[&Message]) -> String {
+fn new_words(home: &Path, new: &[&Message], is_draft: bool) -> String {
     let new = new.iter().map(|m| m.text.as_str());
     let said = |text| format!("\nThe owner wrote: \"{text}\"");
     let mut words: String = new.clone().map(said).collect();
-    let images = about_images(home, new);
+    let images = about_images(home, new, is_draft);
     if !images.is_empty() {
         words += &format!("\n{images}");
     }

@@ -76,7 +76,7 @@ pub fn talk_to_read(talk: &Talk) -> (String, Option<String>) {
 }
 
 /// Stands in the talk between what was said about a draft and what was said since.
-const STARTED: &str = "(Here the owner started the goal, in the words above.)\n";
+const STARTED: &str = "(Here the owner started the work. What counts is the goal at the top, also where a `goal.md` from this talk says something else.)\n";
 
 fn line_of(who: Who, text: &str) -> String {
     let who = match who {
@@ -88,13 +88,22 @@ fn line_of(who: Who, text: &str) -> String {
 }
 
 /// Where the images are that these words of the owner name. Empty when none of them is there.
-pub fn about_images<'a>(home: &Path, words: impl IntoIterator<Item = &'a str>) -> String {
+pub fn about_images<'a>(
+    home: &Path,
+    words: impl IntoIterator<Item = &'a str>,
+    is_draft: bool,
+) -> String {
     let Some(file) = file_of(home, words) else {
         return String::new();
     };
     let folder = file.parent().unwrap_or(home).display();
     let name = file.file_name().unwrap_or_default().display();
-    format!("`[image N]` in the owner's words is a picture: the file N in `{folder}`, such as `{name}`. Open it to see it, and give its path to a worker who needs it.")
+    // Before the start there is no worker.
+    let give = match is_draft {
+        true => "",
+        false => ", and give its path to a worker who needs it",
+    };
+    format!("`[image N]` in the owner's words is a picture: the file N in `{folder}`, such as `{name}`. Open it to see it{give}.")
 }
 
 fn about_earlier(earlier: Option<&Path>) -> String {

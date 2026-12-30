@@ -945,6 +945,29 @@ fn the_keeper_stays_in_the_talk() {
     assert!(r.prompt(&next).contains(talk));
 }
 
+/// The keeper answers and waits in one command, and reads what that printed when all of it is over.
+#[test]
+fn what_was_written_meanwhile_ends_the_wait() {
+    let mut r = Rig::talked(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.owner_says("And in blue.");
+    let looked = r.client(&keeper, &["look", "claude-1"], "").stdout;
+    assert!(!String::from_utf8(looked).unwrap().contains("in blue"));
+    let both = "./ask say 'Faster or smaller?' && ./ask wait owner";
+    let mut asking = Command::new("/bin/sh");
+    asking.args(["-c", both]).current_dir(r.folder(&keeper));
+    let asking = asking.stdout(Stdio::piped()).spawn().unwrap();
+    let asking = std::thread::spawn(move || asking.wait_with_output().unwrap());
+    r.until("it hears the owner", |_| asking.is_finished());
+    let said = String::from_utf8(asking.join().unwrap().stdout).unwrap();
+    assert_eq!(said, "said\nThe owner wrote: \"And in blue.\"\n");
+    // Before the start there is no worker to give a picture to.
+    write(&r.home, "images/1.png", "x");
+    let said = r.answers(&keeper, "Like [image 1].");
+    assert!(said.ends_with("Open it to see it.\n"), "{said}");
+}
+
 #[test]
 fn what_nobody_has_read_starts_the_next_keeper() {
     let mut r = Rig::talked(&["claude-1"]);
@@ -983,7 +1006,7 @@ fn the_owner_starts_the_goal_that_they_saw() {
     );
     let prompt = r.prompt(&keeper);
     let talk = "The goal: # Twice as fast\n\nowner: Make it better.\nyou: Faster?\n\
-        owner: Yes, and small.\n(Here the owner started the goal, in the words above.)\n";
+        owner: Yes, and small.\n(Here the owner started the work. What counts is the goal at the top,";
     assert!(prompt.contains(talk), "{prompt}");
     assert!(prompt.contains("./ask task"));
     assert_eq!(load_charter(r.l(), GOAL).unwrap().1, "# Twice as fast");
