@@ -9,7 +9,7 @@
 - **Looking never writes.** Moving, scrolling and changing parts add nothing to the ledger. While the window has the focus it only leaves [a sign](processes.md#notifications) that the owner looks.
 - **Paste is text**, or [an image](#images). It goes into the field. It is never a command and never sends anything.
 - **Text from the ledger or a tool** loses its control characters before it reaches the terminal.
-- **Typing always talks to the keeper.** No letter is a command, and one word is: [`/start`](#start). In Workers and Settings and on the page of the goal a letter or a paste opens the chat and goes into the field. Two places are no part of the talk: on the page of the accounts `a`, `r` and `x` do what they say, and on the page of the keeper letters do nothing.
+- **Typing always talks to the keeper.** No letter is a command, and one word at a time is: [`/start`](#start) before the work, and [`/goal`](#changing-the-goal) once it has begun. In Workers and Settings and on the page of the goal a letter or a paste opens the chat and goes into the field. Two places are no part of the talk: on the page of the accounts `a`, `r` and `x` do what they say, and on the page of the keeper letters do nothing.
 - **Enter on the empty field does what the screen offers**, and only what has been in sight for 0.6 s: an Enter meant for the screen before does nothing.
 - **Nothing that was typed is lost.** While something is on its way the owner can write on, and what did not arrive comes back into the field. A paste that is longer than the field holds is said to be. Up and Down move in the text, unless [files are offered](#names-of-files). From its first line Up brings back what the owner said before, the newest first and the goal last, and from the last line Down goes the other way, to what they were writing. What they change in it is new writing.
 - **hx says what an instrument printed and never what it means.** It shows the last line, word for word.
@@ -29,7 +29,7 @@
 
 The owner: "it would be interesting to have the option to start a session with the harness by having a conversation with the keeper to define the goal"; "I'd also like it to open directly into a conversation interface with an LLM, similar to what Codex or Claude Code do. When you launch the tool, the prompt is immediately available in the bottom-left corner."
 
-**It opens in the chat.** Without an open goal the window has the same frame as with one: the tabs, the field at the bottom left with its cursor, and beside the talk the place of the goal. So nothing jumps when the first words are sent. What is typed before hx has read the goal is in the field too. At the top of the talk stand a few quiet words: what to do, "Tell me what you want to do. We work it out together, and /start begins the work.", from where the work would start and what is not in it, and who the keeper is. Under it is nothing: no sentence, unless something keeps the owner from starting, such as a picked keeper that cannot serve.
+**It opens in the chat.** Without an open goal the window has the same frame as with one: the tabs, the field at the bottom left with its cursor, and beside the talk the place of the goal. So nothing jumps when the first words are sent. What is typed before hx has read the goal is in the field too. At the top of the talk stand a few quiet words: what to do, "Tell me what you want to do. We work it out together, and /start begins the work.", from where the work would start, "In shop, from the last commit (a1b2c3d), so without app.py, notes.md.", and with whom they talk, "You talk to the keeper: any account, with its usual model." Under it is nothing: no sentence, unless something keeps the owner from starting, such as a picked keeper that cannot serve.
 
 **The first words open a draft.** The keeper reads the project, answers and asks ([what it is told](keeper.md#before-the-start)). A draft is one open goal like any other: it is there again when the window was closed, and `End this, start something new` ends it. The window says "It is your turn." while the keeper waits for the owner, and nothing turns then. What it says without `./ask say` right before it waits stands in the talk too, because it may be the answer.
 
@@ -37,9 +37,9 @@ The owner: "it would be interesting to have the option to start a session with t
 
 The keeper keeps the goal in a file, `goal.md`, and the window shows it as it changes, as Markdown. It is read once a second beside the drawing, as a file of an agent: its control characters are left out, no link is followed, and only the first 64 KB count (PROPOSED). Of a longer one the page says that the rest is not shown and not started.
 
-- **Beside the talk**, in a window of at least 104 columns, it has the whole sidebar, and two fifths of the window up to 64 columns (PROPOSED): in a draft there is no worker, no dashboard and nothing watched. The accounts are on their own page. Before the file is there the place says "It takes shape here while we talk." The lines that are new since the owner last wrote have a thin mark at their left. The window remembers what stood there before, so after it was closed nothing is marked until they write again. When something new is out of sight it scrolls there by itself, and the wheel scrolls it.
+- **Beside the talk**, in a window of at least 104 columns, it has the whole sidebar, and two fifths of the window up to 64 columns (PROPOSED): in a draft there is no worker and nothing watched. A dashboard that is there from [the work before](#changing-the-goal) stays above it. The accounts are on their own page. Before the file is there the place says "It takes shape here while we talk." The lines that are new since the owner last wrote have a thin mark at their left. The window remembers what stood there before, so after it was closed nothing is marked until they write again. When something new is out of sight it scrolls there by itself, and the wheel scrolls it.
 - **In a narrower window** one line under the sentence names it: "Goal  Orders as a file  ctrl+g opens it", with the first line that has words, or "Goal, changed" when it is not what it was when the owner last wrote.
-- **Ctrl+G**, or a press on it, opens the whole goal as a page that only reads. Esc leads back. After the start the entry `Goal` in the settings opens it too.
+- **Ctrl+G**, or a press on it, opens the whole goal as a page that only reads. Esc leads back. After the start the entry `Goal` in the settings opens it too, and at its foot stands "/goal change it".
 
 ### Start
 
@@ -51,11 +51,34 @@ The keeper keeps the goal in a file, `goal.md`, and the window shows it as it ch
 | `/start WORDS` | the words are the goal, and the work begins at once, without a talk | says the words too, and begins |
 | `/` and a part of the word | Enter writes the word out, and begins nothing | the same |
 
-Any other text with a slash is text for the keeper: a path, `/started`, or `/start` after other words. After the start there is no command any more; `/start` alone is not said to the keeper then.
+Any other text with a slash is text for the keeper: a path, `/started`, or `/start` after other words. A command that has nothing to do is not said to the keeper either: the window says in one line "The work has already begun.", or for `/goal` "We are already working out the goal.", and what stood behind it stays in the field without it.
 
 While the word or a part of it is typed, a line above the field says what it does, and in a draft from where the work would start with what is not in it: that is looked up anew then, because the project may have changed during the talk. The key at the foot says "enter begin the work". In a draft "/start begin the work" stands at the foot as soon as there is a goal or it is the owner's turn, and can be pressed. What is typed in the field stays there then. While the owner puts something [in other words](#rules), `/start` begins nothing and stays in the field with the reason: the goal goes back too.
 
 What the owner saw is what goes on record: the window sends the text that it shows. A start that does not arrive, or that is refused because the project cannot be copied, comes back into the field with the reason. When the keeper that was picked cannot serve, Enter opens the page to pick another one, and the word stays. In the talk stands "/start" and under it that the goal is under Settings.
+
+### Changing the goal
+
+The owner: "now we should need a way to redefine goal, it stops all workers but you can then redefine a goal without losing all the aquired mesures and maybe instruments"; "is it intuitive? I mean a new user understand that easily? Without any annoying stuff for power users?"
+
+`/goal` stops the work and leads back to the talk about the goal; what becomes of the work is in [the keeper](keeper.md#changing-the-goal). It is found as `/start` is: with `/` or a part of the word a line above the field says what it does, "/goal  stops the workers, and we change the goal together", and under it "Measurements and instruments stay. For a small change just tell me." Nothing asks whether they are sure, and nothing about it stands in the chat before a `/` is typed.
+
+| Typed after the start | What it does |
+|---|---|
+| `/goal` | the work stops, and it is the owner's turn. No model is called |
+| `/goal WORDS` | the same, and says the words |
+| `/` and a part of the word | Enter writes the word out, and does nothing else |
+
+"/goal change it" at the foot of the page of the goal, or a press on it, puts the word into the field, before what is typed there, and no more. While the owner puts something [in other words](#rules), `/goal` does nothing and stays in the field with the reason. One that is refused, or that does not arrive, comes back into the field with the reason, also from an engine of before the update.
+
+The talk is the one of a draft, and all of [Before the start](#before-the-start) holds, but for this:
+
+- The goal that was in force is beside the talk from the first moment, and what is new since then is marked, also after the window was closed, until the owner has written once more.
+- In the talk stands "/goal", and under it "The work stopped. Measurements and instruments stay." What the agents did, and that their tasks were stopped, stands above it. A goal that began without a talk stays at the top. Each later `/start` and `/goal` stands there too, and under a later `/start` "The work goes on."
+- After `/goal` alone the sentence is "It is your turn. Tell me what should change."
+- Nothing is copied, so nothing is said of the last commit. `/start` "goes on with the goal as it was", or "as it stands now" when it was changed, and the keys say "/start go on with the work". That is also how the owner changes their mind.
+- The dashboard is online, and in the settings are the last result and the instruments. Where the goal stood is not shown: that was about the work before.
+- Going back ends at the last `/goal` or `/start`. While nothing was said since, it is not offered.
 
 ## Images
 
@@ -109,7 +132,7 @@ One rule holds for it, for the tabs and for the tiles of the accounts: **dashes 
 
 It has two lines of words and no picture: the owner found one of dots "useless and ugly". It has the same size in all three, so nothing moves when the dashboard comes. It is the first thing that gives way: it loses its second line, where the keeper below has one line too if that is wide enough, and then the frame, until where it stands, what is watched, the workers, the accounts and the last result are in sight as far as they can be.
 
-Where there is no sidebar, on every other part and in a window under 104 columns, a small one stands at the right of the tabs, and never both: "+ Dashboard", "Dashboard" with its address where there is room, or "Dashboard is down", which is "Dashboard !" in little room. In the narrowest windows only the settings have it, as `Ask for a dashboard` or `Open the dashboard`. While the goal is stopped and there is none it stands nowhere: nobody would build it. It is the same before the work begins.
+Where there is no sidebar, on every other part and in a window under 104 columns, a small one stands at the right of the tabs, and never both: "+ Dashboard", "Dashboard" with its address where there is room, or "Dashboard is down", which is "Dashboard !" in little room. In the narrowest windows only the settings have it, as `Ask for a dashboard` or `Open the dashboard`. While the goal is stopped and there is none it stands nowhere: nobody would build it. It is the same while the goal is a draft.
 
 ### The accounts
 
@@ -147,7 +170,7 @@ There, on an account that is off and where one is added, stands what to know bef
 
 **Chat.** The talk takes the whole width, the oldest first, and the end is in sight. The wheel and Page Up go up in it; what comes meanwhile moves nothing that is read, and a small sign says how much is below. End, or what the owner says, brings the end back. In it stand, in their order:
 
-- the goal and what the owner said, on a lighter ground, and what the keeper said. A goal that came out of a talk has "/start" there, where the owner began it. It writes Markdown, and that is shown: headings, lists, quotes, code, the lines of a change, tables, links with their address, and bold, italic and struck words. A table that is too wide has its cells broken, and in a window without room for that each cell is a line, "Checks: 41";
+- the goal and what the owner said, on a lighter ground, and what the keeper said. A goal that came out of a talk has "/start" there, where the owner began it, and "/goal" where they [changed it](#changing-the-goal). It writes Markdown, and that is shown: headings, lists, quotes, code, the lines of a change, tables, links with their address, and bold, italic and struck words. A table that is too wide has its cells broken, and in a window without room for that each cell is a line, "Checks: 41";
 - what was done between two of those, in **one line**: "Worked for 3m 05s, 24.5k tokens, 12 commands, 3 files read, 2 tasks done". While the keeper is at it that is "At work: 12 commands", and under it what it does right now, or "Retrying, try 54" while its tool [gets no answer](tools.md#a-tool-that-gets-no-answer), also under what the owner wrote since; that stands in the same way for a worker, beside the talk and under Workers. When the last session in it ended before its time, the reason stands under it. When another model answered in it than the one that should have ([tools](tools.md#which-model-answered)), that stands under it too, once: "NAME answered in place of NAME." What the keeper says to itself is folded too, but not the last words of a session that the owner woke, or wrote to, and that told them nothing with `./ask say`: they may be the answer.
 
 **Ctrl+O** opens those lines to the steps, then to all that was printed and changed, and then folds them again. What is in sight stays there. Opened, there stand in their order:
@@ -168,7 +191,7 @@ Under the talk stand the [sentence](#the-sentence), with the time and the tokens
 
 ### Where it stands
 
-After a day of real use more than a quarter of what the owner wrote was "status?" or "ETA?". So the last [`./ask status`](keeper.md#requests) of the keeper stands beside the talk, in its own words, and under it how old it is, faint: "12 min ago". It is plain, and an old one is seen to be old by that alone. It stays when the owner goes back in the talk, when the goal is stopped and when the window was closed, until the keeper says another one.
+After a day of real use more than a quarter of what the owner wrote was "status?" or "ETA?". So the last [`./ask status`](keeper.md#requests) of the keeper stands beside the talk, in its own words, and under it how old it is, faint: "12 min ago". It is plain, and an old one is seen to be old by that alone. It stays when the owner goes back in the talk, when the goal is stopped and when the window was closed, until the keeper says another one. Only while [the goal is changed](#changing-the-goal) it is not there.
 
 It stands in the sidebar between the dashboard and the keeper, in at most 3 lines, and what is longer ends with `…`. Without a sidebar it is right above the sentence, in one or two lines with its age at the end. When there is little room it goes after the dashboard and after what is watched, and before a worker or an account does. It gets shorter first, down to one line, and when the sidebar has no room for that either it stands above the sentence there too. There it keeps one line, however many tasks there are: the list of those says "and 8 more". Without one there is nothing in its place, no head and no air.
 
@@ -203,7 +226,7 @@ The first row that applies. Before the first words none stands there but the one
 | stopped | "Stopped. Enter goes on." |
 | trouble | the line in `log/trouble` while no engine runs, else "Less than 1 GB is free. I go on when there is room." (PROPOSED: the window looks at the disk itself) |
 | the keeper that was picked cannot serve, and none is at work: one that waits for the owner is not | "NAME is not available as the keeper. Antigravity 1 is signed out. Enter picks another keeper. Or bring it back under Accounts." In the place of the second sentence also: it is off, or it is not connected. When it comes back by itself: "Antigravity is used up until 14:20.", what is said of [paid usage](accounts.md#paid-usage) below, or "I try again at 14:20: the last session failed.", and at the end "Or wait, and I go on then." Enter sends nothing then: it opens the page of the keeper, also when something is typed, which stays in the field. From there Enter and Esc lead back to the chat |
-| a [draft](#before-the-start), and the keeper waits for the owner | "It is your turn." Also when that keeper has ended and nothing was written since |
+| a [draft](#before-the-start), and the keeper waits for the owner | "It is your turn." Also when that keeper has ended and nothing was written since. After [`/goal`](#changing-the-goal) alone "It is your turn. Tell me what should change.", and later in that talk, while a call from before still runs, "It is your turn. An instrument is still at work." |
 | an agent is at work, whatever the accounts say: others may share the one that is closed | "2 workers are on it.", or "The keeper is thinking." when it runs alone. After the owner stopped the keeper, "2 workers are on it. The keeper waits for you." |
 | there is a goal, and no account is on | "No account is on. Turn one on, or add one, under Accounts." |
 | no account can start a session, and one is signed out | "Claude 1 is signed out. Enter signs in." |

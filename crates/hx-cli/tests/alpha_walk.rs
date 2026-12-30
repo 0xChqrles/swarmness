@@ -803,6 +803,100 @@ fn a_talk_becomes_a_goal_and_then_the_work_begins() {
     ends_it(&place, w);
 }
 
+/// The owner changes the goal in the middle of the work. The workers stop, what is measured is measured
+/// to its end, and the work goes on from what is there.
+#[test]
+fn a_goal_is_changed_and_nothing_that_was_measured_is_lost() {
+    let place = Place::new("change");
+    let mut w = walk(&place, "change", &["ChatGPT"]);
+    w.sees(&["1 worker is on it."]);
+    let port = port_of(&mut w);
+    let is_online = || place.page(&port) == "The page is online.\n";
+    place.until("the page is online", is_online);
+    let is_measured = || place.with_ledger(calls).iter().any(|c| c.end.is_some());
+    place.until("a call", || !place.with_ledger(calls).is_empty());
+    place.until("the first worker is done", || {
+        let all = place.with_ledger(sessions);
+        let mut live = all.iter().filter(|s| s.state == SessionState::Started);
+        live.next().is_some_and(|s| s.task.as_deref() == Some("t2")) && live.next().is_none()
+    });
+
+    // One finds it with the first letter.
+    w.types("/");
+    w.sees(&[
+        "/goal stops the workers, and we change the goal together",
+        "Measurements and instruments stay.",
+        "enter write it out",
+    ]);
+    w.types("\r");
+    w.sees(&["enter change the goal"]);
+    w.types("\r");
+    w.sees(&[
+        "› /goal ⎿ The work stopped. Measurements and instruments stay.",
+        "It is your turn. Tell me what should change.",
+        "Goal Make the answer cost less time",
+        "/start go on with the work",
+    ]);
+    let live = |s: &hx_core::keeper::Session| s.state == SessionState::Started;
+    place.until("nobody is at work", || {
+        !place.with_ledger(sessions).iter().any(live)
+    });
+    assert_eq!(place.ends("t2")[0].1, SessionEnd::Stopped);
+    let kept = |id: &str| place.with_ledger(versions).iter().any(|v| v.id == id);
+    place.until("its work is kept", || kept("t2.1"));
+
+    // The call goes on to its end, and wakes nobody.
+    assert!(!is_measured() && is_online());
+    let before = place.with_ledger(sessions).len();
+    fs::write(place.top().join("home/machine-is-on"), "").unwrap();
+    place.until("the result", is_measured);
+    assert_eq!(place.results("t1.1"), [("o1".into(), "41 steps".into())]);
+    w.sees(&["It is your turn. Tell me what should change."]);
+    assert_eq!(place.with_ledger(sessions).len(), before);
+
+    w.types("It has to be even.\r");
+    w.sees(&[
+        "● The 41 steps still count for the time.",
+        "It is your turn.",
+        "Goal, changed Make the answer",
+    ]);
+    let (state, _) = place.with_ledger(|l| load_charter(l, GOAL));
+    assert_eq!(state, CharterState::Draft);
+    // The talk is there again when the window was closed.
+    w.chooses("Leave");
+    assert!(w.hx.wait().unwrap().success());
+    let mut w = Window::open(&place);
+    w.sees(&[
+        "● The 41 steps still count",
+        "Goal, changed Make the answer",
+    ]);
+    w.types("/start");
+    w.sees(&["/start goes on with the goal as it stands now"]);
+    w.types("\r");
+    w.sees(&[
+        "› /start ⎿ The work goes on.",
+        "It is in the folder shop-make-the-answer-cost-less.",
+    ]);
+    let goal = "Make the answer cost less time on the big machine.\n\nIt has to be even.\n";
+    let started = (CharterState::Active, goal.to_string());
+    assert_eq!(place.with_ledger(|l| load_charter(l, GOAL)), started);
+    let folder = place.top().join("shop-make-the-answer-cost-less");
+    assert_eq!(fs::read_to_string(folder.join("answer")).unwrap(), "40\n");
+    assert_eq!(place.results("t3.1"), [("o1".into(), "40 steps".into())]);
+
+    // Who changes their mind types two words, and all is as it was.
+    w.types("/goal\r");
+    w.sees(&["It is your turn. Tell me what should change."]);
+    w.types("/start\r");
+    w.sees_no_more("It is your turn.");
+    w.sees(&["It is in the folder shop-make-the-answer-cost-less."]);
+    assert_eq!(place.with_ledger(|l| load_charter(l, GOAL)), started);
+    let all = place.with_ledger(versions);
+    assert_eq!(all.iter().filter(|v| v.id == "t0").count(), 1);
+    assert!(is_online());
+    ends_it(&place, w);
+}
+
 /// The words, the image and the name of the file arrive together, and nothing else does.
 #[test]
 fn a_goal_begins_with_an_image_and_the_name_of_a_file() {

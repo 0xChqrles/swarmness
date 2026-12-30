@@ -74,8 +74,10 @@ const ASK_AGAIN: TimeDelta = TimeDelta::minutes(5);
 /// The most cells of the name that the owner gives an account.
 const NAME_WIDE: usize = 12;
 
-/// The one command: it begins the work.
+/// The two commands, of which one counts at a time. This one begins the work.
 const START_WORD: &str = "/start";
+/// Once it has begun this one stops it, to change the goal.
+const GOAL_WORD: &str = "/goal";
 
 const NO_ANSWER: &str = "No answer yet. Try once more.";
 const NOT_KNOWN: &str =
@@ -133,6 +135,8 @@ pub enum Do {
         /// What they say with it.
         text: Option<String>,
     },
+    /// The work stops and the goal is worked out again, with what they say with it.
+    Goal(Option<String>),
     Say(String),
     /// Goes back in the talk: these words stand in place of what the owner said there.
     SayInstead(String, String),
@@ -243,6 +247,8 @@ enum At {
     Goal,
     /// The key that begins the work.
     Start,
+    /// The key that puts [`GOAL_WORD`] into the field.
+    GoalWord,
     /// A file that is offered after an `@`.
     Name(String),
 }
@@ -383,13 +389,20 @@ struct Rewording {
     before: String,
 }
 
-/// What is typed of [`START_WORD`] while the work has not begun.
+/// What is typed of the command that counts now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Command {
     /// The beginning of it.
     Part,
     /// All of it, and what stands behind it.
     Whole(String),
+}
+
+/// The words behind this command. `None`: it is not typed, or not as a word of its own.
+fn behind(word: &str, typed: &str) -> Option<String> {
+    let rest = typed.strip_prefix(word)?;
+    let is_it = rest.is_empty() || rest.starts_with(char::is_whitespace);
+    is_it.then(|| rest.trim().to_string())
 }
 
 /// The lines of a goal, and whether each is new since the owner last wrote.
@@ -591,8 +604,9 @@ impl App {
             said.find(|m| m.who == Who::Owner).map(|m| m.id.clone())
         };
         let is_other = old.home != view.home;
-        if is_other {
-            self.draft_before = None;
+        if is_other || old.turns.len() != view.turns.len() {
+            // Opened again it is held against the goal that was in force.
+            self.draft_before = view.goal.clone().filter(|_| view.is_again());
             self.goal_scroll = Scroll::default();
         } else if last(old) != last(&view) {
             self.draft_before = old.draft.clone();
@@ -683,22 +697,47 @@ impl App {
     /// Whether it has to be read again where the work would start: the owner begins to type the command,
     /// and the project may have changed during the talk.
     pub fn wants_start(&mut self) -> bool {
-        let is_typed = self.command().is_some();
+        // Only the first start copies the project.
+        let is_first = !self.view.has_begun() && !self.view.is_again();
+        let is_typed = is_first && self.command().is_some();
         !std::mem::replace(&mut self.reads_start, is_typed) && is_typed
     }
 
-    /// What is typed of the command. After the start there is none.
+    /// The command that counts now, and the other one.
+    fn commands(&self) -> (&'static str, &'static str) {
+        match self.view.has_begun() {
+            false => (START_WORD, GOAL_WORD),
+            true => (GOAL_WORD, START_WORD),
+        }
+    }
+
+    /// What is typed of the command that counts now.
     fn command(&self) -> Option<Command> {
-        let has_begun = self.view.goal.is_some() && !self.view.is_draft;
         let typed = self.composer.text().trim();
-        if has_begun || !typed.starts_with('/') || !self.has_field() {
+        if !typed.starts_with('/') || !self.has_field() {
             return None;
         }
-        if let Some(rest) = typed.strip_prefix(START_WORD) {
-            let is_it = rest.is_empty() || rest.starts_with(char::is_whitespace);
-            return is_it.then(|| Command::Whole(rest.trim().to_string()));
+        let (word, _) = self.commands();
+        match behind(word, typed) {
+            Some(words) => Some(Command::Whole(words)),
+            None => word.starts_with(typed).then_some(Command::Part),
         }
-        START_WORD.starts_with(typed).then_some(Command::Part)
+    }
+
+    /// Whether the page of the goal names the word that changes it.
+    fn offers_goal_word(&self) -> bool {
+        self.view.has_begun() && self.rewording.is_none()
+    }
+
+    /// Puts that word into the field, before what the owner has begun to write, and does no more.
+    fn put_goal_word(&mut self) {
+        self.open(Tab::Chat);
+        let words = match self.command() {
+            Some(Command::Whole(_)) => return,
+            Some(Command::Part) => "",
+            None => self.composer.text(),
+        };
+        self.fill(&format!("{GOAL_WORD} {words}"));
     }
 
     /// Whether the files of the project have to be read now: the owner begins to name one.
@@ -792,8 +831,10 @@ impl App {
             return;
         }
         self.busy = Some(match act {
+            // It goes on from the versions that are there.
+            Do::Begin { .. } if self.view.is_again() => "One moment".to_string(),
             Do::Start(_) | Do::Begin { .. } => "Copying the project".to_string(),
-            Do::Stop | Do::Interrupt => "Stopping".to_string(),
+            Do::Stop | Do::Interrupt | Do::Goal(_) => "Stopping".to_string(),
             _ => "One moment".to_string(),
         });
     }
@@ -1054,8 +1095,9 @@ impl App {
         // While the owner puts something in other words, only what stays is shown.
         if let Some(rewording) = &self.rewording {
             let place = |of: &str| entries.iter().position(|e| e.is(of));
-            // A goal that came out of a talk stands where that ends.
-            let start = || place(chat::START_ID).filter(|_| rewording.of == GOAL);
+            // A goal that came out of a talk stands where the last one ends.
+            let last_start = || entries.iter().rposition(|e| e.is(chat::START_ID));
+            let start = || last_start().filter(|_| rewording.of == GOAL);
             let from = place(&rewording.of).or_else(|| Some(start()? + 1));
             entries.truncate(from.unwrap_or(entries.len()));
         }
@@ -1224,6 +1266,7 @@ impl App {
                         }
                     }
                     At::Start => {}
+                    At::GoalWord => self.put_goal_word(),
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -1338,10 +1381,9 @@ impl App {
     fn settings(&self) -> Vec<Item> {
         let mut items = vec![Item::Keeper];
         // Before the start there is only the talk, and Esc stops that.
-        let has_begun = self.view.goal.is_some() && !self.view.is_draft;
         if self.view.stopped {
             items.push(Item::GoOn);
-        } else if has_begun {
+        } else if self.view.has_begun() {
             items.push(Item::Stop);
         }
         if self.view.port.is_some() {
@@ -1362,7 +1404,7 @@ impl App {
         if self.view.goal.is_some() {
             items.push(Item::SomethingNew);
         }
-        items.push(match has_begun && !self.view.stopped {
+        items.push(match self.view.has_begun() && !self.view.stopped {
             true => Item::LeaveAtWork,
             false => Item::Leave,
         });
@@ -1490,7 +1532,7 @@ impl App {
     /// While the goal is stopped nobody would build it, nor before the work begins.
     fn can_ask_for_page(&self) -> bool {
         let v = &self.view;
-        v.goal.is_some() && !v.is_draft && !v.has_page && !v.stopped
+        v.has_begun() && !v.has_page && !v.stopped
     }
 
     /// Opens the chat with the words for it, behind what the owner has begun to write.
@@ -1606,12 +1648,12 @@ impl App {
     }
 
     /// What the owner has said, the newest first, and the goal at the end: the id of each, when it
-    /// was, and the words. A draft has no goal yet beside what was said, and once it has begun nobody
-    /// goes back to before that.
+    /// was, and the words. A draft has no goal yet beside what was said. Nobody goes back to before the
+    /// last `/start` or `/goal`.
     fn prompts(&self) -> Vec<(&str, Option<DateTime<Utc>>, &str)> {
         let v = &self.view;
         let said = v.messages.iter().rev();
-        let said = said.take_while(|m| v.started_at.is_none_or(|start| m.at >= start));
+        let said = said.take_while(|m| m.at >= v.since);
         let said = said.filter(|m| m.who == Who::Owner);
         let said = said.map(|m| (m.id.as_str(), Some(m.at), m.text.as_str()));
         let goal = v.goal.as_deref().filter(|_| !v.is_draft);
@@ -1741,7 +1783,7 @@ impl App {
             self.fill(&rewording.before);
             return None;
         }
-        if since.is_some_and(|at| self.now - at < TWICE) {
+        if since.is_some_and(|at| self.now - at < TWICE) && !self.prompts().is_empty() {
             self.front = Front::Back(None);
             return None;
         }
@@ -1750,7 +1792,7 @@ impl App {
             self.stops_next = true;
             return self.waiting();
         }
-        if self.busy.is_none() {
+        if self.busy.is_none() && !self.prompts().is_empty() {
             self.say("Esc once more to rewind.".to_string(), true);
             // As long as it is true.
             self.note_ends = Some(self.now + TWICE);
@@ -1992,16 +2034,23 @@ impl App {
         let typed = self.composer.text().trim().to_string();
         let is_new = screen == Screen::Start;
         let command = self.command();
+        let has_begun = self.view.has_begun();
+        let (word, other) = self.commands();
         match &command {
             Some(_) if self.rewording.is_some() => {
-                let words = "First send this without /start, or cancel it: the goal goes back too.";
-                self.say(words.to_string(), false);
+                let why = if has_begun {
+                    ""
+                } else {
+                    ": the goal goes back too"
+                };
+                let words = format!("First send this without {word}, or cancel it{why}.");
+                self.say(words, false);
                 return None;
             }
             // It is written out first: only the whole word begins anything.
             Some(Command::Part) => {
-                let gap = if is_new { " " } else { "" };
-                self.composer = Composer::with(&format!("{START_WORD}{gap}"));
+                let gap = if self.view.is_draft { "" } else { " " };
+                self.composer = Composer::with(&format!("{word}{gap}"));
                 return None;
             }
             Some(Command::Whole(words)) if is_new && words.is_empty() => {
@@ -2009,12 +2058,18 @@ impl App {
                 self.say(words.to_string(), false);
                 return None;
             }
-            None if typed == START_WORD => {
-                self.composer = Composer::default();
-                self.say("The work has already begun.".to_string(), true);
-                return None;
-            }
             _ => {}
+        }
+        // It has nothing to do now. What stands behind it can be sent without it.
+        if let Some(words) = behind(other, &typed) {
+            self.fill(&words);
+            let why = match screen {
+                _ if has_begun => "The work has already begun.",
+                Screen::Start => "Write what you want: we work out the goal together.",
+                _ => "We are already working out the goal.",
+            };
+            self.say(why.to_string(), true);
+            return None;
         }
         if !typed.is_empty() {
             self.composer = Composer::default();
@@ -2025,7 +2080,11 @@ impl App {
             return match (command, instead_of) {
                 (Some(Command::Whole(words)), _) if is_new => Some(Do::Start(words)),
                 (Some(Command::Whole(words)), _) => {
-                    self.begins(Some(words).filter(|words| !words.is_empty()))
+                    let words = Some(words).filter(|words| !words.is_empty());
+                    if has_begun {
+                        return Some(Do::Goal(words));
+                    }
+                    self.begins(words)
                 }
                 _ if is_new => Some(Do::Talk(typed)),
                 (_, Some(of)) => Some(Do::SayInstead(of, typed)),
@@ -2040,8 +2099,8 @@ impl App {
         Some(does)
     }
 
-    /// Begins the work on a draft with the goal that the owner sees now: without one the words with which
-    /// the talk began are the goal.
+    /// Begins the work on a draft with the goal that the owner sees now. Without one it is the words with
+    /// which the talk began, or the goal that was in force.
     fn begins(&self, text: Option<String>) -> Option<Do> {
         let goal = self.goal_text().or(self.view.goal.as_deref())?.to_string();
         Some(Do::Begin { goal, text })
@@ -2859,6 +2918,12 @@ fn carry_out(
                 text: Some(text).filter(|text| !text.is_empty()),
             };
             decided(home, text.unwrap_or_default(), images, begin).map(|()| Outcome::Seen)
+        }
+        Do::Goal(text) => {
+            let open = |text: String| OwnerDecision::Goal {
+                text: Some(text).filter(|text| !text.is_empty()),
+            };
+            decided(home, text.unwrap_or_default(), images, open).map(|()| Outcome::Seen)
         }
         Do::Interrupt => send(home, OwnerCommand::Interrupt).map(|()| Outcome::Seen),
         Do::Stop => send(home, OwnerCommand::Stop).map(|()| Outcome::Seen),

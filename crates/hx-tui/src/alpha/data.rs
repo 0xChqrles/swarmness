@@ -18,8 +18,8 @@ use hx_bench::notices::are_on;
 use hx_bench::records::{is_engine_running, open_verified_ledger};
 use hx_bench::versions::{git_here, what_it_starts_from};
 use hx_core::keeper::{
-    self, Call, GoalFile, Instrument, InstrumentState, Message, Role, Session, Status, Task,
-    Version, PAGE,
+    self, Call, GoalFile, Instrument, InstrumentState, Message, Role, Session, Status, Task, Turn,
+    TurnTo, Version, Who, PAGE,
 };
 use hx_core::Ledger;
 
@@ -59,8 +59,10 @@ pub struct View {
     pub is_draft_cut: bool,
     /// The keeper waits for the owner to write.
     pub is_owners_turn: bool,
-    /// When the owner started the goal, if there was a talk before it.
-    pub started_at: Option<DateTime<Utc>>,
+    /// Each `/start` and `/goal` of the owner, in order. A start without a talk before it is none.
+    pub turns: Vec<Turn>,
+    /// Nobody goes back to before this: the last of them, or the start.
+    pub since: DateTime<Utc>,
     /// When the owner put the goal in other words.
     pub goal_at: Option<DateTime<Utc>>,
     pub messages: Vec<Message>,
@@ -87,6 +89,33 @@ pub struct View {
     pub stopped: bool,
     pub running: bool,
     pub trouble: Option<String>,
+}
+
+impl View {
+    /// The work goes on, or it is stopped: there is no draft.
+    pub(super) fn has_begun(&self) -> bool {
+        self.goal.is_some() && !self.is_draft
+    }
+
+    /// The goal was started before, and is worked out once more.
+    pub(super) fn is_again(&self) -> bool {
+        self.is_draft && !self.turns.is_empty()
+    }
+
+    /// The owner typed `/goal` and has said nothing since: no keeper is asked then.
+    pub(super) fn is_just_opened(&self) -> bool {
+        let is_new = |m: &Message| m.who == Who::Owner && m.at >= self.since;
+        self.is_again() && !self.messages.iter().any(is_new)
+    }
+
+    /// Whether the goal was worked out at that time, and not worked on.
+    pub(super) fn is_talk_at(&self, at: DateTime<Utc>) -> bool {
+        let begins_work = |turn: &Turn| turn.to == TurnTo::Work;
+        match self.turns.iter().rfind(|turn| turn.at <= at) {
+            Some(turn) => !begins_work(turn),
+            None => self.turns.first().map_or(self.is_draft, begins_work),
+        }
+    }
 }
 
 /// The accounts, and the open goal of `project` if there is one.
@@ -135,7 +164,9 @@ pub fn read_goal(home: &Path) -> io::Result<View> {
     });
     view.services = services.collect();
     view.last_image = images::last(home);
-    view.is_owners_turn = view.running && home.join(OWNERS_TURN).exists();
+    // After `/start` that file can stay until the keeper of the talk has ended.
+    let is_waited_for = view.is_draft && view.running && home.join(OWNERS_TURN).exists();
+    view.is_owners_turn = is_waited_for || view.is_just_opened();
     if view.is_draft {
         if let Some((text, is_cut)) = draft(home) {
             (view.draft, view.is_draft_cut) = (Some(text), is_cut);
@@ -158,7 +189,8 @@ fn records(l: &Ledger) -> hx_core::Result<View> {
     Ok(View {
         goal: Some(talk.goal),
         is_draft: talk.is_draft,
-        started_at: talk.started_at,
+        turns: talk.turns,
+        since: talk.since,
         goal_at: talk.goal_at,
         messages: talk.messages,
         forgotten: talk.forgotten,
@@ -295,12 +327,12 @@ pub fn start_line(project: &Path) -> String {
     let Some(commit) = start.started_from else {
         return format!("In {name}. No commit here, so I start from the files as they are.");
     };
-    let from = format!("In {name}, from the last commit ({commit:.7}).");
+    let from = format!("In {name}, from the last commit ({commit:.7})");
     let left_out = start.not_in_it;
     if left_out.is_empty() {
-        return from;
+        return from + ".";
     }
-    let more = if left_out.len() > 3 { ", ..." } else { "" };
+    let more = if left_out.len() > 3 { ", ..." } else { "." };
     let some = left_out[..left_out.len().min(3)].join(", ");
-    format!("{from} Not in it: {some}{more}.")
+    format!("{from}, so without {some}{more}")
 }

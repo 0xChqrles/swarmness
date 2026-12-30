@@ -16,7 +16,7 @@ use hx_adapters::ProviderKind;
 use hx_bench::images::Image;
 use hx_bench::versions::{ChangedFile, Changes};
 use hx_core::keeper::{Instrument, SessionEnd, SessionState, TaskState, GOAL};
-use hx_core::{record_charter, start_charter, Ledger};
+use hx_core::{record_charter, reopen_charter, start_charter, Ledger};
 use hx_tui::alpha::data::{papers, read_goal, View};
 use hx_tui::alpha::{App, Do};
 use hx_tui::Copied;
@@ -58,6 +58,16 @@ impl Home {
     /// The owner starts it, with this as the goal.
     pub fn starts(&mut self, goal: Option<&str>) {
         start_charter(&mut self.l, GOAL, goal).expect("charter");
+    }
+
+    /// The owner opens it again: this was the goal, and these tasks were not over.
+    pub fn opens(&mut self, goal: &str, tasks: &[&str]) {
+        reopen_charter(&mut self.l, GOAL, goal).expect("charter");
+        for id in tasks {
+            let data = json!({"id": id, "state": "stopped", "text": "Begun.", "from": "t0",
+                "why": "the owner stopped the work to change the goal"});
+            self.add("task.changed", "runner", data);
+        }
     }
 
     pub fn add(&mut self, event: &str, by: &str, data: Value) {
@@ -318,7 +328,7 @@ pub fn cut_off(mut v: View) -> View {
 pub fn app(view: View) -> App {
     let mut app = App::new(Utc::now());
     app.show_start(
-        "In shop, from the last commit (a1b2c3d). Not in it: app.py, notes.md, export/."
+        "In shop, from the last commit (a1b2c3d), so without app.py, notes.md, export/."
             .to_string(),
     );
     app.show(view);
@@ -543,6 +553,67 @@ fn at_work() -> Home {
         so that is what I am after now.";
     h.message("n1", "keeper", words, None);
     h
+}
+
+const GOAL_AGAIN: &str = "Let people download their orders as a CSV file
+
+- the invoices too, as PDF
+";
+
+/// The owner changes the goal in the middle of the work.
+fn again(all: &mut Vec<(&'static str, App)>, typed: impl Fn(View, &str) -> App) {
+    let mut h = at_work();
+    h.status("41 of 44 checks pass. The dates are next, then the empty list, by about 18:00.");
+    h.page("o3");
+    h.call("c2", Some("t1.1"), None, "");
+    all.push(("goal-part", typed(h.view(), "/")));
+    all.push(("goal-typed", typed(h.view(), "/goal")));
+    all.push(("goal-words", typed(h.view(), "/goal The invoices too.")));
+    let mut a = app(h.view());
+    press(&mut a, &[KeyCode::BackTab]);
+    let _ = a.key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+    all.push(("goal-page", a));
+
+    let mut a = app(h.view());
+    h.opens(GOAL_WORDS, &["t2", "t3", "t4"]);
+    h.session_ended(
+        "w2",
+        "worker",
+        "claude-1",
+        json!({"end": "stopped", "task": "t2"}),
+    );
+    h.session_ended(
+        "w3",
+        "worker",
+        "codex-1",
+        json!({"end": "stopped", "task": "t3"}),
+    );
+    let talk = |h: &Home, goal: &str, is_theirs: bool| {
+        let mut view = h.view();
+        (view.draft, view.is_owners_turn) = (Some(goal.to_string()), is_theirs);
+        view
+    };
+    a.show(talk(&h, GOAL_WORDS, true));
+    all.push(("goal-again", a));
+    all.push(("goal-same", typed(talk(&h, GOAL_WORDS, true), "/start")));
+    h.message("n2", "owner", "The invoices too, as PDF.", None);
+    h.session("w5", None, "claude-1");
+    all.push(("goal-thinking", app(talk(&h, GOAL_WORDS, false))));
+    let words = "Then the goal has a second part. What was measured for the orders still counts. \
+        `bench` knows nothing of invoices, so I would change it first. Is one file for each invoice \
+        right?";
+    h.message("n3", "keeper", words, None);
+    all.push(("goal-changed", app(talk(&h, GOAL_AGAIN, true))));
+    all.push(("goal-start", typed(talk(&h, GOAL_AGAIN, true), "/start")));
+    h.session_ended(
+        "w5",
+        "keeper",
+        "claude-1",
+        json!({"end": "stopped", "seen": ["n2"]}),
+    );
+    h.starts(Some(GOAL_AGAIN));
+    h.session("w6", None, "claude-1");
+    all.push(("goal-goes-on", app(h.view())));
 }
 
 /// Every screen, each by the name of what it shows.
@@ -845,6 +916,7 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     all.push(("accounts-named", of(&view, &[])));
     all.push(("accounts-naming", of(&view, &[KeyCode::Char('r')])));
     all.push(("work-named", app(view.clone())));
+    again(&mut all, typed);
     h.session("w4", None, "claude-1");
     h.stream("w4", &steps());
     all.push(("folded", app(h.view())));

@@ -15,13 +15,14 @@ use hx_bench::ask::clock;
 use hx_bench::goal::keeper_folder;
 use hx_bench::keeper_loop::{note_who_answered, GOAL_FILE};
 use hx_core::keeper::{Instrument, Message, Role, Session, SessionEnd, SessionState, Task, Who};
-use hx_core::keeper::{TaskState, GOAL};
+use hx_core::keeper::{TaskState, Turn, TurnTo, GOAL};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::data::View;
 use super::prose::prose;
 use super::screens::{first_line, tone_of_id, what_was_set};
+use super::{GOAL_WORD, START_WORD};
 use crate::kit::ink;
 use crate::text::{clean, count, cut, fold, wrap};
 use crate::theme;
@@ -172,8 +173,9 @@ impl Entry<'_> {
 enum Thing<'a> {
     /// What the owner wants, or the keeper wants from a worker.
     Goal(&'a str),
-    /// The owner started the goal that was worked out in the talk above.
-    Start,
+    /// The owner went from the talk about the goal to the work on it, or back. With whether the work
+    /// had begun before.
+    Turn(&'a TurnTo, bool),
     Said(&'a Message),
     Woken(String),
     /// Another model answered than the one that should have.
@@ -216,14 +218,23 @@ impl Shown {
 pub(super) fn entries<'a>(v: &'a View, streams: &'a Streams) -> Vec<Entry<'a>> {
     let mut all: Vec<(DateTime<Utc>, Entry)> = Vec::new();
     let goal_at = v.goal_at.unwrap_or(DateTime::UNIX_EPOCH);
-    if let Some(at) = v.started_at {
-        let (id, what) = (START_ID.to_string(), Thing::Start);
-        let is_now = false;
-        all.push((at, Entry { id, is_now, what }));
+    // The work began without a talk, and the goal was opened again since: what it was stays at the top.
+    if let Some(Turn {
+        to: TurnTo::Talk { goal, .. },
+        ..
+    }) = v.turns.first()
+    {
+        let first = Entry {
+            is_now: false,
+            // Nobody goes back to it.
+            id: "began".to_string(),
+            what: Thing::Goal(goal),
+        };
+        all.push((DateTime::UNIX_EPOCH, first));
     }
     // A goal that came out of a talk stands on a page of its own, and here once it was put in other
     // words.
-    let is_in_talk = !v.is_draft && (v.started_at.is_none() || v.goal_at.is_some());
+    let is_in_talk = !v.is_draft && (v.turns.is_empty() || v.goal_at.is_some());
     if let Some(goal) = v.goal.as_deref().filter(|_| is_in_talk) {
         all.push((
             goal_at,
@@ -247,6 +258,7 @@ pub(super) fn entries<'a>(v: &'a View, streams: &'a Streams) -> Vec<Entry<'a>> {
     let words: Vec<&Message> = v.messages.iter().filter(|m| m.who == Who::Keeper).collect();
     let mut words = &words[..];
     for (i, session) in sessions.iter().enumerate() {
+        let first = all.len();
         let until = sessions.get(i + 1).map(|next| next.started_at);
         let is_later = |m: &&Message| until.is_some_and(|until| m.at >= until);
         let own = words.iter().position(is_later).unwrap_or(words.len());
@@ -328,7 +340,7 @@ pub(super) fn entries<'a>(v: &'a View, streams: &'a Streams) -> Vec<Entry<'a>> {
             let now = DateTime::<Utc>::MAX_UTC;
             all.extend(retrying(session, activity).map(|e| (now, e)));
             // One that talked has mostly waited: how long says nothing.
-            let has_talked = v.is_draft || v.started_at > Some(session.started_at);
+            let has_talked = v.is_talk_at(session.started_at);
             if is_over && (!has_talked || trouble(session).is_some()) {
                 let over = Entry {
                     id: format!("{} over", session.id),
@@ -337,6 +349,12 @@ pub(super) fn entries<'a>(v: &'a View, streams: &'a Streams) -> Vec<Entry<'a>> {
                 };
                 all.push((at, over));
             }
+        }
+        // A `/start` or a `/goal` ends it a moment later: what it did stands above that all the same.
+        if let Some(turn) = v.turns.iter().find(|turn| turn.at > session.started_at) {
+            let did = all[first..].iter_mut();
+            let did = did.filter(|(_, entry)| !matches!(entry.what, Thing::Said(_)));
+            did.for_each(|(at, _)| *at = turn.at.min(*at));
         }
     }
     let is_over = |t: &&Task| matches!(t.state, TaskState::Ended | TaskState::Stopped);
@@ -349,7 +367,11 @@ pub(super) fn entries<'a>(v: &'a View, streams: &'a Streams) -> Vec<Entry<'a>> {
             what: Thing::Worker(task, session),
         };
         let ended = session.and_then(|s| s.ended_at);
-        all.push((ended.unwrap_or(task.at), entry));
+        let at = ended.unwrap_or(task.at);
+        // In a talk no task ends by itself: the `/goal` before it did that.
+        let turn = v.turns.iter().rfind(|turn| turn.at <= at);
+        let ended_by = turn.filter(|turn| turn.to != TurnTo::Work);
+        all.push((ended_by.map_or(at, |turn| turn.at), entry));
     }
     for o in &v.instruments {
         let id = format!("{} {}", o.id, o.at.timestamp_micros());
@@ -362,6 +384,19 @@ pub(super) fn entries<'a>(v: &'a View, streams: &'a Streams) -> Vec<Entry<'a>> {
                 is_now: false,
             },
         ));
+    }
+    // The last ones, so that what a turn ended stands above it.
+    for (i, turn) in v.turns.iter().enumerate() {
+        let id = match turn.to {
+            TurnTo::Work => START_ID,
+            TurnTo::Talk { .. } => "opened",
+        };
+        let entry = Entry {
+            is_now: false,
+            id: format!("{id} {}", turn.at.timestamp_micros()),
+            what: Thing::Turn(&turn.to, i > 0),
+        };
+        all.push((turn.at, entry));
     }
     all.sort_by_key(|(at, _)| *at);
     all.into_iter().map(|(_, entry)| entry).collect()
@@ -384,7 +419,10 @@ pub(super) fn folded<'a>(v: &View, entries: Vec<Entry<'a>>) -> Vec<Entry<'a>> {
         }
     };
     for entry in entries {
-        let is_talk = matches!(entry.what, Thing::Goal(_) | Thing::Start | Thing::Said(_));
+        let is_talk = matches!(
+            entry.what,
+            Thing::Goal(_) | Thing::Turn(..) | Thing::Said(_)
+        );
         if is_talk || answers.contains(&entry.id) {
             put(&mut work, &mut all, false);
             all.push(entry);
@@ -419,21 +457,22 @@ fn is_goal_written(entry: &Entry) -> bool {
 /// each turn of the owner, when it told them nothing with `./ask say`.
 fn unsaid(v: &View, entries: &[Entry]) -> Vec<String> {
     let (mut all, mut last, mut has_told) = (Vec::new(), None, false);
-    if !v.is_draft && v.started_at.is_none() {
-        return all;
-    }
+    // Only while the goal was worked out.
+    let mut is_talk = v.is_talk_at(DateTime::UNIX_EPOCH);
     for entry in entries {
         match &entry.what {
             Thing::Said(m) if m.who == Who::Keeper => has_told = true,
-            Thing::Step(step, _) if matches!(step.what, What::Said(_)) => last = Some(&entry.id),
-            Thing::Said(_) | Thing::Start => {
+            Thing::Step(step, _) if is_talk && matches!(step.what, What::Said(_)) => {
+                last = Some(&entry.id);
+            }
+            Thing::Said(_) | Thing::Turn(..) => {
                 all.extend(last.take().filter(|_| !has_told).cloned());
                 has_told = false;
             }
             _ => {}
         }
-        if matches!(entry.what, Thing::Start) {
-            return all;
+        if let Thing::Turn(to, _) = entry.what {
+            is_talk = *to != TurnTo::Work;
         }
     }
     all.extend(last.filter(|_| v.is_owners_turn && !has_told).cloned());
@@ -500,7 +539,7 @@ fn done(work: &[Entry]) -> (Option<(TimeDelta, u64)>, Vec<String>) {
                 instruments.insert(o.name.as_str());
             }
             Thing::Goal(_)
-            | Thing::Start
+            | Thing::Turn(..)
             | Thing::Said(_)
             | Thing::Woken(_)
             | Thing::OtherModel(_)
@@ -778,9 +817,18 @@ impl Page<'_> {
         let faint = ink(theme::FAINT);
         match &entry.what {
             Thing::Goal(goal) => lines.extend(self.owner(goal)),
-            Thing::Start => {
-                lines.extend(self.owner("/start"));
-                let words = "The work began. The goal is under Settings.";
+            Thing::Turn(to, is_again) => {
+                let (word, words) = match to {
+                    TurnTo::Work if *is_again => {
+                        (START_WORD, "The work goes on. The goal is under Settings.")
+                    }
+                    TurnTo::Work => (START_WORD, "The work began. The goal is under Settings."),
+                    TurnTo::Talk { .. } => (
+                        GOAL_WORD,
+                        "The work stopped. Measurements and instruments stay.",
+                    ),
+                };
+                lines.extend(self.owner(word));
                 let words = wrap(words, self.width - 4).into_iter();
                 let words = words.map(|l| Line::styled(l, faint));
                 lines.extend(marked("  ⎿ ", faint, words.collect()));
