@@ -987,7 +987,8 @@ fn the_owner_starts_the_goal_that_they_saw() {
     assert!(prompt.contains(talk), "{prompt}");
     assert!(prompt.contains("./ask task"));
     assert_eq!(load_charter(r.l(), GOAL).unwrap().1, "# Twice as fast");
-    let read = |file: &str| fs::read_to_string(r.work.join("keeper").join(file)).unwrap();
+    let own = r.work.join("keeper");
+    let read = |file: &str| fs::read_to_string(own.join(file)).unwrap();
     assert_eq!(read("project/n"), "5\n");
     assert_eq!(read("notes.md"), "it is slow in one place");
     let refused = r.is_refused(&keeper, &["wait", "owner"]);
@@ -1007,6 +1008,7 @@ fn the_owner_starts_the_goal_that_they_saw() {
     let talk = "The goal: Three times as fast.\n\nowner: Make it better.\n";
     assert!(prompt.contains(talk), "{prompt}");
     assert!(prompt.contains("owner: Yes, and small.") && !prompt.contains("Is it done?"));
+    assert_eq!(read("notes.md"), "it is slow in one place");
 }
 
 /// Whatever is in the way, the start is on record or the owner hears that it is not.
@@ -1084,6 +1086,26 @@ fn a_talk_can_go_back_to_each_answer() {
         prompt.contains(talk) && !prompt.contains("Large."),
         "{prompt}"
     );
+    // What the keeper has not heard yet has changed nothing.
+    write(&r.work, "keeper/goal.md", "red and small");
+    r.owner_says("Larg.");
+    r.tick();
+    r.owner_goes_back("n6", "Large.").unwrap();
+    r.tick();
+    assert_eq!(r.goal_file().as_deref(), Some("red and small"));
+    // Nor has what came after the last one was told to end.
+    let last = r.keeper().unwrap();
+    write(&r.work, "keeper/goal.md", "red and large");
+    r.sends(&last, &["wait", "owner"]);
+    r.pass(31);
+    r.owner_says("Chep.");
+    r.end(&last, "");
+    r.tick();
+    assert_ne!(r.keeper().unwrap().id, last.id);
+    r.owner_goes_back("n8", "Cheap.").unwrap();
+    r.tick();
+    assert_eq!(r.goal_file().as_deref(), Some("red and large"));
+
     r.owner_goes_back("n1", "Make it worse.").unwrap();
     r.tick();
     assert_eq!(r.goal_file(), None);

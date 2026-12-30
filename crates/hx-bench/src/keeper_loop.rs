@@ -28,7 +28,7 @@ use hx_adapters::types::{
 };
 use hx_adapters::{is_process_group_alive, stop_process_group, Adapter};
 use hx_core::keeper::{
-    calls, instruments, instruments_in_use, messages, next_id, sessions,
+    calls, instruments, instruments_in_use, is_draft, messages, next_id, sessions,
     started_at as goal_started_at, status, talk, tasks, versions, wakes, went_back, Call,
     Instrument, Message, Role, Session, SessionEnd, SessionState, Task, TaskState, Version, Wake,
     WentBack, Who, CUT_OFF, ENDED, GOAL, PAGE, SAID_MAX_BYTES, START,
@@ -400,20 +400,26 @@ impl KeeperLoop {
         }
         let Some(back) = to else { return Ok(()) };
         self.end_keeper(records, SessionEnd::Stopped, now)?;
-        // The first one that heard what is taken back.
+        let is_draft = is_draft(records.ledger())?;
+        let start = goal_started_at(records.ledger())?;
+        // The first one that heard what is taken back. Nobody goes back to before the start.
         let heard = |s: &Session| {
             let was_there = !back.is_reworded && s.ended_at.is_none_or(|end| end >= back.at);
-            s.role == Role::Keeper && (was_there || s.started_at >= back.at)
+            let is_later = was_there || s.started_at >= back.at;
+            s.role == Role::Keeper && Some(s.started_at) >= start && is_later
         };
         let all = sessions(records.ledger())?.into_iter().filter(heard);
-        let mut kept = all.map(|s| {
+        let mut kept = all.filter_map(|s| {
             let dir = self.session_dir(records, &s.id);
-            // In a talk one keeper hears many words, and its notes are kept before each.
+            if !is_draft || s.started_at >= back.at {
+                return Some(dir.join("notes"));
+            }
+            // In a talk one keeper hears many words, and its notes are kept before each. One that did
+            // not hear these has written nothing because of them.
             let words = entries(&dir.join(HEARD)).into_iter();
             let words = words.filter_map(|p| Some((p.file_name()?.to_str()?.parse().ok()?, p)));
             let words = words.filter(|(at, _): &(i64, _)| *at >= back.at.timestamp_micros());
-            let first = words.min().filter(|_| s.started_at < back.at);
-            first.map_or(dir.join("notes"), |(_, kept)| kept)
+            words.min().map(|(_, kept)| kept)
         });
         if let Some(kept) = kept.find(|kept| kept.is_dir()) {
             let own = self.keeper_dir();
