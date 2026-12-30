@@ -733,6 +733,76 @@ fn a_proof_in_an_empty_folder_arrives_as_a_folder() {
     ends_it(&place, w);
 }
 
+/// The owner writes a thought. The keeper asks, the goal takes shape, and the work begins when they
+/// say so and not before.
+#[test]
+fn a_talk_becomes_a_goal_and_then_the_work_begins() {
+    let place = Place::new("talk");
+    place.make_repository();
+    let mut w = connect(&place, &[]);
+    w.types("Something for Ana, she turns six.\r");
+    w.sees(&[
+        "› Something for Ana, she turns six.",
+        "● What does she like?",
+        "It is your turn.",
+        "Goal A card for Ana ctrl+g opens it",
+        "/start begin the work",
+    ]);
+    // Nobody works: the computer may go to sleep.
+    place.until("the computer may sleep", || !place.is_kept_awake());
+    let (state, _) = place.with_ledger(|l| load_charter(l, GOAL));
+    assert_eq!(state, CharterState::Draft);
+    // The talk is there again when the window was closed.
+    w.chooses("Leave");
+    assert!(w.hx.wait().unwrap().success());
+    let mut w = Window::open(&place);
+    w.sees(&["● What does she like?", "It is your turn."]);
+    w.types("She loves boats.\r");
+    w.sees(&["● Boats it is, in three lines.", "It is your turn."]);
+    w.types("\x07");
+    w.sees(&[
+        "Goal A card for Ana",
+        "▎ Three lines about boats.",
+        "esc back",
+    ]);
+    w.types("\x1b");
+    w.sees(&["esc esc rewind"]);
+    w.types("Then go on!\r");
+    w.sees(&["● Type /start, and the work begins.", "It is your turn."]);
+    assert_eq!(place.with_ledger(versions), []);
+
+    // The project changed since the talk began.
+    fs::write(place.project().join("name.txt"), "Mum\n").unwrap();
+    place.git(&["commit", "-q", "-a", "-m", "Another name"]);
+    w.types("/start");
+    w.sees(&[
+        "/start begins the work with the goal as it stands",
+        "enter begin the work",
+    ]);
+    w.types("\r");
+    w.sees(&[
+        "› /start ⎿ The work began.",
+        "It is on branch hx/a-card-for-ana-three.",
+    ]);
+    let card = place.git(&["show", "hx/a-card-for-ana-three:card.txt"]);
+    assert_eq!(card, "A boat.\nTwo boats.\nThe sea.\nMum");
+    let (state, goal) = place.with_ledger(|l| load_charter(l, GOAL));
+    assert_eq!(state, CharterState::Active);
+    assert_eq!(goal, "# A card for Ana\n\nThree lines about boats.\n");
+    // One session stayed for the whole talk, and could start nothing.
+    let mut keepers = place.with_ledger(sessions);
+    keepers.retain(|s| s.task.is_none());
+    assert_eq!(keepers[0].end, Some(SessionEnd::Stopped));
+    let why = keepers[1].why.as_deref();
+    assert_eq!(why, Some("the owner has started the goal"));
+    let home = place.home();
+    let work = place.root().join("work");
+    let own = work.join(home.strip_prefix(place.root().join("goals")).unwrap());
+    let refused = fs::read_to_string(own.join("keeper/refused")).unwrap();
+    assert!(refused.contains("the work has not begun"), "{refused}");
+    ends_it(&place, w);
+}
+
 /// The words, the image and the name of the file arrive together, and nothing else does.
 #[test]
 fn a_goal_begins_with_an_image_and_the_name_of_a_file() {
