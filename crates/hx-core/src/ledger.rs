@@ -802,7 +802,9 @@ fn validate_event_rules(conn: &Connection, event_type: &str, by: &str, data: &Va
                 None => now,
             };
             let is_over = !matches!(now, CharterState::Draft | CharterState::Active);
-            if is_over || (next != now && !now.can_transition_to(next)) {
+            // Each time that it is opened again counts, so nobody does it twice.
+            let is_twice = now == CharterState::Draft && opt_str(data, "state") == Some("draft");
+            if is_over || is_twice || (next != now && !now.can_transition_to(next)) {
                 return Err(HxCoreError::Epistemic(format!(
                     "goal '{id}' cannot go from '{}' to '{}'",
                     now.as_str(),
@@ -846,6 +848,19 @@ fn apply_event(conn: &Connection, ev: &EventRecord) -> Result<()> {
                     opt_str(d, "charter")
                 ],
             )?;
+            let state = opt_str(d, "state");
+            if state == Some(CharterState::Active.as_str()) {
+                upsert_state(conn, crate::keeper::START_ROW, d, ts)?;
+            } else if state == Some(CharterState::Draft.as_str()) {
+                // The next start takes the row of the last one, which has to stay known.
+                conn.execute(
+                    "INSERT OR IGNORE INTO state (key, value, since) \
+                     SELECT ?1 || since, value, since FROM state WHERE key = ?2",
+                    params![crate::keeper::TURN_ROW, crate::keeper::START_ROW],
+                )?;
+                let key = format!("{}{ts}", crate::keeper::TURN_ROW);
+                upsert_state(conn, &key, d, ts)?;
+            }
         }
         "control.changed" => upsert_state(conn, req_str(d, "control", t)?, d, ts)?,
         "supervisor.started" | "supervisor.stopped" => upsert_state(conn, "supervisor", d, ts)?,

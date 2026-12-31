@@ -17,14 +17,14 @@ use hx_adapters::accounts::{
 use hx_adapters::types::{QuotaProbeRow, OF_MODEL, OF_OTHERS};
 use hx_adapters::AdapterError;
 use hx_core::keeper::{
-    calls, in_use, instruments, messages, next_id, sessions, talk, tasks, versions, wakes, Call,
-    Instrument, InstrumentState, Message, Role, Session, SessionState, Status, Task, TaskState,
-    Version, Who, FAILED, LINE_MAX_CHARS,
+    calls, in_use, instruments, is_draft, messages, next_id, sessions, talk, tasks, versions,
+    wakes, Call, Course, Instrument, InstrumentState, Message, Role, Session, SessionState, Status,
+    Task, TaskState, Version, Who, FAILED, LINE_MAX_CHARS,
 };
 use hx_core::Ledger;
 use serde::{Deserialize, Serialize};
 
-use crate::calls::{by_end, call_desk, call_dir, find_call, Waiting};
+use crate::calls::{by_end, call_desk, call_dir, find_call, Awaited, Waiting};
 use crate::common::{atomic_write_bytes, plain, read_small_file, truncate_str_chars, Result};
 use crate::control::withdraw;
 use crate::instrument::{data_dir, instrument_dir, last_bytes};
@@ -33,6 +33,7 @@ use crate::keeper_loop::{
     write_program, KeeperLoop, Over,
 };
 use crate::keeper_prompt::about_images;
+use crate::leftovers::is_alive;
 use crate::notices::Need;
 use crate::records::Records;
 use crate::versions::HandedOver;
@@ -47,6 +48,11 @@ const SAID_BYTES: usize = 200;
 /// How many ended tasks and how many ended calls `look` shows, and how many calls `look` with a name.
 const MOST_ENDED: usize = 20;
 const CALLS_OF_ONE: usize = 50;
+/// When nobody has said anything in a talk for this long, the keeper stops waiting. PROPOSED.
+const QUIET: Duration = Duration::minutes(30);
+const NOBODY_WROTE: &str =
+    "nobody has written for 30 minutes: bring notes.md up to date and end. You are started again when \
+     they write";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "verb", rename_all = "snake_case", deny_unknown_fields)]
@@ -93,6 +99,8 @@ pub enum Ask {
     WaitFor {
         id: String,
     },
+    /// Answered when the owner has written. Only while the goal is worked out.
+    WaitOwner,
     Keeper {
         who: String,
     },
@@ -156,7 +164,10 @@ const USAGE: [(&str, &str); 11] = [
     ("say", "ask say [--needs-answer] \"...\""),
     ("status", "ask status \"...\""),
     ("give", "ask give ID \"...\""),
-    ("wait", "ask wait c7, or ask wait 30m, 12h or 3d"),
+    (
+        "wait",
+        "ask wait c7, or ask wait 30m, 12h or 3d, or ask wait owner",
+    ),
     ("keeper", "ask keeper ACCOUNT[/NAME][@EFFORT]"),
     ("wake", "ask wake \"...\""),
 ];
@@ -262,6 +273,7 @@ fn parse_verb(verb: &str, args: &[String]) -> Option<Ask> {
         },
         "wake" => Ask::Wake { text: first? },
         _ if first.as_deref().is_some_and(is_call) => Ask::WaitFor { id: id? },
+        _ if first.as_deref() == Some("owner") => Ask::WaitOwner,
         _ => Ask::Wait {
             minutes: minutes(&first?)?,
         },
@@ -448,6 +460,12 @@ pub(crate) fn take_requests(folder: &Path) -> Vec<Request> {
     requests
 }
 
+/// The id of a request ends with the number of the `./ask` that waits for its answer.
+fn is_client_there(request: &str) -> bool {
+    let number = request.rsplit('-').next().and_then(|n| n.parse().ok());
+    number.is_some_and(is_alive)
+}
+
 pub(crate) fn was_printed(folder: &Path, request: &str) -> bool {
     !answer_file(folder, request).exists()
 }
@@ -490,6 +508,31 @@ impl KeeperLoop {
                      yours, and instrument without --drop"
                 }
                 false => "that is for the keeper; you have look",
+            }));
+        }
+        let talks = matches!(
+            ask,
+            Ask::Look { .. }
+                | Ask::Say { .. }
+                | Ask::Wait { .. }
+                | Ask::WaitFor { .. }
+                | Ask::WaitOwner
+                | Ask::Keeper { .. }
+        );
+        let is_draft = is_draft(records.ledger())?;
+        // A call from before the owner opened the goal again can still run.
+        let has_begun = is_draft && Course::of(records.ledger())?.has_begun();
+        let ends_call = has_begun && matches!(&ask, Ask::Stop { id, .. } if is_call(id));
+        if is_draft && !talks && !ends_call {
+            return Err(refused(match has_begun {
+                false => {
+                    "the work has not begun: until the owner types /start you only talk, with look, \
+                     say, wait and keeper"
+                }
+                true => {
+                    "the work is stopped: until the owner types /start you only talk, with look, \
+                     say, wait, keeper, and stop c7 for a call that runs"
+                }
             }));
         }
         if let Ask::Look { id: Some(id) } = &ask {
@@ -537,13 +580,25 @@ impl KeeperLoop {
                     self.waits.push(Waiting {
                         session: session.to_string(),
                         request: request.to_string(),
-                        call: id,
+                        of: Awaited::Call(id),
                     });
                     return Ok(None);
                 }
                 self.note_shown(records, session, request, &id)?;
                 self.look(records, Some(&id), has_all, now)
             }
+            Ask::WaitOwner if is_draft => {
+                self.waits.push(Waiting {
+                    session: session.to_string(),
+                    request: request.to_string(),
+                    of: Awaited::Owner,
+                });
+                return Ok(None);
+            }
+            Ask::WaitOwner => Err(refused(
+                "the work has begun, and while you wait you hear of nothing else: end instead, and \
+                 you are started again when the owner writes",
+            )),
             Ask::Keeper { who } => self.name_keeper(records, session, who, now),
             Ask::Wake { .. } => Err(refused("wake is for the programs of an instrument")),
         };
@@ -605,10 +660,11 @@ impl KeeperLoop {
         let Some(live) = self.live.get(session) else {
             return Ok(());
         };
-        let more = match live.session.role {
-            Role::Keeper => self.new_words(records.home_dir(), &messages(records.ledger())?),
-            Role::Worker => String::new(),
-        };
+        let mut more = String::new();
+        if live.session.role == Role::Keeper && !is_draft(records.ledger())? {
+            let all = messages(records.ledger())?;
+            more = new_words(records.home_dir(), &self.unheard(session, &all), false);
+        }
         self.ask_models(&live.folder, request.to_string(), account, more, now);
         Ok(())
     }
@@ -669,38 +725,104 @@ impl KeeperLoop {
         };
         let (folder, role) = (live.folder.clone(), live.session.role);
         let mut reply = Reply::new(request, done);
-        if role == Role::Keeper {
+        let mut heard = Vec::new();
+        let is_draft = is_draft(records.ledger())?;
+        // In a talk only `wait owner` brings the words, and that answer is always a late one. A command
+        // can say something and then wait: what the first answer brings is read when the wait is over.
+        if role == Role::Keeper && (is_late || !is_draft) {
             let all = messages(records.ledger())?;
-            reply.text += &self.new_words(records.home_dir(), &all);
+            let new = self.unheard(session, &all);
+            let words = new_words(records.home_dir(), &new, is_draft);
+            reply.text += match reply.text.is_empty() {
+                true => words.trim_start(),
+                false => &words,
+            };
+            // There what it has read is heard: else the next one would answer it once more.
+            if let Some(last) = new.last().filter(|_| is_draft) {
+                self.keep_notes_before(records, session, last.at);
+                heard = new.iter().map(|m| m.id.clone()).collect();
+            }
             if !is_late {
                 self.told = last_of_owner(&all);
             }
         }
-        // A session that broke its own inbox does not hear the answer.
-        if send_reply(&folder, &reply).is_err() {
-            if let Some(live) = self.live.get_mut(session) {
-                live.shown.retain(|(request, _)| *request != reply.id);
+        let is_sent = send_reply(&folder, &reply).is_ok();
+        if let Some(live) = self.live.get_mut(session) {
+            match is_sent {
+                true if heard.is_empty() => {}
+                true => live.shown.push((reply.id, heard)),
+                // A session that broke its own inbox does not hear the answer.
+                false => live.shown.retain(|(request, _)| *request != reply.id),
             }
         }
         Ok(())
     }
 
-    /// What the owner wrote since the keeper was last told, so that a long session hears it too.
-    fn new_words(&self, home: &Path, all: &[Message]) -> String {
-        let from = match &self.told {
-            Some(told) => all.iter().position(|m| m.id == *told).map_or(0, |i| i + 1),
-            None => 0,
-        };
-        let by_owner = |m: &&Message| m.who == Who::Owner;
-        let new = all[from..].iter().filter(by_owner);
-        let new = new.map(|m| m.text.as_str());
-        let said = |text| format!("\nThe owner wrote: \"{text}\"");
-        let mut words: String = new.clone().map(said).collect();
-        let images = about_images(home, new);
-        if !images.is_empty() {
-            words += &format!("\n{images}");
+    /// What the owner wrote since the keeper was last told, so that a long session hears it too. An
+    /// answer that came late counts once it was read.
+    pub(crate) fn unheard<'a>(&self, session: &str, all: &'a [Message]) -> Vec<&'a Message> {
+        let new = all[self.heard_until(session, all)..].iter();
+        new.filter(|m| m.who == Who::Owner).collect()
+    }
+
+    /// How many of these messages the session knows.
+    pub(crate) fn heard_until(&self, session: &str, all: &[Message]) -> usize {
+        let after = |id: &String| all.iter().position(|m| m.id == *id).map(|at| at + 1);
+        let read = self.live.get(session).into_iter().flat_map(|live| {
+            let shown = live.shown.iter();
+            let shown = shown.filter(|(request, _)| was_printed(&live.folder, request));
+            shown.flat_map(|(_, ids)| ids)
+        });
+        read.chain(&self.told).filter_map(after).max().unwrap_or(0)
+    }
+
+    /// Whether the session waits for words of the owner: it is their turn then.
+    pub(crate) fn waits_for_owner(&self, session: &str) -> bool {
+        let is_it = |w: &Waiting| w.session == session && w.of == Awaited::Owner;
+        self.waits.iter().any(is_it)
+    }
+
+    /// Answers whoever waits for the owner, when they have written or nobody has for a while.
+    pub(crate) fn answer_owner_waits(
+        &mut self,
+        records: &mut Records,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        // When its tool has broken the command off, the session goes on, and it is not their turn.
+        let is_held = |w: &Waiting| w.of != Awaited::Owner || is_client_there(&w.request);
+        self.waits.retain(is_held);
+        self.end_replaced(records, now)?;
+        if !self.waits.iter().any(|w| w.of == Awaited::Owner) {
+            return Ok(());
         }
-        words
+        let l = records.ledger();
+        let all = messages(l)?;
+        let began = sessions(l)?.into_iter().rev();
+        let began = began
+            .filter(|s| s.role == Role::Keeper)
+            .map(|s| s.started_at);
+        let last = began.take(1).chain(all.last().map(|m| m.at)).max();
+        let is_quiet = last.is_none_or(|last| now - last >= QUIET);
+        let waits = std::mem::take(&mut self.waits);
+        for wait in waits {
+            let is_new = |session: &str| !self.unheard(session, &all).is_empty();
+            let words = match wait.of {
+                Awaited::Owner if is_new(&wait.session) => "",
+                Awaited::Owner if is_quiet => NOBODY_WROTE,
+                _ => {
+                    self.waits.push(wait);
+                    continue;
+                }
+            };
+            self.reply(
+                records,
+                &wait.session,
+                wait.request,
+                Ok(words.to_string()),
+                true,
+            )?;
+        }
+        Ok(())
     }
 
     fn open_task(
@@ -736,7 +858,10 @@ impl KeeperLoop {
         };
         record(records, "task.changed", &task)?;
         let waits = self.waits_for(&task, &self.config.tools.accounts()?, now);
-        let waits = waits.map(|waits| format!("; it {waits}"));
+        let waits = match self.is_finishing {
+            true => Some("; it waits until the owner lets the goal go on".to_string()),
+            false => waits.map(|waits| format!("; it {waits}")),
+        };
         let (id, from) = (task.id, task.from);
         Ok(format!(
             "{id} is open, from {from}{}",
@@ -1091,6 +1216,18 @@ impl KeeperLoop {
             Pick::Use(_) => None,
         }
     }
+}
+
+/// The words of the owner as an answer brings them.
+fn new_words(home: &Path, new: &[&Message], is_draft: bool) -> String {
+    let new = new.iter().map(|m| m.text.as_str());
+    let said = |text| format!("\nThe owner wrote: \"{text}\"");
+    let mut words: String = new.clone().map(said).collect();
+    let images = about_images(home, new, is_draft);
+    if !images.is_empty() {
+        words += &format!("\n{images}");
+    }
+    words
 }
 
 fn tell_owner(records: &mut Records, text: String) -> Result<String> {

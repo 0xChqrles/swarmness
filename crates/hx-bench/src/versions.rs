@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use hx_adapters::activity::Changed;
 use hx_core::keeper::START;
 
-use crate::common::{usual, BenchError, Result, ScratchDir};
+use crate::common::{remove_tree_force, usual, BenchError, Result, ScratchDir};
 
 /// A folder of loose data can have thousands of ignored files; nobody reads that many names.
 const NAMES_MAX: usize = 100;
@@ -80,8 +80,12 @@ impl Versions {
         }
     }
 
-    /// Makes the repository and the first version, `hx/t0`. The project is only read.
+    /// Makes the repository and the first version, `hx/t0`. The project is only read. What a start
+    /// that failed has left is made anew.
     pub fn start(&self, project: &Path) -> Result<Kept> {
+        if self.files().exists() {
+            remove_tree_force(&self.files())?;
+        }
         let mut init = git();
         run(init
             .args(["init", "-q", "--bare", "-b", "main", "--template="])

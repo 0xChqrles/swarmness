@@ -31,12 +31,12 @@ use hx_adapters::accounts::{
 use hx_adapters::ProviderKind;
 use hx_bench::common::{plain, BenchError};
 use hx_bench::control::{send_owner_command, OwnerCommand, OwnerDecision};
-use hx_bench::goal::{is_at_work, start_goal_with};
+use hx_bench::goal::{is_at_work, open_goal, Opened};
 use hx_bench::images::{self, dropped, forget, keep, named, Image, Images};
 use hx_bench::notices::{self, end_look, note_look};
 use hx_bench::services::address;
 use hx_bench::versions::{Changes, Versions};
-use hx_core::keeper::{Role, TaskState, Who, GOAL, START};
+use hx_core::keeper::{Role, TaskState, TurnTo, Who, GOAL, START};
 use ratatui::layout::{Position, Rect};
 use ratatui::text::Line;
 use ratatui::Frame;
@@ -45,6 +45,7 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use self::chat::{Shown, Streams};
 use self::data::View;
 use self::names::Names;
+use self::prose::prose;
 use self::screens::{is_live, name_of, numbered, screen_of, standing, who_with, Offers, Screen};
 use crate::composer::Composer;
 use crate::desktop::{self, Copied};
@@ -72,6 +73,11 @@ const ASK_AGAIN: TimeDelta = TimeDelta::minutes(5);
 
 /// The most cells of the name that the owner gives an account.
 const NAME_WIDE: usize = 12;
+
+/// The two commands, of which one counts at a time. This one begins the work.
+const START_WORD: &str = "/start";
+/// Once it has begun this one stops it, to change the goal.
+const GOAL_WORD: &str = "/goal";
 
 const NO_ANSWER: &str = "No answer yet. Try once more.";
 const NOT_KNOWN: &str =
@@ -118,13 +124,27 @@ pub enum Do {
     AskModels,
     /// Who the keeper is, as [`Want::read`] reads it. `None`: any account.
     Keeper(Option<String>),
+    /// The first words of a talk about what the goal is.
+    Talk(String),
+    /// These words are the goal, and the work begins at once.
     Start(String),
+    /// The work on a draft begins.
+    Begin {
+        /// The goal as the owner sees it.
+        goal: String,
+        /// What they say with it.
+        text: Option<String>,
+    },
+    /// The work stops and the goal is worked out again, with what they say with it.
+    Goal(Option<String>),
     Say(String),
     /// Goes back in the talk: these words stand in place of what the owner said there.
     SayInstead(String, String),
     /// Stops the keeper, and nothing else, until the owner writes.
     Interrupt,
     Stop,
+    /// The same once what is at work has ended by itself.
+    Finish,
     GoOn,
     /// Reads the files of an instrument.
     Read(String),
@@ -165,13 +185,15 @@ enum Front {
     /// What changed between two versions, or why it cannot be read, and what stood in front before.
     /// `None` while it is being read.
     Changes(Between, Option<Rc<Result<Changes, String>>>, Box<Front>),
+    /// The whole goal, and what stood in front before.
+    Goal(Box<Front>),
     /// The tasks, and what their workers do.
     Workers,
     /// What can be set and done, and what is chosen in it.
     Settings(Item),
 }
 
-/// The parts of the window once there is a goal.
+/// The parts of the window, once an account can be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Chat,
@@ -223,6 +245,12 @@ enum At {
     Result(Between),
     /// Text that can be marked and copied.
     Text,
+    /// Where the goal stands beside the talk, or is named above the field.
+    Goal,
+    /// The key that begins the work.
+    Start,
+    /// The key that puts [`GOAL_WORD`] into the field.
+    GoalWord,
     /// A file that is offered after an `@`.
     Name(String),
 }
@@ -265,13 +293,14 @@ impl Tail {
 enum Item {
     Back,
     Stop,
+    Finish,
     GoOn,
     Page,
     NoPage,
     Result,
     Instruments,
+    Goal,
     Notifications,
-    Accounts,
     Keeper,
     SomethingNew,
     LeaveAtWork,
@@ -283,13 +312,14 @@ impl Item {
         match self {
             Self::Back => "Go back",
             Self::Stop => "Stop",
+            Self::Finish => "Let the work finish, then stop",
             Self::GoOn => "Go on",
             Self::Page => "Open the dashboard",
             Self::NoPage => "Ask for a dashboard",
             Self::Result => "Read the last result",
             Self::Instruments => "Instruments",
+            Self::Goal => "Goal",
             Self::Notifications => "Notifications",
-            Self::Accounts => "Accounts",
             Self::Keeper => "Keeper",
             Self::SomethingNew => "End this, start something new",
             Self::LeaveAtWork => "Leave, work goes on",
@@ -362,6 +392,25 @@ struct Rewording {
     /// What stood in the field before.
     before: String,
 }
+
+/// What is typed of the command that counts now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Command {
+    /// The beginning of it.
+    Part,
+    /// All of it, and what stands behind it.
+    Whole(String),
+}
+
+/// The words behind this command. `None`: it is not typed, or not as a word of its own.
+fn behind(word: &str, typed: &str) -> Option<String> {
+    let rest = typed.strip_prefix(word)?;
+    let is_it = rest.is_empty() || rest.starts_with(char::is_whitespace);
+    is_it.then(|| rest.trim().to_string())
+}
+
+/// The lines of a goal, and whether each is new since the owner last wrote.
+type GoalLines = Rc<Vec<(Line<'static>, bool)>>;
 
 /// What Up has brought back into the field.
 struct Recalled {
@@ -447,6 +496,15 @@ pub struct App {
     mark: Option<((usize, u16), (usize, u16))>,
     /// Where the work would start.
     start: String,
+    /// It is being read anew for an owner who types the command.
+    reads_start: bool,
+    /// The draft of the goal as it was when the owner last wrote.
+    draft_before: Option<String>,
+    /// The goal as lines, and for which width they are.
+    goal_lines: Option<(usize, GoalLines)>,
+    /// How far the goal beside the talk is scrolled, and whether it has changed since the last frame.
+    goal_scroll: Scroll,
+    has_goal_moved: bool,
     /// What is under way.
     busy: Option<String>,
     note: Option<String>,
@@ -501,6 +559,11 @@ impl App {
             seen: (Rect::default(), 0),
             mark: None,
             start: String::new(),
+            reads_start: false,
+            draft_before: None,
+            goal_lines: None,
+            goal_scroll: Scroll::default(),
+            has_goal_moved: false,
             busy: None,
             note: None,
             note_ends: None,
@@ -540,6 +603,22 @@ impl App {
         if names(old) != names(&view) {
             self.lines.clear();
         }
+        let last = |v: &View| {
+            let mut said = v.messages.iter().rev();
+            said.find(|m| m.who == Who::Owner).map(|m| m.id.clone())
+        };
+        let is_other = old.home != view.home;
+        if is_other || old.turns.len() != view.turns.len() {
+            // Opened again it is held against the goal that was in force.
+            self.draft_before = view.goal.clone().filter(|_| view.is_again());
+            self.goal_scroll = Scroll::default();
+        } else if last(old) != last(&view) {
+            self.draft_before = old.draft.clone();
+        }
+        self.has_goal_moved |= old.draft != view.draft;
+        self.goal_lines = None;
+        // A goal that is over takes its pages with it.
+        let has_ended = old.goal.is_some() && is_other;
         self.view = view;
         self.has_view = true;
         self.fault = None;
@@ -552,11 +631,12 @@ impl App {
                 | Front::History(_)
                 | Front::Papers(..)
                 | Front::Changes(..)
+                | Front::Goal(_)
                 | Front::Settings(_)
                 | Front::Back(_)
                 | Front::Sure(..)
         );
-        if is_part && !self.has_parts() {
+        if is_part && (has_ended || !self.has_parts()) {
             self.front = Front::Nothing;
         }
         // What was asked about has ended meanwhile.
@@ -616,6 +696,52 @@ impl App {
             let words = format!("{} did not tell me its models.", shown(vendor));
             self.say(words, false);
         }
+    }
+
+    /// Whether it has to be read again where the work would start: the owner begins to type the command,
+    /// and the project may have changed during the talk.
+    pub fn wants_start(&mut self) -> bool {
+        // Only the first start copies the project.
+        let is_first = !self.view.has_begun() && !self.view.is_again();
+        let is_typed = is_first && self.command().is_some();
+        !std::mem::replace(&mut self.reads_start, is_typed) && is_typed
+    }
+
+    /// The command that counts now, and the other one.
+    fn commands(&self) -> (&'static str, &'static str) {
+        match self.view.has_begun() {
+            false => (START_WORD, GOAL_WORD),
+            true => (GOAL_WORD, START_WORD),
+        }
+    }
+
+    /// What is typed of the command that counts now.
+    fn command(&self) -> Option<Command> {
+        let typed = self.composer.text().trim();
+        if !typed.starts_with('/') || !self.has_field() {
+            return None;
+        }
+        let (word, _) = self.commands();
+        match behind(word, typed) {
+            Some(words) => Some(Command::Whole(words)),
+            None => word.starts_with(typed).then_some(Command::Part),
+        }
+    }
+
+    /// Whether the page of the goal names the word that changes it.
+    fn offers_goal_word(&self) -> bool {
+        self.view.has_begun() && self.rewording.is_none()
+    }
+
+    /// Puts that word into the field, before what the owner has begun to write, and does no more.
+    fn put_goal_word(&mut self) {
+        self.open(Tab::Chat);
+        let words = match self.command() {
+            Some(Command::Whole(_)) => return,
+            Some(Command::Part) => "",
+            None => self.composer.text(),
+        };
+        self.fill(&format!("{GOAL_WORD} {words}"));
     }
 
     /// Whether the files of the project have to be read now: the owner begins to name one.
@@ -709,8 +835,10 @@ impl App {
             return;
         }
         self.busy = Some(match act {
-            Do::Start(_) => "Copying the project".to_string(),
-            Do::Stop | Do::Interrupt => "Stopping".to_string(),
+            // It goes on from the versions that are there.
+            Do::Begin { .. } if self.view.is_again() => "One moment".to_string(),
+            Do::Start(_) | Do::Begin { .. } => "Copying the project".to_string(),
+            Do::Stop | Do::Interrupt | Do::Goal(_) => "Stopping".to_string(),
             _ => "One moment".to_string(),
         });
     }
@@ -828,15 +956,17 @@ impl App {
         })
     }
 
-    /// Whether the window has parts: the goal is on its way.
+    /// Whether the window has parts. Before that it asks which accounts it may use.
     fn has_parts(&self) -> bool {
-        self.view.goal.is_some() && self.has_view
+        let is_asked =
+            screen_of(&self.view) == Screen::Accounts || self.at_accounts == Some(By::Hx);
+        self.has_view && (self.view.goal.is_some() || !is_asked)
     }
 
     fn tab(&self) -> Tab {
         // What changed belongs to where it was opened.
         let front = match &self.front {
-            Front::Changes(_, _, before) => before,
+            Front::Changes(_, _, before) | Front::Goal(before) => before,
             front => front,
         };
         match front {
@@ -873,6 +1003,60 @@ impl App {
     fn open_history(&mut self) {
         self.open(Tab::Settings);
         self.front = Front::History(0);
+    }
+
+    /// The whole goal, over what is in front. From there Esc leads back.
+    fn open_goal(&mut self) {
+        if self.view.goal.is_some() && !matches!(self.front, Front::Goal(_)) {
+            let before = std::mem::replace(&mut self.front, Front::Nothing);
+            self.front = Front::Goal(Box::new(before));
+            self.scroll = Scroll::default();
+        }
+    }
+
+    /// The goal as it stands: of a draft what the keeper has written down.
+    fn goal_text(&self) -> Option<&str> {
+        let v = &self.view;
+        let text = if v.is_draft { &v.draft } else { &v.goal };
+        text.as_deref()
+    }
+
+    /// The same as lines of this width.
+    fn goal_lines(&mut self, width: usize) -> GoalLines {
+        if let Some((of, lines)) = &self.goal_lines {
+            if *of == width {
+                return lines.clone();
+            }
+        }
+        let lines = prose(self.goal_text().unwrap_or_default(), width);
+        // Without a goal to hold it against nothing is new.
+        let before = self.draft_before.as_deref().filter(|_| self.view.is_draft);
+        let before = before.map(|text| {
+            let lines = prose(text, width).into_iter();
+            lines.map(|l| l.to_string()).collect::<BTreeSet<_>>()
+        });
+        let is_new = |line: &Line| {
+            let line = line.to_string();
+            let before = before.as_ref();
+            !line.trim().is_empty() && before.is_some_and(|before| !before.contains(&line))
+        };
+        let lines = lines.into_iter().map(|line| {
+            let is_new = is_new(&line);
+            (line, is_new)
+        });
+        let mut lines: Vec<_> = lines.collect();
+        if self.view.is_draft_cut {
+            // It is no part of the goal, and is not started with it.
+            let rest = prose(
+                "The rest is too long: it is not shown and not started.",
+                width,
+            );
+            let rest = std::iter::once(Line::default()).chain(rest);
+            lines.extend(rest.map(|line| (line, false)));
+        }
+        let lines: GoalLines = Rc::new(lines);
+        self.goal_lines = Some((width, lines.clone()));
+        lines
     }
 
     fn open_changes(&mut self, of: Between) -> Option<Do> {
@@ -914,7 +1098,11 @@ impl App {
         let mut entries = chat::entries(&self.view, &self.streams);
         // While the owner puts something in other words, only what stays is shown.
         if let Some(rewording) = &self.rewording {
-            let from = entries.iter().position(|e| e.is(&rewording.of));
+            let place = |of: &str| entries.iter().position(|e| e.is(of));
+            // A goal that came out of a talk stands where the last one ends.
+            let last_start = || entries.iter().rposition(|e| e.is(chat::START_ID));
+            let start = || last_start().filter(|_| rewording.of == GOAL);
+            let from = place(&rewording.of).or_else(|| Some(start()? + 1));
             entries.truncate(from.unwrap_or(entries.len()));
         }
         if self.shown == Shown::Talk {
@@ -999,7 +1187,11 @@ impl App {
             let y = within(at.y, area.y, area.bottom());
             (above + usize::from(y), x)
         };
+        let mut places = self.places.iter();
+        let is_goal = places.any(|(there, what)| *what == At::Goal && there.contains(at));
         match mouse.kind {
+            MouseEventKind::ScrollUp if is_goal => self.goal_scroll.by(-3),
+            MouseEventKind::ScrollDown if is_goal => self.goal_scroll.by(3),
             MouseEventKind::ScrollUp => self.wheel(3),
             MouseEventKind::ScrollDown => self.wheel(-3),
             MouseEventKind::Down(MouseButton::Left) => {
@@ -1069,6 +1261,16 @@ impl App {
                     At::Result(of) => return self.open_changes(of),
                     At::Text => self.mark = Some((place(), place())),
                     At::Name(name) => self.take_name(&name),
+                    At::Goal => self.open_goal(),
+                    // What is typed stays in the field.
+                    At::Start if self.busy.is_none() => {
+                        return match self.has_no_keeper() {
+                            true => self.pick_keeper(true),
+                            false => self.begins(None),
+                        }
+                    }
+                    At::Start => {}
+                    At::GoalWord => self.put_goal_word(),
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -1154,7 +1356,8 @@ impl App {
     /// What Enter on the empty field does on the screen in front.
     fn offered(&self) -> Option<Do> {
         match self.screen()? {
-            Screen::Talk | Screen::Work => match standing(&self.view, self.now).offers? {
+            Screen::Accounts => None,
+            _ => match standing(&self.view, self.now).offers? {
                 Offers::GoOn => Some(Do::GoOn),
                 Offers::SignIn(id) => Some(Do::SignIn {
                     vendor: self.view.accounts.iter().find(|a| a.id == id)?.vendor,
@@ -1163,14 +1366,25 @@ impl App {
                 // That is a page of the window.
                 Offers::PickKeeper => None,
             },
-            Screen::Accounts | Screen::Goal => None,
         }
     }
 
-    /// The keeper that was picked cannot serve, and nobody else answers.
+    /// The keeper that was picked cannot serve, and nobody else answers: Enter picks another one.
     fn has_no_keeper(&self) -> bool {
-        let has_talk = matches!(self.screen(), Some(Screen::Talk | Screen::Work));
-        has_talk && standing(&self.view, self.now).offers == Some(Offers::PickKeeper)
+        // The word that stops the work asks nobody, as long as no words are behind it.
+        let is_alone = match self.command() {
+            Some(Command::Part) => true,
+            Some(Command::Whole(words)) => words.is_empty(),
+            None => false,
+        };
+        let asks_nobody = is_alone && self.view.has_begun() && self.rewording.is_none();
+        // While the work ends the sentence says that, and not that the keeper is out.
+        let v = &self.view;
+        let picks = || match v.is_finishing {
+            true => screens::keeper_out(v, self.now).is_some(),
+            false => standing(v, self.now).offers == Some(Offers::PickKeeper),
+        };
+        self.has_field() && !asks_nobody && picks()
     }
 
     fn pick_keeper(&mut self, from_chat: bool) -> Option<Do> {
@@ -1183,11 +1397,19 @@ impl App {
     /// What the settings hold.
     fn settings(&self) -> Vec<Item> {
         let mut items = vec![Item::Keeper];
-        items.push(if self.view.stopped {
-            Item::GoOn
-        } else {
-            Item::Stop
-        });
+        // Before the start there is only the talk, and Esc stops that.
+        if self.view.stopped {
+            items.push(Item::GoOn);
+        } else if self.view.has_begun() {
+            if self.view.is_finishing {
+                items.push(Item::GoOn);
+            }
+            items.push(Item::Stop);
+            // With nothing at work it would be the same.
+            if !self.view.is_finishing && self.view.is_at_work() {
+                items.push(Item::Finish);
+            }
+        }
         if self.view.port.is_some() {
             items.push(Item::Page);
         } else if self.can_ask_for_page() {
@@ -1199,24 +1421,24 @@ impl App {
         if !self.view.instruments.is_empty() {
             items.push(Item::Instruments);
         }
+        if self.goal_text().is_some() {
+            items.push(Item::Goal);
+        }
         items.push(Item::Notifications);
-        items.push(Item::SomethingNew);
-        items.push(if self.view.stopped {
-            Item::Leave
-        } else {
-            Item::LeaveAtWork
+        if self.view.goal.is_some() {
+            items.push(Item::SomethingNew);
+        }
+        // A call from before a `/goal` goes on too.
+        let goes_on = self.view.has_begun() || self.view.running && self.view.has_call();
+        items.push(match goes_on && !self.view.stopped {
+            true => Item::LeaveAtWork,
+            false => Item::Leave,
         });
         items
     }
 
     fn menu_items(&self) -> Vec<Item> {
-        let mut items = vec![Item::Back];
-        if self.at_accounts.is_none() {
-            items.push(Item::Accounts);
-            items.push(Item::Keeper);
-        }
-        items.push(Item::Leave);
-        items
+        vec![Item::Back, Item::Leave]
     }
 
     fn instruments_word(&self) -> &'static str {
@@ -1333,9 +1555,10 @@ impl App {
         all.filter(|s| is_live(s) && self.view.running).count()
     }
 
-    /// While the goal is stopped nobody would build it.
+    /// While the goal is stopped nobody would build it, nor before the work begins.
     fn can_ask_for_page(&self) -> bool {
-        !self.view.has_page && !self.view.stopped
+        let v = &self.view;
+        v.has_begun() && !v.has_page && !v.stopped && !v.is_finishing
     }
 
     /// Opens the chat with the words for it, behind what the owner has begun to write.
@@ -1356,7 +1579,9 @@ impl App {
             return None;
         }
         self.go_to_field();
-        if !self.is_field_in_front() {
+        // The owner can be faster than the first look at the goal.
+        let is_early = !self.has_view && self.front == Front::Nothing && !text.is_empty();
+        if !self.is_field_in_front() && !is_early {
             return None;
         }
         if text.is_empty() {
@@ -1440,6 +1665,7 @@ impl App {
                 | Front::History(_)
                 | Front::Papers(..)
                 | Front::Changes(..)
+                | Front::Goal(_)
                 | Front::Settings(_)
         );
         if is_read {
@@ -1448,13 +1674,17 @@ impl App {
     }
 
     /// What the owner has said, the newest first, and the goal at the end: the id of each, when it
-    /// was, and the words.
+    /// was, and the words. A draft has no goal yet beside what was said. Nobody goes back to before the
+    /// last `/start` or `/goal`.
     fn prompts(&self) -> Vec<(&str, Option<DateTime<Utc>>, &str)> {
-        let said = self.view.messages.iter().rev();
+        let v = &self.view;
+        let said = v.messages.iter().rev();
+        let said = said.take_while(|m| m.at >= v.since);
         let said = said.filter(|m| m.who == Who::Owner);
         let said = said.map(|m| (m.id.as_str(), Some(m.at), m.text.as_str()));
-        let goal = self.view.goal.as_deref().unwrap_or_default();
-        said.chain([(GOAL, self.view.goal_at, goal)]).collect()
+        let goal = v.goal.as_deref().filter(|_| !v.is_draft);
+        said.chain(goal.map(|goal| (GOAL, v.goal_at, goal)))
+            .collect()
     }
 
     fn has_talk(&self) -> bool {
@@ -1509,6 +1739,7 @@ impl App {
             | Front::History(_)
             | Front::Papers(..)
             | Front::Changes(..)
+            | Front::Goal(_)
             | Front::Settings(_) => !is_enter,
             _ => false,
         };
@@ -1535,6 +1766,10 @@ impl App {
             self.keep_place();
             return None;
         }
+        if is_ctrl && key.code == KeyCode::Char('g') && self.at_accounts.is_none() {
+            self.open_goal();
+            return None;
+        }
         match self.front.clone() {
             Front::Workers => self.workers_key(key.code),
             Front::Settings(chosen) => self.settings_key(key.code, chosen),
@@ -1555,7 +1790,7 @@ impl App {
                 }
                 None
             }
-            Front::Changes(_, _, before) => {
+            Front::Changes(_, _, before) | Front::Goal(before) => {
                 if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
                     self.front = *before;
                     self.scroll = Scroll::default();
@@ -1574,7 +1809,7 @@ impl App {
             self.fill(&rewording.before);
             return None;
         }
-        if since.is_some_and(|at| self.now - at < TWICE) {
+        if since.is_some_and(|at| self.now - at < TWICE) && !self.prompts().is_empty() {
             self.front = Front::Back(None);
             return None;
         }
@@ -1583,7 +1818,7 @@ impl App {
             self.stops_next = true;
             return self.waiting();
         }
-        if self.busy.is_none() {
+        if self.busy.is_none() && !self.prompts().is_empty() {
             self.say("Esc once more to rewind.".to_string(), true);
             // As long as it is true.
             self.note_ends = Some(self.now + TWICE);
@@ -1596,11 +1831,12 @@ impl App {
         let prompts = self.prompts();
         let chosen = chosen.as_deref();
         let at = prompts.iter().position(|(of, ..)| Some(*of) == chosen);
-        let older = at.map_or(0, |at| at + 1).min(prompts.len() - 1);
+        let older = at.map_or(0, |at| at + 1);
+        let older = older.min(prompts.len().saturating_sub(1));
         let newer = at.and_then(|at| at.checked_sub(1));
         let entry = |at: usize| prompts[at].0.to_string();
         let front = match (code, at) {
-            (KeyCode::Up, _) => Front::Back(Some(entry(older))),
+            (KeyCode::Up, _) if !prompts.is_empty() => Front::Back(Some(entry(older))),
             (KeyCode::Down, _) => Front::Back(newer.map(entry)),
             (KeyCode::Enter, Some(at)) => Front::Sure(entry(at), true),
             (KeyCode::Esc | KeyCode::Enter, _) => Front::Nothing,
@@ -1717,12 +1953,12 @@ impl App {
         match item {
             Item::Back => None,
             // The chat says what came of it.
-            Item::Stop | Item::GoOn => {
+            Item::Stop | Item::Finish | Item::GoOn => {
                 self.front = Front::Nothing;
-                Some(if item == Item::Stop {
-                    Do::Stop
-                } else {
-                    Do::GoOn
+                Some(match item {
+                    Item::Stop => Do::Stop,
+                    Item::Finish => Do::Finish,
+                    _ => Do::GoOn,
                 })
             }
             Item::Page => self.view.port.map(Do::OpenPage),
@@ -1738,12 +1974,11 @@ impl App {
                 self.open_history();
                 None
             }
-            Item::Notifications => Some(Do::Notify(self.view.is_quiet)),
-            Item::Accounts => {
-                self.at_accounts = Some(By::Owner);
-                self.choose_tile(None);
+            Item::Goal => {
+                self.open_goal();
                 None
             }
+            Item::Notifications => Some(Do::Notify(self.view.is_quiet)),
             Item::Keeper => self.pick_keeper(false),
             Item::SomethingNew => {
                 self.front = Front::Nothing;
@@ -1758,7 +1993,10 @@ impl App {
             (_, KeyCode::Esc) if self.way_back().0 == "esc" => self.at_accounts = None,
             (_, KeyCode::Esc) => {}
             (_, KeyCode::Tab) => self.front = Front::Menu(Item::Back),
-            (None, _) => {}
+            // The owner types at once, and the goal is still being read.
+            (None, _) => {
+                self.composer.key(key);
+            }
             (Some(Screen::Accounts), code) => return self.accounts_key(code),
             (Some(screen), KeyCode::Enter) if key.modifiers.is_empty() => {
                 return self.enter(screen);
@@ -1781,8 +2019,16 @@ impl App {
     /// Puts what the owner said before into the field, or after it, and at the end what they were
     /// writing. What they changed in it is something they are writing.
     fn recall(&mut self, is_older: bool) {
+        let v = &self.view;
+        // Also what nobody can go back to any more: here it is only copied.
+        let words = v.messages.iter().rev().filter(|m| m.who == Who::Owner);
+        let goal = v.goal.as_ref().filter(|_| v.has_begun() || v.is_again());
+        let before = v.turns.iter().rev().filter_map(|turn| match &turn.to {
+            TurnTo::Talk { goal, .. } => Some(goal),
+            TurnTo::Work => None,
+        });
         let mut said: Vec<String> = Vec::new();
-        for (_, _, text) in self.prompts() {
+        for text in words.map(|m| &m.text).chain(goal).chain(before) {
             // As the field holds it.
             let text = Composer::with(text).text().to_string();
             if !text.is_empty() && said.last() != Some(&text) {
@@ -1820,16 +2066,64 @@ impl App {
             return None;
         }
         let typed = self.composer.text().trim().to_string();
+        let is_new = screen == Screen::Start;
+        let command = self.command();
+        let has_begun = self.view.has_begun();
+        let (word, other) = self.commands();
+        match &command {
+            Some(_) if self.rewording.is_some() => {
+                let why = if has_begun {
+                    ""
+                } else {
+                    ": the goal goes back too"
+                };
+                let words = format!("First send this without {word}, or cancel it{why}.");
+                self.say(words, false);
+                return None;
+            }
+            // It is written out first: only the whole word begins anything.
+            Some(Command::Part) => {
+                let gap = if self.view.is_draft { "" } else { " " };
+                self.composer = Composer::with(&format!("{word}{gap}"));
+                return None;
+            }
+            Some(Command::Whole(words)) if is_new && words.is_empty() => {
+                let words = "Write what you want behind it. Or say it without, and we talk first.";
+                self.say(words.to_string(), false);
+                return None;
+            }
+            _ => {}
+        }
+        // It has nothing to do now. What stands behind it can be sent without it.
+        if let Some(words) = behind(other, &typed) {
+            self.fill(&words);
+            let why = match screen {
+                _ if has_begun => "The work has already begun.",
+                Screen::Start => "Enter sends what you write: we work out the goal together.",
+                _ => "We are already working out the goal.",
+            };
+            self.say(why.to_string(), true);
+            return None;
+        }
         if !typed.is_empty() {
             self.composer = Composer::default();
             self.tail = Tail::default();
             self.sent = typed.clone();
             self.sent_rewording = self.rewording.take();
-            return Some(match (screen, &self.sent_rewording) {
-                (Screen::Goal, _) => Do::Start(typed),
-                (_, Some(rewording)) => Do::SayInstead(rewording.of.clone(), typed),
-                _ => Do::Say(typed),
-            });
+            let instead_of = self.sent_rewording.as_ref().map(|r| r.of.clone());
+            return match (command, instead_of) {
+                (Some(Command::Whole(words)), _) if is_new => Some(Do::Start(words)),
+                (Some(Command::Whole(words)), _) => {
+                    let words = Some(words).filter(|words| !words.is_empty());
+                    if has_begun {
+                        return Some(Do::Goal(words));
+                    }
+                    self.begins(words)
+                }
+                _ if is_new => Some(Do::Talk(typed)),
+                (_, Some(of)) => Some(Do::SayInstead(of, typed)),
+                _ => Some(Do::Say(typed)),
+            };
         }
         let does = self.offered()?;
         let (shown, since) = &self.in_sight;
@@ -1837,6 +2131,13 @@ impl App {
             return None;
         }
         Some(does)
+    }
+
+    /// Begins the work on a draft with the goal that the owner sees now. Without one it is the words with
+    /// which the talk began, or the goal that was in force.
+    fn begins(&self, text: Option<String>) -> Option<Do> {
+        let goal = self.goal_text().or(self.view.goal.as_deref())?.to_string();
+        Some(Do::Begin { goal, text })
     }
 
     fn accounts_key(&mut self, code: KeyCode) -> Option<Do> {
@@ -2172,6 +2473,9 @@ pub fn run_window(w: Window) -> io::Result<()> {
         outside.hear(&mut app);
         app.now = Utc::now();
         outside.ask_accounts(&mut app);
+        if app.wants_start() {
+            find_start(&outside.w, &outside.tell);
+        }
         if app.wants_files() {
             find_files(&outside.w, &outside.tell);
         }
@@ -2615,11 +2919,16 @@ fn carry_out(
     images: &Images,
     act: Do,
 ) -> Result<Outcome, String> {
-    if let Do::Start(words) = act {
-        let made = start_goal_with(root, project, &words, images);
+    let opened = match &act {
+        Do::Talk(words) => Some((words, Opened::Draft, "begin")),
+        Do::Start(words) => Some((words, Opened::Started, "copy the project")),
+        _ => None,
+    };
+    if let Some((words, opened, what)) = opened {
+        let made = open_goal(root, project, words, images, opened);
         return made.map(|_| Outcome::Seen).map_err(|e| {
             let why = last_line(&plain(e));
-            format!("I could not copy the project: {why}. Nothing was changed.")
+            format!("I could not {what}: {why}. Nothing was changed.")
         });
     }
     if let Do::Keeper(who) = act {
@@ -2637,8 +2946,22 @@ fn carry_out(
     match act {
         Do::Say(text) => say(home, text, None, images),
         Do::SayInstead(of, text) => say(home, text, Some(of), images),
+        Do::Begin { goal, text } => {
+            let begin = |text: String| OwnerDecision::Start {
+                goal,
+                text: Some(text).filter(|text| !text.is_empty()),
+            };
+            decided(home, text.unwrap_or_default(), images, begin).map(|()| Outcome::Seen)
+        }
+        Do::Goal(text) => {
+            let open = |text: String| OwnerDecision::Goal {
+                text: Some(text).filter(|text| !text.is_empty()),
+            };
+            decided(home, text.unwrap_or_default(), images, open).map(|()| Outcome::Seen)
+        }
         Do::Interrupt => send(home, OwnerCommand::Interrupt).map(|()| Outcome::Seen),
         Do::Stop => send(home, OwnerCommand::Stop).map(|()| Outcome::Seen),
+        Do::Finish => send(home, OwnerCommand::Finish).map(|()| Outcome::Seen),
         Do::GoOn => {
             send(home, OwnerCommand::Resume)?;
             Ok(Outcome::Seen)
@@ -2663,28 +2986,39 @@ fn carry_out(
         | Do::Notify(_)
         | Do::ReadChanges(_)
         | Do::Keeper(_)
+        | Do::Talk(_)
         | Do::Start(_) => Ok(Outcome::Seen),
     }
 }
 
-/// The images first: who reads the words finds them.
 fn say(
     home: &Path,
     text: String,
     instead_of: Option<String>,
     images: &Images,
 ) -> Result<Outcome, String> {
+    let say = |text| OwnerDecision::Say { text, instead_of };
+    decided(home, text, images, say).map(|()| Outcome::Sent)
+}
+
+/// Sends a decision with words in it. The images first: who reads the words finds them.
+fn decided(
+    home: &Path,
+    text: String,
+    images: &Images,
+    decision: impl FnOnce(String) -> OwnerDecision,
+) -> Result<(), String> {
     let (text, made) = keep(home, &text, images).map_err(|e| {
         let why = last_line(&plain(e));
         format!("I could not keep the image: {why}. Nothing was sent.")
     })?;
-    let decision = OwnerDecision::Say { text, instead_of };
+    let decision = decision(text);
     let sent = send(home, OwnerCommand::Decide { decision });
     // Where the words may have arrived after all, they stay.
     if sent.as_ref().is_err_and(|why| why != NOT_KNOWN) {
         forget(&made);
     }
-    sent.map(|()| Outcome::Sent)
+    sent
 }
 
 fn send(home: &Path, command: OwnerCommand) -> Result<(), String> {
@@ -2702,7 +3036,7 @@ fn send(home: &Path, command: OwnerCommand) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use hx_core::keeper::GOAL;
-    use hx_core::{record_charter, Ledger};
+    use hx_core::{record_charter, start_charter, Ledger};
 
     use super::*;
 
@@ -2742,6 +3076,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut ledger = Ledger::open(dir.path()).unwrap();
         record_charter(&mut ledger, GOAL, "x").unwrap();
+        start_charter(&mut ledger, GOAL, None).unwrap();
         drop(ledger);
         let view = View {
             home: Some(dir.path().to_path_buf()),
@@ -2761,6 +3096,7 @@ mod tests {
         let home = dir.path();
         let mut ledger = Ledger::open(home).unwrap();
         record_charter(&mut ledger, GOAL, "x").unwrap();
+        start_charter(&mut ledger, GOAL, None).unwrap();
         drop(ledger);
         let view = View {
             home: Some(home.to_path_buf()),

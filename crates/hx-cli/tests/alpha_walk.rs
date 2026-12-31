@@ -237,35 +237,17 @@ impl Window {
         self.types(&format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m"));
     }
 
-    /// Takes this row of the settings, or of the panel while there is no goal.
+    /// Takes this row of the settings.
     fn chooses(&mut self, entry: &str) {
-        let is_open = self.text().trim_start().starts_with("Chat ");
-        if is_open {
-            self.clicks("Settings");
-            let all = self.sees(&["enter do it", entry]);
-            let mut rows = all.lines().map(str::trim);
-            let mut rows = rows.by_ref().skip_while(|l| !l.starts_with("Keeper "));
-            let mut row = rows.position(|l| l.starts_with(entry)).unwrap();
-            // It is the last one, also when another row comes before the keys do.
-            if entry.starts_with("Leave") {
-                row += 9;
-            }
-            self.types(&"\x1b[B".repeat(row));
-            self.types("\r");
-            return;
+        self.clicks("Settings");
+        let all = self.sees(&["enter do it", entry]);
+        let mut rows = all.lines().map(str::trim);
+        let mut rows = rows.by_ref().skip_while(|l| !l.starts_with("Keeper "));
+        let mut row = rows.position(|l| l.starts_with(entry)).unwrap();
+        // It is the last one, also when another row comes before the keys do.
+        if entry.starts_with("Leave") {
+            row += 9;
         }
-        // While it carries something out, the window takes no key and says so in this place.
-        self.sees(&["tab menu"]);
-        self.types("\t");
-        let panel = self.sees(&["Go back", entry]);
-        // The words of the screen behind it stand beside its rows.
-        let place = |l: &str| l.find("Go back").map(|at| l[..at].chars().count());
-        let left = panel.lines().find_map(place).unwrap();
-        let rows = panel
-            .lines()
-            .map(|l| l.chars().skip(left).collect::<String>());
-        let mut rows = rows.skip_while(|l| !l.starts_with("Go back"));
-        let row = rows.position(|l| l.starts_with(entry)).unwrap();
         self.types(&"\x1b[B".repeat(row));
         self.types("\r");
     }
@@ -547,7 +529,10 @@ impl Drop for Place {
 
 // --- the walks -----------------------------------------------------------------------------------
 
-/// The first start: connects accounts, says the goal, and stays at the window.
+/// What stands in the chat before the first words.
+const FIRST_WORDS: &str = "Tell me what you want to do.";
+
+/// The first start: connects accounts, starts the goal without a talk, and stays at the window.
 fn walk(place: &Place, name: &str, add: &[&str]) -> Window {
     let mut w = connect(place, add);
     say_goal(&mut w, name);
@@ -572,7 +557,7 @@ fn connect(place: &Place, add: &[&str]) -> Window {
         adds(&mut w, account, number);
     }
     w.types("\r");
-    w.sees(&["What do you want?"]);
+    w.sees(&[FIRST_WORDS]);
     w
 }
 
@@ -594,13 +579,12 @@ fn adds(w: &mut Window, vendor: &str, number: usize) {
 
 fn say_goal(w: &mut Window, name: &str) {
     let goal = fs::read_to_string(story(name).join("goal.txt")).unwrap();
-    w.types(goal.trim());
-    w.types("\r");
+    w.types(&format!("/start {}\r", goal.trim()));
 }
 
 fn ends_it(place: &Place, mut w: Window) {
     w.chooses("End this, start something new");
-    w.sees(&["What do you want?"]);
+    w.sees(&[FIRST_WORDS]);
     place.until("the engine has ended", || !is_engine_running(&place.home()));
     let (state, _) = place.with_ledger(|l| load_charter(l, GOAL));
     assert_eq!(state, CharterState::Ended);
@@ -749,6 +733,170 @@ fn a_proof_in_an_empty_folder_arrives_as_a_folder() {
     ends_it(&place, w);
 }
 
+/// The owner writes a thought. The keeper asks, the goal takes shape, and the work begins when they
+/// say so and not before.
+#[test]
+fn a_talk_becomes_a_goal_and_then_the_work_begins() {
+    let place = Place::new("talk");
+    place.make_repository();
+    let mut w = connect(&place, &[]);
+    w.types("Something for Ana, she turns six.\r");
+    w.sees(&[
+        "› Something for Ana, she turns six.",
+        "● What does she like?",
+        "It is your turn.",
+        "Goal A card for Ana ctrl+g opens it",
+        "/start begin the work",
+    ]);
+    // Nobody works: the computer may go to sleep.
+    place.until("the computer may sleep", || !place.is_kept_awake());
+    let (state, _) = place.with_ledger(|l| load_charter(l, GOAL));
+    assert_eq!(state, CharterState::Draft);
+    // The talk is there again when the window was closed.
+    w.chooses("Leave");
+    assert!(w.hx.wait().unwrap().success());
+    let mut w = Window::open(&place);
+    w.sees(&["● What does she like?", "It is your turn."]);
+    w.types("She loves boats.\r");
+    w.sees(&["● Boats it is, in three lines.", "It is your turn."]);
+    w.types("\x07");
+    w.sees(&[
+        "Goal A card for Ana",
+        "▎ Three lines about boats.",
+        "esc back",
+    ]);
+    w.types("\x1b");
+    w.sees(&["esc esc rewind"]);
+    w.types("Then go on!\r");
+    w.sees(&["● Type /start, and the work begins.", "It is your turn."]);
+    assert_eq!(place.with_ledger(versions), []);
+
+    // The project changed since the talk began.
+    fs::write(place.project().join("name.txt"), "Mum\n").unwrap();
+    place.git(&["commit", "-q", "-a", "-m", "Another name"]);
+    w.types("/start");
+    w.sees(&[
+        "/start begins the work with the goal as it stands",
+        "enter begin the work",
+    ]);
+    w.types("\r");
+    w.sees(&[
+        "› /start ⎿ The work began.",
+        "It is on branch hx/a-card-for-ana-three.",
+    ]);
+    let card = place.git(&["show", "hx/a-card-for-ana-three:card.txt"]);
+    assert_eq!(card, "A boat.\nTwo boats.\nThe sea.\nMum");
+    let (state, goal) = place.with_ledger(|l| load_charter(l, GOAL));
+    assert_eq!(state, CharterState::Active);
+    assert_eq!(goal, "# A card for Ana\n\nThree lines about boats.\n");
+    // One session stayed for the whole talk, and could start nothing.
+    let mut keepers = place.with_ledger(sessions);
+    keepers.retain(|s| s.task.is_none());
+    assert_eq!(keepers[0].end, Some(SessionEnd::Stopped));
+    let why = keepers[1].why.as_deref();
+    assert_eq!(why, Some("the owner has started the goal"));
+    let home = place.home();
+    let work = place.root().join("work");
+    let own = work.join(home.strip_prefix(place.root().join("goals")).unwrap());
+    let refused = fs::read_to_string(own.join("keeper/refused")).unwrap();
+    assert!(refused.contains("the work has not begun"), "{refused}");
+    ends_it(&place, w);
+}
+
+/// The owner changes the goal in the middle of the work. The workers stop, what is measured is measured
+/// to its end, and the work goes on from what is there.
+#[test]
+fn a_goal_is_changed_and_nothing_that_was_measured_is_lost() {
+    let place = Place::new("change");
+    let mut w = walk(&place, "change", &["ChatGPT"]);
+    w.sees(&["1 worker is on it."]);
+    let port = port_of(&mut w);
+    let is_online = || place.page(&port) == "The page is online.\n";
+    place.until("the page is online", is_online);
+    let is_measured = || place.with_ledger(calls).iter().any(|c| c.end.is_some());
+    place.until("a call", || !place.with_ledger(calls).is_empty());
+    place.until("the first worker is done", || {
+        let all = place.with_ledger(sessions);
+        let mut live = all.iter().filter(|s| s.state == SessionState::Started);
+        live.next().is_some_and(|s| s.task.as_deref() == Some("t2")) && live.next().is_none()
+    });
+
+    // One finds it with the first letter.
+    w.types("/");
+    w.sees(&[
+        "/goal stops the workers, and we change the goal together",
+        "Measurements and instruments stay.",
+        "enter write it out",
+    ]);
+    w.types("\r");
+    w.sees(&["enter change the goal"]);
+    w.types("\r");
+    w.sees(&[
+        "› /goal ⎿ The work stopped. Measurements and instruments stay.",
+        "It is your turn. Tell me what should change.",
+        "Goal Make the answer cost less time",
+        "/start go on with the work",
+    ]);
+    let live = |s: &hx_core::keeper::Session| s.state == SessionState::Started;
+    place.until("nobody is at work", || {
+        !place.with_ledger(sessions).iter().any(live)
+    });
+    assert_eq!(place.ends("t2")[0].1, SessionEnd::Stopped);
+    let kept = |id: &str| place.with_ledger(versions).iter().any(|v| v.id == id);
+    place.until("its work is kept", || kept("t2.1"));
+
+    // The call goes on to its end, and wakes nobody.
+    assert!(!is_measured() && is_online());
+    let before = place.with_ledger(sessions).len();
+    fs::write(place.top().join("home/machine-is-on"), "").unwrap();
+    place.until("the result", is_measured);
+    assert_eq!(place.results("t1.1"), [("o1".into(), "41 steps".into())]);
+    w.sees(&["It is your turn. Tell me what should change."]);
+    assert_eq!(place.with_ledger(sessions).len(), before);
+
+    w.types("It has to be even.\r");
+    w.sees(&[
+        "● The 41 steps still count for the time.",
+        "It is your turn.",
+        "Goal, changed Make the answer",
+    ]);
+    let (state, _) = place.with_ledger(|l| load_charter(l, GOAL));
+    assert_eq!(state, CharterState::Draft);
+    // The talk is there again when the window was closed.
+    w.chooses("Leave");
+    assert!(w.hx.wait().unwrap().success());
+    let mut w = Window::open(&place);
+    w.sees(&[
+        "● The 41 steps still count",
+        "Goal, changed Make the answer",
+    ]);
+    w.types("/start");
+    w.sees(&["/start goes on with the goal as it stands now"]);
+    w.types("\r");
+    w.sees(&[
+        "› /start ⎿ The work goes on.",
+        "It is in the folder shop-make-the-answer-cost-less.",
+    ]);
+    let goal = "Make the answer cost less time on the big machine.\n\nIt has to be even.\n";
+    let started = (CharterState::Active, goal.to_string());
+    assert_eq!(place.with_ledger(|l| load_charter(l, GOAL)), started);
+    let folder = place.top().join("shop-make-the-answer-cost-less");
+    assert_eq!(fs::read_to_string(folder.join("answer")).unwrap(), "40\n");
+    assert_eq!(place.results("t3.1"), [("o1".into(), "40 steps".into())]);
+
+    // Who changes their mind types two words, and all is as it was.
+    w.types("/goal\r");
+    w.sees(&["It is your turn. Tell me what should change."]);
+    w.types("/start\r");
+    w.sees_no_more("It is your turn.");
+    w.sees(&["It is in the folder shop-make-the-answer-cost-less."]);
+    assert_eq!(place.with_ledger(|l| load_charter(l, GOAL)), started);
+    let all = place.with_ledger(versions);
+    assert_eq!(all.iter().filter(|v| v.id == "t0").count(), 1);
+    assert!(is_online());
+    ends_it(&place, w);
+}
+
 /// The words, the image and the name of the file arrive together, and nothing else does.
 #[test]
 fn a_goal_begins_with_an_image_and_the_name_of_a_file() {
@@ -757,6 +905,7 @@ fn a_goal_begins_with_an_image_and_the_name_of_a_file() {
     let picture = place.top().join("a sketch.png");
     fs::write(&picture, "picture").unwrap();
     let mut w = connect(&place, &[]);
+    w.types("/start ");
     let drops = |w: &mut Window| {
         let path = picture.display().to_string().replace(' ', "\\ ");
         w.types(&format!("\x1b[200~{path}\x1b[201~"));
@@ -769,10 +918,10 @@ fn a_goal_begins_with_an_image_and_the_name_of_a_file() {
     w.types("a story as in @ftry");
     w.sees(&["enter select", "first-try.txt"]);
     w.types("\r");
-    w.sees(&["enter start"]);
+    w.sees(&["enter begin the work"]);
     w.types("\r");
     let said = "[image 1], a story as in @first-try.txt";
-    w.sees(&["Chat", said]);
+    w.sees(&["Chat", &format!("› {said}")]);
     let (_, goal) = place.with_ledger(|l| load_charter(l, GOAL));
     assert_eq!(goal, said);
     let kept = fs::read_dir(place.home().join("images")).unwrap();
@@ -787,8 +936,8 @@ fn a_goal_begins_with_an_image_and_the_name_of_a_file() {
 fn an_account_is_removed() {
     let place = Place::new("text");
     let mut w = connect(&place, &[]);
-    w.chooses("Accounts");
-    w.sees(&["space turn off"]);
+    w.clicks("Accounts");
+    w.sees(&["space turn off", "esc back"]);
     adds(&mut w, "Claude", 2);
     let accounts = place.root().join("accounts");
     assert!(accounts.join("claude-2/signed-in").exists());
@@ -809,7 +958,7 @@ fn an_account_is_removed() {
     let has_address = |file: &Path| fs::read_to_string(file).unwrap().contains("me@");
     assert!(!has_address(&names) && !has_address(&accounts.join("claude-2.json")));
     w.types("\x1b");
-    w.sees(&["What do you want?"]);
+    w.sees(&[FIRST_WORDS]);
     w.chooses("Leave");
     assert!(w.hx.wait().unwrap().success());
 }
@@ -827,12 +976,12 @@ fn a_text_needs_no_instrument() {
     w.types("\x1b[B\x1b[C");
     w.sees(&["Effort ‹ low ›"]);
     w.types("\r");
-    w.sees(&["Keeper: Claude, big, low."]);
+    w.sees(&["Settings Keeper Claude, big, low"]);
     say_goal(&mut w, "text");
     // The terminal says that the owner looks: nothing calls them.
     w.types("\x1b[I");
     let looks = || place.home().join("looked-at").exists();
-    w.sees(&["Chat Workers"]);
+    w.sees(&["› Write a short story about a lighthouse"]);
     place.until("the sign of the window", looks);
     w.sees(&[
         "It is in the folder shop-write-a-short-story-about.",

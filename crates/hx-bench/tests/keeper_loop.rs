@@ -34,11 +34,12 @@ use hx_bench::ask::{parse, Reply, Request};
 use hx_bench::common::Result as BenchResult;
 use hx_bench::control::{apply_owner_decision, send_owner_command, OwnerCommand, OwnerDecision};
 use hx_bench::engine::{self, Engine};
-use hx_bench::goal::{is_at_work, start_goal};
+use hx_bench::goal::{is_at_work, open_goal, Opened};
+use hx_bench::images::Images;
 use hx_bench::keeper_loop::{run_goal, wake_reason, KeeperConfig, DISK_LEFT};
 use hx_bench::notices::{end_look, note_look, turn, Notify};
 use hx_core::keeper::*;
-use hx_core::{load_charter, record_charter, CharterState, Ledger};
+use hx_core::{load_charter, record_charter, reopen_charter, start_charter, CharterState, Ledger};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -312,6 +313,15 @@ fn program(file: &Path, text: &str) {
 
 impl Rig {
     fn new(accounts: &[&str]) -> Self {
+        Self::opened(accounts, Opened::Started)
+    }
+
+    /// A goal that the owner and the keeper still work out.
+    fn talked(accounts: &[&str]) -> Self {
+        Self::opened(accounts, Opened::Draft)
+    }
+
+    fn opened(accounts: &[&str], opened: Opened) -> Self {
         let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
         let tmp = TempDir::new().unwrap();
         let top = fs::canonicalize(tmp.path()).unwrap();
@@ -349,13 +359,33 @@ impl Rig {
             accounts: Mutex::new(accounts.iter().map(account).collect()),
             clock: clock.clone(),
         });
-        Self::goal(Arc::new(tmp), Rc::new(alone), "shop", clock, tools)
+        let (tmp, alone) = (Arc::new(tmp), Rc::new(alone));
+        Self::goal(tmp, alone, "shop", clock, tools, opened)
+    }
+
+    /// A draft in another project after that rig. This account can start nothing for an hour.
+    fn draft_beside(before: Self, project: &str, closed: &str) -> Self {
+        let (clock, tools) = (before.clock.clone(), before.tools.clone());
+        let (tmp, alone) = (before.tmp.clone(), before.alone.clone());
+        drop(before);
+        let r = Self::goal(tmp, alone, project, clock, tools, Opened::Draft);
+        if r.tools
+            .accounts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|a| a.id == closed)
+        {
+            r.close_account(closed, "", r.clock.now() + Duration::hours(1));
+        }
+        r
     }
 
     /// Another goal of the same owner, with the same accounts.
     fn beside(&self, project: &str) -> Self {
         let (clock, tools) = (self.clock.clone(), self.tools.clone());
-        Self::goal(self.tmp.clone(), self.alone.clone(), project, clock, tools)
+        let (tmp, alone) = (self.tmp.clone(), self.alone.clone());
+        Self::goal(tmp, alone, project, clock, tools, Opened::Started)
     }
 
     fn goal(
@@ -364,12 +394,14 @@ impl Rig {
         project: &str,
         clock: Arc<TestClock>,
         tools: Arc<FakeTools>,
+        opened: Opened,
     ) -> Self {
         let top = fs::canonicalize(tmp.path()).unwrap();
         let (root, project) = (top.join("root"), top.join(project));
         write(&project, "n", "4\n");
         write(&project, ".gitignore", "cache/\n");
-        let home = start_goal(&root, &project, "Make it better.").unwrap();
+        let words = "Make it better.";
+        let home = open_goal(&root, &project, words, &Images::new(), opened).unwrap();
         let work = root
             .join("work")
             .join(home.strip_prefix(root.join("goals")).unwrap());
@@ -499,7 +531,9 @@ impl Rig {
     fn sends(&mut self, session: &Session, line: &[&str]) -> PathBuf {
         let words: Vec<String> = line.iter().map(|w| w.to_string()).collect();
         let folder = self.folder(session);
-        let id = format!("{}-7", Utc::now().timestamp_nanos_opt().unwrap());
+        let nanos = Utc::now().timestamp_nanos_opt().unwrap();
+        // hx looks whether the one who asks is still there: here that is the test.
+        let id = format!("{nanos}-{}", std::process::id());
         let request = Request {
             id: id.clone(),
             ask: parse(&words).unwrap(),
@@ -789,6 +823,1102 @@ fn group_in(dir: &Path) -> u32 {
     leader["group"].as_u64().unwrap() as u32
 }
 
+// --- the talk before the start --------------------------------------------------------------------
+
+impl Rig {
+    /// The keeper waits for the owner, who writes this. What the wait prints, with the real client.
+    fn answers(&mut self, keeper: &Session, text: &str) -> String {
+        let mut asking = Command::new(self.folder(keeper).join("ask"));
+        let asking = asking.args(["wait", "owner"]).stdout(Stdio::piped());
+        let asking = asking.spawn().unwrap();
+        let sign = self.home.join("owners-turn");
+        self.until("the keeper waits", |_| sign.exists());
+        self.owner_says(text);
+        let asking = std::thread::spawn(move || asking.wait_with_output().unwrap());
+        self.until("it hears the owner", |_| asking.is_finished());
+        assert!(!sign.exists());
+        String::from_utf8(asking.join().unwrap().stdout).unwrap()
+    }
+
+    fn starts_it(&mut self, goal: &str, text: Option<&str>) -> Result<String, String> {
+        let (goal, text) = (goal.to_string(), text.map(str::to_string));
+        self.owner(OwnerDecision::Start { goal, text })
+    }
+
+    fn goal_file(&self) -> Option<String> {
+        fs::read_to_string(self.work.join("keeper/goal.md")).ok()
+    }
+}
+
+#[test]
+fn before_the_start_the_keeper_only_talks() {
+    let mut r = Rig::talked(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    assert_eq!(keeper.why.as_deref(), Some("the owner wrote"));
+    let prompt = r.prompt(&keeper);
+    for part in [
+        "owner: Make it better.\n",
+        "`goal.md`",
+        "./ask wait owner",
+        "`/start`",
+        "Do not fake numbers",
+        &r.project.display().to_string(),
+    ] {
+        assert!(prompt.contains(part), "no {part} in {prompt}");
+    }
+    for part in [
+        "The goal: ",
+        "./ask task",
+        "./ask run",
+        "./ask give",
+        "instruments/",
+    ] {
+        assert!(!prompt.contains(part), "{part} in {prompt}");
+    }
+    // Nothing is copied before the work begins.
+    assert!(!r.work.join("keeper/project").exists());
+    assert_eq!(versions(r.l()).unwrap(), []);
+
+    let lines: [&[&str]; 7] = [
+        &["task", "Write it."],
+        &["run", "bench"],
+        &["instrument", "bench", "It counts."],
+        &["give", "t0", "Here."],
+        &["status", "Half is done."],
+        &["stop", "t1", "wrong"],
+        &["stop", "c1", "wrong"],
+    ];
+    for line in lines {
+        let why = r.is_refused(&keeper, line);
+        assert!(why.contains("the owner types /start"), "{line:?}: {why}");
+    }
+    assert!(r.asks(&keeper, &["look"]).contains("claude-1"));
+    r.asks(&keeper, &["say", "What is wrong with it?"]);
+    r.asks(&keeper, &["wait", "12h"]);
+    assert!(r.asks(&keeper, &["keeper", "claude"]).contains("claude"));
+    assert_eq!(tasks(r.l()).unwrap(), []);
+}
+
+/// One session hears one answer after the other. Meanwhile it is the owner's turn, and nothing holds
+/// up the computer.
+#[test]
+fn the_keeper_stays_in_the_talk() {
+    let mut r = Rig::talked(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    assert!(r.sup().keeps_awake());
+    r.asks(&keeper, &["say", "Faster or smaller?"]);
+    assert_eq!(
+        r.answers(&keeper, "Faster."),
+        "The owner wrote: \"Faster.\"\n"
+    );
+    assert!(r.sup().keeps_awake());
+    r.asks(&keeper, &["say", "How fast?"]);
+    // What was written before it waits is there at once.
+    r.owner_says("Twice.");
+    let twice = "The owner wrote: \"Twice.\"";
+    assert_eq!(r.asks(&keeper, &["wait", "owner"]), twice);
+    // The answer lies there and nobody has read it: the tool had ended the command. The next one says
+    // it again.
+    assert_eq!(r.asks(&keeper, &["wait", "owner"]), twice);
+    let inbox = r.folder(&keeper).join("inbox");
+    for answer in fs::read_dir(&inbox).unwrap() {
+        fs::remove_file(answer.unwrap().path()).unwrap();
+    }
+
+    // Two hours of silence would end any other keeper. Here half an hour is enough, and it is told.
+    let answer = r.sends(&keeper, &["wait", "owner"]);
+    assert!(!answer.exists() && !r.sup().keeps_awake());
+    r.pass(28);
+    assert!(!answer.exists());
+    r.pass(4);
+    let said = fs::read_to_string(&answer).unwrap();
+    assert!(said.contains("nobody has written for 30 minutes"), "{said}");
+    r.end(&keeper, "");
+    // It has heard all of it: nothing starts another one before they write.
+    r.pass(3);
+    assert_eq!(r.keeper(), None);
+    r.owner_says("Still there?");
+    r.tick();
+    let next = r.keeper().unwrap();
+    assert_eq!(next.why.as_deref(), Some("the owner wrote"));
+    let talk = "you: How fast?\nowner: Twice.\nowner: Still there?\n";
+    assert!(r.prompt(&next).contains(talk));
+}
+
+/// The keeper answers and waits in one command, and reads what that printed when all of it is over.
+#[test]
+fn what_was_written_meanwhile_ends_the_wait() {
+    let mut r = Rig::talked(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.owner_says("And in blue.");
+    let looked = r.client(&keeper, &["look", "claude-1"], "").stdout;
+    assert!(!String::from_utf8(looked).unwrap().contains("in blue"));
+    let both = "./ask say 'Faster or smaller?' && ./ask wait owner";
+    let mut asking = Command::new("/bin/sh");
+    asking.args(["-c", both]).current_dir(r.folder(&keeper));
+    let asking = asking.stdout(Stdio::piped()).spawn().unwrap();
+    let asking = std::thread::spawn(move || asking.wait_with_output().unwrap());
+    r.until("it hears the owner", |_| asking.is_finished());
+    let said = String::from_utf8(asking.join().unwrap().stdout).unwrap();
+    assert_eq!(said, "said\nThe owner wrote: \"And in blue.\"\n");
+    // Before the start there is no worker to give a picture to.
+    write(&r.home, "images/1.png", "x");
+    let said = r.answers(&keeper, "Like [image 1].");
+    assert!(said.ends_with("Open it to see it.\n"), "{said}");
+}
+
+/// Nobody answers in the place of the keeper that was picked, also when one is there and waits.
+#[test]
+fn a_keeper_that_waits_makes_room_for_the_one_that_was_picked() {
+    let mut r = Rig::talked(&["claude-1", "codex-1"]);
+    r.tick();
+    let pick = |r: &Rig, who: &str| {
+        let (who, at) = (Some(who.to_string()), r.clock.now());
+        *r.tools.choice.lock().unwrap() = Some(KeeperChoice { who, at });
+    };
+    let next = |r: &mut Rig, text: &str| {
+        r.tick();
+        assert_eq!(r.keeper(), None);
+        r.pass(1);
+        assert_eq!(r.keeper(), None, "nobody has written");
+        r.owner_says(text);
+        r.tick();
+        let keeper = r.keeper().unwrap();
+        assert_eq!(keeper.why.as_deref(), Some("the owner wrote"));
+        keeper
+    };
+    let first = r.keeper().unwrap();
+    let other = match first.account.as_str() {
+        "claude-1" => "codex-1",
+        _ => "claude-1",
+    };
+    pick(&r, other);
+    r.pass(1);
+    assert!(r.keeper().is_some(), "it is still thinking");
+    r.sends(&first, &["wait", "owner"]);
+    let second = next(&mut r, "And who are you?");
+    assert_eq!(second.account, other);
+
+    // The keeper names another one itself.
+    r.sends(&second, &["wait", "owner"]);
+    r.pass(1);
+    assert_eq!(r.keeper().unwrap().id, second.id);
+    r.answers(&second, "Let the other one do it.");
+    r.asks(&second, &["keeper", &first.account]);
+    r.sends(&second, &["wait", "owner"]);
+    let third = next(&mut r, "Hello?");
+    assert_eq!(third.account, first.account);
+
+    // Its account is turned off, and what runs there may end by itself.
+    *r.tools.choice.lock().unwrap() = None;
+    let off = |a: &mut Account| a.selected = false;
+    r.tools.change(&third.account, &mut { off }).unwrap();
+    r.sends(&third, &["wait", "owner"]);
+    r.tick();
+    assert_eq!(r.keeper(), None);
+}
+
+/// Whatever ends a keeper that waits, the next one starts when the owner writes and not before.
+#[test]
+fn nobody_answers_twice_when_the_wait_is_cut_off() {
+    let mut r = Rig::talked(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.answers(&keeper, "Faster.");
+    r.asks(&keeper, &["say", "How fast?"]);
+    r.sends(&keeper, &["wait", "owner"]);
+    for _ in 0..2 {
+        r.start();
+        r.pass(2);
+        assert_eq!(r.keeper(), None);
+        assert!(!r.sup().keeps_awake());
+    }
+    r.owner_says("Twice.");
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    assert_eq!(keeper.why.as_deref(), Some("the owner wrote"));
+    r.sends(&keeper, &["wait", "owner"]);
+    r.stop();
+    r.sup = None;
+    let on = send_owner_command(&r.home, OwnerCommand::Resume, StdDuration::ZERO);
+    assert!(on.unwrap().ok);
+    r.start();
+    r.pass(1);
+    assert_eq!(r.keeper(), None);
+
+    // What came while no engine ran is new.
+    r.owner_says("Three times.");
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.sends(&keeper, &["wait", "owner"]);
+    r.sup = None;
+    let say = OwnerDecision::Say {
+        text: "Four times.".to_string(),
+        instead_of: None,
+    };
+    let say = OwnerCommand::Decide { decision: say };
+    assert!(
+        send_owner_command(&r.home, say, StdDuration::ZERO)
+            .unwrap()
+            .ok
+    );
+    r.start();
+    r.tick();
+    assert_eq!(r.keeper().unwrap().why.as_deref(), Some("the owner wrote"));
+}
+
+/// The tool of the keeper has a limit of its own for a command. Then the keeper goes on, and it is not
+/// the turn of the owner.
+#[test]
+fn a_wait_that_was_broken_off_is_none() {
+    let mut r = Rig::talked(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let mut asking = Command::new(r.folder(&keeper).join("ask"));
+    let mut asking = asking.args(["wait", "owner"]).spawn().unwrap();
+    let sign = r.home.join("owners-turn");
+    r.until("the keeper waits", |_| sign.exists());
+    assert!(!r.sup().keeps_awake());
+    asking.kill().unwrap();
+    asking.wait().unwrap();
+    r.tick();
+    assert!(!sign.exists() && r.sup().keeps_awake());
+    assert_eq!(r.answers(&keeper, "Red."), "The owner wrote: \"Red.\"\n");
+}
+
+#[test]
+fn what_nobody_has_read_starts_the_next_keeper() {
+    let mut r = Rig::talked(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.owner_says("Faster.");
+    r.asks(&keeper, &["wait", "owner"]);
+    r.end(&keeper, "");
+    r.tick();
+    assert_eq!(r.keeper().unwrap().why.as_deref(), Some("the owner wrote"));
+}
+
+#[test]
+fn the_owner_starts_the_goal_that_they_saw() {
+    let mut r = Rig::talked(&["claude-1"]);
+    r.tick();
+    let talked = r.keeper().unwrap();
+    r.asks(&talked, &["say", "Faster?"]);
+    write(&r.work, "keeper/notes.md", "it is slow in one place");
+    write(&r.work, "keeper/goal.md", "# Later than what they saw");
+    r.sends(&talked, &["wait", "owner"]);
+    // The project has changed since the talk began.
+    write(&r.project, "n", "5\n");
+    assert!(r.starts_it(" ", None).is_err());
+    r.starts_it("# Twice as fast", Some("Yes, and small."))
+        .unwrap();
+    assert!(r.starts_it("# Again", None).is_err());
+    r.tick();
+
+    let keeper = r.keeper().unwrap();
+    assert_ne!(keeper.id, talked.id);
+    assert_eq!(r.sessions()[0].end, Some(SessionEnd::Stopped));
+    assert_eq!(
+        keeper.why.as_deref(),
+        Some("the owner has started the goal")
+    );
+    let prompt = r.prompt(&keeper);
+    let talk = "The goal: # Twice as fast\n\nowner: Make it better.\nyou: Faster?\n\
+        owner: Yes, and small.\n(Here the owner started the work. What counts is the goal at the top,";
+    assert!(prompt.contains(talk), "{prompt}");
+    assert!(prompt.contains("./ask task"));
+    assert_eq!(load_charter(r.l(), GOAL).unwrap().1, "# Twice as fast");
+    let own = r.work.join("keeper");
+    let read = |file: &str| fs::read_to_string(own.join(file)).unwrap();
+    assert_eq!(read("project/n"), "5\n");
+    assert_eq!(read("notes.md"), "it is slow in one place");
+    let refused = r.is_refused(&keeper, &["wait", "owner"]);
+    assert!(refused.contains("the work has begun"), "{refused}");
+    r.asks(&keeper, &["task", "Write it."]);
+    r.tick();
+    assert!(r.worker("t1").is_some());
+
+    // Nobody goes back to before the start, and the goal can be put in other words.
+    let gone = r.owner_goes_back("n1", "Make it red.");
+    assert_eq!(gone.unwrap_err(), "That is no longer part of the talk.");
+    r.end_keeper();
+    r.owner_says("Is it done?");
+    r.owner_goes_back(GOAL, "Three times as fast.").unwrap();
+    r.tick();
+    let prompt = r.prompt(&r.keeper().unwrap());
+    let talk = "The goal: Three times as fast.\n\nowner: Make it better.\n";
+    assert!(prompt.contains(talk), "{prompt}");
+    assert!(prompt.contains("owner: Yes, and small.") && !prompt.contains("Is it done?"));
+    assert_eq!(read("notes.md"), "it is slow in one place");
+}
+
+/// Whatever is in the way, the start is on record or the owner hears that it is not.
+#[test]
+fn no_start_is_lost() {
+    // The keeper was stopped, and the goal too.
+    let mut r = Rig::talked(&["claude-1"]);
+    r.tick();
+    let now = r.clock.now();
+    r.sup().interrupt_keeper(now).unwrap();
+    r.tick();
+    assert_eq!(r.keeper(), None);
+    r.stop();
+    let home = r.home.clone();
+    let start = OwnerCommand::Decide {
+        decision: OwnerDecision::Start {
+            goal: "Make it better.".to_string(),
+            text: None,
+        },
+    };
+    let sent = std::thread::spawn({
+        let start = start.clone();
+        move || send_owner_command(&home, start, StdDuration::from_secs(30)).unwrap()
+    });
+    r.until("it is started", |_| sent.is_finished());
+    assert!(sent.join().unwrap().ok);
+    assert!(!r.home.join("STOP").exists());
+    r.tick();
+    let why = r.keeper().unwrap().why.unwrap();
+    assert_eq!(why, "the owner has started the goal");
+
+    // Nobody can be the keeper, and no engine runs: the next one begins with it.
+    let mut r2 = Rig::draft_beside(r, "other", "claude-1");
+    r2.sup = None;
+    assert!(
+        send_owner_command(&r2.home, start.clone(), StdDuration::ZERO)
+            .unwrap()
+            .ok
+    );
+    r2.start();
+    r2.tick();
+    assert_eq!(r2.keeper(), None);
+    r2.pass(61);
+    assert!(r2.keeper().is_some());
+
+    // The project is gone: then nothing has begun, and the next try can work.
+    let mut r3 = Rig::draft_beside(r2, "third", "none");
+    let away = r3.project.with_file_name("away");
+    fs::rename(&r3.project, &away).unwrap();
+    let why = r3.starts_it("Make it better.", Some("Now.")).unwrap_err();
+    assert!(why.contains("The work has not begun."), "{why}");
+    assert!(is_draft(r3.l()).unwrap() && messages(r3.l()).unwrap().len() == 1);
+    fs::rename(&away, &r3.project).unwrap();
+    r3.starts_it("Make it better.", Some("Now.")).unwrap();
+}
+
+/// The goal goes back with the notes, also when one session has heard all of it.
+#[test]
+fn a_talk_can_go_back_to_each_answer() {
+    let mut r = Rig::talked(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    for (goal, answer) in [("red", "Red."), ("large", "Large."), ("cheap", "Cheap.")] {
+        r.answers(&keeper, answer);
+        write(&r.work, "keeper/goal.md", goal);
+    }
+    r.owner_goes_back("n3", "Small.").unwrap();
+    r.tick();
+    assert_eq!(r.goal_file().as_deref(), Some("red"));
+    let next = r.keeper().unwrap();
+    assert_ne!(next.id, keeper.id);
+    let prompt = r.prompt(&next);
+    let talk = "owner: Make it better.\nowner: Red.\nowner: Small.\n";
+    assert!(
+        prompt.contains(talk) && !prompt.contains("Large."),
+        "{prompt}"
+    );
+    // What the keeper has not heard yet has changed nothing.
+    write(&r.work, "keeper/goal.md", "red and small");
+    r.owner_says("Larg.");
+    r.tick();
+    r.owner_goes_back("n6", "Large.").unwrap();
+    r.tick();
+    assert_eq!(r.goal_file().as_deref(), Some("red and small"));
+    // Nor has what came after the last one was told to end.
+    let last = r.keeper().unwrap();
+    write(&r.work, "keeper/goal.md", "red and large");
+    r.sends(&last, &["wait", "owner"]);
+    r.pass(31);
+    r.owner_says("Chep.");
+    r.end(&last, "");
+    r.tick();
+    assert_ne!(r.keeper().unwrap().id, last.id);
+    r.owner_goes_back("n8", "Cheap.").unwrap();
+    r.tick();
+    assert_eq!(r.goal_file().as_deref(), Some("red and large"));
+
+    r.owner_goes_back("n1", "Make it worse.").unwrap();
+    r.tick();
+    assert_eq!(r.goal_file(), None);
+    assert_eq!(talk_of(&r), ["Make it worse."]);
+    assert!(r.owner_goes_back(GOAL, "x").is_err());
+}
+
+fn talk_of(r: &Rig) -> Vec<String> {
+    let all = talk(r.l()).unwrap();
+    assert_eq!(all.goal, all.messages[0].text);
+    all.messages.into_iter().map(|m| m.text).collect()
+}
+
+/// A draft is one open goal like any other: it is found again, and it can be ended.
+#[test]
+fn a_draft_ends_when_the_owner_wants_something_new() {
+    let mut r = Rig::talked(&["claude-1"]);
+    r.tick();
+    r.start();
+    let find = |r: &Rig| hx_bench::goal::find_goal(&r.root(), &r.project).unwrap();
+    assert_eq!(find(&r), Some(r.home.clone()));
+    r.tick();
+    let why = r.keeper().unwrap().why.unwrap();
+    assert_eq!(why, "the owner wrote; your last session was cut off");
+    r.owner(OwnerDecision::End).unwrap();
+    r.tick();
+    assert!(r.live().is_empty() && r.is_over());
+    assert_eq!(find(&r), None);
+    assert_eq!(load_charter(r.l(), GOAL).unwrap().0, CharterState::Ended);
+}
+
+// --- the talk after the start ----------------------------------------------------------------------
+
+/// Why a task is over that was at work when the owner typed `/goal`.
+const FOR_THE_GOAL: &str = "the owner stopped the work to change the goal";
+
+impl Rig {
+    /// `/goal`, with these words if there are any.
+    fn opens_it_again(&mut self, text: Option<&str>) -> Result<String, String> {
+        let text = text.map(str::to_string);
+        self.owner(OwnerDecision::Goal { text })
+    }
+
+    /// The states of all tasks.
+    fn states(&self) -> Vec<TaskState> {
+        let all = tasks(self.l()).unwrap();
+        all.into_iter().map(|t| t.state).collect()
+    }
+
+    fn lines_of_talk(&self) -> Vec<String> {
+        let all = messages(self.l()).unwrap();
+        all.into_iter().map(|m| m.text).collect()
+    }
+}
+
+/// All agents stop and nothing is lost: the versions, the calls, the instruments and the notes.
+#[test]
+fn the_owner_changes_a_goal_during_the_work() {
+    let mut r = Rig::new(&["claude-1", "codex-1"]);
+    r.close_account("codex-1", "", r.clock.now() + Duration::hours(9));
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let go = r.top().join("go");
+    r.instrument(&keeper, "bench", &[("run", &once(&go, "cat n"))]);
+    r.instrument(&keeper, "page", &[("serve", SERVE)]);
+    write(&r.work, "keeper/notes.md", "bench is slow");
+    write(&r.work, "keeper/goal.md", "of an older talk");
+    r.asks(&keeper, &["task", "First."]);
+    r.asks(
+        &keeper,
+        &["task", "Second.", "--from", "t0", "--model", "codex"],
+    );
+    let worker = r.worker("t1").unwrap();
+    write(&r.folder(&worker), "project/n", "5\n");
+    r.runs(&worker, &["--version", ".", "bench"]);
+    r.runs(&worker, &["bench", "late"]);
+    write(&r.folder(&worker), "project/half", "half");
+    assert_eq!(r.service_says("page", "hello"), "it is up");
+    let page = group_in(&r.service_dir("page"));
+    // In the middle of a request: nothing is done for them any more.
+    let request = |line: &[&str]| {
+        let words: Vec<String> = line.iter().map(|w| w.to_string()).collect();
+        let id = format!("1-{}", std::process::id());
+        let ask = parse(&words).unwrap();
+        serde_json::to_string(&Request { id, ask }).unwrap()
+    };
+    let name = format!("outbox/1-{}.json", std::process::id());
+    write(&r.folder(&worker), &name, &request(&["run", "bench"]));
+    let task = request(&["task", "Third.", "--from", "t0"]);
+    write(&r.folder(&keeper), &name, &task);
+
+    r.opens_it_again(None).unwrap();
+    // The window shows the goal at once, and no task is open.
+    assert_eq!(r.goal_file().as_deref(), Some("Make it better."));
+    assert_eq!(r.states(), [TaskState::Stopped; 2]);
+    r.tick();
+    assert_eq!(r.live(), []);
+    assert!(!is_process_group_alive(pid_of(&r, &worker)));
+    let ended = r.sessions();
+    assert!(ended.iter().all(|s| s.end == Some(SessionEnd::Stopped)));
+    assert_eq!(r.states(), [TaskState::Stopped; 2]);
+    assert_eq!(r.task("t1").why.as_deref(), Some(FOR_THE_GOAL));
+    assert_eq!(r.version("t1.2").from.as_deref(), Some("t0"));
+    // A call that runs may have been given that folder.
+    assert!(r.work.join("t1").exists());
+    assert_eq!(calls(r.l()).unwrap().len(), 2);
+
+    // It is the turn of the owner: nobody is asked, and what runs goes on.
+    r.pass(5);
+    assert_eq!(r.live(), []);
+    assert!(r.call("c1").end.is_none() && r.sup().keeps_awake());
+    assert_eq!(group_in(&r.service_dir("page")), page);
+    let line = r.opens_it_again(None).unwrap_err();
+    assert_eq!(line, "We are already working out the goal.");
+
+    r.owner_says("It has to be small, not fast.");
+    r.tick();
+    let talks = r.keeper().unwrap();
+    assert_eq!(talks.why.as_deref(), Some("the owner wrote"));
+    let prompt = r.prompt(&talks);
+    for part in [
+        "was stopped to be changed",
+        "Until then it was:\n  Make it better.\n  The calls up to c2 were made for that.)\nowner: It has",
+        "These tasks were stopped: t1 (its work is t1.2), t2 (nothing was kept).",
+        "What was measured up to c2 was for the goal of that time.",
+        "tell the owner which results still count, and which instruments have to change",
+        "./ask stop c7",
+    ] {
+        assert!(prompt.contains(part), "no {part} in {prompt}");
+    }
+    assert!(!prompt.contains("./ask task") && !prompt.contains("is not started yet"));
+    let notes = fs::read_to_string(r.work.join("keeper/notes.md")).unwrap();
+    assert_eq!(notes, "bench is slow");
+    // It can look at what is there, and start nothing.
+    assert!(r.work.join("keeper/project/half").metadata().is_err());
+    assert!(r.asks(&talks, &["look", "t1"]).contains("version t1.2"));
+    let lines: [&[&str]; 6] = [
+        &["task", "Go on.", "--from", "t1.2"],
+        &["run", "bench"],
+        &["instrument", "bench", "It counts."],
+        &["give", "t1", "Here."],
+        &["stop", "t1", "wrong"],
+        &["status", "Half is done."],
+    ];
+    for line in lines {
+        let why = r.is_refused(&talks, line);
+        assert!(
+            why.contains("until the owner types /start"),
+            "{line:?}: {why}"
+        );
+    }
+    assert_eq!(
+        r.asks(&talks, &["stop", "c2", "not needed"]),
+        "c2 is stopped"
+    );
+    r.sends(&talks, &["wait", "owner"]);
+    fs::write(&go, "").unwrap();
+    assert_eq!(r.ended("c1"), ("ended".to_string(), "5".to_string()));
+    r.pass(1);
+    assert_eq!(r.keeper().unwrap().id, talks.id, "nobody is started for it");
+    assert!(!r.work.join("t1").exists());
+    assert!(r.asks(&talks, &["look", "c1"]).contains(": ended\n"));
+
+    // The versions stay as they are, and so does the first one.
+    let t0 = r.version("t0");
+    write(&r.project, "n", "9\n");
+    r.starts_it("Make it small.", Some("That is it.")).unwrap();
+    r.tick();
+    assert_eq!(r.version("t0"), t0);
+    let keeper = r.keeper().unwrap();
+    let why = "the owner has started the goal again; c2 (bench) stopped: not needed; \
+        c1 (bench, t1.1) ended: 5";
+    assert_eq!(keeper.why.as_deref(), Some(why));
+    let prompt = r.prompt(&keeper);
+    for part in [
+        "The goal: Make it small.\n",
+        "Until then it was:\n  Make it better.\n",
+        "owner: That is it.\n(Here the owner started the work. What counts",
+        "t1 (its work is t1.2), t2 (nothing was kept). None of them goes on by itself",
+        "look which results still count",
+    ] {
+        assert!(prompt.contains(part), "no {part} in {prompt}");
+    }
+    r.asks(&keeper, &["task", "Go on.", "--from", "t1.2"]);
+    r.tick();
+    let project = r.folder(&r.worker("t3").unwrap()).join("project");
+    let read = |file: &str| fs::read_to_string(project.join(file)).unwrap();
+    assert_eq!((read("n"), read("half")), ("5\n".into(), "half".into()));
+    assert_eq!(group_in(&r.service_dir("page")), page);
+    // Later the notes know it, and where the talk turned stays in sight.
+    r.end(&keeper, "");
+    r.owner_says("How is it?");
+    r.tick();
+    let next = r.keeper().unwrap();
+    assert_eq!(next.why.as_deref(), Some("the owner wrote"));
+    let prompt = r.prompt(&next);
+    assert!(!prompt.contains("These tasks were stopped"), "{prompt}");
+    assert!(prompt.contains("The calls up to c2 were made for that."));
+}
+
+/// With the same goal the work goes on, however often and however fast the owner turns around. No
+/// worker resumes by itself.
+#[test]
+fn an_unchanged_goal_goes_on() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.open(&[&["First."]]);
+    let worker = r.worker("t1").unwrap();
+    write(&r.folder(&worker), "project/half", "half");
+    for _ in 0..3 {
+        // Both before the engine has made a pass.
+        r.opens_it_again(None).unwrap();
+        r.starts_it("Make it better.\n", None).unwrap();
+    }
+    r.tick();
+    assert_eq!(r.worker("t1"), None);
+    assert_eq!(r.states(), [TaskState::Stopped]);
+    assert_eq!(r.version("t1.1").task, "t1");
+    let keeper = r.keeper().unwrap();
+    assert_eq!(
+        keeper.why.as_deref(),
+        Some("the owner has started the goal again")
+    );
+    let prompt = r.prompt(&keeper);
+    assert!(prompt.contains("has left it as it was"), "{prompt}");
+    assert!(prompt.contains("These tasks were stopped: t1 (its work is t1.1)."));
+    assert_eq!(
+        prompt.matches("(Here the owner stopped the work").count(),
+        3
+    );
+    assert_eq!(
+        prompt.matches("(Here the owner started the work").count(),
+        3
+    );
+    r.pass(3);
+    assert_eq!(r.live(), [keeper]);
+
+    // Another goal, and the same once more before a keeper has dealt with it: it is still another.
+    for _ in 0..2 {
+        r.opens_it_again(None).unwrap();
+        r.starts_it("Make it red.", None).unwrap();
+        r.tick();
+    }
+    let prompt = r.prompt(&r.keeper().unwrap());
+    assert!(
+        prompt.contains("the goal at the top takes its place"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("These tasks were stopped: t1 (its work is t1.1)."));
+}
+
+/// What came at the end of the work and what came during the talk is told after it, and starts nobody
+/// before.
+#[test]
+fn nothing_that_came_before_the_start_is_lost_on_the_keeper() {
+    let mut h = Records::new();
+    h.keeper("w1", "ended", json!({"wake_at": "2026-01-01T00:00:00Z"}));
+    h.task("t1", "ended");
+    h.call("c1", json!({"end": "ended", "line": "4"}));
+    let before = h.why().unwrap();
+    assert!(before.contains("t1 ended; c1 (bench) ended: 4"), "{before}");
+    h.call("c2", json!({}));
+    reopen_charter(&mut h.l, GOAL, "Do it.").unwrap();
+    assert_eq!(h.why(), None);
+    h.call("c2", json!({"end": "ended", "line": "5"}));
+    h.wake("k1", None, "a place is free");
+    assert_eq!(h.why(), None, "nobody has written");
+    h.owner("n1", "Is it enough?");
+    assert_eq!(h.why().as_deref(), Some("the owner wrote"));
+    // One that talks has read all of it: the one that works has to know it too.
+    h.keeper(
+        "w2",
+        "ended",
+        json!({"seen": ["n1", "c1", "c2", "t1", "k1"]}),
+    );
+    assert_eq!(h.why(), None);
+    start_charter(&mut h.l, GOAL, Some("Do more.")).unwrap();
+    let all = "the owner has started the goal again; t1 ended; queue says: a place is free; \
+        c1 (bench) ended: 4; c2 (bench) ended: 5";
+    assert_eq!(h.why().as_deref(), Some(all));
+    // Also over a second talk, until one that works has dealt with it.
+    h.keeper("w3", "limit", json!({}));
+    assert_eq!(h.why(), Some(again(all)));
+    reopen_charter(&mut h.l, GOAL, "Do more.").unwrap();
+    assert_eq!(h.why(), None);
+    start_charter(&mut h.l, GOAL, Some("Do less.")).unwrap();
+    assert_eq!(h.why().as_deref(), Some(all));
+    h.keeper("w4", "ended", json!({}));
+    assert_eq!(h.why().as_deref(), Some(NOTHING));
+}
+
+/// Wherever hx breaks off, the goal is open again with all that belongs to that, or it goes on.
+#[test]
+fn a_crash_while_the_goal_is_opened_again_loses_nothing() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.open(&[&["First."], &["Second.", "--from", "t0"]]);
+    r.tick();
+    for task in ["t1", "t2"] {
+        let worker = r.worker(task).unwrap();
+        write(&r.folder(&worker), "project/half", task);
+    }
+    // Only that it is open is on record.
+    reopen_charter(r.sup().ledger_mut(), GOAL, "Make it better.").unwrap();
+    r.start();
+    assert_eq!(r.states(), [TaskState::Stopped; 2]);
+    r.pass(3);
+    assert_eq!(r.live(), []);
+    assert_eq!(r.states(), [TaskState::Stopped; 2]);
+    for task in ["t1", "t2"] {
+        assert_eq!(r.ends(task), [("claude-1".to_string(), SessionEnd::Lost)]);
+        assert_eq!(r.version(&format!("{task}.1")).task, task);
+        assert!(!r.work.join(task).exists());
+    }
+    // Over a restart it stays the turn of the owner, and the file of the goal as it is.
+    write(&r.work, "keeper/goal.md", "Make it small.");
+    r.start();
+    r.pass(2);
+    assert_eq!(r.live(), []);
+    assert_eq!(r.goal_file().as_deref(), Some("Make it small."));
+    r.starts_it("Make it small.", None).unwrap();
+    r.tick();
+    r.open(&[&["Third.", "--from", "t1.1"]]);
+
+    // The same, and the start comes before the next engine.
+    r.tick();
+    assert!(r.worker("t3").is_some());
+    reopen_charter(r.sup().ledger_mut(), GOAL, "Make it small.").unwrap();
+    r.starts_it("Make it small.", None).unwrap();
+    r.start();
+    r.pass(2);
+    assert_eq!(r.worker("t3"), None);
+    assert_eq!(r.states(), [TaskState::Stopped; 3]);
+    // The sign of a talk that was over says nothing of the keeper that worked.
+    write(&r.home, "owners-turn", "");
+    let keeper = r.keeper().unwrap();
+    r.owner_says("Hello?");
+    let last = messages(r.l()).unwrap().pop().unwrap().id;
+    write(&r.home, "owners-turn", &last);
+    r.start();
+    let lost = r.sessions().into_iter().find(|s| s.id == keeper.id);
+    assert_eq!(lost.unwrap().seen, [""; 0]);
+}
+
+/// Nobody goes back to before a `/goal` or a `/start`, and between them each talk goes back like the
+/// first one.
+#[test]
+fn the_owner_goes_back_only_within_the_present_talk() {
+    let gone = "That is no longer part of the talk.";
+    let mut r = Rig::talked(&["claude-1"]);
+    let notes = |r: &Rig| fs::read_to_string(r.work.join("keeper/notes.md")).unwrap();
+    r.tick();
+    r.starts_it("# Fast", None).unwrap();
+    r.tick();
+    write(&r.work, "keeper/notes.md", "it works");
+    r.end_keeper();
+    r.owner_says("In red.");
+    r.tick();
+    write(&r.work, "keeper/notes.md", "it works in red");
+    // They take it back, and nobody has heard that before the goal is open again.
+    r.owner_goes_back("n2", "In blue.").unwrap();
+    r.opens_it_again(Some("I want something else.")).unwrap();
+    r.tick();
+    assert_eq!(notes(&r), "it works");
+    assert_eq!(r.goal_file().as_deref(), Some("# Fast"));
+    for of in ["n1", "n3", GOAL] {
+        assert_eq!(r.owner_goes_back(of, "x").unwrap_err(), gone);
+    }
+    let talks = r.keeper().unwrap();
+    assert_eq!(talks.why.as_deref(), Some("the owner wrote"));
+    write(&r.work, "keeper/goal.md", "# Small");
+    r.answers(&talks, "And cheap.");
+    write(&r.work, "keeper/goal.md", "# Small and cheap");
+    r.owner_goes_back("n5", "And light.").unwrap();
+    r.tick();
+    assert_eq!(r.goal_file().as_deref(), Some("# Small"));
+    r.owner_goes_back("n4", "Something quite different.")
+        .unwrap();
+    r.tick();
+    assert_eq!(r.goal_file().as_deref(), Some("# Fast"));
+    let talk = ["Make it better.", "In blue.", "Something quite different."];
+    assert_eq!(r.lines_of_talk(), talk);
+
+    r.starts_it("# Different", None).unwrap();
+    assert_eq!(r.owner_goes_back("n7", "x").unwrap_err(), gone);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let why = keeper.why.as_deref();
+    assert_eq!(why, Some("the owner has started the goal again"));
+    write(&r.work, "keeper/notes.md", "different");
+    r.end_keeper();
+    r.owner_says("Is it done?");
+    r.owner_goes_back(GOAL, "# Quite different").unwrap();
+    r.tick();
+    let prompt = r.prompt(&r.keeper().unwrap());
+    assert!(prompt.contains("The goal: # Quite different\n"), "{prompt}");
+    assert!(prompt.contains("Until then it was:\n  # Fast)"));
+    assert!(!prompt.contains("Is it done?") && !prompt.contains("In red."));
+    assert_eq!(notes(&r), "it works");
+    assert_eq!(r.lines_of_talk(), talk);
+    // Opened once more, the goal is what it was last, in the words that took its place.
+    r.opens_it_again(None).unwrap();
+    assert_eq!(r.goal_file().as_deref(), Some("# Quite different"));
+    assert_eq!(r.lines_of_talk(), talk);
+    let now = hx_core::keeper::talk(r.l()).unwrap();
+    assert_eq!(
+        (now.goal.as_str(), now.goal_at),
+        ("# Quite different", None)
+    );
+}
+
+/// Whatever state the goal is in, the owner is heard.
+#[test]
+fn a_goal_is_opened_again_when_it_is_stopped_and_without_an_engine() {
+    let goal = |text: Option<&str>| OwnerCommand::Decide {
+        decision: OwnerDecision::Goal {
+            text: text.map(str::to_string),
+        },
+    };
+    let mut r = Rig::new(&["claude-1"]);
+    r.open(&[&["First."]]);
+    let worker = r.worker("t1").unwrap();
+    write(&r.folder(&worker), "project/half", "half");
+    r.stop();
+    assert_eq!(r.states(), [TaskState::Open]);
+    r.sup = None;
+    let sent = send_owner_command(&r.home, goal(Some("Smaller.")), StdDuration::ZERO);
+    assert!(sent.unwrap().ok);
+    assert!(!r.home.join("STOP").exists());
+    r.start();
+    r.tick();
+    assert_eq!(r.states(), [TaskState::Stopped]);
+    assert!(!r.work.join("t1").exists());
+    assert_eq!(r.keeper().unwrap().why.as_deref(), Some("the owner wrote"));
+    assert_eq!(r.live().len(), 1);
+    // The owner stops the keeper of the talk, and starts all the same.
+    let now = r.clock.now();
+    r.sup().interrupt_keeper(now).unwrap();
+    r.pass(1);
+    assert_eq!(r.live(), []);
+    r.starts_it("Make it smaller.", None).unwrap();
+    r.tick();
+    assert!(r.keeper().is_some());
+
+    // A keeper that they had stopped during the work does not start for a `/goal` alone.
+    let now = r.clock.now();
+    r.sup().interrupt_keeper(now).unwrap();
+    r.owner_says("Wait.");
+    r.opens_it_again(Some("  ")).unwrap();
+    r.pass(2);
+    assert_eq!(r.live(), []);
+    r.owner(OwnerDecision::End).unwrap();
+    r.tick();
+    assert!(r.is_over());
+    assert_eq!(r.opens_it_again(None).unwrap_err(), "This goal is over.");
+}
+
+/// A task that waits for the limit of its account has work in its folder: it is kept too.
+#[test]
+fn a_task_that_waits_for_an_account_is_kept_when_the_goal_is_opened_again() {
+    let mut r = Rig::new(&["claude-1", "codex-1"]);
+    r.open(&[&["First.", "--model", "claude"]]);
+    let worker = r.worker("t1").unwrap();
+    let until = r.clock.now() + Duration::hours(3);
+    r.end_as(&worker, limit(until));
+    assert_eq!(r.task("t1").state, TaskState::Open);
+    write(&r.folder(&worker), "project/late", "late");
+    r.opens_it_again(None).unwrap();
+    r.pass(200);
+    assert_eq!(r.live(), []);
+    assert_eq!(r.states(), [TaskState::Stopped]);
+    assert_eq!(r.version("t1.1").task, "t1");
+    assert!(!r.work.join("t1").exists());
+}
+
+/// Slow and scarce as it may be, a call that measures the folder of a worker finds it there to its end.
+#[test]
+fn a_call_in_the_folder_of_a_stopped_worker_runs_to_its_end() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let go = r.top().join("go");
+    r.instrument(&keeper, "bench", &[("run", &once(&go, "cat \"$1/n\""))]);
+    r.asks(&keeper, &["task", "First."]);
+    let worker = r.worker("t1").unwrap();
+    write(&r.folder(&worker), "project/n", "5\n");
+    let folder = r.folder(&worker).join("project").display().to_string();
+    r.runs(&worker, &["bench", &folder]);
+    r.sends(&worker, &["wait", "c1"]);
+    r.opens_it_again(None).unwrap();
+    r.pass(2);
+    assert_eq!(r.version("t1.1").task, "t1");
+    // Also over the next start.
+    r.starts_it("Make it small.", None).unwrap();
+    r.pass(2);
+    fs::write(&go, "").unwrap();
+    assert_eq!(r.ended("c1"), ("ended".to_string(), "5".to_string()));
+    r.tick();
+    assert!(!r.work.join("t1").exists());
+}
+
+/// The owner may only have changed their mind: what no version has is still there, and the keeper is
+/// told where.
+#[test]
+fn what_git_ignores_stays_when_the_goal_is_opened_again() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.open(&[&["First."], &["Second.", "--from", "t0"]]);
+    r.tick();
+    let worker = r.worker("t1").unwrap();
+    write(&r.folder(&worker), "project/half", "half");
+    r.stop();
+    // It came after the version was kept, so nothing on record names it.
+    write(&r.folder(&worker), "project/cache/results", "41");
+    r.opens_it_again(None).unwrap();
+    r.starts_it("Make it better.", None).unwrap();
+    r.start();
+    r.goes_on();
+    let folder = r.work.join("t1/project");
+    let results = folder.join("cache/results");
+    assert_eq!(fs::read_to_string(&results).unwrap(), "41");
+    assert!(!r.work.join("t2").exists());
+    let prompt = r.prompt(&r.keeper().unwrap());
+    let where_it_is = format!(
+        "t1 (its work is t1.1; what git ignores is still in `{}`), t2 (its work is t2.1).",
+        folder.display()
+    );
+    assert!(prompt.contains(&where_it_is), "{prompt}");
+    r.pass(3);
+    assert!(results.exists());
+    // It goes with the goal.
+    r.owner(OwnerDecision::End).unwrap();
+    r.tick();
+    assert!(!r.work.join("t1").exists());
+}
+
+/// What is left of a folder that was being removed is not the work of its task.
+#[test]
+fn a_crash_while_a_folder_is_removed_makes_no_version_of_the_rest() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.open(&[&["First."]]);
+    let worker = r.worker("t1").unwrap();
+    write(&r.folder(&worker), "project/a", "a");
+    r.opens_it_again(None).unwrap();
+    r.tick();
+    assert!(!r.work.join("t1").exists());
+    // As a removal that broke off leaves it.
+    write(&r.work, "t1.gone/project/a", "a");
+    r.start();
+    r.tick();
+    assert!(!r.work.join("t1.gone").exists());
+    let all = versions(r.l()).unwrap();
+    let all: Vec<_> = all.iter().map(|v| v.id.as_str()).collect();
+    assert_eq!(all, ["t0", "t1.1"]);
+}
+
+/// A result is named with the goal that it was made for, and with no other.
+#[test]
+fn calls_are_named_with_the_goal_they_were_made_for() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.instrument(&keeper, "bench", &[("run", NUMBER)]);
+    r.runs(&keeper, &["--version", "t0", "bench"]);
+    r.ended("c1");
+    r.end_keeper();
+    let turns = |r: &mut Rig, goal: &str| {
+        r.opens_it_again(None).unwrap();
+        r.starts_it(goal, None).unwrap();
+        r.tick();
+        let keeper = r.keeper().unwrap();
+        let prompt = r.prompt(&keeper);
+        (keeper, prompt)
+    };
+    let was = |goal: &str, calls: &str| {
+        let made = format!("\n  The calls {calls} were made for that.");
+        let made = if calls.is_empty() { "" } else { &made };
+        format!("Until then it was:\n  {goal}{made})\n")
+    };
+    let (_, prompt) = turns(&mut r, "Make it red.");
+    assert!(prompt.contains("What was measured up to c1 was for the goal of that time."));
+    // Nothing was called for that one, and the goal is what it was when c1 was made.
+    let (_, prompt) = turns(&mut r, "Make it better.");
+    assert!(prompt.contains(&was("Make it better.", "up to c1")));
+    assert!(prompt.contains(&was("Make it red.", "")), "{prompt}");
+    assert!(!prompt.contains("What was measured"), "{prompt}");
+    assert!(!prompt.contains("has left it as it was"), "{prompt}");
+    // A third goal, before any keeper has dealt with that: c1 counts again as one for another.
+    let (keeper, prompt) = turns(&mut r, "Make it small.");
+    assert!(
+        prompt.contains("What was measured up to c1 was"),
+        "{prompt}"
+    );
+    for _ in 0..2 {
+        r.runs(&keeper, &["--version", "t0", "bench"]);
+    }
+    r.ended("c2");
+    r.ended("c3");
+    let (_, prompt) = turns(&mut r, "Make it better.");
+    assert!(prompt.contains(&was("Make it small.", "from c2 to c3")));
+    assert!(
+        prompt.contains("What was measured from c2 to c3 was for the goal of that time."),
+        "{prompt}"
+    );
+}
+
+/// The stopped tasks are told until a keeper has dealt with them whose notes are still there: neither
+/// longer, nor shorter.
+#[test]
+fn stopped_tasks_are_told_as_long_as_the_notes_do_not_know_of_them() {
+    let told = "These tasks were stopped: t1 (its work is t1.1).";
+    let mut r = Rig::new(&["claude-1"]);
+    let notes = |r: &Rig| fs::read_to_string(r.work.join("keeper/notes.md")).unwrap();
+    r.open(&[&["First."]]);
+    let worker = r.worker("t1").unwrap();
+    write(&r.folder(&worker), "project/half", "half");
+    r.opens_it_again(None).unwrap();
+    r.starts_it("# Small", None).unwrap();
+    r.tick();
+    write(&r.work, "keeper/notes.md", "t1 is to go on");
+    r.end_keeper();
+    // The notes that knew of it are gone.
+    r.owner_goes_back(GOAL, "# Smaller").unwrap();
+    r.tick();
+    assert_eq!(notes(&r), "");
+    r.opens_it_again(None).unwrap();
+    r.starts_it("# Smaller", None).unwrap();
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    assert!(r.prompt(&keeper).contains(told), "{}", r.prompt(&keeper));
+
+    write(&r.work, "keeper/notes.md", "t1 is done");
+    r.end_keeper();
+    r.owner_says("How is it?");
+    r.tick();
+    assert!(!r.prompt(&r.keeper().unwrap()).contains(told));
+    r.end_keeper();
+    // Only the last message is taken back, and the notes from before it know all.
+    let last = messages(r.l()).unwrap().pop().unwrap().id;
+    r.owner_goes_back(&last, "How fast is it?").unwrap();
+    r.tick();
+    assert_eq!(notes(&r), "t1 is done");
+    let prompt = r.prompt(&r.keeper().unwrap());
+    assert!(prompt.contains("owner: How fast is it?"));
+    assert!(!prompt.contains(told), "{prompt}");
+}
+
+/// Where another goal stood is not where this one stands.
+#[test]
+fn the_status_goes_with_its_goal() {
+    let mut r = Rig::new(&["claude-1"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    r.asks(&keeper, &["status", "41 of 44 checks pass."]);
+    r.opens_it_again(None).unwrap();
+    r.starts_it("Make it better.\n", None).unwrap();
+    r.tick();
+    let said = |r: &Rig| status(r.l()).unwrap().map(|s| s.text);
+    assert_eq!(said(&r).as_deref(), Some("41 of 44 checks pass."));
+    // Other words for it by going back are no new start.
+    r.owner_goes_back(GOAL, "Make it much better.").unwrap();
+    assert!(said(&r).is_some());
+    r.opens_it_again(None).unwrap();
+    r.starts_it("Make it red.", None).unwrap();
+    r.tick();
+    assert_eq!(said(&r), None);
+    let keeper = r.keeper().unwrap();
+    assert!(!r.prompt(&keeper).contains("41 of 44"));
+    r.asks(&keeper, &["status", "It is half red."]);
+    assert_eq!(said(&r).as_deref(), Some("It is half red."));
+}
+
 // --- what wakes the keeper, from the ledger alone --------------------------------------------------
 
 struct Records {
@@ -801,6 +1931,7 @@ impl Records {
         let dir = TempDir::new().unwrap();
         let mut l = Ledger::open(dir.path()).unwrap();
         record_charter(&mut l, GOAL, "Do it.").unwrap();
+        start_charter(&mut l, GOAL, None).unwrap();
         Self { _dir: dir, l }
     }
 
@@ -1169,6 +2300,7 @@ fn the_keeper_starts_with_the_goal_and_what_it_opens_is_worked_on() {
     assert!(prompt.contains("Write it.\nAll of it."));
     assert!(!prompt.contains("cut off") && !prompt.contains("Make it better."));
     assert!(prompt.contains("Nobody can answer you while you work"));
+    assert!(prompt.contains("wait in one command that looks by itself"));
 
     write(&r.folder(&worker), "project/new.txt", "work");
     r.end(&worker, "I wrote it.");
@@ -2479,6 +3611,151 @@ fn a_stop_ends_everything_and_going_on_takes_it_up_again() {
     r.pass(3);
     assert_eq!(fs::read_to_string(begun).unwrap(), "begun\n");
     assert_eq!(calls(r.l()).unwrap().len(), 1);
+}
+
+/// The owner lets what is at work end, through the same way as the window.
+fn lets_it_finish(r: &mut Rig) {
+    let home = r.home.clone();
+    let finish = OwnerCommand::Finish;
+    let sent = std::thread::spawn(move || {
+        send_owner_command(&home, finish, StdDuration::from_secs(30)).unwrap()
+    });
+    r.until("the engine has heard it", |_| sent.is_finished());
+    assert!(sent.join().unwrap().ok);
+}
+
+#[test]
+fn what_is_at_work_ends_by_itself_and_nothing_new_starts() {
+    let mut r = Rig::new(&["claude-1", "claude-2", "claude-3"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let go = r.home.join("go");
+    r.instrument(&keeper, "bench", &[("run", &once(&go, "echo 5"))]);
+    r.asks(&keeper, &["task", "Write it."]);
+    let worker = r.worker("t1").unwrap();
+    lets_it_finish(&mut r);
+    assert!(!r.home.join("STOP").exists());
+    assert!(r.keeper().is_some() && r.worker("t1").is_some());
+
+    // The keeper that is at work ends its turn. What it gives out waits, and it starts no call.
+    let opened = r.asks(&keeper, &["task", "Look at it.", "--from", "t0"]);
+    assert!(opened.contains("waits until the owner lets"), "{opened}");
+    let why = r.is_refused(&keeper, &["run", "bench"]);
+    assert!(why.contains("nothing new is started"), "{why}");
+    r.end(&keeper, "");
+    // A worker can still measure what it does.
+    r.runs(&worker, &["bench"]);
+    r.end(&worker, "Written.");
+    r.pass(3);
+    // Its call goes on without it, and neither its end nor an open task starts anybody.
+    assert_eq!(r.live(), []);
+    assert_eq!(r.task("t1").state, TaskState::Ended);
+    assert_eq!(r.task("t2").state, TaskState::Open);
+    assert!(!r.home.join("STOP").exists());
+
+    fs::write(&go, "").unwrap();
+    r.until("the goal stops", |r| r.home.join("STOP").exists());
+    assert!(!r.home.join("FINISH").exists());
+    r.tick();
+    assert!(r.is_over());
+    assert_eq!(r.live(), []);
+    // Nothing was cut off by hx.
+    assert_eq!(r.ends("t1"), [(worker.account, SessionEnd::Ended)]);
+    assert_eq!(r.ended("c1"), ("ended".to_string(), "5".to_string()));
+
+    let on = OwnerCommand::Resume;
+    r.sup = None;
+    assert!(
+        send_owner_command(&r.home, on, StdDuration::ZERO)
+            .unwrap()
+            .ok
+    );
+    r.start();
+    r.tick();
+    let why = r.keeper().unwrap().why.unwrap();
+    assert!(
+        why.contains("t1 ended") && why.contains("c1 (bench"),
+        "{why}"
+    );
+    assert!(r.worker("t2").is_some());
+}
+
+#[test]
+fn the_owner_is_answered_while_the_work_ends() {
+    let mut r = Rig::new(&["claude-1", "claude-2", "claude-3"]);
+    r.open(&[&["Write it."]]);
+    let worker = r.worker("t1").unwrap();
+    lets_it_finish(&mut r);
+    r.owner_says("How long?");
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    assert_eq!(keeper.why.as_deref(), Some("the owner wrote"));
+    let prompt = r.home.join("sessions").join(&keeper.id).join("prompt.md");
+    let prompt = fs::read_to_string(prompt).unwrap();
+    assert!(prompt.contains("The owner lets what is at work end"));
+    // The goal stops when both have ended, and not before.
+    r.end(&worker, "Written.");
+    assert!(!r.home.join("STOP").exists());
+    r.end(&keeper, "");
+    assert!(r.home.join("STOP").exists());
+    assert_eq!(r.ends("t1"), [(worker.account, SessionEnd::Ended)]);
+}
+
+#[test]
+fn a_slow_stop_can_be_taken_back_or_made_quick() {
+    let mut r = Rig::new(&["claude-1", "claude-2", "claude-3"]);
+    r.open(&[&["Write it."]]);
+    let says = |r: &mut Rig, command: OwnerCommand| {
+        let home = r.home.clone();
+        let sent = std::thread::spawn(move || {
+            send_owner_command(&home, command, StdDuration::from_secs(30)).unwrap()
+        });
+        r.until("it is heard", |_| sent.is_finished());
+        assert!(sent.join().unwrap().ok);
+    };
+    let is_there = |r: &Rig| ["FINISH", "STOP"].map(|file| r.home.join(file).exists());
+
+    says(&mut r, OwnerCommand::Finish);
+    assert_eq!(is_there(&r), [true, false]);
+    says(&mut r, OwnerCommand::Resume);
+    assert_eq!(is_there(&r), [false, false]);
+    let worker = r.worker("t1").unwrap();
+    r.end(&worker, "Written.");
+    r.tick();
+    assert_eq!(r.keeper().unwrap().why.as_deref(), Some("t1 ended"));
+
+    says(&mut r, OwnerCommand::Finish);
+    says(&mut r, OwnerCommand::Stop);
+    assert_eq!(is_there(&r), [false, true]);
+    assert_eq!(r.live(), []);
+
+    // Another goal is talked about at once, and the talk does not stop by itself.
+    r.goes_on();
+    says(&mut r, OwnerCommand::Finish);
+    let decision = OwnerDecision::Goal { text: None };
+    says(&mut r, OwnerCommand::Decide { decision });
+    r.pass(2);
+    assert_eq!(is_there(&r), [false, false]);
+}
+
+/// What was at work is lost with hx, so there is nothing left to wait for.
+#[test]
+fn a_slow_stop_holds_after_a_crash_and_without_an_engine() {
+    let mut r = Rig::new(&["claude-1", "claude-2"]);
+    r.open(&[&["Write it."]]);
+    lets_it_finish(&mut r);
+    r.start();
+    r.tick();
+    assert!(r.home.join("STOP").exists() && !r.home.join("FINISH").exists());
+    assert_eq!(r.live(), []);
+    assert_eq!(r.task("t1").state, TaskState::Open);
+
+    r.goes_on();
+    r.sup = None;
+    let finish = OwnerCommand::Finish;
+    let sent = send_owner_command(&r.home, finish, StdDuration::ZERO);
+    assert!(sent.unwrap().ok);
+    assert!(r.home.join("STOP").exists() && !r.home.join("FINISH").exists());
 }
 
 #[test]

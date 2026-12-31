@@ -15,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::charter::load_charter;
+use crate::charter::{load_charter, words_in, CharterState};
 use crate::error::{HxCoreError, Result};
 use crate::ledger::Ledger;
 
@@ -36,6 +36,11 @@ pub const LINE_MAX_CHARS: usize = 200;
 
 /// The key of the last `status.said` in the `state` table.
 pub(crate) const STATUS_ROW: &str = "status";
+/// The key of the event with which the owner last started the goal. A view from before 2026-12-30 has
+/// none: then the goal began with its first words.
+pub(crate) const START_ROW: &str = "start";
+/// How the keys begin of the events with which they opened it again, and of each start before one.
+pub(crate) const TURN_ROW: &str = "turn:";
 
 /// `goal.json` in the home of a goal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,11 +134,43 @@ pub struct Status {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Talk {
     pub goal: String,
+    /// The goal is being worked out, and nobody works. `goal` is how the talk began, or what was in
+    /// force before the owner opened it again.
+    pub is_draft: bool,
+    /// When the owner last started the goal, if there was a talk before it. `None` in a draft.
+    pub started_at: Option<DateTime<Utc>>,
+    /// Each `/start` and `/goal` of the owner, in order. A start without a talk before it is none.
+    pub turns: Vec<Turn>,
+    /// The last of them, or the start without a talk: nobody goes back to before it.
+    pub since: DateTime<Utc>,
     /// When the owner said it, if they have put it in other words since the start.
     pub goal_at: Option<DateTime<Utc>>,
+    /// The same for the work before a `/goal`: when they said it, and the words.
+    pub earlier_goals: Vec<(DateTime<Utc>, String)>,
     pub messages: Vec<Message>,
     /// From when to when the talk went a way that the owner has taken back.
     pub forgotten: Vec<(DateTime<Utc>, DateTime<Utc>)>,
+}
+
+/// The owner went from the talk about the goal to the work on it, or back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Turn {
+    pub at: DateTime<Utc>,
+    pub to: TurnTo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnTo {
+    /// `/start`
+    Work,
+    /// `/goal`: they work the goal out again. `goal` was in force until then, since the `/start` before.
+    Talk {
+        goal: String,
+        /// The first call that was made for it, if others were made before.
+        first_call: Option<String>,
+        /// The last one. `None`: none was made for it.
+        last_call: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,8 +309,8 @@ pub struct Session {
     /// When a keeper said that. It is handed on together with it.
     #[serde(default)]
     pub named_at: Option<DateTime<Utc>>,
-    /// The tasks, calls and wakes that this keeper has read about to the end: they are no news for
-    /// the next one. Only on record when it ended by itself.
+    /// The tasks, calls and wakes that this keeper has read about to the end, and in a draft the words
+    /// of the owner: they are no news for the next one. Only on record when it [is whole](Self::is_whole).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seen: Vec<String>,
     #[serde(skip_serializing)]
@@ -286,6 +323,12 @@ impl Session {
     /// The effort that somebody asked for.
     pub fn asked_effort(&self) -> Option<&str> {
         self.effort.as_deref().filter(|_| !self.is_usual_effort)
+    }
+
+    /// It has dealt with all that it was told: it ended by itself, or was ended while it waited for the
+    /// owner to write.
+    pub fn is_whole(&self) -> bool {
+        self.end == Some(SessionEnd::Ended) || !self.seen.is_empty()
     }
 }
 
@@ -440,27 +483,151 @@ pub fn next_id(l: &Ledger, prefix: &str) -> Result<String> {
 
 /// The talk as it is now, without what the owner went back before.
 pub fn talk(l: &Ledger) -> Result<Talk> {
-    let start = load_charter(l, GOAL)?.1;
-    Ok(follow(
-        start,
-        records(l, "message.said", "n")?,
-        DateTime::UNIX_EPOCH,
-    )
-    .0)
+    let (state, goal) = load_charter(l, GOAL)?;
+    let course = Course::of(l)?;
+    let mut talk = follow(goal, said(l)?, &course, DateTime::UNIX_EPOCH).0;
+    let first = talk.messages.first();
+    let first_at = first.map(|m| m.at);
+    talk.is_draft = state == CharterState::Draft;
+    talk.turns = course.turns(l, first_at)?;
+    let last = talk.turns.last().filter(|_| !talk.is_draft);
+    talk.started_at = last.map(|turn| turn.at);
+    if let Some(first) = first.filter(|_| talk.is_draft && !course.has_begun()) {
+        talk.goal = first.text.clone();
+    }
+    Ok(talk)
 }
 
 pub fn messages(l: &Ledger) -> Result<Vec<Message>> {
-    Ok(follow(
-        String::new(),
-        records(l, "message.said", "n")?,
-        DateTime::UNIX_EPOCH,
-    )
-    .0
-    .messages)
+    let course = Course::of(l)?;
+    let all = follow(String::new(), said(l)?, &course, DateTime::UNIX_EPOCH);
+    Ok(all.0.messages)
+}
+
+fn said(l: &Ledger) -> Result<Vec<Message>> {
+    records(l, "message.said", "n")
+}
+
+/// When the owner started the goal and when they opened it again: between two of these it was worked
+/// on, or worked out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Course {
+    /// Each with whether the work began then, and with the blob that it names.
+    turns: Vec<(DateTime<Utc>, bool, Option<String>)>,
+    /// Whether it began with the work: it was started before that was kept apart.
+    began_with_work: bool,
+}
+
+impl Course {
+    pub fn of(l: &Ledger) -> Result<Self> {
+        let ask = "SELECT DISTINCT since, value FROM state WHERE key = ?1 OR key LIKE ?2 || '%'";
+        let mut ask = l.connection().prepare(ask)?;
+        let mut rows = ask.query([START_ROW, TURN_ROW])?;
+        let mut turns = Vec::new();
+        while let Some(row) = rows.next()? {
+            let at = DateTime::parse_from_rfc3339(&row.get::<_, String>(0)?);
+            let at = at.map_err(|e| refused("charter.changed", e.to_string()))?;
+            let value: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
+            let word = |field: &str| value.get(field).and_then(Value::as_str);
+            let is_start = word("state") == Some(CharterState::Active.as_str());
+            turns.push((
+                at.with_timezone(&Utc),
+                is_start,
+                word("charter").map(String::from),
+            ));
+        }
+        turns.sort();
+        let began_with_work = match turns.first() {
+            Some((_, is_start, _)) => !is_start,
+            None => !is_draft(l)?,
+        };
+        Ok(Self {
+            turns,
+            began_with_work,
+        })
+    }
+
+    /// Whether the work has ever begun, by an event that is kept apart.
+    pub fn has_begun(&self) -> bool {
+        !self.turns.is_empty()
+    }
+
+    /// When the present talk, or the present work, began.
+    pub fn since(&self) -> DateTime<Utc> {
+        self.since_of(DateTime::<Utc>::MAX_UTC)
+    }
+
+    /// The same for the talk or the work that went on at that time.
+    pub fn since_of(&self, at: DateTime<Utc>) -> DateTime<Utc> {
+        let last = self.last_before(at);
+        last.map_or(DateTime::UNIX_EPOCH, |(began, ..)| *began)
+    }
+
+    /// When the work first began.
+    pub fn first_start(&self) -> DateTime<Utc> {
+        let mut starts = self.turns.iter().filter(|(_, is_start, _)| *is_start);
+        let first = starts.next().filter(|_| !self.began_with_work);
+        first.map_or(DateTime::UNIX_EPOCH, |(at, ..)| *at)
+    }
+
+    /// When the owner last opened the goal again.
+    pub fn reopened_at(&self) -> Option<DateTime<Utc>> {
+        let mut last = self.turns.iter().rev();
+        last.find(|(_, is_start, _)| !is_start).map(|(at, ..)| *at)
+    }
+
+    /// Whether the goal was worked on at that time, and not worked out.
+    pub fn is_work(&self, at: DateTime<Utc>) -> bool {
+        let last = self.last_before(at);
+        last.map_or(self.began_with_work, |(_, is_start, _)| *is_start)
+    }
+
+    fn last_before(&self, at: DateTime<Utc>) -> Option<&(DateTime<Utc>, bool, Option<String>)> {
+        self.turns
+            .iter()
+            .take_while(|(began, ..)| *began <= at)
+            .last()
+    }
+
+    /// `first` is when the first words of the talk were said.
+    fn turns(&self, l: &Ledger, first: Option<DateTime<Utc>>) -> Result<Vec<Turn>> {
+        let calls = match self.reopened_at() {
+            Some(_) => calls(l)?,
+            None => Vec::new(),
+        };
+        let (mut turns, mut before) = (Vec::new(), 0);
+        for (at, is_start, blob) in &self.turns {
+            let until = calls.iter().take_while(|c| c.started_at < *at).count();
+            let its = &calls[before..until];
+            let first = its.first().filter(|_| before > 0);
+            let to = match blob {
+                Some(blob) if !is_start => TurnTo::Talk {
+                    goal: words_in(l, blob)?,
+                    first_call: first.map(|c| c.id.clone()),
+                    last_call: its.last().map(|c| c.id.clone()),
+                },
+                _ => TurnTo::Work,
+            };
+            before = until;
+            turns.push(Turn { at: *at, to });
+        }
+        let is_first = |turn: &Turn| turn.to == TurnTo::Work && first.is_none_or(|m| m >= turn.at);
+        if turns.first().is_some_and(is_first) {
+            turns.remove(0);
+        }
+        Ok(turns)
+    }
+}
+
+/// Whether the goal is still being worked out: nothing is built before the owner starts it.
+pub fn is_draft(l: &Ledger) -> Result<bool> {
+    let ask = "SELECT state = 'draft' FROM goal WHERE id = ?1";
+    let row = l.connection().query_row(ask, [GOAL], |r| r.get(0));
+    Ok(row.optional()?.unwrap_or(false))
 }
 
 /// What the keeper said last about where the goal stands. It is no part of the talk, so it stays when
-/// the owner goes back.
+/// the owner goes back. It goes when they start another goal: it was about the work on the one before.
 pub fn status(l: &Ledger) -> Result<Option<Status>> {
     let ask = "SELECT value FROM state WHERE key = ?1";
     let row = l
@@ -470,7 +637,19 @@ pub fn status(l: &Ledger) -> Result<Option<Status>> {
         Some(raw) => serde_json::from_str(&raw)?,
         None => None,
     };
-    Ok(last.filter(|s| !s.text.is_empty()))
+    let Some(last) = last.filter(|s| !s.text.is_empty()) else {
+        return Ok(None);
+    };
+    let mut turns = Course::of(l)?.turns(l, None)?;
+    turns.retain(|turn| turn.at > last.at);
+    for turn in turns {
+        if let TurnTo::Talk { goal, .. } = turn.to {
+            if goal.trim() != load_charter(l, GOAL)?.1.trim() {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(last))
 }
 
 /// The words that the owner went back to.
@@ -485,23 +664,42 @@ pub struct WentBack {
 /// To where the owner went back after `since`, the earliest point if they did so more than once.
 /// `None`: they did not.
 pub fn went_back(l: &Ledger, since: DateTime<Utc>) -> Result<Option<WentBack>> {
-    Ok(follow(String::new(), records(l, "message.said", "n")?, since).1)
+    Ok(follow(String::new(), said(l)?, &Course::of(l)?, since).1)
 }
 
-fn follow(goal: String, said: Vec<Message>, since: DateTime<Utc>) -> (Talk, Option<WentBack>) {
+/// What was said before a `/start` or a `/goal` stays: nobody goes back to before it.
+fn follow(
+    goal: String,
+    said: Vec<Message>,
+    course: &Course,
+    since: DateTime<Utc>,
+) -> (Talk, Option<WentBack>) {
+    let mut start = DateTime::UNIX_EPOCH;
+    let mut reworded: Option<(DateTime<Utc>, String)> = None;
     let mut talk = Talk {
         goal,
+        is_draft: false,
+        started_at: None,
+        turns: Vec::new(),
+        since: course.since(),
         goal_at: None,
+        earlier_goals: Vec::new(),
         messages: Vec::new(),
         forgotten: Vec::new(),
     };
     let mut back: Option<WentBack> = None;
     for m in said {
+        // The words of an earlier start are on record with what came after it.
+        if start != course.since_of(m.at) {
+            start = course.since_of(m.at);
+            talk.earlier_goals.extend(reworded.take());
+        }
         let to = match m.instead_of.as_deref() {
             Some(GOAL) => {
-                let at = talk.goal_at.unwrap_or(DateTime::UNIX_EPOCH);
-                let is_reworded = talk.goal_at.is_some();
-                Some((0, WentBack { at, is_reworded }))
+                let at = reworded.as_ref().map_or(start, |(at, _)| *at);
+                let is_reworded = reworded.is_some();
+                let before = talk.messages.iter().take_while(|m| m.at < start);
+                Some((before.count(), WentBack { at, is_reworded }))
             }
             Some(id) => {
                 let place = talk.messages.iter().position(|o| o.id == id);
@@ -521,10 +719,14 @@ fn follow(goal: String, said: Vec<Message>, since: DateTime<Utc>) -> (Talk, Opti
             }
         }
         if m.instead_of.as_deref() == Some(GOAL) {
-            (talk.goal, talk.goal_at) = (m.text, Some(m.at));
+            reworded = Some((m.at, m.text));
         } else {
             talk.messages.push(m);
         }
+    }
+    match reworded {
+        Some((at, goal)) if start == talk.since => (talk.goal, talk.goal_at) = (goal, Some(at)),
+        reworded => talk.earlier_goals.extend(reworded),
     }
     (talk, back)
 }

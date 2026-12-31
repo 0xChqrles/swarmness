@@ -6,7 +6,7 @@ The owner opens a folder, says what they want, and never writes a configuration.
 
 The home of a goal is `goals/<name of the project>-<8 hex>/<n>/` under hx's root. The 8 hex digits are the start of the SHA-256 of the project's real path. A project has one open goal at most. A home is built under another name and renamed, so it is there whole or not at all, and of two starts at once one wins.
 
-`versions.git` in the home holds each version with its files. It has the tag `hx/<id>` for every version: `hx/t0` for the start, `hx/t3.2` for the second version of task `t3`.
+`versions.git` in the home holds each version with its files. It has the tag `hx/<id>` for every version: `hx/t0` for the start, `hx/t3.2` for the second version of task `t3`. It is made once, at the first start: when the owner [changes the goal](keeper.md#changing-the-goal) and starts again, `t0` and all others stay.
 
 - **A worker hands in nothing**: hx keeps what is in its folder. The basic primitives are folders and programs, and a form to fill in is not one of them.
 - **The project is only read.** hx writes to it only when the keeper gives a version: a new branch `hx/<the first five words of the goal>`, or a new folder beside it when it has no git, each with a number when the name is taken. The branch that is checked out, the index and the files stay as they are.

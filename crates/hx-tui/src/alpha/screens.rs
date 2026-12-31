@@ -1,4 +1,4 @@
-//! Which of the four screens is shown, its one sentence, and how each is drawn.
+//! Which of the screens is shown, its one sentence, and how each is drawn.
 
 use std::collections::BTreeMap;
 use std::slice::from_ref;
@@ -24,8 +24,12 @@ use ratatui::text::{Line, Span};
 use super::bar::{self, Page};
 use super::chat::{self, lasted, many, marked};
 use super::data::{Service, View};
+use super::prose::prose;
 use super::tiles;
-use super::{place_of, App, At, Between, Front, Item, KeeperRow, Tab, KEEPER_ROWS};
+use super::{
+    place_of, App, At, Between, Command, Front, Item, KeeperRow, Tab, GOAL_WORD, KEEPER_ROWS,
+    START_WORD,
+};
 use crate::fx;
 use crate::kit::{
     self, bold, clear, column, editor, hint, ink, inset, level, lift, line, paragraph, right, row,
@@ -41,8 +45,13 @@ const WIDEST: u16 = 72;
 /// The sidebar, and the narrowest window that has room for it.
 pub(super) const SIDE: u16 = 39;
 pub(super) const WITH_SIDE: u16 = 104;
+/// The most that the goal takes beside the talk about it.
+const WIDEST_GOAL: u16 = 64;
 
 const USUAL: &str = "The usual one";
+const YOUR_TURN: &str = "It is your turn.";
+/// The place of the goal while there is none yet.
+const NO_GOAL_YET: &str = "It takes shape here while we talk.";
 /// The most that a sentence holds of a tool's or the keeper's own words.
 const WORDS_CHARS: usize = 120;
 /// The most lines that the list of what the owner said takes: five messages.
@@ -53,7 +62,8 @@ const TURNS: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Accounts,
-    Goal,
+    /// The chat before the first words.
+    Start,
     Talk,
     Work,
 }
@@ -62,7 +72,7 @@ pub fn screen_of(v: &View) -> Screen {
     if v.goal.is_none() && !v.accounts.iter().any(|a| a.signed_in) {
         Screen::Accounts
     } else if v.goal.is_none() {
-        Screen::Goal
+        Screen::Start
     } else if v.tasks.is_empty() {
         Screen::Talk
     } else {
@@ -102,6 +112,8 @@ pub(super) struct Standing {
     names: Option<Between>,
 }
 
+const AN_INSTRUMENT: &str = "An instrument is at work.";
+
 /// The first row of the table in the specification that applies.
 pub(super) fn standing(v: &View, now: DateTime<Utc>) -> Standing {
     if v.stopped {
@@ -111,8 +123,18 @@ pub(super) fn standing(v: &View, now: DateTime<Utc>) -> Standing {
     if let Some(trouble) = &v.trouble {
         return blocked(trouble.clone(), "", None);
     }
+    if v.is_finishing {
+        let says = at_work(v).unwrap_or_else(|| match v.has_call() {
+            true => AN_INSTRUMENT.to_string(),
+            false => "The work is done.".to_string(),
+        });
+        return plain(says, "Nothing new starts, and then I stop.");
+    }
     if let Some(blocked) = keeper_out(v, now) {
         return blocked;
+    }
+    if v.is_owners_turn {
+        return your_turn(v);
     }
     let waits = is_interrupted(v);
     if let Some(says) = at_work(v) {
@@ -129,6 +151,9 @@ pub(super) fn standing(v: &View, now: DateTime<Utc>) -> Standing {
     if let Some(says) = what_comes(v, now) {
         return plain(says, "");
     }
+    if v.is_draft {
+        return your_turn(v);
+    }
     match given(v) {
         Some((of, place)) => Standing {
             names: Some(of),
@@ -136,6 +161,16 @@ pub(super) fn standing(v: &View, now: DateTime<Utc>) -> Standing {
         },
         None => plain("No agent is at work.".to_string(), "Tell me how to go on."),
     }
+}
+
+/// The keeper waits for the owner to write, in a talk about the goal.
+fn your_turn(v: &View) -> Standing {
+    let asks = match v.running && v.has_call() {
+        _ if v.is_just_opened() => "Tell me what should change.",
+        true => "An instrument is still at work.",
+        false => "",
+    };
+    plain(YOUR_TURN.to_string(), asks)
 }
 
 fn plain(says: String, asks: &'static str) -> Standing {
@@ -160,7 +195,7 @@ fn blocked(says: String, asks: &'static str, offers: Option<Offers>) -> Standing
 
 /// Why the keeper that was picked cannot serve. Nobody else answers in its place. One that is at work
 /// can still be spoken to.
-fn keeper_out(v: &View, now: DateTime<Utc>) -> Option<Standing> {
+pub(super) fn keeper_out(v: &View, now: DateTime<Utc>) -> Option<Standing> {
     let want = v.keeper.as_deref().and_then(Want::read)?;
     if v.accounts.is_empty() || keeper_at_work(v).is_some() {
         return None;
@@ -320,10 +355,11 @@ fn at_work(v: &View) -> Option<String> {
     })
 }
 
-/// The session of the keeper that runs now.
+/// The session of the keeper that thinks now. One that waits for the owner does not.
 pub(super) fn keeper_at_work(v: &View) -> Option<&Session> {
     let is_it = |s: &&Session| s.role == Role::Keeper && is_live(s);
-    v.sessions.iter().rev().find(is_it).filter(|_| v.running)
+    let live = v.sessions.iter().rev().find(is_it);
+    live.filter(|_| v.running && !v.is_owners_turn)
 }
 
 /// The owner stopped the keeper and has not written since.
@@ -333,16 +369,18 @@ fn is_interrupted(v: &View) -> bool {
     keeper.is_some_and(|k| last_of_owner(v).is_none_or(|at| k.ended_at > Some(at)))
 }
 
-/// When the owner last wrote, a message or the goal in other words.
+/// When the owner last wrote: a message, the goal in other words, `/start` or `/goal`.
 fn last_of_owner(v: &View) -> Option<DateTime<Utc>> {
     let said = last_word(v, Who::Owner).map(|m| m.at);
-    said.into_iter().chain(v.goal_at).max()
+    let turn = v.turns.last().map(|turn| turn.at);
+    said.into_iter().chain(v.goal_at).chain(turn).max()
 }
 
 /// What goes on by itself while no agent runs. `None` when nothing is left to do.
 fn what_comes(v: &View, now: DateTime<Utc>) -> Option<String> {
-    if v.running && v.calls.iter().any(|c| c.end.is_none()) {
-        return Some("An instrument is at work.".to_string());
+    // In a talk nothing comes of it.
+    if v.running && !v.is_draft && v.has_call() {
+        return Some(AN_INSTRUMENT.to_string());
     }
     if v.running && is_all_done(v, now) {
         return None;
@@ -499,16 +537,20 @@ fn is_owner_waiting(v: &View) -> bool {
     let Some(at) = last_of_owner(v) else {
         return false;
     };
-    keeper.is_none_or(|k| !is_live(k) && k.started_at < at)
+    // In a talk one keeper hears many words, and says which.
+    let last = last_word(v, Who::Owner).map(|m| &m.id);
+    let is_since = |k: &Session| v.turns.last().is_none_or(|turn| turn.at <= k.started_at);
+    let has_heard = |k: &Session| is_since(k) && last.is_some_and(|last| k.seen.contains(last));
+    keeper.is_none_or(|k| !is_live(k) && k.started_at < at && !has_heard(k))
 }
 
-/// The keeper was the last to end, in good order, and left nothing that would start it again.
+/// The keeper was the last to end, had dealt with all, and left nothing that would start it again.
 fn is_all_done(v: &View, now: DateTime<Utc>) -> bool {
     let is_unfinished = |t: &Task| matches!(t.state, TaskState::Open | TaskState::Running);
     let last = v.sessions.iter().max_by_key(|s| s.ended_at);
     let is_at_rest = last.is_some_and(|s| {
         let asked = s.wake_at.is_some_and(|at| at > now);
-        s.role == Role::Keeper && s.end == Some(SessionEnd::Ended) && !asked
+        s.role == Role::Keeper && s.is_whole() && !asked
     });
     is_at_rest && !v.tasks.iter().any(is_unfinished) && !is_owner_waiting(v)
 }
@@ -516,7 +558,9 @@ fn is_all_done(v: &View, now: DateTime<Utc>) -> bool {
 /// When the next thing happens by itself: the keeper asked for a time, or an account opens again.
 fn next_time(v: &View, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let keeper = v.sessions.iter().rev().find(|s| s.role == Role::Keeper);
-    let asked = keeper.and_then(|k| k.wake_at);
+    // What was planned before a `/start` or a `/goal` does not come any more.
+    let asked = keeper.filter(|k| k.started_at >= v.since);
+    let asked = asked.and_then(|k| k.wake_at);
     let limits = v.accounts.iter().flat_map(|a| a.limits.closed.values());
     let opens = limits.map(|c| c.until);
     // A task can wait for an account that is closed as a whole, before its vendor bills.
@@ -634,7 +678,7 @@ pub(super) fn draw(app: &mut App, buf: &mut Buffer) {
     fx::finish(buf, app.depth);
 }
 
-/// The screens before there is a goal: one question each.
+/// The screens before an account can be used: one question each.
 fn one_page(app: &mut App, buf: &mut Buffer, area: Rect) {
     let w = (area.width - 4).min(WIDEST);
     // A large window has air above the text, a small one has none to give.
@@ -644,16 +688,14 @@ fn one_page(app: &mut App, buf: &mut Buffer, area: Rect) {
     };
     let page = column(area, (area.width - w) / 2, w);
     let page = level(page, top, area.height - top - foot);
-    match (&app.front, app.screen()) {
-        (Front::Keeper(row, want), _) => keeper(app, buf, page, *row, want.as_ref()),
-        (_, None) => {
+    match app.screen() {
+        None => {
             let words = app.fault.as_deref().unwrap_or_default();
             paragraph(buf, page, 0, 0, words, ink(theme::INK));
         }
-        (_, Some(Screen::Accounts)) => tiles::accounts(app, buf, area),
-        (_, Some(Screen::Goal)) => goal(app, buf, page),
+        Some(Screen::Accounts) => tiles::accounts(app, buf, area),
         // They have parts, and never come here.
-        (_, Some(Screen::Talk | Screen::Work)) => {}
+        Some(Screen::Start | Screen::Talk | Screen::Work) => {}
     }
 }
 
@@ -686,26 +728,15 @@ fn field(app: &mut App, buf: &mut Buffer, area: Rect) {
     editor(buf, text, &app.composer, has_cursor, &app.sent);
 }
 
-/// The files that fit what is typed after an `@`, in the lines next to the field. They cover what
-/// stands there, so that nothing moves with each letter.
-fn names(app: &mut App, buf: &mut Buffer, room: Rect, is_above: bool) {
+/// The files that fit what is typed after an `@`, in the lines above the field.
+fn names(app: &mut App, buf: &mut Buffer, room: Rect) {
     app.names.cut_to(usize::from(room.height));
     let high = app.names.fit.len() as u16;
     if high == 0 {
         return;
     }
-    // A line of air between them and what they do not cover.
-    let whole = (high + 1).min(room.height);
-    let (from, first) = match is_above {
-        true => (room.height - whole, whole - high),
-        false => (0, 0),
-    };
-    let at = level(room, from, whole);
-    clear(buf, at, theme::BG);
-    // What they cover cannot be pressed. The talk is larger, and stays below them.
-    let is_covered = |place: Rect, what: &At| *what != At::Text && place.intersects(at);
-    app.places.retain(|(place, what)| !is_covered(*place, what));
-    for (y, name) in (first..).zip(&app.names.fit) {
+    let at = over(app, buf, room, high);
+    for (y, name) in (0..).zip(&app.names.fit) {
         let at = row(at, y);
         let style = if app.names.chosen.id() == Some(name) {
             lift(buf, at);
@@ -752,36 +783,18 @@ fn scrolled(app: &mut App, buf: &mut Buffer, area: Rect, lines: &[Line<'static>]
     scrollbar(buf, with_gap, at, lines.len());
 }
 
-fn goal(app: &mut App, buf: &mut Buffer, page: Rect) {
-    let is_typing = !app.composer.text().trim().is_empty();
-    let mut keys = vec![("tab", "menu")];
-    if is_typing {
-        keys.splice(0..0, [("enter", "start"), (app.new_line, "new line")]);
-    }
-    if !app.names.fit.is_empty() {
-        keys = KEYS_OF_NAMES.to_vec();
-    }
-    let room = footer(app, buf, page, &keys);
-    line(buf, room, 0, "What do you want?", bold(theme::INK));
-    let under = level(room, 2, room.height);
-    // The first words about a goal are often a paragraph: the box invites one.
-    let least = (under.height / 4).min(5);
-    let high = field_height(app, under).max(least);
-    field(app, buf, level(under, 0, high));
-    let mut start = Text::new(page);
-    start.say(&app.start, ink(theme::FAINT));
-    let keeper = format!("Keeper: {}. Tab changes it.", keeper_words(&app.view));
-    start.say(&keeper, ink(theme::FAINT));
-    start.draw(buf, level(under, high + 1, under.height), 0);
-    // Above the field is only the question.
-    names(app, buf, level(under, high, under.height), false);
-}
-
 /// The parts as tabs at the top, and under them the one in front.
 fn parts(app: &mut App, buf: &mut Buffer, area: Rect) {
-    let is_read = matches!(app.front, Front::Changes(..));
+    let is_read = matches!(app.front, Front::Changes(..) | Front::Goal(_));
     let has_side = app.tab() == Tab::Chat && area.width >= WITH_SIDE && !is_read;
-    let names_tab = bar::draw(app, buf, area, has_side);
+    // A goal that takes shape is read there, and nothing else stands in that place.
+    let is_talk = app.view.goal.is_none() || app.view.is_draft;
+    let side = match (has_side, is_talk) {
+        (false, _) => 0,
+        (_, true) => (area.width * 2 / 5).clamp(SIDE, WIDEST_GOAL),
+        _ => SIDE,
+    };
+    let names_tab = bar::draw(app, buf, area, side);
     let above = level(area, 0, area.height - u16::from(area.height >= 20));
     let body = level(above, bar::end(area), above.height);
     // Lists and settings are read best in a narrow column.
@@ -789,6 +802,7 @@ fn parts(app: &mut App, buf: &mut Buffer, area: Rect) {
     match (app.tab(), app.front.clone()) {
         (_, Front::Papers(..)) => papers(app, buf, column(body, 3, area.width - 6)),
         (_, Front::Changes(..)) => changes(app, buf, column(body, 3, area.width - 6)),
+        (_, Front::Goal(_)) => whole_goal(app, buf, page),
         (_, Front::Keeper(row, want)) => keeper(app, buf, page, row, want.as_ref()),
         (_, Front::History(chosen)) => history(app, buf, page, chosen),
         (Tab::Settings, Front::Settings(chosen)) => settings(app, buf, page, chosen),
@@ -799,11 +813,15 @@ fn parts(app: &mut App, buf: &mut Buffer, area: Rect) {
         }
         (Tab::Workers, _) => workers(app, buf, body),
         _ => {
-            let side = if has_side { SIDE } else { 0 };
             // The talk begins with a line of air of its own.
             let body = level(above, bar::end(area).min(3), above.height);
             let main = column(body, 0, area.width - side);
-            let has_status = has_side && sidebar(app, buf, column(above, area.width - side, side));
+            let beside = column(above, area.width - side, side);
+            let has_status = match (has_side, is_talk) {
+                (false, _) => false,
+                (_, true) => goal_beside(app, buf, beside),
+                _ => sidebar(app, buf, beside),
+            };
             let beside = Beside {
                 has_side,
                 has_status,
@@ -837,11 +855,12 @@ fn talk(app: &mut App, buf: &mut Buffer, area: Rect, beside: Beside, names_tab: 
         return said(app, buf, room);
     }
     let mut keys = match app.names.fit.is_empty() {
-        true => keys_of_talk(app),
+        true => keys_of_talk(app, beside.has_side),
         false => KEYS_OF_NAMES.to_vec(),
     };
     keys.retain(|(key, _)| *key != "tab" || !names_tab);
     let room = footer(app, buf, area, &keys);
+    press_word(app, area, &keys, START_WORD, At::Start);
     let high = field_height(app, room);
     let at = level(room, room.height - high, high);
     field(app, buf, at);
@@ -866,12 +885,100 @@ fn talk(app: &mut App, buf: &mut Buffer, area: Rect, beside: Beside, names_tab: 
         .into_iter()
         .map(|(y, what)| (row(at, y as u16), what));
     app.places.extend(places);
-    said(
-        app,
-        buf,
-        level(room, 0, room.height.saturating_sub(high + 2 * gap)),
+    let talk = level(room, 0, room.height.saturating_sub(high + 2 * gap));
+    match app.view.goal {
+        Some(_) => said(app, buf, talk),
+        None => intro(app, buf, talk),
+    }
+    names(app, buf, above);
+    command(app, buf, above);
+}
+
+/// Where this word is the first of the keys, it can be pressed.
+fn press_word(app: &mut App, area: Rect, keys: &[(&str, &str)], word: &str, what: At) {
+    let has_keys = app.busy.is_none() && app.note.is_none() && app.fault.is_none();
+    let first = keys.first().filter(|(key, _)| *key == word && has_keys);
+    if let Some((_, does)) = first {
+        let wide = (width(word) + 1 + width(does)) as u16;
+        let at = column(level(area, area.height - 1, 1), 0, wide);
+        app.places.push((at, what));
+    }
+}
+
+/// What stands in the talk before the first words.
+fn intro(app: &App, buf: &mut Buffer, room: Rect) {
+    let mut text = Text::new(room);
+    text.say("Tell me what you want to do.", bold(theme::INK));
+    text.say(
+        "We work it out together, and /start begins the work.",
+        ink(theme::MUTE),
     );
-    names(app, buf, above, true);
+    text.say("", Style::default());
+    text.say(&app.start, ink(theme::FAINT));
+    let keeper = format!("You talk to the keeper: {}.", keeper_words(&app.view));
+    text.say(&keeper, ink(theme::FAINT));
+    text.draw(buf, level(room, 1, room.height), 0);
+}
+
+/// What the command does, in the lines above the field, while it is typed.
+fn command(app: &mut App, buf: &mut Buffer, room: Rect) {
+    // While files are offered that place is theirs.
+    let typed = app.command().filter(|_| app.names.fit.is_empty());
+    // Nor does it do anything while the owner puts something in other words.
+    let Some(typed) = typed.filter(|_| app.rewording.is_none()) else {
+        return;
+    };
+    let v = &app.view;
+    let has_words = matches!(&typed, Command::Whole(words) if !words.is_empty());
+    let (word, _) = app.commands();
+    // Without a goal of its own a talk leaves the one that was in force.
+    let is_same = v.draft.is_none() || v.draft == v.goal;
+    let does = match (&v.goal, &v.draft) {
+        (None, _) => "and your words behind it: the work begins at once, without a talk",
+        _ if v.has_begun() && has_words => {
+            "stops the workers and says this to the keeper, to change the goal"
+        }
+        _ if v.has_begun() => "stops the workers, and we change the goal together",
+        _ if v.is_again() && has_words => "says this to the keeper, and the work goes on",
+        _ if v.is_again() && is_same => "goes on with the goal as it was",
+        _ if v.is_again() => "goes on with the goal as it stands now",
+        (_, None) => "begins the work with your first words as the goal",
+        _ if has_words => "says this to the keeper and begins the work",
+        _ => "begins the work with the goal as it stands",
+    };
+    // What is not in the start is not there for the work. Before the first words it stands above.
+    let more = match v.has_begun() {
+        true => "Measurements and instruments stay. For a small change just tell me.",
+        false if v.goal.is_some() && !v.is_again() => &app.start,
+        false => "",
+    };
+    let text = inset(room, 2);
+    let mut lines = flow(
+        &[
+            (format!("{word}  "), bold(theme::INK)),
+            (does.to_string(), ink(theme::MUTE)),
+        ],
+        text.width.into(),
+    );
+    if !more.is_empty() {
+        let more = wrap(more, text.width.into()).into_iter();
+        lines.extend(more.map(|l| Line::styled(l, ink(theme::FAINT))));
+    }
+    lines.truncate(room.height.into());
+    let at = over(app, buf, room, lines.len() as u16);
+    draw_lines(buf, inset(at, 2), &lines);
+}
+
+/// Clears so many lines right above the field, and a line of air over them. They cover what stands
+/// there, so that nothing moves with each letter.
+fn over(app: &mut App, buf: &mut Buffer, room: Rect, high: u16) -> Rect {
+    let whole = (high + 1).min(room.height);
+    let at = level(room, room.height - whole, whole);
+    clear(buf, at, theme::BG);
+    // What they cover cannot be pressed. The talk is larger, and stays below them.
+    let is_covered = |place: Rect, what: &At| *what != At::Text && place.intersects(at);
+    app.places.retain(|(place, what)| !is_covered(*place, what));
+    level(at, whole - high, high)
 }
 
 fn said(app: &mut App, buf: &mut Buffer, room: Rect) {
@@ -931,9 +1038,10 @@ fn mark(buf: &mut Buffer, area: Rect, skip: usize, from: (usize, u16), to: (usiz
 }
 
 /// What the keeper said about where the goal stands, in at most `most` lines with its age at the end.
-/// Nothing when it said nothing.
+/// Nothing when it said nothing, and in a talk about the goal: it was about the work before.
 fn status_above(app: &App, wide: usize, most: usize) -> Vec<Line<'static>> {
-    let Some(status) = &app.view.status else {
+    let status = app.view.status.as_ref().filter(|_| !app.view.is_draft);
+    let Some(status) = status else {
         return Vec::new();
     };
     let age = ago(status.at, app.now);
@@ -980,6 +1088,10 @@ fn standing_lines(
 ) -> (Vec<Line<'static>>, Vec<(usize, At)>) {
     let v = &app.view;
     let standing = standing(v, app.now);
+    // Before the first words nothing stands, and only what keeps the owner from them is said.
+    if v.goal.is_none() && standing.mood != Mood::Blocked {
+        return (Vec::new(), Vec::new());
+    }
     let tone = match standing.mood {
         Mood::Blocked => bold(theme::STOP),
         _ => bold(theme::INK),
@@ -1008,6 +1120,12 @@ fn standing_lines(
     let mut status;
     if beside.has_side {
         status = above(0, most.saturating_sub(lines.len()));
+    } else if v.is_draft || v.goal.is_none() {
+        status = Vec::new();
+        if let Some(line) = goal_in_short(app, wide).filter(|_| lines.len() < most) {
+            places.push((lines.len(), At::Goal));
+            lines.push(line);
+        }
     } else {
         let faint = ink(theme::FAINT);
         let mut under: Vec<Line> = Vec::new();
@@ -1067,6 +1185,12 @@ fn keeper_does(app: &App) -> Option<String> {
 }
 
 fn so_far(app: &App, session: &Session) -> String {
+    let v = &app.view;
+    if v.is_draft {
+        // One keeper stays for the whole talk: what counts is how long this answer takes.
+        let since = last_of_owner(v).unwrap_or(session.started_at);
+        return lasted(app.now - since.max(session.started_at));
+    }
     let words = lasted(app.now - session.started_at);
     let tokens = app.streams.of(session).map_or(0, |a| a.tokens.new);
     match tokens {
@@ -1320,10 +1444,110 @@ fn sidebar(app: &mut App, buf: &mut Buffer, whole: Rect) -> bool {
     has_status
 }
 
+/// Beside the talk about a draft: the goal as it takes shape, and above it the dashboard where the work
+/// before has left one. What is new since the owner last wrote has a mark at its left. No status stands
+/// there.
+fn goal_beside(app: &mut App, buf: &mut Buffer, whole: Rect) -> bool {
+    let mut whole = whole;
+    if let Some(page) = Page::of(app) {
+        let high = if whole.height < 24 { 1 } else { bar::SQUARE[0] };
+        let at = level(column(whole, 0, whole.width - 2), 0, high);
+        bar::square(app, buf, at, page);
+        whole = level(whole, high, whole.height);
+    }
+    for y in whole.y..whole.bottom() {
+        buf[(whole.x, y)].set_symbol("│").set_fg(theme::HAIR);
+    }
+    let area = level(column(whole, 4, whole.width - 7), 1, whole.height);
+    line(buf, area, 0, "Goal", ink(theme::FAINT));
+    let area = level(area, 2, area.height);
+    if app.goal_text().is_none() {
+        paragraph(buf, area, 0, 0, NO_GOAL_YET, ink(theme::FAINT));
+        return false;
+    }
+    let lines = app.goal_lines(area.width.into());
+    let mut at = app.goal_scroll.fit(lines.len(), area.height);
+    if std::mem::take(&mut app.has_goal_moved) {
+        // What is new comes into sight.
+        let first = lines.iter().position(|(_, is_new)| *is_new);
+        let in_sight = at..at + usize::from(area.height);
+        if let Some(first) = first.filter(|first| !in_sight.contains(first)) {
+            app.goal_scroll.at = first.saturating_sub(1);
+            at = app.goal_scroll.fit(lines.len(), area.height);
+        }
+    }
+    draw_goal(buf, area, &lines[at..]);
+    let with_gap = Rect {
+        width: area.width + 1,
+        ..area
+    };
+    scrollbar(buf, with_gap, at, lines.len());
+    app.places.push((whole, At::Goal));
+    false
+}
+
+fn draw_goal(buf: &mut Buffer, area: Rect, lines: &[(Line<'static>, bool)]) {
+    for (y, (words, is_new)) in (0..area.height).zip(lines) {
+        draw_lines(buf, row(area, y), std::slice::from_ref(words));
+        if *is_new {
+            let mark = &mut buf[(area.x - 2, area.y + y)];
+            mark.set_symbol("▎").set_fg(theme::LINK);
+        }
+    }
+}
+
+/// The goal as a page that only reads.
+fn whole_goal(app: &mut App, buf: &mut Buffer, page: Rect) {
+    let mut keys = vec![("esc", "back")];
+    if app.offers_goal_word() {
+        keys.insert(0, (GOAL_WORD, "change it"));
+    }
+    let room = footer(app, buf, page, &keys);
+    press_word(app, page, &keys, GOAL_WORD, At::GoalWord);
+    line(buf, room, 0, "Goal", ink(theme::FAINT));
+    let room = level(room, 1 + air(room), room.height);
+    if app.goal_text().is_none() {
+        line(buf, room, 0, NO_GOAL_YET, ink(theme::FAINT));
+        return;
+    }
+    let lines = app.goal_lines(room.width.into());
+    let at = app.scroll.fit(lines.len(), room.height);
+    draw_goal(buf, room, &lines[at..]);
+    let with_gap = Rect {
+        width: room.width + 1,
+        ..room
+    };
+    scrollbar(buf, with_gap, at, lines.len());
+}
+
+/// `Goal  Export of the orders  ctrl+g opens it`: where it has no place beside the talk.
+fn goal_in_short(app: &App, wide: usize) -> Option<Line<'static>> {
+    let text = app.goal_text()?;
+    let is_new = app.draft_before.as_ref().is_some_and(|was| was != text);
+    let head = if is_new { "Goal, changed  " } else { "Goal  " };
+    let opens = ["  ctrl+g", " opens it"];
+    let left = wide.saturating_sub(width(head) + width(&opens.concat()));
+    Some(Line::from(vec![
+        Span::styled(head, ink(theme::FAINT)),
+        Span::styled(title_of(text, left), ink(theme::MUTE)),
+        Span::styled(opens[0], bold(theme::MUTE)),
+        Span::styled(opens[1], ink(theme::FAINT)),
+    ]))
+}
+
+/// The first line of a goal that has words, without the marks of Markdown.
+fn title_of(text: &str, wide: usize) -> String {
+    // Wide enough that a line is cut and not broken.
+    let lines = text.lines().flat_map(|l| prose(l, 1000));
+    let mut lines = lines.map(|l| l.to_string());
+    let first = lines.find(|l| l.contains(char::is_alphanumeric));
+    cut(first.unwrap_or_default().trim(), wide)
+}
+
 /// The fewest lines that the workers keep before the accounts take less room.
 const SOME_TASKS: usize = 8;
 
-fn keys_of_talk(app: &App) -> Vec<(&'static str, &'static str)> {
+fn keys_of_talk(app: &App, has_side: bool) -> Vec<(&'static str, &'static str)> {
     let is_typing = !app.composer.text().trim().is_empty();
     let is_thinking = keeper_at_work(&app.view).is_some();
     let is_out = app.has_no_keeper();
@@ -1338,6 +1562,27 @@ fn keys_of_talk(app: &App) -> Vec<(&'static str, &'static str)> {
         keys.push((app.new_line, "new line"));
         return keys;
     }
+    let is_draft = app.view.is_draft;
+    let begins = match app.view.is_again() {
+        true => "go on with the work",
+        false => "begin the work",
+    };
+    let has_goal = app.goal_text().is_some();
+    match app.command() {
+        _ if is_out => {}
+        Some(Command::Part) => return vec![("enter", "write it out")],
+        Some(Command::Whole(_)) => {
+            let does = match app.view.has_begun() {
+                true => "change the goal",
+                false => begins,
+            };
+            return vec![("enter", does), (app.new_line, "new line")];
+        }
+        None if is_draft && !is_typing && (has_goal || !is_thinking) => {
+            keys.push((START_WORD, begins));
+        }
+        None => {}
+    }
     if is_typing {
         keys.push(("enter", if is_out { "pick a keeper" } else { "send" }));
     }
@@ -1347,10 +1592,18 @@ fn keys_of_talk(app: &App) -> Vec<(&'static str, &'static str)> {
     if is_typing {
         keys.push((app.new_line, "new line"));
     }
-    if !is_thinking {
+    // Without a sidebar the line that names the goal says it.
+    if is_draft && !is_typing && has_goal && has_side {
+        keys.push(("ctrl+g", "goal"));
+    }
+    let has_talk = app.view.goal.is_some();
+    if !is_thinking && !app.prompts().is_empty() {
         keys.push(("esc esc", "rewind"));
     }
     keys.push(("tab", "next page"));
+    if is_draft || !has_talk {
+        return keys;
+    }
     keys.push(match app.shown {
         chat::Shown::Whole => ("ctrl+o", "less"),
         _ => ("ctrl+o", "more"),
@@ -1434,12 +1687,20 @@ fn who_is_on(app: &App, buf: &mut Buffer, area: Rect, task: &Task) -> u16 {
     let Some(session) = its.find(|s| s.task.as_ref() == Some(&task.id)) else {
         let why = task.why.as_deref().unwrap_or_default();
         let words = match task.state {
-            TaskState::Stopped => format!("Stopped before it began. {}", first_line(why)),
+            TaskState::Stopped => {
+                let mut why = first_line(why).chars();
+                let first = why.next().into_iter().flat_map(char::to_uppercase);
+                let why: String = first.chain(why.clone()).collect();
+                format!("Stopped before it began. {why}")
+            }
             _ => "It waits for an account.".to_string(),
         };
-        let words = cut(&words, usize::from(area.width));
-        line(buf, area, 0, &words, ink(theme::FAINT));
-        return 1;
+        let mut words = wrap(&words, area.width.into());
+        words.truncate(area.height.into());
+        for (i, words) in words.iter().enumerate() {
+            line(buf, area, i as u16, words, ink(theme::FAINT));
+        }
+        return words.len() as u16;
     };
     let name = app.view.name_of(&session.account);
     let model = [&session.model, &session.effort].into_iter().flatten();
@@ -1510,6 +1771,7 @@ fn settings(app: &mut App, buf: &mut Buffer, page: Rect, chosen: Item) {
                 .map(|(of, place)| format!("{}, {place}", of.version))
                 .unwrap_or_default(),
             Item::Instruments => "what the keeper built, and what changed".to_string(),
+            Item::Goal => title_of(app.goal_text().unwrap_or_default(), inside.width.into()),
             Item::Notifications => if app.view.is_quiet { "off" } else { "on" }.to_string(),
             _ => String::new(),
         };
@@ -1649,7 +1911,8 @@ fn beside(area: Rect) -> Rect {
 fn turning(app: &App) -> Option<(&'static str, Color)> {
     let mut live = app.view.sessions.iter().rev().filter(|s| is_live(s));
     let last = live.next();
-    let last = last.filter(|_| app.view.running && !app.view.stopped)?;
+    let is_on = app.view.running && !app.view.stopped && !app.view.is_owners_turn;
+    let last = last.filter(|_| is_on)?;
     let session = keeper_at_work(&app.view).unwrap_or(last);
     let step = app.now.timestamp_millis().unsigned_abs() / 100 % TURNS.len() as u64;
     Some((TURNS[step as usize], tone_of_id(&session.account)))
@@ -1792,9 +2055,16 @@ fn sure(app: &mut App, buf: &mut Buffer, room: Rect, of: &str, goes: bool) -> Re
         lines.push(Line::from(vec![bar, Span::styled(words, style)]));
     }
     air(&mut lines);
-    let does =
-        "It comes back into the field. When you send it, the keeper forgets what came after \
-                it. Workers go on, and their work stays.";
+    let does = match app.view.is_draft {
+        true => {
+            "It comes back into the field. When you send it, the keeper forgets what came \
+                after it, and the goal is as it was then."
+        }
+        false => {
+            "It comes back into the field. When you send it, the keeper forgets what came \
+                after it. Workers go on, and their work stays."
+        }
+    };
     if room.height >= 12 {
         let rows = wrap(does, usize::from(room.width).max(1));
         lines.extend(rows.into_iter().map(|r| Line::styled(r, faint)));

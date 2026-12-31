@@ -109,17 +109,17 @@ pub(super) fn end(area: Rect) -> u16 {
     }
 }
 
-/// The tabs, and what stands at their right. Returns whether they name the keys that change the
-/// part.
-pub(super) fn draw(app: &mut App, buf: &mut Buffer, area: Rect, has_side: bool) -> bool {
+/// The tabs, and what stands at their right. `side` is how wide the sidebar is, 0 without one. Returns
+/// whether they name the keys that change the part.
+pub(super) fn draw(app: &mut App, buf: &mut Buffer, area: Rect, side: u16) -> bool {
     let top = level(area, 0, high(area));
     // No tab moves when the owner goes to a part without a sidebar.
     let room = match area.width {
-        wide @ WITH_SIDE.. => wide - SIDE,
+        wide @ WITH_SIDE.. => wide - side.max(SIDE),
         wide => wide,
     };
     let end = tabs(app, buf, top, room);
-    let room = match has_side {
+    let room = match side > 0 {
         true => room,
         false => corner(app, buf, top, end),
     };

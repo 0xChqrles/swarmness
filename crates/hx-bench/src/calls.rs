@@ -35,11 +35,19 @@ impl Running {
     }
 }
 
-/// A session has asked `wait c7`, and hears of it when that call has ended.
+/// A session has asked `wait c7` or `wait owner`, and is answered when that has come.
 pub(crate) struct Waiting {
     pub(crate) session: String,
     pub(crate) request: String,
-    pub(crate) call: String,
+    pub(crate) of: Awaited,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum Awaited {
+    /// The end of this call.
+    Call(String),
+    /// Words of the owner.
+    Owner,
 }
 
 /// `$HX_CALL`: a folder for the program, which stays.
@@ -82,6 +90,13 @@ impl KeeperLoop {
         if !can_start(&instrument_dir(records, &set.id).join("run")) {
             let words = format!("{} has no run that can start", set.name);
             return Err(refused(&words));
+        }
+        // A worker needs its calls to finish.
+        if self.is_finishing && task.is_none() {
+            return Err(refused(
+                "the owner lets what is at work end, and then the goal stops: nothing new is started \
+                 until they let it go on",
+            ));
         }
         if !self.has_room {
             return Err(refused(
@@ -233,10 +248,11 @@ impl KeeperLoop {
         record(records, "call.changed", &call)?;
 
         let all = std::mem::take(&mut self.waits);
-        let (told, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|w| w.call == id);
+        let its = Awaited::Call(id);
+        let (told, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|w| w.of == its);
         self.waits = others;
         for wait in told {
-            let done = self.look(records, Some(&id), true, now);
+            let done = self.look(records, Some(&call.id), true, now);
             self.reply(records, &wait.session, wait.request, done, true)?;
         }
         Ok(())

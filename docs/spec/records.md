@@ -31,10 +31,12 @@ Every goal has a home with one ledger. This file says how the ledger works and w
 
 | Type | Fields | By |
 |---|---|---|
-| `charter.recorded` | `id` (always `g1`), `state` (`draft`), `charter`: a file in `blobs/` with the owner's words | owner |
-| `charter.changed` | `id`, `state`: `active` at the start, `ended` when the owner starts something new | owner |
+| `charter.recorded` | `id` (always `g1`), `state` (`draft`), `charter`: a file in `blobs/` with the owner's first words | owner |
+| `charter.changed` | `id`, `state`: `active` at the start, `draft` when the owner [opens the goal again](keeper.md#changing-the-goal), `ended` when they start something new. With the start of a [draft](keeper.md#before-the-start) `charter` too: the goal as the owner saw it; and with `draft`: the goal that was in force | owner |
 | `control.changed` | `control` (`stop`), `active`: the owner stopped the goal, or lets it go on | owner |
 | `supervisor.started`, `supervisor.stopped`, `ledger.repaired` | the runs of the engine, and what was repaired | supervisor |
+
+**A draft** is a goal without a start on record, or one that was opened again after its last start. It is open like any other: a project has one at most, it is there again when the window opens, and the owner can end it. Its first words are also the message `n1`, so that they can be taken back like the others. Before its first start it has no `t0`: that is recorded right before it, and once. A goal that began without a talk, as all did before 2026-12-30, has its start right after its first words, and no message before it.
 
 ## The images
 
@@ -46,7 +48,7 @@ What the owner [put among their words](window.md#images) is in the home of the g
 |---|---|---|---|
 | `t3` | task | `n4` | message |
 | `t3.2` | the second version kept of task `t3` | `w7` | session |
-| `t0` | the first version: the project as it was at the start. No task made it | `o3` | a set: one time that an instrument was put in use, or dropped |
+| `t0` | the first version: the project as it was at the start of the work. No task made it | `o3` | a set: one time that an instrument was put in use, or dropped |
 | `c7` | a call: one start of the `run` of an instrument | `k1` | a wake: a program of an instrument asked for the keeper |
 
 These ids count for themselves. An id has one spelling only (`t3.2`, never `t03.2`), because it becomes the name of a folder and of a git tag. An instrument has a name, and none that looks like an id.
@@ -58,11 +60,11 @@ These ids count for themselves. An id has one spelling only (`t3.2`, never `t03.
 | `message.said` | `id`, `who` (`owner`, `keeper`), `text` | `result` (a version that was given to the owner), and with it `branch` or `folder`: where it is; for `who: owner` `instead_of`: the owner went back, and this stands in place of their message with this id, or of the goal (`g1`). What was said after that one is then not part of the talk any more; the records stay | owner for `who: owner`, else runner |
 | `task.changed` | `id`, `state` (`open`, `running`, `ended`, `stopped`), `text`, `from` (a version) | `model`, `no_instrument`, `said` (the worker's last words, at most 4096 bytes; when they were longer the end of it says that they are cut), `why` | runner |
 | `version.kept` | `id`, `task`, `commit`, `left_out` (paths) | `from` (absent for `t0`) | runner |
-| `session.changed` | `id`, `role` (`keeper`, `worker`), `account`, `tool_version`, `state` (`started`, `ended`) | `task`, `model` (as it was named), `effort` (what the tool was given; an hx from before 2026-12-27 gave none when nobody named one), `is_usual_effort` (nobody named that effort), `answered` (the model that answered, when the tool said it), `in_place_of` (the one that should have, when `answered` is another), `why` (what woke the keeper), `end` (`ended`, `limit`, `throttle`, `signed_out`, `failed`, `silent`, `stopped`, `interrupted` (the owner stopped the keeper alone), `lost`), `words` (the tool's own error), `wake_at`, `next_keeper` (who the keeper is from its next session on, in its own words: `claude-2/NAME@high`), `named_at` (when that was said), `seen` (ids of tasks, calls and wakes: what a keeper that ended by itself [had read](keeper.md#what-wakes-the-keeper)) | runner |
+| `session.changed` | `id`, `role` (`keeper`, `worker`), `account`, `tool_version`, `state` (`started`, `ended`) | `task`, `model` (as it was named), `effort` (what the tool was given; an hx from before 2026-12-27 gave none when nobody named one), `is_usual_effort` (nobody named that effort), `answered` (the model that answered, when the tool said it), `in_place_of` (the one that should have, when `answered` is another), `why` (what woke the keeper), `end` (`ended`, `limit`, `throttle`, `signed_out`, `failed`, `silent`, `stopped`, `interrupted` (the owner stopped the keeper alone), `lost`), `words` (the tool's own error), `wake_at`, `next_keeper` (who the keeper is from its next session on, in its own words: `claude-2/NAME@high`), `named_at` (when that was said), `seen` (ids of tasks, calls and wakes, and in a [draft](keeper.md#before-the-start) of messages: what a keeper that ended by itself, or while it waited for the owner, [had read](keeper.md#what-wakes-the-keeper)) | runner |
 | `instrument.set` | `id`, `name`, `state` (`in_use`, `dropped`), `text` (what it is, or why it is out of use) | `task` (whose worker did it; without one the keeper did, or it is from before 2026-12-27) | runner |
 | `call.changed` | `id`, `instrument` (its name), `set`, `args` (at most 200 characters) | `task` (whose worker called it; without one the keeper did), `version`, `line`, `end` | runner |
 | `keeper.woken` | `id`, `instrument`, `text` (at most 200 characters) | `call` (without one the service said it) | runner |
-| `status.said` | `text` (at most 200 characters): where the goal stands. An empty one takes it away. It has no `id`, because only the last one counts | | runner |
+| `status.said` | `text` (at most 200 characters): where the goal stands. An empty one takes it away, and so does a start with another goal: no event says that, it is left out when it is read. It has no `id`, because only the last one counts | | runner |
 
 A call without `end` runs. `end` is `ended`, or begins with `failed`, `stopped: ` or `cut off: ` ([calls](instruments.md#calls)). `line` is the last line that it printed, or of its errors when it failed, at most 200 characters. What it printed is in its folder and never in the ledger.
 
@@ -84,6 +86,6 @@ A call without `end` runs. `end` is `ended`, or begins with `failed`, `stopped: 
 
 ## The view
 
-A record is one row of `state` with the key `keeper:<type>:<id>`, for example `keeper:task.changed:t3`: the fields of each event laid over the row that is there, plus `at`, the time of the last event. A session and a call have `started_at`, from their first event, and `ended_at` too. The last `status.said` is the row `status`.
+A record is one row of `state` with the key `keeper:<type>:<id>`, for example `keeper:task.changed:t3`: the fields of each event laid over the row that is there, plus `at`, the time of the last event. A session and a call have `started_at`, from their first event, and `ended_at` too. The last `status.said` is the row `status`, and the last start of the goal the row `start`: a view from before 2026-12-30 has none, and its goals have no talk before it. Each time that the goal was opened again is a row `turn:<time>`, and so is each start before that.
 
 **No version is the best one.** hx does not know what a result means, so it compares none. The history of the instruments is the list of their sets, and the newest set of a name counts; the files of each are in `instruments/<id>/`.

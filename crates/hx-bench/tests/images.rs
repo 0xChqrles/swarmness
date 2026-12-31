@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use hx_bench::goal::start_goal_with;
+use hx_bench::goal::{open_goal, Opened};
 use hx_bench::images::{dropped, file_of, keep, last, Image, Images, IMAGE_MAX_BYTES};
 use hx_bench::records::open_verified_ledger;
 use hx_core::keeper::talk;
@@ -54,12 +54,15 @@ fn a_goal_begins_with_the_images_of_its_words() {
     let dir = TempDir::new().unwrap();
     let [root, project] = ["root", "project"].map(|name| dir.path().join(name));
     fs::create_dir(&root).unwrap();
-    fs::create_dir(&project).unwrap();
     let images = Images::from([(1, image("png", "one")), (2, image("png", "two"))]);
-    let home = start_goal_with(&root, &project, "Build [image 1]", &images).unwrap();
-    let said = talk(&open_verified_ledger(&home).unwrap().ledger).unwrap();
-    assert_eq!(said.goal, "Build [image 1]");
-    assert_eq!((last(&home), read(&home, "1.png").as_str()), (1, "one"));
+    for (name, opened) in [("a", Opened::Started), ("b", Opened::Draft)] {
+        let project = project.join(name);
+        fs::create_dir_all(&project).unwrap();
+        let home = open_goal(&root, &project, "Build [image 1]", &images, opened).unwrap();
+        let said = talk(&open_verified_ledger(&home).unwrap().ledger).unwrap();
+        assert_eq!(said.goal, "Build [image 1]");
+        assert_eq!((last(&home), read(&home, "1.png").as_str()), (1, "one"));
+    }
 }
 
 #[test]
