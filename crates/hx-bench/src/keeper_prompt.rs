@@ -318,6 +318,6 @@ A call goes on when you end. Then the keeper, who gave you this task, hears the 
     format!(
         "You have one task. This folder is your own copy of the project, and what you leave here is kept when you end, except what git ignores and repositories inside it: those are deleted.\n\n\
          {task}\n\n\
-         {cut_off}{tools}{WORKER_HONESTY} Nobody can answer you while you work: decide yourself, and go on until it is done or you can show what stands in the way. End by telling the keeper what you did and found, and what you left out, did not check or only assumed.\n"
+         {cut_off}{tools}{WORKER_HONESTY} Nobody can answer you while you work: decide yourself, and go on until it is done or you can show what stands in the way. When there is nothing to do but wait, such as for a job on another computer, wait in one command that looks by itself and ends as soon as the job is done or has failed. Give it the longest time that your own tool allows, and start it again if the tool breaks it off: each look of your own reads all that you have seen so far once more. End by telling the keeper what you did and found, and what you left out, did not check or only assumed.\n"
     )
 }

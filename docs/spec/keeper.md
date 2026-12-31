@@ -25,6 +25,8 @@ The engine does this about once a second:
 
 A session has its folder `sessions/<id>/` with the prompt, the process group and the raw stream, `raw/stdout.jsonl`. When a session on a task was cut off, the next worker is told where that file is, for each session on the task before it: it can read what was done and tried. This works with every account and vendor.
 
+**A worker waits in one command.** With each command a model reads all that it has seen so far once more, so one that looks every 30 seconds after a job on another computer pays for its whole session each time. It is asked to wait in one command that ends when the job is done or has failed, with the longest time that its tool allows. That is asked for in words, and nothing enforces it.
+
 **After a crash** no session is taken over. A process group is ended if its leader has the start time that was noted. The work in its folder is kept as a version, the session ends as `lost`, and its task is open. A call without an end is ended as `cut off: hx broke off` and not started again. The services are ended and start again.
 
 ## Before the start

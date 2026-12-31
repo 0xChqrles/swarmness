@@ -2300,6 +2300,7 @@ fn the_keeper_starts_with_the_goal_and_what_it_opens_is_worked_on() {
     assert!(prompt.contains("Write it.\nAll of it."));
     assert!(!prompt.contains("cut off") && !prompt.contains("Make it better."));
     assert!(prompt.contains("Nobody can answer you while you work"));
+    assert!(prompt.contains("wait in one command that looks by itself"));
 
     write(&r.folder(&worker), "project/new.txt", "work");
     r.end(&worker, "I wrote it.");
