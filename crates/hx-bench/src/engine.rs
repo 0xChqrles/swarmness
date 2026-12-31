@@ -13,11 +13,12 @@ use hx_adapters::Clock;
 use hx_core::Ledger;
 use serde_json::json;
 
-use crate::common::{BenchError, Result};
+use crate::common::{atomic_write_bytes, BenchError, Result};
 use crate::control::{
     answer_requests, apply, give_up_taken_requests, record_stop, write_stop_file, OwnerCommand,
+    FINISH,
 };
-use crate::keeper_loop::{KeeperLoop, DISK_LEFT};
+use crate::keeper_loop::{remove, KeeperLoop, DISK_LEFT};
 use crate::records::{Records, LOCK};
 
 /// One goal has one engine at a time, and whoever writes its ledger without one holds this too.
@@ -113,6 +114,9 @@ impl Engine {
         if !self.stopped {
             self.has_room = self.disk.free(self.records.home_dir())? >= DISK_LEFT;
             self.tick_keeper(self.clock.now(), self.clock.monotonic())?;
+            if self.has_finished()? {
+                self.execute_stop()?;
+            }
         }
         self.tick_services(self.clock.now(), self.clock.monotonic())
     }
@@ -136,6 +140,11 @@ impl Engine {
                         false => Err(trouble.to_string()),
                     });
                 }
+                OwnerCommand::Finish if !self.stopped => {
+                    atomic_write_bytes(&home.join(FINISH), b"finish\n")?;
+                    return Ok(Ok("what is at work ends first".to_string()));
+                }
+                OwnerCommand::Finish => {}
                 OwnerCommand::Interrupt => self.interrupt_keeper(self.clock.now())?,
                 OwnerCommand::Resume => self.stopped = false,
                 OwnerCommand::Decide { .. } => {}
@@ -150,6 +159,7 @@ impl Engine {
     /// Ends every session and call. Whether they are gone, and the ledger is whole.
     pub fn execute_stop(&mut self) -> Result<bool> {
         write_stop_file(self.records.home_dir())?;
+        remove(&self.records.home_dir().join(FINISH))?;
         let is_quiet = self.stop_sessions();
         if !self.stopped {
             self.stopped = true;

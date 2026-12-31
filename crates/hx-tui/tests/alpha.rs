@@ -725,7 +725,7 @@ fn each_screen_says_what_the_specification_says() {
         ("workers", "● Running python -m pytest checks/empty.py"),
         (
             "settings",
-            "Keeper any account, with its usual model Stop Ask for a dashboard a web page that the keeper builds for you Instruments what the keeper built, and what changed Goal Let people download their orders as a CSV file Notifications on End this",
+            "Keeper any account, with its usual model Stop Let the work finish, then stop Ask for a dashboard a web page that the keeper builds for you Instruments what the keeper built, and what changed Goal Let people download their orders as a CSV file Notifications on End this",
         ),
         ("dropped", "Not in use any more: It counted one list twice."),
         ("page", "Settings Dashboard localhost:4711 › The day first"),
@@ -755,6 +755,10 @@ fn each_screen_says_what_the_specification_says() {
         ("given", "It is on branch hx/csv-export."),
         ("paid", "Claude 1 stopped at 10 % left until "),
         ("stopped", "Stopped. Enter goes on."),
+        (
+            "finishing",
+            "are on it. Nothing new starts, and then I stop.",
+        ),
         ("signed-out", "ChatGPT 1 is signed out. Enter signs in."),
         (
             "keeper-out",
@@ -1466,6 +1470,43 @@ fn settings_words(h: &Home) -> String {
     let mut a = app(h.view());
     press(&mut a, &[KeyCode::BackTab]);
     words(&mut a)
+}
+
+#[test]
+fn the_owner_lets_the_work_finish_before_it_stops() {
+    let mut h = Home::new("Do it");
+    let ends = "Let the work finish, then stop";
+    // With nothing at work it would be the same as Stop.
+    let mut a = app(h.view());
+    click(&mut a, "Settings");
+    assert!(!words(&mut a).contains(ends));
+    h.task("t1", "running", "Begin.");
+    h.session("w1", Some("t1"), "claude-1");
+    let mut v = h.view();
+    let mut a = app(v.clone());
+    assert_eq!(choose(&mut a, ends), Some(Do::Finish));
+
+    let now = Utc::now();
+    v.is_finishing = true;
+    let then = "Nothing new starts, and then I stop.";
+    assert_eq!(sentence(&v, now), format!("1 worker is on it. {then}"));
+    for (item, does) in [("Go on", Do::GoOn), ("Stop", Do::Stop)] {
+        let mut a = app(v.clone());
+        assert_eq!(choose(&mut a, item), Some(does));
+        click(&mut a, "Settings");
+        assert!(!words(&mut a).contains(ends));
+    }
+    // It does not hide that nobody could answer: Enter still leads to who is the keeper.
+    v.keeper = Some("agy".to_string());
+    let mut a = app(v.clone());
+    a.paste("How long?");
+    assert_eq!(enter(&mut a), Some(Do::AskModels));
+
+    v.sessions.clear();
+    h.call("c1", None, None, "");
+    v.calls = h.view().calls;
+    let says = format!("An instrument is at work. {then}");
+    assert_eq!(sentence(&v, now), says);
 }
 
 #[test]

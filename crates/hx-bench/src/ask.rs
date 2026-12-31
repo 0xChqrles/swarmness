@@ -858,7 +858,10 @@ impl KeeperLoop {
         };
         record(records, "task.changed", &task)?;
         let waits = self.waits_for(&task, &self.config.tools.accounts()?, now);
-        let waits = waits.map(|waits| format!("; it {waits}"));
+        let waits = match self.is_finishing {
+            true => Some("; it waits until the owner lets the goal go on".to_string()),
+            false => waits.map(|waits| format!("; it {waits}")),
+        };
         let (id, from) = (task.id, task.from);
         Ok(format!(
             "{id} is open, from {from}{}",

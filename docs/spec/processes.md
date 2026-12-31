@@ -9,7 +9,7 @@
 | `hx _engine <home>` | the engine: the only writer of the goal's ledger. It passes about once a second and looks after the owner's requests, the keeper, the workers, the calls and the services ([keeper](keeper.md)). It keeps the computer [awake](#awake) while an agent, a call or a service runs, a task is open that an account can take now or later, or the keeper waits for a time or an account. A keeper that waits for [words of the owner](keeper.md#before-the-start) does not count. When only the owner can bring the keeper back, that is until they [have been told](#notifications). The service `page` alone does not count | when the goal is stopped or closed and nothing of it runs |
 | `hx _login` | starts the parent of every goal that is open and not stopped. Where one runs already, the second ends by itself | at once |
 
-- **The folder of hx** is `$HX_ROOT`, or `~/.hx`; only the owner can read it. `goals/<project>/<n>/` is the home of one goal (its ledger, `log/`, `STOP`, `looked-at`, `owners-turn`), `work/<project>/<n>/` holds the folders of its agents, of which that of the keeper [stays for later goals](keeper.md#what-an-earlier-goal-left), `accounts/` the sign-ins, `tmp/` is the temporary folder of these processes. Nothing is made there when `hx` cannot open: on another system, no terminal, a program missing beside it.
+- **The folder of hx** is `$HX_ROOT`, or `~/.hx`; only the owner can read it. `goals/<project>/<n>/` is the home of one goal (its ledger, `log/`, `STOP`, `FINISH`, `looked-at`, `owners-turn`), `work/<project>/<n>/` holds the folders of its agents, of which that of the keeper [stays for later goals](keeper.md#what-an-earlier-goal-left), `accounts/` the sign-ins, `tmp/` is the temporary folder of these processes. Nothing is made there when `hx` cannot open: on another system, no terminal, a program missing beside it.
 - **After a login** the work goes on by itself. When the window opens on an open goal, or starts the parent of one, it writes a file, if that is missing or differs. The system then starts `hx _login` at each login, with the `PATH` and `LANG` that the window had: there are none at login, and the vendors' tools are found by them. A file that cannot be written stops nothing. With `$HX_ROOT` set there is no such file. hx calls neither `launchctl` nor `systemctl`, so the file counts from the next login.
   - **On a Mac** it is `~/Library/LaunchAgents/dev.swarmness.hx.plist`. `AbandonProcessGroup` is set, else macOS would end the parents together with `_login`, and `ProcessType` is `Interactive`, else it would limit the CPU and the disk of what they start: an instrument that measures a time would measure that.
   - **On Linux** it is `~/.config/systemd/user/dev.swarmness.hx.service`, and a link to it in `default.target.wants/` beside it. `KillMode=process` is set, else systemd would end the parents together with `_login`, and `TasksMax=infinity`, because all agents of all goals count as one service there. The program is started through `sh`: systemd takes none with a quote in its path. systemd starts it with the first login of the owner and ends all of it with the last logout, or, after `loginctl enable-linger`, with the computer. The same holds for what a window in a terminal of the desktop has started. Only what was started over SSH or on a text console stays after a logout, unless `KillUserProcesses` is set for the system. Without systemd nothing reads the file.
@@ -49,7 +49,7 @@ Not tried: how it looks on a real screen, on either system. A Mac shows it under
 
 ## How the window reaches the engine
 
-What the owner does in the window is a command: `stop`, `resume`, `interrupt` (the keeper alone), or a decision, `say`, `start`, `goal` and `end`. Without an engine the window carries it out itself, under the lock `supervisor.lockfile`, which one engine or one such window holds at a time.
+What the owner does in the window is a command: `stop`, `finish`, `resume`, `interrupt` (the keeper alone), or a decision, `say`, `start`, `goal` and `end`. Without an engine the window carries it out itself, under the lock `supervisor.lockfile`, which one engine or one such window holds at a time.
 
 With an engine it writes a request, `control/outbox/<id>.json`, with `v`, `id`, `command` and, except for `stop`, `expires_at`: the moment when the owner stops waiting. The answer comes in `control/inbox/<id>.json`. Both are written aside and renamed, so that nobody reads half a file.
 
@@ -60,6 +60,16 @@ With an engine it writes a request, `control/outbox/<id>.json`, with `v`, `id`, 
 - `start` carries the text of the goal that the owner saw, and what they say with it. It is recorded or refused with a reason, and never dropped.
 - `goal` [opens the goal again](keeper.md#changing-the-goal), with what the owner says with it if they do. The answer comes before the agents have ended.
 - `stop` first writes the file `STOP`, so it holds without an engine and whoever hears it. It is never taken back and never expires. Whoever deletes the file lets the goal go on.
+
+### The slow stop
+
+`finish` lets what is at work end by itself, starts nothing new, and then stops the goal as `stop` does. The engine writes the file `FINISH` in the home of the goal, so it also holds for the next engine, and removes it when the goal stops or goes on.
+
+- **What ends by itself:** the workers and the keeper that are at work, and the calls. A worker can still start calls: it needs them to finish. The services stay until the goal stops. Nothing is cut off, however long it takes.
+- **What waits until the owner goes on:** every open task, also one whose worker came to a limit or failed meanwhile, and one that the keeper gives out now. The keeper starts no call.
+- **The keeper** is started only when the owner writes, and is told how it stands. What else happened is told after `resume`, as after any stop.
+- `resume`, `/goal` and `stop` take its place. After a crash nothing is at work any more, so the goal stops at once, and so it does without an engine.
+- An engine from before 2026-12-31 does not know it, and [says so](#how-the-window-reaches-the-engine).
 
 **A read** never writes in the home of the goal. It opens the view read-only when that fits the events. While an engine runs the view may be behind for an instant, so the read tries again for 0.3 s. Else it makes a view of its own from the events, in a folder that is removed afterwards.
 

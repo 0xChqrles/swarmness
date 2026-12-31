@@ -91,6 +91,13 @@ impl KeeperLoop {
             let words = format!("{} has no run that can start", set.name);
             return Err(refused(&words));
         }
+        // A worker needs its calls to finish.
+        if self.is_finishing && task.is_none() {
+            return Err(refused(
+                "the owner lets what is at work end, and then the goal stops: nothing new is started \
+                 until they let it go on",
+            ));
+        }
         if !self.has_room {
             return Err(refused(
                 "less than 1 GB is left on the disk: nothing is started",
