@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use hx_adapters::accounts::{self, can_start, Account};
 use hx_bench::ask::clock;
 use hx_bench::common::{read_start, usual};
+use hx_bench::control::FINISH;
 use hx_bench::engine::{Disk, RealDisk};
 use hx_bench::goal::{find_goal, keeper_folder};
 use hx_bench::images;
@@ -23,6 +24,7 @@ use hx_core::keeper::{
 };
 use hx_core::Ledger;
 
+use super::screens::is_live;
 use crate::text::is_clean;
 
 /// The most that is shown of the files of an instrument, and of what changed in them.
@@ -90,6 +92,8 @@ pub struct View {
     /// The services beside the page, also while the goal is stopped.
     pub services: Vec<Service>,
     pub stopped: bool,
+    /// What is at work ends by itself and nothing new starts. Then the goal stops.
+    pub is_finishing: bool,
     pub running: bool,
     pub trouble: Option<String>,
 }
@@ -109,6 +113,11 @@ impl View {
     pub(super) fn is_just_opened(&self) -> bool {
         let is_new = |m: &Message| m.who == Who::Owner && m.at >= self.since;
         self.is_again() && !self.messages.iter().any(is_new)
+    }
+
+    /// A session or a call runs.
+    pub(super) fn is_at_work(&self) -> bool {
+        self.running && (self.has_call() || self.sessions.iter().any(is_live))
     }
 
     /// A call runs. In a talk it is one from the work before.
@@ -147,6 +156,7 @@ pub fn read_goal(home: &Path) -> io::Result<View> {
     let mut view = records(&opened.ledger).map_err(io::Error::other)?;
     let file: GoalFile = serde_json::from_slice(&fs::read(home.join("goal.json"))?)?;
     view.stopped = home.join("STOP").exists();
+    view.is_finishing = view.running && !view.stopped && home.join(FINISH).exists();
     let serves = |o: &&Instrument| can_start(&home.join("instruments").join(&o.id).join("serve"));
     let in_use = keeper::in_use(&view.instruments).into_iter();
     let (page, others): (Vec<_>, Vec<_>) = in_use.filter(serves).partition(|o| o.name == PAGE);

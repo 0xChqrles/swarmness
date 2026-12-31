@@ -112,6 +112,8 @@ pub(super) struct Standing {
     names: Option<Between>,
 }
 
+const AN_INSTRUMENT: &str = "An instrument is at work.";
+
 /// The first row of the table in the specification that applies.
 pub(super) fn standing(v: &View, now: DateTime<Utc>) -> Standing {
     if v.stopped {
@@ -120,6 +122,13 @@ pub(super) fn standing(v: &View, now: DateTime<Utc>) -> Standing {
     }
     if let Some(trouble) = &v.trouble {
         return blocked(trouble.clone(), "", None);
+    }
+    if v.is_finishing {
+        let says = at_work(v).unwrap_or_else(|| match v.has_call() {
+            true => AN_INSTRUMENT.to_string(),
+            false => "The work is done.".to_string(),
+        });
+        return plain(says, "Nothing new starts, and then I stop.");
     }
     if let Some(blocked) = keeper_out(v, now) {
         return blocked;
@@ -186,7 +195,7 @@ fn blocked(says: String, asks: &'static str, offers: Option<Offers>) -> Standing
 
 /// Why the keeper that was picked cannot serve. Nobody else answers in its place. One that is at work
 /// can still be spoken to.
-fn keeper_out(v: &View, now: DateTime<Utc>) -> Option<Standing> {
+pub(super) fn keeper_out(v: &View, now: DateTime<Utc>) -> Option<Standing> {
     let want = v.keeper.as_deref().and_then(Want::read)?;
     if v.accounts.is_empty() || keeper_at_work(v).is_some() {
         return None;
@@ -371,7 +380,7 @@ fn last_of_owner(v: &View) -> Option<DateTime<Utc>> {
 fn what_comes(v: &View, now: DateTime<Utc>) -> Option<String> {
     // In a talk nothing comes of it.
     if v.running && !v.is_draft && v.has_call() {
-        return Some("An instrument is at work.".to_string());
+        return Some(AN_INSTRUMENT.to_string());
     }
     if v.running && is_all_done(v, now) {
         return None;

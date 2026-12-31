@@ -44,6 +44,7 @@ use crate::common::{
     atomic_write_bytes, atomic_write_json, plain, remove_tree_force, truncate_str_chars,
     BenchError, Result,
 };
+use crate::control::FINISH;
 use crate::engine::Engine;
 use crate::goal::{stop_tasks, FOR_THE_GOAL};
 use crate::instrument::{copy_folder, instrument_dir};
@@ -87,6 +88,9 @@ pub const OWNERS_TURN: &str = "owners-turn";
 const GONE: &str = "gone";
 /// In the folder of a session: the notes before each of the words that it heard in a talk.
 const HEARD: &str = "heard";
+/// What a keeper hears that starts while the owner waits for the end of the work.
+const ABOUT_FINISHING: &str = ".\nThe owner lets what is at work end, and then the goal stops. Until they let it go on, no worker starts for a task that you give, and you can start no call. Answer them, and end";
+const WROTE: &str = "the owner wrote";
 /// What the next keeper hears of an owner who went back in the talk.
 const WENT_BACK: &str =
     "the owner went back to an earlier point of the talk and goes on from there \
@@ -123,6 +127,8 @@ pub(crate) struct KeeperLoop {
     readings: BTreeMap<String, Readings>,
     /// Whether the disk has room for something new.
     pub(crate) has_room: bool,
+    /// The owner lets what is at work end, and then the goal stops: nothing new starts.
+    pub(crate) is_finishing: bool,
     /// The last message of the owner that the running keeper was given: an answer to it brings only
     /// newer ones.
     pub(crate) told: Option<String>,
@@ -216,6 +222,7 @@ impl Engine {
             services: BTreeMap::new(),
             readings: BTreeMap::new(),
             has_room: true,
+            is_finishing: false,
             told: None,
             back_at: None,
             turned_at: None,
@@ -244,6 +251,7 @@ impl Engine {
             return Ok(());
         }
         keeper.has_room = self.has_room;
+        keeper.is_finishing = self.records.home_dir().join(FINISH).exists();
         keeper.end_what_was_before(&mut self.records, now)?;
         keeper.go_back(&mut self.records, now)?;
         keeper.answer_requests(&mut self.records, now)?;
@@ -302,6 +310,15 @@ impl Engine {
             Some(keeper) => keeper.stop_all(&mut self.records, why, now),
             None => true,
         }
+    }
+
+    /// Whether the owner waits for the end of what was at work, and it has come.
+    pub(crate) fn has_finished(&self) -> Result<bool> {
+        let Some(keeper) = self.keeper.as_ref().filter(|k| k.is_finishing) else {
+            return Ok(false);
+        };
+        let is_quiet = keeper.live.is_empty() && keeper.calls.is_empty();
+        Ok(is_quiet && is_open(self.records.ledger(), GOAL)?)
     }
 
     /// Whether it keeps the computer awake.
@@ -1021,6 +1038,11 @@ impl KeeperLoop {
             self.notices.lacks_nobody();
             return Ok(false);
         };
+        // The owner is answered all the same. What else happened is told when they go on.
+        let is_by_owner = |part: &str| [WROTE, WENT_BACK].contains(&part);
+        if self.is_finishing && !why.split("; ").any(is_by_owner) {
+            return Ok(false);
+        }
         let choice = self.config.tools.keeper_choice()?;
         let before = last_keeper(records.ledger())?;
         let who = who_is_next(before.as_ref(), choice.as_ref());
@@ -1060,6 +1082,9 @@ impl KeeperLoop {
         now: DateTime<Utc>,
         mono: StdDuration,
     ) -> Result<()> {
+        if self.is_finishing {
+            return Ok(());
+        }
         for task in tasks(records.ledger())? {
             if task.state != TaskState::Open {
                 continue;
@@ -1325,7 +1350,11 @@ impl KeeperLoop {
         let status = status(ledger)?.map(|s| (ago(s.at, now), s.text));
         let is_new = !knows || !has_text(&folder.join("notes.md"));
         let earlier = left_before(&self.config.work).filter(|_| is_new);
-        let since = session.why.as_deref().unwrap_or_default();
+        let mut since = session.why.clone().unwrap_or_default();
+        if self.is_finishing {
+            since += ABOUT_FINISHING;
+        }
+        let since = since.as_str();
         if talk.is_draft {
             let project = &self.config.project;
             let is_again = course.has_begun();
@@ -1654,7 +1683,7 @@ fn what_happened(
     let mut seen = before.map(|s| s.seen).unwrap_or_default();
     let is_new = |m: &Message| m.who == Who::Owner && !seen.contains(&m.id);
     if said.iter().any(is_new) {
-        why.push("the owner wrote".to_string());
+        why.push(WROTE.to_string());
     }
     if went_back(l, heard)?.is_some() {
         why.push(WENT_BACK.to_string());

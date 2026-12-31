@@ -3613,6 +3613,151 @@ fn a_stop_ends_everything_and_going_on_takes_it_up_again() {
     assert_eq!(calls(r.l()).unwrap().len(), 1);
 }
 
+/// The owner lets what is at work end, through the same way as the window.
+fn lets_it_finish(r: &mut Rig) {
+    let home = r.home.clone();
+    let finish = OwnerCommand::Finish;
+    let sent = std::thread::spawn(move || {
+        send_owner_command(&home, finish, StdDuration::from_secs(30)).unwrap()
+    });
+    r.until("the engine has heard it", |_| sent.is_finished());
+    assert!(sent.join().unwrap().ok);
+}
+
+#[test]
+fn what_is_at_work_ends_by_itself_and_nothing_new_starts() {
+    let mut r = Rig::new(&["claude-1", "claude-2", "claude-3"]);
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    let go = r.home.join("go");
+    r.instrument(&keeper, "bench", &[("run", &once(&go, "echo 5"))]);
+    r.asks(&keeper, &["task", "Write it."]);
+    let worker = r.worker("t1").unwrap();
+    lets_it_finish(&mut r);
+    assert!(!r.home.join("STOP").exists());
+    assert!(r.keeper().is_some() && r.worker("t1").is_some());
+
+    // The keeper that is at work ends its turn. What it gives out waits, and it starts no call.
+    let opened = r.asks(&keeper, &["task", "Look at it.", "--from", "t0"]);
+    assert!(opened.contains("waits until the owner lets"), "{opened}");
+    let why = r.is_refused(&keeper, &["run", "bench"]);
+    assert!(why.contains("nothing new is started"), "{why}");
+    r.end(&keeper, "");
+    // A worker can still measure what it does.
+    r.runs(&worker, &["bench"]);
+    r.end(&worker, "Written.");
+    r.pass(3);
+    // Its call goes on without it, and neither its end nor an open task starts anybody.
+    assert_eq!(r.live(), []);
+    assert_eq!(r.task("t1").state, TaskState::Ended);
+    assert_eq!(r.task("t2").state, TaskState::Open);
+    assert!(!r.home.join("STOP").exists());
+
+    fs::write(&go, "").unwrap();
+    r.until("the goal stops", |r| r.home.join("STOP").exists());
+    assert!(!r.home.join("FINISH").exists());
+    r.tick();
+    assert!(r.is_over());
+    assert_eq!(r.live(), []);
+    // Nothing was cut off by hx.
+    assert_eq!(r.ends("t1"), [(worker.account, SessionEnd::Ended)]);
+    assert_eq!(r.ended("c1"), ("ended".to_string(), "5".to_string()));
+
+    let on = OwnerCommand::Resume;
+    r.sup = None;
+    assert!(
+        send_owner_command(&r.home, on, StdDuration::ZERO)
+            .unwrap()
+            .ok
+    );
+    r.start();
+    r.tick();
+    let why = r.keeper().unwrap().why.unwrap();
+    assert!(
+        why.contains("t1 ended") && why.contains("c1 (bench"),
+        "{why}"
+    );
+    assert!(r.worker("t2").is_some());
+}
+
+#[test]
+fn the_owner_is_answered_while_the_work_ends() {
+    let mut r = Rig::new(&["claude-1", "claude-2", "claude-3"]);
+    r.open(&[&["Write it."]]);
+    let worker = r.worker("t1").unwrap();
+    lets_it_finish(&mut r);
+    r.owner_says("How long?");
+    r.tick();
+    let keeper = r.keeper().unwrap();
+    assert_eq!(keeper.why.as_deref(), Some("the owner wrote"));
+    let prompt = r.home.join("sessions").join(&keeper.id).join("prompt.md");
+    let prompt = fs::read_to_string(prompt).unwrap();
+    assert!(prompt.contains("The owner lets what is at work end"));
+    // The goal stops when both have ended, and not before.
+    r.end(&worker, "Written.");
+    assert!(!r.home.join("STOP").exists());
+    r.end(&keeper, "");
+    assert!(r.home.join("STOP").exists());
+    assert_eq!(r.ends("t1"), [(worker.account, SessionEnd::Ended)]);
+}
+
+#[test]
+fn a_slow_stop_can_be_taken_back_or_made_quick() {
+    let mut r = Rig::new(&["claude-1", "claude-2", "claude-3"]);
+    r.open(&[&["Write it."]]);
+    let says = |r: &mut Rig, command: OwnerCommand| {
+        let home = r.home.clone();
+        let sent = std::thread::spawn(move || {
+            send_owner_command(&home, command, StdDuration::from_secs(30)).unwrap()
+        });
+        r.until("it is heard", |_| sent.is_finished());
+        assert!(sent.join().unwrap().ok);
+    };
+    let is_there = |r: &Rig| ["FINISH", "STOP"].map(|file| r.home.join(file).exists());
+
+    says(&mut r, OwnerCommand::Finish);
+    assert_eq!(is_there(&r), [true, false]);
+    says(&mut r, OwnerCommand::Resume);
+    assert_eq!(is_there(&r), [false, false]);
+    let worker = r.worker("t1").unwrap();
+    r.end(&worker, "Written.");
+    r.tick();
+    assert_eq!(r.keeper().unwrap().why.as_deref(), Some("t1 ended"));
+
+    says(&mut r, OwnerCommand::Finish);
+    says(&mut r, OwnerCommand::Stop);
+    assert_eq!(is_there(&r), [false, true]);
+    assert_eq!(r.live(), []);
+
+    // Another goal is talked about at once, and the talk does not stop by itself.
+    r.goes_on();
+    says(&mut r, OwnerCommand::Finish);
+    let decision = OwnerDecision::Goal { text: None };
+    says(&mut r, OwnerCommand::Decide { decision });
+    r.pass(2);
+    assert_eq!(is_there(&r), [false, false]);
+}
+
+/// What was at work is lost with hx, so there is nothing left to wait for.
+#[test]
+fn a_slow_stop_holds_after_a_crash_and_without_an_engine() {
+    let mut r = Rig::new(&["claude-1", "claude-2"]);
+    r.open(&[&["Write it."]]);
+    lets_it_finish(&mut r);
+    r.start();
+    r.tick();
+    assert!(r.home.join("STOP").exists() && !r.home.join("FINISH").exists());
+    assert_eq!(r.live(), []);
+    assert_eq!(r.task("t1").state, TaskState::Open);
+
+    r.goes_on();
+    r.sup = None;
+    let finish = OwnerCommand::Finish;
+    let sent = send_owner_command(&r.home, finish, StdDuration::ZERO);
+    assert!(sent.unwrap().ok);
+    assert!(r.home.join("STOP").exists() && !r.home.join("FINISH").exists());
+}
+
 #[test]
 fn after_a_crash_nothing_runs_twice_and_no_work_is_lost() {
     let mut r = Rig::new(&["claude-1", "claude-2", "claude-3"]);

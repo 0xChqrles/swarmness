@@ -143,6 +143,8 @@ pub enum Do {
     /// Stops the keeper, and nothing else, until the owner writes.
     Interrupt,
     Stop,
+    /// The same once what is at work has ended by itself.
+    Finish,
     GoOn,
     /// Reads the files of an instrument.
     Read(String),
@@ -291,6 +293,7 @@ impl Tail {
 enum Item {
     Back,
     Stop,
+    Finish,
     GoOn,
     Page,
     NoPage,
@@ -309,6 +312,7 @@ impl Item {
         match self {
             Self::Back => "Go back",
             Self::Stop => "Stop",
+            Self::Finish => "Let the work finish, then stop",
             Self::GoOn => "Go on",
             Self::Page => "Open the dashboard",
             Self::NoPage => "Ask for a dashboard",
@@ -1374,7 +1378,12 @@ impl App {
             None => false,
         };
         let asks_nobody = is_alone && self.view.has_begun() && self.rewording.is_none();
-        let picks = || standing(&self.view, self.now).offers == Some(Offers::PickKeeper);
+        // While the work ends the sentence says that, and not that the keeper is out.
+        let v = &self.view;
+        let picks = || match v.is_finishing {
+            true => screens::keeper_out(v, self.now).is_some(),
+            false => standing(v, self.now).offers == Some(Offers::PickKeeper),
+        };
         self.has_field() && !asks_nobody && picks()
     }
 
@@ -1392,7 +1401,14 @@ impl App {
         if self.view.stopped {
             items.push(Item::GoOn);
         } else if self.view.has_begun() {
+            if self.view.is_finishing {
+                items.push(Item::GoOn);
+            }
             items.push(Item::Stop);
+            // With nothing at work it would be the same.
+            if !self.view.is_finishing && self.view.is_at_work() {
+                items.push(Item::Finish);
+            }
         }
         if self.view.port.is_some() {
             items.push(Item::Page);
@@ -1542,7 +1558,7 @@ impl App {
     /// While the goal is stopped nobody would build it, nor before the work begins.
     fn can_ask_for_page(&self) -> bool {
         let v = &self.view;
-        v.has_begun() && !v.has_page && !v.stopped
+        v.has_begun() && !v.has_page && !v.stopped && !v.is_finishing
     }
 
     /// Opens the chat with the words for it, behind what the owner has begun to write.
@@ -1937,12 +1953,12 @@ impl App {
         match item {
             Item::Back => None,
             // The chat says what came of it.
-            Item::Stop | Item::GoOn => {
+            Item::Stop | Item::Finish | Item::GoOn => {
                 self.front = Front::Nothing;
-                Some(if item == Item::Stop {
-                    Do::Stop
-                } else {
-                    Do::GoOn
+                Some(match item {
+                    Item::Stop => Do::Stop,
+                    Item::Finish => Do::Finish,
+                    _ => Do::GoOn,
                 })
             }
             Item::Page => self.view.port.map(Do::OpenPage),
@@ -2945,6 +2961,7 @@ fn carry_out(
         }
         Do::Interrupt => send(home, OwnerCommand::Interrupt).map(|()| Outcome::Seen),
         Do::Stop => send(home, OwnerCommand::Stop).map(|()| Outcome::Seen),
+        Do::Finish => send(home, OwnerCommand::Finish).map(|()| Outcome::Seen),
         Do::GoOn => {
             send(home, OwnerCommand::Resume)?;
             Ok(Outcome::Seen)

@@ -16,6 +16,7 @@ use serde_json::json;
 use crate::common::{atomic_write_bytes, BenchError, Result};
 use crate::engine::EngineLock;
 use crate::goal::{reopen, start_draft};
+use crate::keeper_loop::remove;
 use crate::records::is_engine_running;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,7 +24,9 @@ use crate::records::is_engine_running;
 pub enum OwnerCommand {
     /// Ends every session, call and service. The goal waits.
     Stop,
-    /// Goes on after [`OwnerCommand::Stop`].
+    /// Lets what is at work end by itself and starts nothing new. Then the goal stops.
+    Finish,
+    /// Goes on after [`OwnerCommand::Stop`] or [`OwnerCommand::Finish`].
     Resume,
     /// Stops the keeper of a goal, and nothing else, until the owner writes.
     Interrupt,
@@ -202,6 +205,9 @@ fn new_id() -> String {
     sha256_hex(format!("{}:{nanos}:{n}", std::process::id()).as_bytes())[..8].to_string()
 }
 
+/// In the home of a goal while what is at work ends by itself, before the goal stops.
+pub const FINISH: &str = "FINISH";
+
 pub(crate) fn write_stop_file(home: &Path) -> Result<()> {
     atomic_write_bytes(&home.join("STOP"), b"stop\n")
 }
@@ -214,7 +220,8 @@ pub(crate) fn apply(home: &Path, ledger: &mut Ledger, command: &OwnerCommand) ->
             let answer = apply_owner_decision(ledger, decision);
             // What the owner starts goes on, also when it was stopped before. So does a talk.
             let goes_on = is_start(command) || matches!(decision, OwnerDecision::Goal { .. });
-            if answer.is_ok() && goes_on && home.join("STOP").exists() {
+            let is_held = || ["STOP", FINISH].iter().any(|file| home.join(file).exists());
+            if answer.is_ok() && goes_on && is_held() {
                 go_on(home, ledger)?;
             }
             return Ok(answer);
@@ -222,6 +229,12 @@ pub(crate) fn apply(home: &Path, ledger: &mut Ledger, command: &OwnerCommand) ->
         // Only an engine has a keeper at work, and it does this itself.
         OwnerCommand::Interrupt => "the keeper is not at work",
         OwnerCommand::Stop => {
+            record_stop(ledger, true)?;
+            "stopped"
+        }
+        // An engine does this itself. Without one nothing is at work.
+        OwnerCommand::Finish => {
+            write_stop_file(home)?;
             record_stop(ledger, true)?;
             "stopped"
         }
@@ -234,9 +247,8 @@ pub(crate) fn apply(home: &Path, ledger: &mut Ledger, command: &OwnerCommand) ->
 }
 
 fn go_on(home: &Path, ledger: &mut Ledger) -> Result<()> {
-    match fs::remove_file(home.join("STOP")) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
+    for file in ["STOP", FINISH] {
+        remove(&home.join(file))?;
     }
     record_stop(ledger, false)
 }

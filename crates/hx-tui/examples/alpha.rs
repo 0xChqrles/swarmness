@@ -997,9 +997,10 @@ pub fn scenes() -> Vec<(&'static str, App)> {
         "Counts the checks that pass, the empty list once.",
     );
     all.push(("two", app(h.view())));
-    // In the settings, after the keeper, Stop and the dashboard.
+    // In the settings, after the keeper, the two ways to stop and the dashboard.
     let history = [
         KeyCode::BackTab,
+        KeyCode::Down,
         KeyCode::Down,
         KeyCode::Down,
         KeyCode::Down,
@@ -1026,6 +1027,12 @@ pub fn scenes() -> Vec<(&'static str, App)> {
     let mut view = cut_off(h.view());
     (view.stopped, view.port) = (true, None);
     all.push(("stopped", app(view)));
+    let mut view = h.view();
+    view.is_finishing = true;
+    all.push(("finishing", app(view.clone())));
+    let mut a = app(view);
+    press(&mut a, &[KeyCode::BackTab]);
+    all.push(("finishing-settings", a));
     let mut view = cut_off(h.view());
     let until = Utc::now() + TimeDelta::hours(3);
     view.accounts = one().into_iter().map(|a| closed(a, until)).collect();
