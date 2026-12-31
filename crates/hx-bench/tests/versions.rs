@@ -70,6 +70,8 @@ fn git_in(folder: &Path, args: &[&str]) -> String {
         .arg("-C")
         .arg(folder)
         .args(["-c", "user.name=o", "-c", "user.email=o@localhost"])
+        // Else a commit leaves git at work in the background, and its lock comes and goes.
+        .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
         .args(args)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env_remove("GIT_DIR")
